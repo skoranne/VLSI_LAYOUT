@@ -624,36 +624,41 @@ struct OasisPropWriter {
         for (auto& c : cols) {
             if ((int64_t)c.present.size() != npoly) { err = "column " + c.name + " has wrong length"; return false; }
         }
-        std::vector<Shape> shapes((size_t)npoly);
-        std::vector<std::string> props((size_t)npoly);
-        for (int64_t p = 0; p < npoly; ++p) {
-            if (!shape_of(p, shapes[p])) { err = "polygon " + std::to_string(p + 1) + ": cannot trace outline (overlapping boxes?)"; return false; }
-            props[p] = props_of(p);
-        }
-        // Group polygons with identical shape and property records (in canonical order of the
-        // first member).  Members of a group are written consecutively, so even without
-        // repetitions the modal geometry and PROPERTY-REPEAT apply.
-        std::unordered_map<std::string, size_t> gid;
-        std::vector<std::vector<int64_t>> groups;
-        for (int64_t p = 0; p < npoly; ++p) {
-            std::string k = shape_key(shapes[p]) + '|' + props[p];
-            auto it = gid.find(k);
-            if (it == gid.end()) { gid.emplace(std::move(k), groups.size()); groups.push_back({ p }); }
-            else groups[it->second].push_back(p);
-        }
-        if (!use_rep) {
-            for (auto& g : groups)
-                for (int64_t p : g) {
-                    write_element(shapes[p], shapes[p].x, shapes[p].y, nullptr);
-                    write_props(props[p]);
-                }
-        } else {
-            for (auto& g : groups) {
-                std::vector<P> pos;
-                for (int64_t p : g) pos.push_back({ shapes[p].x, shapes[p].y });
-                for (auto& pr : decompose(pos)) {
-                    write_element(shapes[g[0]], pr.first.x, pr.first.y, &pr.second);
-                    write_props(props[g[0]]);
+        const int64_t CHUNK = 200000;  // bound memory on huge layers
+        for (int64_t base = 0; base < npoly; base += CHUNK) {
+            int64_t n = std::min(CHUNK, npoly - base);
+            std::vector<Shape> shapes((size_t)n);
+            std::vector<std::string> props((size_t)n);
+            for (int64_t i = 0; i < n; ++i) {
+                int64_t p = base + i;
+                if (!shape_of(p, shapes[(size_t)i])) { err = "polygon " + std::to_string(p + 1) + ": cannot trace outline (overlapping boxes?)"; return false; }
+                props[(size_t)i] = props_of(p);
+            }
+            // Group polygons with identical shape and property records within chunk.
+            std::unordered_map<std::string, size_t> gid;
+            std::vector<std::vector<int64_t>> groups;
+            gid.reserve((size_t)n);
+            for (int64_t i = 0; i < n; ++i) {
+                std::string k = shape_key(shapes[(size_t)i]) + '|' + props[(size_t)i];
+                auto it = gid.find(k);
+                if (it == gid.end()) { gid.emplace(std::move(k), groups.size()); groups.push_back({ i }); }
+                else groups[it->second].push_back(i);
+            }
+            if (!use_rep) {
+                for (auto& g : groups)
+                    for (int64_t i : g) {
+                        write_element(shapes[(size_t)i], shapes[(size_t)i].x, shapes[(size_t)i].y, nullptr);
+                        write_props(props[(size_t)i]);
+                    }
+            } else {
+                for (auto& g : groups) {
+                    std::vector<P> pos;
+                    pos.reserve(g.size());
+                    for (int64_t i : g) pos.push_back({ shapes[(size_t)i].x, shapes[(size_t)i].y });
+                    for (auto& pr : decompose(pos)) {
+                        write_element(shapes[(size_t)g[0]], pr.first.x, pr.first.y, &pr.second);
+                        write_props(props[(size_t)g[0]]);
+                    }
                 }
             }
         }
