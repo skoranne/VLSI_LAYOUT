@@ -352,6 +352,7 @@ contains
     layers => load_design%layers
     layerNames => load_design%layerNames
     DESIGN_EXTENT => load_design%DESIGN_EXTENT
+    if( .not. DESIGN_EXTENT%is_valid() ) call DESIGN_EXTENT%reset_to_infinity()
     nL = min(NUM_LAYERS, MAX_LAYERS)
     if( associated(layers) ) nL = min(nL, size(layers))
     if( nL < 0 ) nL = 0
@@ -464,8 +465,26 @@ contains
     call StopMarkTime("PNumLoop")
 
     call StartMarkTime("ExtentLoop")
-    do i = 1,NUM_LAYERS
+    do i = 1, nL
        associate( resolved_layer => layers(i) )
+         if( resolved_layer%is_compact ) then
+            if( resolved_layer%compact%nblk > 0 ) then
+               extents(i) = mbr_of_array( resolved_layer%compact%blk_mbr, resolved_layer%compact%nblk )
+               if( allocated( resolved_layer%cextra ) ) then
+                  block
+                    integer :: ip
+                    do ip = 1, size( resolved_layer%cextra )
+                       if( resolved_layer%cextra(ip)%nblk > 0 ) then
+                          extents(i) = extents(i) + mbr_of_array( resolved_layer%cextra(ip)%blk_mbr, &
+                               resolved_layer%cextra(ip)%nblk )
+                       end if
+                    end do
+                  end block
+               end if
+               if( extents(i)%is_valid() ) DESIGN_EXTENT = DESIGN_EXTENT + extents(i)
+            end if
+            cycle
+         end if
          if( resolved_layer%n_used == 0 ) then
             cycle
          end if
