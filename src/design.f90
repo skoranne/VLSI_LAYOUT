@@ -300,7 +300,7 @@ module DesignModule
      end subroutine CalculateSHRINKLayer
 
      module subroutine CalculateSHRINKDirectional( input_layer, output_layer, ivar )
-       type(Layer), intent(in) :: input_layer
+       type(Layer), intent(inout) :: input_layer
        type(Layer), intent(inout) :: output_layer
        integer(kind=K_COORDINATE_KIND), intent(in) :: ivar(4)
      end subroutine CalculateSHRINKDirectional
@@ -375,10 +375,10 @@ module DesignModule
        logical, intent(in), optional :: preprocess_out
      end subroutine CalculateAND
 
-     module subroutine CalculateNOT( input_layer_A, input_layer_B, output_layer, preprocess_out )
+     module subroutine CalculateNOT( input_layer_A, input_layer_B, output_layer, preprocess_out, b_needs_heal )
        type(Layer), intent(inout) :: input_layer_A, input_layer_B
        type(Layer), intent(inout) :: output_layer
-       logical, intent(in), optional :: preprocess_out
+       logical, intent(in), optional :: preprocess_out, b_needs_heal
      end subroutine CalculateNOT
 
      module subroutine CalculateTopologicalSelect( input_layer_A, input_layer_B, output_layer, topo_op )
@@ -985,11 +985,15 @@ contains
     end if
   end subroutine EnsureLayerHealed
 
-  subroutine EnsureLayerRTree( input_layer )
+  subroutine EnsureLayerRTree( input_layer, heal )
     type(Layer), intent(inout) :: input_layer
+    logical, intent(in), optional :: heal
     real(kind=real64) :: tp
+    logical :: do_heal
 
-    call EnsureLayerHealed( input_layer )
+    do_heal = .true.
+    if( present(heal) ) do_heal = heal
+    if( do_heal ) call EnsureLayerHealed( input_layer )
     if( input_layer%n_used == 0 ) return
     if( NeedsSorting( input_layer ) ) then
        tp = PhaseBegin('pre.sort')

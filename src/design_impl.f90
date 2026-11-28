@@ -672,84 +672,164 @@ contains
        type(Layer),      intent(in)    :: input_layer
        type(Layer),      intent(inout) :: output_layer
        integer(kind=K_COORDINATE_KIND), intent(in)   :: ivar(4)
-       ! Check if input layer is empty - if so, clear output and return
-       if( input_layer%n_used == 0 ) then
+       integer(kind=int64), parameter :: K_COORD_LIM = int(huge(0_K_COORDINATE_KIND), int64)
+       integer(kind=int64) :: i, n, e, nn, w, s, nx1, ny1, nx2, ny2
+       n = input_layer%n_used
+       if( n == 0 ) then
           call ClearLayer( output_layer )
           return
        end if
        call ClearLayer( output_layer )
        output_layer%layerState = LAYER_STATE_NONE
-       output_layer%layer_boxes = input_layer%layer_boxes
-       output_layer%n_used = input_layer%n_used
-       call box_grow_directional(output_layer%layer_boxes(1:output_layer%n_used), ivar(1), ivar(2), ivar(3), ivar(4) )
-       output_layer%layerState = ior( output_layer%layerState, LAYER_STATE_SORT )
+       allocate( output_layer%layer_boxes(n) )
+       output_layer%n_alloc = n
+       output_layer%n_used = n
+       e = int(ivar(1), int64); nn = int(ivar(2), int64)
+       w = int(ivar(3), int64); s  = int(ivar(4), int64)
+       !$omp parallel do if(n >= 4096) private(i, nx1, ny1, nx2, ny2) schedule(static)
+       do i = 1, n
+          nx1 = max(-K_COORD_LIM, min(K_COORD_LIM, int(input_layer%layer_boxes(i)%x1, int64) - w))
+          nx2 = max(-K_COORD_LIM, min(K_COORD_LIM, int(input_layer%layer_boxes(i)%x2, int64) + e))
+          ny1 = max(-K_COORD_LIM, min(K_COORD_LIM, int(input_layer%layer_boxes(i)%y1, int64) - s))
+          ny2 = max(-K_COORD_LIM, min(K_COORD_LIM, int(input_layer%layer_boxes(i)%y2, int64) + nn))
+          output_layer%layer_boxes(i)%x1 = int(nx1, kind=K_COORDINATE_KIND)
+          output_layer%layer_boxes(i)%y1 = int(ny1, kind=K_COORDINATE_KIND)
+          output_layer%layer_boxes(i)%x2 = int(nx2, kind=K_COORDINATE_KIND)
+          output_layer%layer_boxes(i)%y2 = int(ny2, kind=K_COORDINATE_KIND)
+       end do
+       !$omp end parallel do
        call BuildTree( output_layer )
        call MergeHealLayer( output_layer )
-       call PreprocessLayer( output_layer )
     end subroutine CalculateGROWLayer
+
+   !> Exact morphological erosion (SHRINK) via parallel + GPU-accelerated tiled complement:
+   !>   SHRINK_{E,N,W,S}(A) = A \ GROW_{W,S,E,N}(B \ A)
+   !> where B is bbox(A) padded outward by max(1, ivar). Both NOT steps run through
+   !> CalculateNOT (ComputeNOTGPU on GPU, OpenMP R-tree on CPU); B \ A is partitioned into
+   !> disjoint grid tiles so no serial scanline fracture is ever invoked.
+   subroutine shrink_via_not_exact( input_layer_A, ivar, output_layer )
+      type(Layer), intent(inout) :: input_layer_A
+      integer(kind=K_COORDINATE_KIND), intent(in) :: ivar(4) ! E, N, W, S
+      type(Layer), intent(inout) :: output_layer
+      integer(kind=int64), parameter :: K_COORD_LIM = int(huge(0_K_COORDINATE_KIND), int64)
+      type(Box) :: bboxA
+      type(Layer) :: tile_layer, comp_layer
+      integer(kind=int64) :: nA, bx1, by1, bx2, by2, bw, bh
+      integer(kind=int64) :: pad_e, pad_n, pad_w, pad_s
+      integer(kind=int64) :: e_sh, n_sh, w_sh, s_sh
+      integer(kind=int64) :: target_tiles, nx, ny, ntiles, idx, r, c
+      integer(kind=int64) :: tx1, tx2, ty1, ty2, i, nc
+      real(kind=real64) :: aspect
+
+      call EnsureLayerHealed( input_layer_A )
+      nA = input_layer_A%n_used
+      if( nA == 0 ) then
+         call ClearLayer( output_layer )
+         call LayerMark( output_layer, LAYER_STATE_HEAL )
+         return
+      end if
+      e_sh = max(0_int64, int(ivar(1), int64))
+      n_sh = max(0_int64, int(ivar(2), int64))
+      w_sh = max(0_int64, int(ivar(3), int64))
+      s_sh = max(0_int64, int(ivar(4), int64))
+      if( e_sh == 0 .and. n_sh == 0 .and. w_sh == 0 .and. s_sh == 0 ) then
+         call CopyLayer( output_layer, input_layer_A )
+         return
+      end if
+
+      bboxA = mbr_of_array( input_layer_A%layer_boxes, nA )
+      pad_e = max(1_int64, e_sh)
+      pad_n = max(1_int64, n_sh)
+      pad_w = max(1_int64, w_sh)
+      pad_s = max(1_int64, s_sh)
+      bx1 = max(-K_COORD_LIM, int(bboxA%x1, int64) - pad_w)
+      bx2 = min( K_COORD_LIM, int(bboxA%x2, int64) + pad_e)
+      by1 = max(-K_COORD_LIM, int(bboxA%y1, int64) - pad_s)
+      by2 = min( K_COORD_LIM, int(bboxA%y2, int64) + pad_n)
+      bw = bx2 - bx1
+      bh = by2 - by1
+      if( bw <= 0 .or. bh <= 0 ) then
+         call ClearLayer( output_layer )
+         call LayerMark( output_layer, LAYER_STATE_HEAL )
+         return
+      end if
+
+      !> Tile count scales with nA so each tile meets ~16 boxes of A on average (fits GPU
+      !> fragment budget in ComputeNOTGPU and L2 cache on CPU), capped at 4M tiles (64 MB).
+      target_tiles = min(4000000_int64, max(64_int64, nA / 16_int64))
+      aspect = sqrt( real(bw, real64) / real(bh, real64) )
+      nx = max(1_int64, min(bw, nint(sqrt(real(target_tiles, real64)) * aspect, int64)))
+      ny = max(1_int64, min(bh, (target_tiles + nx - 1_int64) / nx))
+      ntiles = nx * ny
+
+      allocate( tile_layer%layer_boxes(ntiles) )
+      tile_layer%n_alloc = ntiles
+      tile_layer%n_used  = ntiles
+      tile_layer%layerState = LAYER_STATE_HEAL
+      !$omp parallel do if(ntiles >= 4096) private(r, c, idx, tx1, tx2, ty1, ty2) schedule(static)
+      do r = 0_int64, ny - 1_int64
+         ty1 = by1 + (bh * r) / ny
+         ty2 = by1 + (bh * (r + 1_int64)) / ny
+         do c = 0_int64, nx - 1_int64
+            tx1 = bx1 + (bw * c) / nx
+            tx2 = bx1 + (bw * (c + 1_int64)) / nx
+            idx = r * nx + c + 1_int64
+            tile_layer%layer_boxes(idx)%x1 = int(tx1, kind=K_COORDINATE_KIND)
+            tile_layer%layer_boxes(idx)%y1 = int(ty1, kind=K_COORDINATE_KIND)
+            tile_layer%layer_boxes(idx)%x2 = int(tx2, kind=K_COORDINATE_KIND)
+            tile_layer%layer_boxes(idx)%y2 = int(ty2, kind=K_COORDINATE_KIND)
+         end do
+      end do
+      !$omp end parallel do
+
+      !> Step 1: exact complement comp = B \ A (GPU + OpenMP via CalculateNOT)
+      call CalculateNOT( tile_layer, input_layer_A, comp_layer, preprocess_out=.false. )
+      call ClearLayer( tile_layer )
+
+      !> Step 2: directional Minkowski grow of complement with opposite directions (W, S, E, N).
+      !> Minkowski sum distributes over union, so comp_layer need not be healed before growing.
+      call LayerDeviceRelease( comp_layer )
+      nc = comp_layer%n_used
+      if( nc > 0 ) then
+         !$omp parallel do if(nc >= 4096) private(i, tx1, tx2, ty1, ty2) schedule(static)
+         do i = 1_int64, nc
+            tx1 = max(-K_COORD_LIM, int(comp_layer%layer_boxes(i)%x1, int64) - e_sh)
+            tx2 = min( K_COORD_LIM, int(comp_layer%layer_boxes(i)%x2, int64) + w_sh)
+            ty1 = max(-K_COORD_LIM, int(comp_layer%layer_boxes(i)%y1, int64) - n_sh)
+            ty2 = min( K_COORD_LIM, int(comp_layer%layer_boxes(i)%y2, int64) + s_sh)
+            comp_layer%layer_boxes(i)%x1 = int(tx1, kind=K_COORDINATE_KIND)
+            comp_layer%layer_boxes(i)%y1 = int(ty1, kind=K_COORDINATE_KIND)
+            comp_layer%layer_boxes(i)%x2 = int(tx2, kind=K_COORDINATE_KIND)
+            comp_layer%layer_boxes(i)%y2 = int(ty2, kind=K_COORDINATE_KIND)
+         end do
+         !$omp end parallel do
+         comp_layer%layerState = LAYER_STATE_NONE
+         if( allocated( comp_layer%tree%tree_nodes ) ) deallocate( comp_layer%tree%tree_nodes )
+      end if
+
+      !> Step 3: output = A \ comp_grown (GPU + OpenMP; overlapping B is exact for NOT)
+      call CalculateNOT( input_layer_A, comp_layer, output_layer, preprocess_out=.false., b_needs_heal=.false. )
+      call ClearLayer( comp_layer )
+   end subroutine shrink_via_not_exact
 
    module subroutine CalculateSHRINKLayer( input_layer_A, shrink_value, output_layer )
       type(Layer), intent(inout) :: input_layer_A
       type(Layer), intent(inout)   :: output_layer
       integer(kind=K_COORDINATE_KIND), intent(in) :: shrink_value
-      type(XYTracker), allocatable :: trackers(:)
-      type(Box) :: bboxA
-      type(Layer) :: temp_layer
-      integer(kind=int64), parameter :: K_INIT_BOX_COUNT = 4096
-      call PreprocessLayer( input_layer_A )
-      if( input_layer_A%n_used == 0 ) then
-         call ClearLayer( output_layer )
-         return
-      end if
+      integer(kind=K_COORDINATE_KIND) :: ivar(4)
       if( shrink_value <= 0 ) then
          call CopyLayer( output_layer, input_layer_A )
          return
       end if
-      !> Step 1
-      bboxA = mbr_of_array( input_layer_A%layer_boxes, input_layer_A%n_used )
-      call box_grow( bboxA, shrink_value, shrink_value )
-      call generate_trackers( input_layer_A%layer_boxes, bboxA, trackers ) !> this does CW ordering of inner contours
-      call scanline_fracture(trackers, temp_layer%layer_boxes)
-      temp_layer%n_used = size( temp_layer%layer_boxes)
-      !> now grow each box
-      call box_grow(temp_layer%layer_boxes, shrink_value, shrink_value )
-      call PreprocessLayer( temp_layer )
-      call CalculateNOT( input_layer_A, temp_layer, output_layer )
+      ivar = [ shrink_value, shrink_value, shrink_value, shrink_value ]
+      call shrink_via_not_exact( input_layer_A, ivar, output_layer )
    end subroutine CalculateSHRINKLayer
 
    module subroutine CalculateSHRINKDirectional( input_layer, output_layer, ivar )
-      type(Layer), intent(in) :: input_layer
+      type(Layer), intent(inout) :: input_layer
       type(Layer), intent(inout) :: output_layer
       integer(kind=K_COORDINATE_KIND), intent(in) :: ivar(4) ! E,N,W,S
-      integer(kind=int64) :: i, n, j
-      type(Box) :: b
-      call ClearLayer( output_layer )
-      n = input_layer%n_used
-      if( n <= 0 ) return
-      allocate( output_layer%layer_boxes(n) )
-      j = 0
-      do i = 1, n
-         b = input_layer%layer_boxes(i)
-         b%x1 = b%x1 + ivar(3)
-         b%x2 = b%x2 - ivar(1)
-         b%y1 = b%y1 + ivar(4)
-         b%y2 = b%y2 - ivar(2)
-         if( b%x2 > b%x1 .and. b%y2 > b%y1 ) then
-            j = j + 1
-            output_layer%layer_boxes(j) = b
-         end if
-      end do
-      output_layer%n_used = j
-      if( j == 0 ) then
-         if( allocated(output_layer%layer_boxes) ) deallocate(output_layer%layer_boxes)
-         allocate(output_layer%layer_boxes(0))
-         output_layer%n_used = 0
-         return
-      end if
-      output_layer%layerState = ior(output_layer%layerState, LAYER_STATE_SORT)
-      call BuildTree( output_layer )
-      call MergeHealLayer( output_layer )
-      call PreprocessLayer( output_layer )
+      call shrink_via_not_exact( input_layer, ivar, output_layer )
    end subroutine CalculateSHRINKDirectional
 
    !> ConvertLayerToBox
@@ -1123,14 +1203,15 @@ contains
         end block
         return
      end if
-     if( control_parameter == K_BOOST_CONTROL_XOR .and. xor_via_not_enabled() ) then
+     if( control_parameter == K_BOOST_CONTROL_XOR .and. &
+         xor_via_not_enabled( input_layer_A%n_used, input_layer_B%n_used ) ) then
         block
           type(Layer) :: amb, bma
           integer(kind=int64) :: na2, nb2
           real(kind=real64) :: tp
           tp = PhaseBegin('xor.via_not')
-          call CalculateNOT( input_layer_A, input_layer_B, amb )
-          call CalculateNOT( input_layer_B, input_layer_A, bma )
+          call CalculateNOT( input_layer_A, input_layer_B, amb, preprocess_out=.false. )
+          call CalculateNOT( input_layer_B, input_layer_A, bma, preprocess_out=.false. )
           na2 = amb%n_used
           nb2 = bma%n_used
           call ClearLayer( output_layer )
@@ -1206,11 +1287,18 @@ contains
      env_flag_set = ( evstat == 0 .and. evlen > 0 .and. ev(1:1) /= '0' )
    end function env_flag_set
 
-   logical function xor_via_not_enabled()
+   logical function xor_via_not_enabled( nA, nB )
+     integer(kind=int64), intent(in) :: nA, nB
      character(len=8) :: ev
      integer :: evlen, evstat
      call get_environment_variable( 'MAGPARSER_XOR_VIA_NOT', ev, evlen, evstat )
-     xor_via_not_enabled = ( evstat == 0 .and. evlen > 0 .and. ev(1:1) /= '0' )
+     if( evstat == 0 .and. evlen > 0 ) then
+        xor_via_not_enabled = ( ev(1:1) /= '0' )
+     else
+        !> Default to parallel/GPU NOT-based XOR on large layers (>=500k boxes);
+        !> small layers keep Boost.Polygon sweep for exact legacy box decomposition.
+        xor_via_not_enabled = ( (nA + nB) >= 500000_int64 )
+     end if
    end function xor_via_not_enabled
 
    module subroutine MergeBoxes( input_N, boxes, output_N )

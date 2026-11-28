@@ -290,10 +290,10 @@ contains
   !> frees its per-thread buffers ("allocatable array is not allocated" or a
   !> segmentation fault, also with unmodified sources), so this platform keeps
   !> the scanline formulation  A NOT B = A AND complement(B within bbox(A)).
-  module subroutine CalculateNOT( input_layer_A, input_layer_B, output_layer, preprocess_out )
+  module subroutine CalculateNOT( input_layer_A, input_layer_B, output_layer, preprocess_out, b_needs_heal )
     type(Layer), intent(inout) :: input_layer_A, input_layer_B
     type(Layer), intent(inout) :: output_layer
-    logical, intent(in), optional :: preprocess_out
+    logical, intent(in), optional :: preprocess_out, b_needs_heal
     type(XYTracker), allocatable :: trackers(:)
     type(Box) :: bboxA
     type(Layer) :: temp_layer
@@ -303,6 +303,9 @@ contains
     if (profiling_enabled) t_start = get_cpu_time()
     do_pre_out = .true.
     if (present(preprocess_out)) do_pre_out = preprocess_out
+    if (present(b_needs_heal)) then
+       ! macOS scanline path always preprocesses B
+    end if
     call PreprocessLayer( input_layer_A )
     call PreprocessLayer( input_layer_B )
 
@@ -322,10 +325,10 @@ contains
     if (profiling_enabled) call RecordTime("CalculateNOT", get_cpu_time() - t_start)
   end subroutine CalculateNOT
 #else
-  module subroutine CalculateNOT( input_layer_A, input_layer_B, output_layer, preprocess_out )
+  module subroutine CalculateNOT( input_layer_A, input_layer_B, output_layer, preprocess_out, b_needs_heal )
     type(Layer), intent(inout) :: input_layer_A, input_layer_B
     type(Layer), intent(inout) :: output_layer
-    logical, intent(in), optional :: preprocess_out
+    logical, intent(in), optional :: preprocess_out, b_needs_heal
     real(kind=real64) :: t_start
     integer(kind=int64) :: num_boxesA, num_boxesB, num_boxesC
     integer(kind=int64), parameter :: K_DFS_STACK = 1024
@@ -342,7 +345,7 @@ contains
     type(RTreeNode) :: currNode, childNode
     integer(kind=K_COORDINATE_KIND) :: rem_x1, rem_y1, rem_x2, rem_y2
     integer :: nthreads, tid, alloc_status
-    logical :: has_tree, use_gpu_not, do_pre_out
+    logical :: has_tree, use_gpu_not, do_pre_out, heal_b
     ! GPU path (ComputeNOTGPU): its output plus the A boxes it hands back for CPU recompute
     type(Box), allocatable :: gpu_out(:)
     integer(kind=int64), allocatable :: fallback(:)
@@ -353,10 +356,13 @@ contains
     if (profiling_enabled) t_start = get_cpu_time()
     do_pre_out = .true.
     if (present(preprocess_out)) do_pre_out = preprocess_out
+    heal_b = .true.
+    if (present(b_needs_heal)) heal_b = b_needs_heal
 
-    !> A only needs HEAL (streamed linearly); B needs HEAL+SORT+RTREE (queried); neither needs PNum.
+    !> A only needs HEAL (streamed linearly); B needs SORT+RTREE (queried); neither needs PNum.
+    !> Set subtraction A \ (U b_j) is exact even when B's boxes overlap (heal_b = .false.).
     call EnsureLayerHealed( input_layer_A )
-    call EnsureLayerHealed( input_layer_B )
+    if (heal_b) call EnsureLayerHealed( input_layer_B )
 
     num_boxesA = input_layer_A%n_used
     num_boxesB = input_layer_B%n_used
@@ -374,7 +380,14 @@ contains
        return
     end if
 
-    call EnsureLayerRTree( input_layer_B )
+    call EnsureLayerRTree( input_layer_B, heal=heal_b )
+    num_boxesB = input_layer_B%n_used
+    if (num_boxesB == 0) then
+       call CopyLayer(output_layer, input_layer_A)
+       if (do_pre_out) call PreprocessLayer(output_layer)
+       if (profiling_enabled) call RecordTime("CalculateNOT", get_cpu_time() - t_start)
+       return
+    end if
 
     root_idx = input_layer_B%tree%root_index
     has_tree = allocated(input_layer_B%tree%tree_nodes)

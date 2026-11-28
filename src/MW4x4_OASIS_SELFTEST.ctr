@@ -43,10 +43,11 @@
 program mw4x4_oasis_selftest
 var temp_folder /tmp/mw4x4_oasis_selftest/
 var temporary_layers 2
+var dag_gc 1
 var abort_on_assert_zero 2
 var debug 1
 systeminfo
-decl hierdesign d = MW4x4.oas
+decl hierdesign d = /home/skoranne/MW4x4.oas
 decl memory m = nothing
 decl output o = MW4x4_OASIS_SELFTEST_output.mag
 info

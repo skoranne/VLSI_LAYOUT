@@ -29,6 +29,7 @@
 module BandExecModule
   use iso_fortran_env, only: int32, int64, real64
   use iso_c_binding, only: c_int
+  use omp_lib
   use CommonModule
   use GeometryModule, only: Box
   use DesignModule
@@ -39,10 +40,11 @@ module BandExecModule
   public :: BandedEligible, BandedRun, LayerBoxCount, BandSetTarget
   public :: TilePlan, TileExtract, TileApply, TileClip, TileCommit, TileOpCode
   public :: K_BAND_OR, K_BAND_AND, K_BAND_NOT, K_BAND_FRAMENOT, K_BAND_BOOSTNOT, K_BAND_XOR, &
-       K_BAND_GROW, K_BAND_SIZE, K_BAND_INTERACT, LayerIsHealed
+       K_BAND_GROW, K_BAND_SIZE, K_BAND_INTERACT, K_BAND_SHRINK, LayerIsHealed
 
   integer, parameter :: K_BAND_OR = 1, K_BAND_AND = 2, K_BAND_NOT = 3, K_BAND_FRAMENOT = 4, &
-       K_BAND_BOOSTNOT = 5, K_BAND_XOR = 6, K_BAND_GROW = 7, K_BAND_SIZE = 8, K_BAND_INTERACT = 9
+       K_BAND_BOOSTNOT = 5, K_BAND_XOR = 6, K_BAND_GROW = 7, K_BAND_SIZE = 8, K_BAND_INTERACT = 9, &
+       K_BAND_SHRINK = 10
   integer(int64), parameter :: K_HUGE_COORD = int(huge(0_K_COORDINATE_KIND), int64)
   integer(int64), save :: band_override = -1    !> CTR `var band_boxes N` (wins over the env)
 
@@ -127,8 +129,7 @@ contains
        n = n + LayerBoxCount(B)
     end if
     if (n <= 2_int64 * t) return
-    BandedEligible = A%is_compact
-    if (present(B)) BandedEligible = BandedEligible .or. B%is_compact
+    BandedEligible = .true.
   end function BandedEligible
 
   integer function n_parts(L)
@@ -251,19 +252,57 @@ contains
        T%n_used = j
        healed = iand(L%compact_state, LAYER_STATE_HEAL) /= 0
     else
-       j = 0
-       do i = 1, L%n_used
-          if (int(L%layer_boxes(i)%y2, int64) < wlo .or. int(L%layer_boxes(i)%y1, int64) > whi) cycle
-          j = j + 1
-       end do
-       allocate(T%layer_boxes(max(1_int64, j)))
-       j = 0
-       do i = 1, L%n_used
-          if (int(L%layer_boxes(i)%y2, int64) < wlo .or. int(L%layer_boxes(i)%y1, int64) > whi) cycle
-          j = j + 1
-          T%layer_boxes(j) = L%layer_boxes(i)
-       end do
-       T%n_used = j
+       block
+         integer :: nt, tid
+         integer(int64) :: n_in, chunk, lo_i, hi_i, c_loc, pos_i
+         integer(int64), allocatable :: tcnt(:), toff(:)
+         n_in = L%n_used
+         if (n_in <= 0) then
+            allocate(T%layer_boxes(1))
+            T%n_used = 0
+         else
+            nt = max(1, omp_get_max_threads())
+            if (n_in < 65536_int64) nt = 1
+            allocate(tcnt(nt), toff(nt))
+            tcnt = 0_int64
+            chunk = (n_in + int(nt, int64) - 1_int64) / int(nt, int64)
+            !$omp parallel do if(nt > 1) num_threads(nt) private(tid, lo_i, hi_i, i, c_loc) schedule(static, 1)
+            do tid = 1, nt
+               lo_i = int(tid - 1, int64) * chunk + 1_int64
+               hi_i = min(n_in, lo_i + chunk - 1_int64)
+               c_loc = 0_int64
+               do i = lo_i, hi_i
+                  if (int(L%layer_boxes(i)%y2, int64) < wlo .or. int(L%layer_boxes(i)%y1, int64) > whi) cycle
+                  c_loc = c_loc + 1_int64
+               end do
+               tcnt(tid) = c_loc
+            end do
+            !$omp end parallel do
+            j = 0_int64
+            do tid = 1, nt
+               toff(tid) = j
+               j = j + tcnt(tid)
+            end do
+            allocate(T%layer_boxes(max(1_int64, j)))
+            if (j > 0_int64) then
+               !$omp parallel do if(nt > 1) num_threads(nt) private(tid, lo_i, hi_i, i, pos_i) schedule(static, 1)
+               do tid = 1, nt
+                  if (tcnt(tid) == 0_int64) cycle
+                  lo_i = int(tid - 1, int64) * chunk + 1_int64
+                  hi_i = min(n_in, lo_i + chunk - 1_int64)
+                  pos_i = toff(tid)
+                  do i = lo_i, hi_i
+                     if (int(L%layer_boxes(i)%y2, int64) < wlo .or. int(L%layer_boxes(i)%y1, int64) > whi) cycle
+                     pos_i = pos_i + 1_int64
+                     T%layer_boxes(pos_i) = L%layer_boxes(i)
+                  end do
+               end do
+               !$omp end parallel do
+            end if
+            T%n_used = j
+            deallocate(tcnt, toff)
+         end if
+       end block
        healed = LayerHas(L, LAYER_STATE_HEAL)
     end if
     T%n_alloc = size(T%layer_boxes, kind=int64)
@@ -282,6 +321,7 @@ contains
     case ('BOOSTNOT'); op = K_BAND_BOOSTNOT
     case ('XOR');      op = K_BAND_XOR
     case ('GROW');     op = K_BAND_GROW
+    case ('SHRINK');   op = K_BAND_SHRINK
     case ('SIZE');     op = K_BAND_SIZE
     case ('INTERACT'); op = K_BAND_INTERACT
     case default;      op = 0
@@ -354,6 +394,12 @@ contains
        call CalculateBoostOperation(tA, tB, tC, K_BOOST_CONTROL_XOR, 0_int64)
     case (K_BAND_GROW)
        call CalculateGROWLayer(tA, tC, ivar)
+    case (K_BAND_SHRINK)
+       if (ivar(1) == ivar(2) .and. ivar(2) == ivar(3) .and. ivar(3) == ivar(4)) then
+          call CalculateSHRINKLayer(tA, ivar(1), tC)
+       else
+          call CalculateSHRINKDirectional(tA, tC, ivar)
+       end if
     case (K_BAND_INTERACT)
        call CalculateTopologicalSelect(tA, tB, tC, K_TOPO_INTERACT)
     case (K_BAND_SIZE)

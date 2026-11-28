@@ -1465,7 +1465,8 @@ contains
                         end if
                      end if
                      if( associated( rhs1_layer ) .and. associated( lhs_layer ) .and. &
-                         ( primary_operator == 'GROW' .or. primary_operator == 'SIZE' ) ) then
+                         ( primary_operator == 'GROW' .or. primary_operator == 'SHRINK' .or. &
+                           primary_operator == 'SIZE' ) ) then
                         if( BandedEligible( rhs1_layer ) ) then
                            call touch_layers( lhs_layer, rhs1_layer, rhs1_layer )
                            if( primary_operator == 'GROW' ) then
@@ -1475,6 +1476,19 @@ contains
                               end do
                               call BandedRun( rhs1_layer, C=lhs_layer, op=K_BAND_GROW, &
                                    halo=int( maxval( abs( ivar(1:4) ) ), int64 ), ivar=ivar(1:4) )
+                              banded_done = .true.
+                           else if( primary_operator == 'SHRINK' ) then
+                              rvar = 0.0_real64
+                              read(rest, *, iostat=ios) buf1, buf2, rvar(1), rvar(2), rvar(3), rvar(4)
+                              if( ios /= 0 ) then
+                                 read(rest, *, iostat=ios) buf1, buf2, rvar(1)
+                                 rvar(2)=rvar(1); rvar(3)=rvar(1); rvar(4)=rvar(1)
+                              end if
+                              do i=1,4
+                                 ivar(i) = int( used_precision*rvar(i), kind = K_COORDINATE_KIND )
+                              end do
+                              call BandedRun( rhs1_layer, C=lhs_layer, op=K_BAND_SHRINK, &
+                                   halo=int( maxval( abs( ivar(1:4) ) ), int64 ) + 1_int64, ivar=ivar(1:4) )
                               banded_done = .true.
                            else if( .not. associated( rhs2_layer ) ) then
                               read(rest, *, iostat=ios) buf1, buf2, rvar(1)
