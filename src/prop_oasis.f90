@@ -125,8 +125,10 @@ contains
   subroutine OasisPropOpen( w, path, cell )
     type(OasisWriter), intent(out) :: w
     character(len=*), intent(in) :: path, cell
+    character(kind=c_char), allocatable :: cpath(:), ccell(:)
     w%path = trim(path)
-    w%h = fpo_create( cstr(path), cstr(cell), int( GetPrecision(), c_int64_t ), int( oasis_flags, c_int32_t ) )
+    cpath = cstr(path); ccell = cstr(cell)
+    w%h = fpo_create( cpath, ccell, int( GetPrecision(), c_int64_t ), int( oasis_flags, c_int32_t ) )
     if( oasis_cblock_bytes > 0 ) call fpo_set_cblock_bytes( w%h, int( oasis_cblock_bytes, c_int64_t ) )
     call fpo_set_cblock_backend( w%h, int( oasis_cblock_backend, c_int32_t ) )
   end subroutine OasisPropOpen
@@ -142,6 +144,7 @@ contains
     integer(int64) :: p, i, k, nb, np
     integer :: c, j
     character(kind=c_char, len=512) :: errbuf
+    character(kind=c_char), allocatable :: clname(:)
 
     msg = ''
     status = 0
@@ -160,7 +163,8 @@ contains
        k = k + 4
     end do
     ps(:) = L%props%poly_start(1:np+1)
-    status = fpo_begin_layer( w%h, cstr(lname), int(layer_no, c_int64_t), int(datatype, c_int64_t), &
+    clname = cstr(lname)
+    status = fpo_begin_layer( w%h, clname, int(layer_no, c_int64_t), int(datatype, c_int64_t), &
          int(np, c_int64_t), ps, int(nb, c_int64_t), bx )
     deallocate( bx )
     do c = 1, L%props%n_cols
@@ -179,7 +183,7 @@ contains
     end do
     if( status == 0 ) then
        errbuf = ''
-       status = fpo_end_layer( w%h, cstr(lname), errbuf, int( len(errbuf), c_int32_t ) )
+       status = fpo_end_layer( w%h, clname, errbuf, int( len(errbuf), c_int32_t ) )
        if( status /= 0 ) msg = 'OASIS writer: ' // c_trim( errbuf )
     else
        msg = 'OASIS writer: bad property column on layer ' // lname
@@ -224,7 +228,11 @@ contains
          end do
          po = c_loc( soff ); pc = c_loc( chars )
       end select
-      status = fpo_column( w%h, cstr(name), cstr(field), int( d%kind, c_int32_t ), c_loc( pr ), pi, pr_, po, pc )
+      block
+        character(kind=c_char), allocatable :: cname(:), cfield(:)
+        cname = cstr(name); cfield = cstr(field)
+        status = fpo_column( w%h, cname, cfield, int( d%kind, c_int32_t ), c_loc( pr ), pi, pr_, po, pc )
+      end block
     end subroutine send
   end subroutine OasisPropAddLayer
 
