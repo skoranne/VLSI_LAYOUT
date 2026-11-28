@@ -77,7 +77,7 @@ module MagicVLSILayoutParser
   use iso_fortran_env, only : int32, int64
   implicit none
   private
-  public:: parseMagicLayoutFile, writeMagicLayoutFile, writeSingleLayer
+  public:: parseMagicLayoutFile, writeMagicLayoutFile, writeSingleLayer, PostProcessDesign
   interface
      function gzopen(path, mode) bind(C, name="gzopen")
        import :: c_ptr, c_char
@@ -142,17 +142,8 @@ contains
     ! Deferred-length allocatable strings (Modern Fortran feature)
     ! These automatically resize to fit the data assigned to them.
     character(len=:), allocatable :: prefix
-    integer(kind=8) :: start_tick, end_tick, clock_rate
-    real(kind=8)    :: elapsed_time, elapsed_time2
-    integer(kind=8) :: num_roots, num_rects
-    real(kind=real64),allocatable :: overlap_areas(:)
-    real(kind=real64),allocatable :: overlap_perimeter(:)
-    real(kind=real64)             :: area_by_union
-    type(Box), allocatable :: extents(:)
     type(Box), pointer            :: DESIGN_EXTENT
-    integer            :: env_len, env_status
     integer            :: NUM_LAYERS
-    ! 1. Get the number of ticks per second
     fileName = load_design%fileName
     line_number = 0
     layer_count = 1
@@ -162,7 +153,6 @@ contains
     use_filter = present(filter_ht) .and. present(filter_prefix) .and. &
          ( load_design%design_direction == DESIGN_DIRECTION_INPUT )
     skipped_unused = 0
-    call system_clock(count_rate=clock_rate)
 
     ! Initialize the layer structure by allocating memory for box arrays
     ! This loop iterates through all possible layers in the hash table
@@ -172,10 +162,7 @@ contains
     call StartMarkTime("ReadDB")
     write (*,*) '+-----------------------------------------------------------------+'
     allocate(load_design%layers(MAX_LAYERS))
-    allocate(extents(MAX_LAYERS))
     allocate(load_design%layerNames(MAX_LAYERS))
-    allocate(overlap_areas(MAX_LAYERS))
-    allocate(overlap_perimeter(MAX_LAYERS))
     ht => load_design%ht
     layerNames => load_design%layerNames
     layers => load_design%layers
@@ -184,9 +171,6 @@ contains
        allocate(layers(i)%layer_boxes(INIT_ALLOC))
        layers(i)%n_used  = 0
        layers(i)%n_alloc = 4
-    end do
-    do i = 1, MAX_LAYERS
-       call extents(i)%reset_to_infinity()
     end do
     call DESIGN_EXTENT%reset_to_infinity()
     call hash_create(ht,MAX_LAYERS)
@@ -345,13 +329,46 @@ contains
        write(*,'(A,I0,A)') 'INFO: DAG demand-load skipped ', skipped_unused, ' unused layer(s).'
     end if
     call StopMarkTime("ReadDB")
-    if( load_design%design_direction /= DESIGN_DIRECTION_INPUT ) then
-       return
-    end if
+    call PostProcessDesign(load_design, MAX_LAYERS, NUM_LAYERS, use_filter)
+  end subroutine parseMagicLayoutFile
+
+  subroutine PostProcessDesign(load_design, MAX_LAYERS, NUM_LAYERS, use_filter)
+    type(Design), intent(inout), target :: load_design
+    integer, intent(in) :: MAX_LAYERS, NUM_LAYERS
+    logical, intent(in) :: use_filter
+    type(Layer), pointer :: layers(:)
+    character(len=1024), dimension(:), pointer :: layerNames(:)
+    type(Box), pointer :: DESIGN_EXTENT
+    type(Box), allocatable :: extents(:)
+    real(kind=real64), allocatable :: overlap_areas(:), overlap_perimeter(:)
+    real(kind=real64) :: area_by_union
+    real :: t1, t2
+    integer(kind=8) :: start_tick, end_tick, clock_rate
+    real(kind=8) :: elapsed_time, elapsed_time2
+    integer(kind=8) :: num_roots, num_rects
+    integer :: i, j, env_len, env_status, nL
+
+    if( load_design%design_direction /= DESIGN_DIRECTION_INPUT ) return
+    layers => load_design%layers
+    layerNames => load_design%layerNames
+    DESIGN_EXTENT => load_design%DESIGN_EXTENT
+    nL = min(NUM_LAYERS, MAX_LAYERS)
+    if( associated(layers) ) nL = min(nL, size(layers))
+    if( nL < 0 ) nL = 0
+    allocate(extents(MAX_LAYERS))
+    allocate(overlap_areas(MAX_LAYERS))
+    allocate(overlap_perimeter(MAX_LAYERS))
+    overlap_areas = 0.0_real64
+    overlap_perimeter = 0.0_real64
+    do i = 1, MAX_LAYERS
+       call extents(i)%reset_to_infinity()
+    end do
+    call system_clock(count_rate=clock_rate)
+
     call StartMarkTime("SortBuildRTree")
     call cpu_time(t1)
     call system_clock(count=start_tick)
-    do i = 1, NUM_LAYERS
+    do i = 1, nL
        associate( resolved_layer => layers(i) )
          call BuildTree( resolved_layer )
        end associate
@@ -359,16 +376,13 @@ contains
     call cpu_time(t2)
     call system_clock(count=end_tick)
     elapsed_time = real(end_tick - start_tick, kind=8) / real(clock_rate, kind=8)
-    !print '(A, F12.2, A,F12.2,A)', 'Sorting/OMT completed in ', t2 - t1, ' CPU seconds.', elapsed_time, ' REAL seconds.'
     call StopMarkTime("SortBuildRTree")
-    !print *, "=== number of boxes stored per layer ==="
-    !> everything else after this is mostly informatics, except the UNION/OVLP check
     write (*,*) '+--------------------------------------------------+'
     call StartMarkTime("TreeCheckLoop")
     write (*,*) '+--------------------------------------------------+'
     write(*,'(A8,A12,A30)') 'Layer','Total','RTree CPU and REAL time'
     write (*,*) '+--------------------------------------------------+'
-    tree_check_loop: do i = 1, NUM_LAYERS
+    tree_check_loop: do i = 1, nL
        associate( resolved_layer => layers(i) )
          if( resolved_layer%n_used == 0 ) cycle
          call system_clock(count=start_tick)
@@ -393,13 +407,11 @@ contains
     write (*,*) '+-----------------------------------------------------------------------------+'
     write(*,'(A8,3(A12),A5,A30)') 'Layer','Polygons','Rects','Total','ST','RTree CPU and REAL time'
     write (*,*) '+-----------------------------------------------------------------------------+'
-    !> Polygon Number loop, this loop is parallelized inside over each polygon/box
-    pnum_loop: do i = 1, NUM_LAYERS
+    pnum_loop: do i = 1, nL
        block
-         integer(kind=int64), allocatable :: area_overlap_roots(:) 
+         integer(kind=int64), allocatable :: area_overlap_roots(:)
          associate( resolved_layer => layers(i) )
            if( resolved_layer%n_used == 0 ) cycle
-           ! 2. Record the start tick
            call system_clock(count=start_tick)
            call cpu_time(t1)
            call BuildTree( resolved_layer )
@@ -412,21 +424,14 @@ contains
            num_rects = count(resolved_layer%pnumtable%arr == 0)
            call LayerMark( resolved_layer, LAYER_STATE_PNUM )
            if( overlap_areas(i) > 0.0 ) then
-              !> this layer needs HEALING as we have detected overlap
-              !write(*,*) 'PerformUnion as overlap detected on ', size(area_overlap_roots), ' roots ', elapsed_time
-              !write(*,'(A,A12,A,F20.2)') 'OVERLAP AREAS for layer: ', layerNames(i), ' = ', overlap_areas(i)
-              !call PerformUnion( layers(i) )              
               if( CertifyHealing( resolved_layer ) ) then
                  write(*,*) 'GPU Status = TRUE'
                  error stop "ERROR: INCORRECT GPU solution detected"
               else
-                 !write(*,*) 'GPU calculated MERGE Status = FALSE'
-                 call MergeHealLayer( resolved_layer )                 
+                 call MergeHealLayer( resolved_layer )
               end if
 
               if( NeedsRTree( resolved_layer ) ) call BuildTree( resolved_layer )
-              !call PerformPolygonUnion( resolved_layer, area_overlap_roots ) !> this performs the Merge so no need to duplicate
-              !if( allocated( area_overlap_roots ) ) deallocate( area_overlap_roots )
               if( NeedsPNum( resolved_layer ) ) then
                  call PerformMerge( resolved_layer%pnumtable, resolved_layer%layer_boxes(1:resolved_layer%n_used), K_LEAF_CAPACITY, &
                       resolved_layer%tree%tree_nodes, resolved_layer%tree%root_index, overlap_areas(i), overlap_perimeter(i))
@@ -457,12 +462,11 @@ contains
     end do pnum_loop
     write (*,*) '+-----------------------------------------------------------------------------+'
     call StopMarkTime("PNumLoop")
-    
+
     call StartMarkTime("ExtentLoop")
     do i = 1,NUM_LAYERS
        associate( resolved_layer => layers(i) )
          if( resolved_layer%n_used == 0 ) then
-            !write(*,*) 'Layer: ', layerNames(i), ' is EMPTY'
             cycle
          end if
          extents(i) = mbr_of_array( resolved_layer%layer_boxes, resolved_layer%n_used )
@@ -495,7 +499,7 @@ contains
     write (*,*) '+-----------------------------------------------------------------+'
     write (*,*) '+                Layer Areas and Perimeters                       +'
     write (*,*) '+-----------------------------------------------------------------+'
-    do i = 1, NUM_LAYERS
+    do i = 1, nL
        associate( resolved_layer => layers(i) )
          if( extents(i)%is_valid() ) then
             write(*,'(A1,A12,F18.8,A1,F18.8)') ' ', layerNames(i), &
@@ -521,12 +525,12 @@ contains
     write(*,*) ''
     if( CompactLayersEnabled() ) then
        call StartMarkTime("CompactLoad")
-       do i = 1, NUM_LAYERS
+       do i = 1, nL
           call LayerCompact( layers(i) )
        end do
        call StopMarkTime("CompactLoad")
     end if
-  end subroutine parseMagicLayoutFile
+  end subroutine PostProcessDesign
 
   subroutine ResizeLayer(boxes, newSize)
     type(Box), allocatable, intent(inout) :: boxes(:)

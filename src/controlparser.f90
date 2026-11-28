@@ -65,6 +65,7 @@ contains
        write(*,*) 'INFO: CTR loading GDSII/OASIS design: ', trim(fn)
        call LoadLayoutDBFile(load_design, MAX_LAYERS)
        if( AnyAngleEnabled() ) call LoadAnyAngleLayers(load_design, fn)
+       call PostProcessDesign(load_design, MAX_LAYERS, min(hash_nitems(load_design%ht), MAX_LAYERS), .false.)
     else
        if( present(filter_ht) .and. present(filter_prefix) ) then
           call parseMagicLayoutFile(load_design, MAX_LAYERS, filter_ht, filter_prefix)
@@ -91,6 +92,7 @@ contains
        write(*,*) 'INFO: CTR loading GDSII/OASIS design (hierarchical flatten): ', trim(fn)
        call LoadLayoutDBFileHier(load_design, MAX_LAYERS)
        if( AnyAngleEnabled() ) call LoadAnyAngleLayers(load_design, fn)
+       call PostProcessDesign(load_design, MAX_LAYERS, min(hash_nitems(load_design%ht), MAX_LAYERS), .false.)
     else
        call parseMagicLayoutFile(load_design, MAX_LAYERS)
     end if
