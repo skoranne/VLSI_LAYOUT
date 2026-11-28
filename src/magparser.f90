@@ -695,6 +695,9 @@ contains
        call LayerExpand( load_design%layers(i) )
        if( load_design%layers(i)%n_used == 0 ) cycle
        lname = trim(load_design%layerNames(i))
+       if( len(lname) > 4 ) then
+          if( lname(1:4) == 'MTL_' ) lname = lname(5:)
+       end if
        call ParseLayerDatatype( lname, lno, dt, ok )
        if( .not. ok .and. allocated( load_design%layers(i)%fileName ) ) &
             call ParseLayerDatatype( load_design%layers(i)%fileName, lno, dt, ok )

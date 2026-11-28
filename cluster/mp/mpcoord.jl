@@ -453,7 +453,10 @@ function schedule_tick()
                     t.state = :running; t.node = "coordinator"; t.aid = randstring(8)
                     push!(t.op == "gen" ? gens : asserts, t)
                 elseif should_tile(t)
-                    t.state = :splitting; t.node = "coordinator"; push!(splits, t)
+                    nslots = sum(length(n.pids) for n in values(NODES); init = 1)
+                    if isempty(splits) && count(x -> x.state == :ready, TASKS) < max(4, 2 * nslots)
+                        t.state = :splitting; t.node = "coordinator"; push!(splits, t)
+                    end
                 else
                     t.state = :ready
                 end
@@ -503,8 +506,19 @@ function schedule_tick()
             lock(ST) do; t.state = :failed; t.note = "tile split failed"; end
             event("fail", "$(t.name): tile split failed: $(sprint(showerror, e))")
         end
+        # Coordinator was CPU-bound during split_task!; avoid false HB_DEAD on healthy workers.
+        lock(ST) do
+            tnow = time()
+            for n in values(NODES); n.state == :alive && (n.last_hb = max(n.last_hb, tnow)); end
+        end
     end
-    for t in joins; join_task!(t); end
+    for t in joins
+        join_task!(t)
+        lock(ST) do
+            tnow = time()
+            for n in values(NODES); n.state == :alive && (n.last_hb = max(n.last_hb, tnow)); end
+        end
+    end
     for t in asserts
         n = wire_boxes(t.input_shas[1]); bad = n > 0
         complete!(t, encode_layer(Matrix{Int32}(undef, 4, 0)), "coordinator", t.aid, 0.0, 0)
@@ -528,13 +542,13 @@ function monitor_tick()
         end
         isempty(n.pids) && continue
         age = now - n.last_hb
-        if age > 20
+        if age > 120
             event("dead", "$(n.name): no heartbeat for $(round(age, digits = 1))s, removing its workers")
             pids = copy(n.pids)
             for p in pids; worker_lost(n, p, "heartbeat timeout"); end
             @async try rmprocs(pids; waitfor = 5) catch end
             continue
-        elseif age > 8 && n.state == :alive
+        elseif age > 30 && n.state == :alive
             n.state = :suspect; event("suspect", "$(n.name): no heartbeat for $(round(age, digits = 1))s")
         end
         if n.draining && isempty(n.running)

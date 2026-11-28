@@ -185,7 +185,19 @@ exec run m:met1_tiaz = m:met1_tic ASSERT_ZERO nothing
 # --- OASIS output (read OASIS -> ops -> write OASIS) ---
 exec oasout o:diff_or_poly /tmp/MW4x4_selftest_diff_or_poly.oas 65 20
 exec oasout o:diff_and_poly /tmp/MW4x4_selftest_diff_and_poly.oas 65 20
-exec oasout o /tmp/MW4x4_selftest_out.oas
+exec oasout o /tmp/MW4x4_selftest_out.oas [
+  diff_or_poly=100:0
+  diff_and_poly=101:0
+  diff_not_poly=102:0
+  diff_xor_poly=103:0
+  diff_or2_poly=104:0
+  diff_and2_poly=105:0
+  diff_fnot_poly=106:0
+  diff_bnot_poly=107:0
+  poly_ring=108:0
+  poly_inner=109:0
+  li1_not_met1=110:0
+]
 
 flush
 end

@@ -2212,14 +2212,6 @@ contains
              else
                 call OasisPropClose( w, st2, m2 )
              end if
-             block
-               integer :: odb
-               logical :: ofound
-               call hash_get( ht, trim(tok(1)(1:index(tok(1),':')-1)), odb, ofound )
-               if( ofound ) then
-                  if( dbs(odb)%design_direction /= DESIGN_DIRECTION_INPUT ) call ClearLayer( L )
-               end if
-             end block
           end if
        else
           call hash_get( ht, trim(tok(1)), idb, found )
@@ -2235,6 +2227,9 @@ contains
                    call LayerExpand( L )
                    if( L%n_used == 0 ) cycle
                    lname = trim( dbs(idb)%layerNames(i) )
+                   if( len(lname) > 4 ) then
+                      if( lname(1:4) == 'MTL_' ) lname = lname(5:)
+                   end if
                    call lookup_oasout_mapping( map_names, map_lno, map_dt, nmap_entries, lname, lno, dt, ok )
                    if( ok ) nmapped = nmapped + 1
                    if( .not. ok ) call ParseLayerDatatype( lname, lno, dt, ok )
@@ -2434,7 +2429,7 @@ contains
       integer :: j
       got = .false.; ml = 0; md = 0
       do j = 1, nent
-         if( trim(names(j)) == trim(lname) ) then
+         if( trim(names(j)) == trim(lname) .or. trim(names(j)) == 'MTL_'//trim(lname) ) then
             ml = lnos(j); md = dts(j); got = .true.; return
          end if
       end do
