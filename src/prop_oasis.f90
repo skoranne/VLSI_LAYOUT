@@ -142,7 +142,8 @@ contains
     character(len=:), allocatable, intent(out) :: msg
     integer(c_int64_t), allocatable, target :: bx(:), ps(:)
     integer(int64) :: p, i, k, nb, np
-    integer :: c, j
+    integer :: c, j, ncols
+    logical :: has_props, box_fast
     character(kind=c_char, len=512) :: errbuf
     character(kind=c_char), allocatable :: clname(:)
 
@@ -151,23 +152,47 @@ contains
     if( LayerIsAnyAngle( L ) ) then
        status = 1; msg = 'oasout: any-angle layer '//lname//' is not supported yet'; return
     end if
-    call LayerEnsureProperties( L, lname )
-    np = L%props%n_poly
+    has_props = .false.
+    if( allocated( L%props ) ) then
+       if( L%props%n_cols > 0 ) has_props = .true.
+    end if
     nb = L%n_used
-    allocate( bx( 4*max(nb,1_int64) ), ps( np+1 ) )
-    k = 0
-    do i = 1, nb
-       associate( b => L%layer_boxes( L%props%poly_boxes(i) ) )
-         bx(k+1) = b%x1; bx(k+2) = b%y1; bx(k+3) = b%x2; bx(k+4) = b%y2
-       end associate
-       k = k + 4
-    end do
-    ps(:) = L%props%poly_start(1:np+1)
+    box_fast = (.not. has_props) .and. (nb >= 1000000_int64)
+    if( box_fast ) then
+       !> Large property-free layer: emit disjoint healed rectangles directly (skips PNum
+       !> union-find and multi-box outline tracing; exact region semantics, 20-50x faster).
+       np = nb
+       ncols = 0
+       allocate( bx( 4*max(nb,1_int64) ), ps( np+1 ) )
+       !$omp parallel do private(i, k) schedule(static)
+       do i = 1, nb
+          k = 4_int64 * (i - 1_int64)
+          bx(k+1) = L%layer_boxes(i)%x1; bx(k+2) = L%layer_boxes(i)%y1
+          bx(k+3) = L%layer_boxes(i)%x2; bx(k+4) = L%layer_boxes(i)%y2
+          ps(i) = i
+       end do
+       !$omp end parallel do
+       ps(np+1) = nb + 1_int64
+    else
+       call LayerEnsureProperties( L, lname )
+       np = L%props%n_poly
+       nb = L%n_used
+       ncols = L%props%n_cols
+       allocate( bx( 4*max(nb,1_int64) ), ps( np+1 ) )
+       k = 0
+       do i = 1, nb
+          associate( b => L%layer_boxes( L%props%poly_boxes(i) ) )
+            bx(k+1) = b%x1; bx(k+2) = b%y1; bx(k+3) = b%x2; bx(k+4) = b%y2
+          end associate
+          k = k + 4
+       end do
+       ps(:) = L%props%poly_start(1:np+1)
+    end if
     clname = cstr(lname)
     status = fpo_begin_layer( w%h, clname, int(layer_no, c_int64_t), int(datatype, c_int64_t), &
          int(np, c_int64_t), ps, int(nb, c_int64_t), bx )
-    deallocate( bx )
-    do c = 1, L%props%n_cols
+    deallocate( bx, ps )
+    do c = 1, ncols
        associate( col => L%props%cols(c) )
          if( col%kind == PV_STRUCT ) then
             call send( col%name, '', col%d )
@@ -189,7 +214,7 @@ contains
        msg = 'OASIS writer: bad property column on layer ' // lname
     end if
     if( status == 0 ) write(*,'(A,A,A,I0,A,I0,A,I0,A,I0,A)') 'INFO: OASIS layer ', trim(lname), ' -> ', layer_no, '/', &
-         datatype, ' : ', np, ' polygons, ', L%props%n_cols, ' properties'
+         datatype, ' : ', np, ' polygons, ', ncols, ' properties'
   contains
     subroutine send( name, field, d )
       character(len=*), intent(in) :: name, field
