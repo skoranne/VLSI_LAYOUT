@@ -46,6 +46,7 @@ module DesignModule
   public :: push_box, ClearLayer, CopyLayer, AssignFromBox, swap_layer, FinalizeLayer, DeleteDesign
   public :: LayerDeviceEnsure, LayerDeviceRelease, LayerTreeBuilt, LayerDeviceTouch, LayerDeviceDone
   public :: assignment(=)
+  public :: EnsureLayerHealed, EnsureLayerRTree
   public :: PerformUnion, PerformPolygonUnion, calculate_union_area_by_polygon, &
        PreprocessLayer, PreprocessLayerByPolygon, PreprocessLayerSL, &
        BuildTree, MergeHealLayer, CertifyHealing, PerformMergeLayer, RemoveIdentical
@@ -997,7 +998,7 @@ contains
     if( input_layer%n_used == 0 ) return
     if( NeedsSorting( input_layer ) ) then
        tp = PhaseBegin('pre.sort')
-       call sort_layer_boxes( input_layer, use_morton=.false. )
+       call sort_layer_boxes( input_layer, use_morton=.true. )
        call PhaseEnd('pre.sort', tp, input_layer%n_used)
     end if
     if( NeedsRTree( input_layer ) ) then
