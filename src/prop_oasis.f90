@@ -72,6 +72,24 @@ module PropOasisModule
        integer(c_int32_t), value :: errlen
        integer(c_int32_t) :: st
      end function fpo_end_layer
+     function fpo_write_rect_chunk( h, layer, datatype, nbox, boxes, errbuf, errlen ) &
+          bind(C, name='fpo_write_rect_chunk') result(st)
+       import :: c_ptr, c_char, c_int64_t, c_int32_t
+       type(c_ptr), value :: h
+       integer(c_int64_t), value :: layer, datatype, nbox
+       integer(c_int64_t), intent(in) :: boxes(*)
+       character(kind=c_char), intent(inout) :: errbuf(*)
+       integer(c_int32_t), value :: errlen
+       integer(c_int32_t) :: st
+     end function fpo_write_rect_chunk
+     function fpo_finish_rect_layer( h, lname, layer, datatype ) &
+          bind(C, name='fpo_finish_rect_layer') result(st)
+       import :: c_ptr, c_char, c_int64_t, c_int32_t
+       type(c_ptr), value :: h
+       character(kind=c_char), intent(in) :: lname(*)
+       integer(c_int64_t), value :: layer, datatype
+       integer(c_int32_t) :: st
+     end function fpo_finish_rect_layer
      function fpo_close( h, errbuf, errlen ) bind(C, name='fpo_close') result(st)
        import :: c_ptr, c_char, c_int32_t
        type(c_ptr), value :: h
@@ -141,7 +159,7 @@ contains
     integer, intent(out) :: status
     character(len=:), allocatable, intent(out) :: msg
     integer(c_int64_t), allocatable, target :: bx(:), ps(:)
-    integer(int64) :: p, i, k, nb, np
+    integer(int64) :: p, i, k, nb, np, chunk, base, cnt
     integer :: c, j, ncols
     logical :: has_props, box_fast
     character(kind=c_char, len=512) :: errbuf
@@ -158,40 +176,58 @@ contains
     end if
     nb = L%n_used
     box_fast = (.not. has_props) .and. (nb >= 1000000_int64)
+    clname = cstr(lname)
     if( box_fast ) then
-       !> Large property-free layer: emit disjoint healed rectangles directly (skips PNum
-       !> union-find and multi-box outline tracing; exact region semantics, 20-50x faster).
+       !> Large property-free layer: stream disjoint healed rectangles in 200k-box chunks
+       !> (6.4 MB scratch buffer, zero full-layer copy in Fortran or C++).
        np = nb
        ncols = 0
-       allocate( bx( 4*max(nb,1_int64) ), ps( np+1 ) )
-       !$omp parallel do private(i, k) schedule(static)
-       do i = 1, nb
-          k = 4_int64 * (i - 1_int64)
-          bx(k+1) = L%layer_boxes(i)%x1; bx(k+2) = L%layer_boxes(i)%y1
-          bx(k+3) = L%layer_boxes(i)%x2; bx(k+4) = L%layer_boxes(i)%y2
-          ps(i) = i
+       chunk = min( nb, 200000_int64 )
+       allocate( bx( 4 * chunk ) )
+       base = 1_int64
+       do while( base <= nb )
+          cnt = min( chunk, nb - base + 1_int64 )
+          !$omp parallel do private(i, k) schedule(static)
+          do i = 1, cnt
+             k = 4_int64 * (i - 1_int64)
+             bx(k+1) = L%layer_boxes(base + i - 1_int64)%x1
+             bx(k+2) = L%layer_boxes(base + i - 1_int64)%y1
+             bx(k+3) = L%layer_boxes(base + i - 1_int64)%x2
+             bx(k+4) = L%layer_boxes(base + i - 1_int64)%y2
+          end do
+          !$omp end parallel do
+          errbuf = ''
+          status = fpo_write_rect_chunk( w%h, int(layer_no, c_int64_t), int(datatype, c_int64_t), &
+               int(cnt, c_int64_t), bx, errbuf, int( len(errbuf), c_int32_t ) )
+          if( status /= 0 ) then
+             msg = 'OASIS writer: ' // c_trim( errbuf )
+             exit
+          end if
+          base = base + cnt
        end do
-       !$omp end parallel do
-       ps(np+1) = nb + 1_int64
-    else
-       call LayerEnsureProperties( L, lname )
-       np = L%props%n_poly
-       nb = L%n_used
-       ncols = L%props%n_cols
-       allocate( bx( 4*max(nb,1_int64) ), ps( np+1 ) )
-       k = 0
-       do i = 1, nb
-          associate( b => L%layer_boxes( L%props%poly_boxes(i) ) )
-            bx(k+1) = b%x1; bx(k+2) = b%y1; bx(k+3) = b%x2; bx(k+4) = b%y2
-          end associate
-          k = k + 4
-       end do
-       ps(:) = L%props%poly_start(1:np+1)
+       deallocate( bx )
+       if( status == 0 ) then
+          status = fpo_finish_rect_layer( w%h, clname, int(layer_no, c_int64_t), int(datatype, c_int64_t) )
+       end if
+       if( status == 0 ) write(*,'(A,A,A,I0,A,I0,A,I0,A,I0,A)') 'INFO: OASIS layer ', trim(lname), ' -> ', layer_no, '/', &
+            datatype, ' : ', np, ' polygons, ', ncols, ' properties'
+       return
     end if
-    clname = cstr(lname)
+    call LayerEnsureProperties( L, lname )
+    np = L%props%n_poly
+    nb = L%n_used
+    ncols = L%props%n_cols
+    allocate( bx( 4*max(nb,1_int64) ), ps( np+1 ) )
+    k = 0
+    do i = 1, nb
+       associate( b => L%layer_boxes( L%props%poly_boxes(i) ) )
+         bx(k+1) = b%x1; bx(k+2) = b%y1; bx(k+3) = b%x2; bx(k+4) = b%y2
+       end associate
+       k = k + 4
+    end do
+    ps(:) = L%props%poly_start(1:np+1)
     status = fpo_begin_layer( w%h, clname, int(layer_no, c_int64_t), int(datatype, c_int64_t), &
          int(np, c_int64_t), ps, int(nb, c_int64_t), bx )
-    deallocate( bx, ps )
     do c = 1, ncols
        associate( col => L%props%cols(c) )
          if( col%kind == PV_STRUCT ) then
@@ -213,6 +249,7 @@ contains
     else
        msg = 'OASIS writer: bad property column on layer ' // lname
     end if
+    deallocate( bx, ps )
     if( status == 0 ) write(*,'(A,A,A,I0,A,I0,A,I0,A,I0,A)') 'INFO: OASIS layer ', trim(lname), ' -> ', layer_no, '/', &
          datatype, ' : ', np, ' polygons, ', ncols, ' properties'
   contains

@@ -359,10 +359,10 @@ struct OasisPropWriter {
     std::vector<P> mpts; Rep mrep;
     std::string last_prop;
 
-    // current layer
-    int64_t layer = 0, datatype = 0, npoly = 0;
-    std::vector<int64_t> poly_start;             // 0-based, npoly+1
-    std::vector<int64_t> boxes;
+    // current layer (non-owning pointers borrowed from caller between fpo_begin_layer and fpo_end_layer)
+    int64_t layer = 0, datatype = 0, npoly = 0, nbox = 0;
+    const int64_t* poly_start_ptr = nullptr;     // 1-based Fortran CSR, npoly+1 (nullptr => 1 box/poly)
+    const int64_t* boxes_ptr = nullptr;          // 4*nbox int64 (x1,y1,x2,y2)
     std::vector<Column> cols;
 
     uint64_t propname_ref(const std::string& s) {
@@ -425,14 +425,16 @@ struct OasisPropWriter {
     }
 
     bool shape_of(int64_t p, Shape& s) {
-        int64_t b0 = poly_start[p], b1 = poly_start[p + 1];
+        int64_t b0 = poly_start_ptr ? (poly_start_ptr[p] - 1) : p;
+        int64_t b1 = poly_start_ptr ? (poly_start_ptr[p + 1] - 1) : (p + 1);
         if (b1 - b0 == 1) {
-            const int64_t* b = &boxes[4 * b0];
+            const int64_t* b = &boxes_ptr[4 * b0];
             s.rect = true; s.x = b[0]; s.y = b[1]; s.w = b[2] - b[0]; s.h = b[3] - b[1];
             return s.w > 0 && s.h > 0;
         }
         std::vector<std::array<int64_t, 4>> bx;
-        for (int64_t i = b0; i < b1; ++i) bx.push_back({ boxes[4 * i], boxes[4 * i + 1], boxes[4 * i + 2], boxes[4 * i + 3] });
+        bx.reserve((size_t)(b1 - b0));
+        for (int64_t i = b0; i < b1; ++i) bx.push_back({ boxes_ptr[4 * i], boxes_ptr[4 * i + 1], boxes_ptr[4 * i + 2], boxes_ptr[4 * i + 3] });
         std::vector<P> L = trace_outline(bx);
         if (L.size() < 4) return false;
         if (L.size() == 4) {                              // union is a rectangle
@@ -621,8 +623,61 @@ struct OasisPropWriter {
         }
     }
 
+    struct RectKey {
+        int64_t w, h;
+        bool operator==(const RectKey& o) const { return w == o.w && h == o.h; }
+    };
+    struct RectKeyHash {
+        size_t operator()(const RectKey& k) const {
+            return std::hash<int64_t>()(k.w * 1000003LL ^ k.h);
+        }
+    };
+
+    bool write_rect_chunk(int64_t lno, int64_t dt, int64_t nb, const int64_t* bx) {
+        layer = lno; datatype = dt;
+        if (nb <= 0) return true;
+        if (!bx) { err = "null boxes pointer"; return false; }
+        if (!use_rep) {
+            Shape s; s.rect = true;
+            for (int64_t i = 0; i < nb; ++i) {
+                const int64_t* b = bx + 4 * i;
+                s.x = b[0]; s.y = b[1]; s.w = b[2] - b[0]; s.h = b[3] - b[1];
+                if (s.w <= 0 || s.h <= 0) { err = "degenerate box in rect chunk"; return false; }
+                write_element(s, s.x, s.y, nullptr);
+            }
+            return true;
+        }
+        std::unordered_map<RectKey, size_t, RectKeyHash> gid;
+        std::vector<RectKey> keys;
+        std::vector<std::vector<P>> groups;
+        gid.reserve((size_t)std::min<int64_t>(nb, 65536));
+        for (int64_t i = 0; i < nb; ++i) {
+            const int64_t* b = bx + 4 * i;
+            int64_t w = b[2] - b[0], h = b[3] - b[1];
+            if (w <= 0 || h <= 0) { err = "degenerate box in rect chunk"; return false; }
+            RectKey rk{ w, h };
+            auto it = gid.find(rk);
+            if (it == gid.end()) {
+                gid.emplace(rk, groups.size());
+                keys.push_back(rk);
+                groups.push_back({ { b[0], b[1] } });
+            } else {
+                groups[it->second].push_back({ b[0], b[1] });
+            }
+        }
+        Shape s; s.rect = true;
+        for (size_t gi = 0; gi < groups.size(); ++gi) {
+            s.w = keys[gi].w; s.h = keys[gi].h;
+            for (auto& pr : decompose(std::move(groups[gi]))) {
+                write_element(s, pr.first.x, pr.first.y, &pr.second);
+            }
+        }
+        return true;
+    }
+
     bool end_layer() {
-        if (npoly < 0 || (int64_t)poly_start.size() != npoly + 1) { err = "bad polygon index"; return false; }
+        if (npoly < 0 || (!poly_start_ptr && nbox != npoly)) { err = "bad polygon index"; return false; }
+        if (nbox > 0 && !boxes_ptr) { err = "null boxes pointer"; return false; }
         for (auto& c : cols) {
             if ((int64_t)c.present.size() != npoly) { err = "column " + c.name + " has wrong length"; return false; }
         }
@@ -696,7 +751,7 @@ struct OasisPropWriter {
             }
         }
         layernames.push_back({ "", { layer, datatype } });
-        cols.clear(); boxes.clear(); poly_start.clear();
+        cols.clear(); poly_start_ptr = nullptr; boxes_ptr = nullptr; nbox = 0; npoly = 0;
         return true;
     }
 
@@ -864,13 +919,9 @@ struct OasisPropWriter {
         f.uint_(strict ? 1 : 0);                             // offset-flag: tables in END
         if (!strict) for (int i = 0; i < 12; ++i) f.uint_(0);
         f.u8(13); f.uint_(0);                                // CELL refnum 0
-        std::vector<uint8_t> raw;
-        raw.push_back(16);                                   // XYRELATIVE
-        raw.insert(raw.end(), body.b.begin(), body.b.end());
-        std::vector<size_t> starts;
-        starts.reserve(rec_starts.size());
-        for (size_t s : rec_starts) starts.push_back(s + 1);
-        if (use_cblock) cblock_flush(f, raw, starts); else f.bytes(raw.data(), raw.size());
+        if (use_cblock) cblock_flush(f, body.b, rec_starts); else f.bytes(body.b.data(), body.b.size());
+        body.b.clear(); body.b.shrink_to_fit();
+        rec_starts.clear(); rec_starts.shrink_to_fit();
         uint64_t off_cell = f.b.size();
         f.u8(4); f.str(cell); f.uint_(0);
         uint64_t off_pn = 0, off_ps = 0, off_ln = 0;
@@ -937,6 +988,7 @@ void* fpo_create(const char* path, const char* cell, int64_t grid_per_micron, in
     w->path = path; w->cell = (cell && *cell) ? cell : "TOP";
     w->grid = grid_per_micron > 0 ? (uint64_t)grid_per_micron : 1000;
     w->use_cblock = flags & 1; w->use_rep = flags & 2; w->strict = flags & 4;
+    w->body.u8(16);                                      // XYRELATIVE at offset 0 of cell stream
     return w;
 }
 
@@ -982,16 +1034,32 @@ void fpo_set_cblock_backend(void* h, int32_t backend) {
     if (backend >= 0 && backend <= 2) w->cblock_backend = backend;
 }
 
-// poly_start: npoly+1 offsets, 1-based (Fortran CSR); boxes: 4*nbox int64 (x1,y1,x2,y2)
+// poly_start: npoly+1 offsets, 1-based (Fortran CSR), or NULL for 1-box-per-polygon mode;
+// boxes: 4*nbox int64 (x1,y1,x2,y2). Both pointers are borrowed until fpo_end_layer().
 int32_t fpo_begin_layer(void* h, const char* lname, int64_t layer, int64_t datatype, int64_t npoly,
                         const int64_t* poly_start, int64_t nbox, const int64_t* boxes) {
     auto* w = (OasisPropWriter*)h;
-    w->layer = layer; w->datatype = datatype; w->npoly = npoly;
-    w->poly_start.assign(poly_start, poly_start + npoly + 1);
-    for (auto& v : w->poly_start) v -= 1;
-    w->boxes.assign(boxes, boxes + 4 * nbox);
+    w->layer = layer; w->datatype = datatype; w->npoly = npoly; w->nbox = nbox;
+    w->poly_start_ptr = poly_start;
+    w->boxes_ptr = boxes;
     w->cols.clear();
     (void)lname;
+    return 0;
+}
+
+int32_t fpo_write_rect_chunk(void* h, int64_t layer, int64_t datatype, int64_t nbox,
+                             const int64_t* boxes, char* errbuf, int32_t errlen) {
+    auto* w = (OasisPropWriter*)h;
+    bool ok = w->write_rect_chunk(layer, datatype, nbox, boxes);
+    if (!ok) set_err(w, errbuf, errlen);
+    return ok ? 0 : 1;
+}
+
+int32_t fpo_finish_rect_layer(void* h, const char* lname, int64_t layer, int64_t datatype) {
+    auto* w = (OasisPropWriter*)h;
+    std::string nm = lname ? lname : "";
+    for (auto& c : nm) if ((unsigned char)c < 0x21 || (unsigned char)c > 0x7e) c = '_';
+    if (!nm.empty()) w->layernames.push_back({ nm, { layer, datatype } });
     return 0;
 }
 
