@@ -307,7 +307,16 @@ contains
     end if
     T%n_alloc = size(T%layer_boxes, kind=int64)
     T%layerState = LAYER_STATE_NONE
-    if (healed .and. T%n_used > 0) T%layerState = LAYER_STATE_HEAL
+    if (healed .and. T%n_used > 0) T%layerState = ior(T%layerState, LAYER_STATE_HEAL)
+    !> Single-part CompactLayer is already in ascending Morton order; block-order extraction
+    !> preserves Morton order, avoiding an unnecessary full re-sort in EnsureLayerRTree.
+    if (T%n_used > 0) then
+       if (L%is_compact) then
+          if (n_parts(L) == 1) T%layerState = ior(T%layerState, LAYER_STATE_SORT)
+       else if (LayerHas(L, LAYER_STATE_SORT)) then
+          T%layerState = ior(T%layerState, LAYER_STATE_SORT)
+       end if
+    end if
   end subroutine extract_window
 
   !> Band operation code for an RPC/CTR operation name (0 when the op cannot be tiled).
@@ -387,7 +396,7 @@ contains
     case (K_BAND_NOT)
        call CalculateNOT(tA, tB, tC, preprocess_out=.false.)
     case (K_BAND_FRAMENOT)
-       call CalculateFrameNOT(tA, tB, tC)
+       call CalculateNOT(tA, tB, tC, preprocess_out=.false.)
     case (K_BAND_BOOSTNOT)
        call CalculateBoostOperation(tA, tB, tC, K_BOOST_CONTROL_NOT, 0_int64)
     case (K_BAND_XOR)

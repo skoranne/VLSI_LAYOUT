@@ -75,11 +75,14 @@ contains
     end if
   end subroutine LoadDesignFileByExt
 
-  subroutine LoadDesignFileByExtHier(load_design, MAX_LAYERS)
+  subroutine LoadDesignFileByExtHier(load_design, MAX_LAYERS, filter_ht, filter_prefix)
     type(Design), intent(inout) :: load_design
     integer, intent(in) :: MAX_LAYERS
+    type(hash_type), intent(in), optional, target :: filter_ht
+    character(len=*), intent(in), optional :: filter_prefix
     character(len=:), allocatable :: fn, ext, lower_ext
     integer :: dot, i
+    logical :: filtered
     fn = trim(load_design%fileName)
     dot = index(fn, '.', back=.true.)
     ext = ''
@@ -88,13 +91,22 @@ contains
     do i=1,len_trim(lower_ext)
        if(lower_ext(i:i)>='A' .and. lower_ext(i:i)<='Z') lower_ext(i:i)=achar(iachar(lower_ext(i:i))+32)
     end do
+    filtered = present(filter_ht) .and. present(filter_prefix)
     if(lower_ext == 'gds' .or. lower_ext == 'gdsii' .or. lower_ext == 'oas' .or. lower_ext == 'oasis') then
        write(*,*) 'INFO: CTR loading GDSII/OASIS design (hierarchical flatten): ', trim(fn)
-       call LoadLayoutDBFileHier(load_design, MAX_LAYERS)
+       if( filtered ) then
+          call LoadLayoutDBFileHier(load_design, MAX_LAYERS, filter_ht=filter_ht, filter_prefix=filter_prefix)
+       else
+          call LoadLayoutDBFileHier(load_design, MAX_LAYERS)
+       end if
        if( AnyAngleEnabled() ) call LoadAnyAngleLayers(load_design, fn)
-       call PostProcessDesign(load_design, MAX_LAYERS, min(hash_nitems(load_design%ht), MAX_LAYERS), .false.)
+       call PostProcessDesign(load_design, MAX_LAYERS, min(hash_nitems(load_design%ht), MAX_LAYERS), filtered)
     else
-       call parseMagicLayoutFile(load_design, MAX_LAYERS)
+       if( filtered ) then
+          call parseMagicLayoutFile(load_design, MAX_LAYERS, filter_ht, filter_prefix)
+       else
+          call parseMagicLayoutFile(load_design, MAX_LAYERS)
+       end if
     end if
   end subroutine LoadDesignFileByExtHier
 
@@ -845,7 +857,21 @@ contains
              keyword = adjustl(rest(pos+2:))
              pos = index( keyword, ' ' )
              design_dbs(db_count)%fileName = trim(keyword(1:pos))
-             call LoadDesignFileByExtHier(design_dbs(db_count), MAX_LAYERS)
+             block
+               integer :: ref_cnt, whole_flag
+               logical :: has_refs, is_whole
+               has_refs = .false.; is_whole = .false.; ref_cnt = 0
+               if( dag_gc_on .and. .not. dag_has_tech ) then
+                  call hash_get( dag_whole_db, trim(design_dbs(db_count)%designName), whole_flag, is_whole )
+                  call hash_get( dag_db_refs, trim(design_dbs(db_count)%designName), ref_cnt, has_refs )
+               end if
+               if( dag_gc_on .and. .not. dag_has_tech .and. .not. is_whole .and. has_refs .and. ref_cnt > 0 ) then
+                  call LoadDesignFileByExtHier(design_dbs(db_count), MAX_LAYERS, dag_last_use, &
+                       trim(design_dbs(db_count)%designName)//':')
+               else
+                  call LoadDesignFileByExtHier(design_dbs(db_count), MAX_LAYERS)
+               end if
+             end block
              if( len_trim(current_tech) > 0 ) call ApplyTechAliases( design_dbs(db_count), current_tech )
              db_count = db_count + 1
           else if( trim(rest(1:pos-1)) == 'memory' ) then
@@ -1451,6 +1477,19 @@ contains
                            write(*,'(A,A,A,I0)') 'ERROR: operator ', primary_operator, &
                                 ' is not supported on any-angle layers; result cleared. Line: ', line_number-1
                            call ClearLayer( lhs_layer )
+                           banded_done = .true.
+                        end if
+                     end if
+                     if( associated( rhs1_layer ) .and. associated( rhs2_layer ) .and. &
+                         associated( lhs_layer ) .and. &
+                         ( primary_operator == 'OR2' .or. primary_operator == 'AND2' ) ) then
+                        if( BandedEligible( rhs1_layer, rhs2_layer ) ) then
+                           call touch_layers( lhs_layer, rhs1_layer, rhs2_layer )
+                           if( primary_operator == 'OR2' ) then
+                              call BandedRun( rhs1_layer, rhs2_layer, lhs_layer, K_BAND_OR, 0_int64 )
+                           else
+                              call BandedRun( rhs1_layer, rhs2_layer, lhs_layer, K_BAND_AND, 0_int64 )
+                           end if
                            banded_done = .true.
                         end if
                      end if

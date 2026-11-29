@@ -1180,13 +1180,14 @@ contains
      !> decomposition differs from Boost's (same region/area), so digests differ from '^'.
      !> Experimental (MAGPARSER_OR_VIA_NOT=1): A + B = A u (B - A); A (healed by PreprocessLayer
      !> inside CalculateNOT) and B - A have disjoint interiors, so concatenation is healed.
-     if( control_parameter == K_BOOST_CONTROL_OR .and. env_flag_set('MAGPARSER_OR_VIA_NOT') ) then
+     if( control_parameter == K_BOOST_CONTROL_OR .and. &
+         or_via_not_enabled( input_layer_A%n_used, input_layer_B%n_used ) ) then
         block
           type(Layer) :: bma
           integer(kind=int64) :: na2, nb2
           real(kind=real64) :: tp
           tp = PhaseBegin('or.via_not')
-          call CalculateNOT( input_layer_B, input_layer_A, bma )   !> also preprocesses (heals) A
+          call CalculateNOT( input_layer_B, input_layer_A, bma, preprocess_out=.false. )
           na2 = input_layer_A%n_used
           nb2 = bma%n_used
           !> build in a temporary first: the LHS may be the same layer as A
@@ -1235,6 +1236,18 @@ contains
       if( control_parameter == K_BOOST_CONTROL_SIZE ) then
          if (nA == 0) then
             allocate(result_boxes(0))
+         else if (nA >= 500000_int64 .and. control_value > 0) then
+            !> Large positive SIZE: parallel/GPU GROW instead of single-threaded Boost merge
+            block
+              integer(kind=K_COORDINATE_KIND) :: d4(4)
+              d4 = int(control_value, kind=K_COORDINATE_KIND)
+              call CalculateGROWLayer( input_layer_A, output_layer, d4 )
+            end block
+            return
+         else if (nA >= 500000_int64 .and. control_value < 0) then
+            !> Large negative SIZE: parallel/GPU tiled SHRINK instead of single-threaded Boost
+            call CalculateSHRINKLayer( input_layer_A, int(-control_value, kind=K_COORDINATE_KIND), output_layer )
+            return
          else if (control_value > 0) then
             allocate(sized_boxes(nA))
             !$omp parallel do if(nA >= 4096) private(i)
@@ -1286,6 +1299,18 @@ contains
      call get_environment_variable( name, ev, evlen, evstat )
      env_flag_set = ( evstat == 0 .and. evlen > 0 .and. ev(1:1) /= '0' )
    end function env_flag_set
+
+   logical function or_via_not_enabled( nA, nB )
+     integer(kind=int64), intent(in) :: nA, nB
+     character(len=8) :: ev
+     integer :: evlen, evstat
+     call get_environment_variable( 'MAGPARSER_OR_VIA_NOT', ev, evlen, evstat )
+     if( evstat == 0 .and. evlen > 0 ) then
+        or_via_not_enabled = ( ev(1:1) /= '0' )
+     else
+        or_via_not_enabled = ( (nA + nB) >= 500000_int64 )
+     end if
+   end function or_via_not_enabled
 
    logical function xor_via_not_enabled( nA, nB )
      integer(kind=int64), intent(in) :: nA, nB

@@ -7,7 +7,7 @@ submodule (DesignModule) DesignTopoImplModule
   use CommonModule
   use GeometryModule
   use RTreeBuilder
-  use RTreeBuilderGPU, only: gpu_offload_enabled, ComputeTopoSelectGPU
+  use RTreeBuilderGPU, only: gpu_offload_enabled, ComputeTopoSelectGPU, ComputeEdgeSelectGPU
   use omp_lib
   implicit none
 
@@ -49,8 +49,8 @@ contains
     integer(kind=int32) :: gpu_overflow
     integer(kind=int64) :: numNodesB, kept_count, widx
 
-    call PreprocessLayer( input_layer_A )
-    call PreprocessLayer( input_layer_B )
+    call EnsureLayerHealed( input_layer_A )
+    call EnsureLayerRTree( input_layer_B )
     numA = input_layer_A%n_used
     numB = input_layer_B%n_used
     call LayerDeviceRelease( output_layer )   !> output arrays are replaced below
@@ -73,7 +73,8 @@ contains
     if( numB > 0 .and. allocated(input_layer_B%tree%tree_nodes) ) then
        numNodesB = size(input_layer_B%tree%tree_nodes, kind=int64)
        if( numNodesB > 0 .and. input_layer_B%tree%root_index > 0 .and. gpu_offload_enabled(numA) .and. &
-            topo_op >= K_TOPO_INTERACT .and. topo_op <= K_TOPO_NOT_OUTSIDE ) then
+            ( (topo_op >= K_TOPO_INTERACT .and. topo_op <= K_TOPO_NOT_OUTSIDE) .or. &
+              (topo_op >= K_TOPO_EQUAL    .and. topo_op <= K_TOPO_NOT_CONTAINS) ) ) then
           allocate(keep_mask(numA), stat=alloc_status)
           if( alloc_status == 0 ) then
              gpu_overflow = 0_int32
@@ -83,29 +84,60 @@ contains
                   input_layer_A%layer_boxes(1:numA), numA, topo_op, keep_mask, gpu_overflow)
              call LayerDeviceDone( input_layer_A, input_layer_B )
              if( gpu_overflow == 0_int32 ) then
-                kept_count = 0_int64
-                do i = 1, numA
-                   if( keep_mask(i) /= 0_int8 ) kept_count = kept_count + 1_int64
-                end do
-                if( kept_count == 0_int64 ) then
-                   call ClearLayer( output_layer )
-                   output_layer%layerState = ior( output_layer%layerState, LAYER_STATE_HEAL )
-                else
-                   allocate( output_layer%layer_boxes( kept_count ), stat=alloc_status )
-                   if( alloc_status /= 0 ) error stop "ALLOCATION FAILED in CalculateTopologicalSelect (GPU)"
-                   widx = 0_int64
-                   do i = 1, numA
-                      if( keep_mask(i) /= 0_int8 ) then
-                         widx = widx + 1_int64
-                         output_layer%layer_boxes(widx) = input_layer_A%layer_boxes(i)
-                      end if
-                   end do
-                   output_layer%n_used = kept_count
-                   output_layer%n_alloc = kept_count
-                   output_layer%device_resident = .false.
-                   output_layer%layerState = LAYER_STATE_HEAL
-                   call PreprocessLayer( output_layer )
-                end if
+                block
+                  integer :: nt, t_id
+                  integer(int64) :: chunk, lo_i, hi_i, c_loc, pos_i
+                  integer(int64), allocatable :: tcnt(:), toff(:)
+                  nt = max(1, omp_get_max_threads())
+                  if( numA < 65536_int64 ) nt = 1
+                  allocate(tcnt(nt), toff(nt))
+                  tcnt = 0_int64
+                  chunk = (numA + int(nt, int64) - 1_int64) / int(nt, int64)
+                  !$omp parallel do if(nt > 1) num_threads(nt) private(t_id, lo_i, hi_i, i, c_loc) schedule(static, 1)
+                  do t_id = 1, nt
+                     lo_i = int(t_id - 1, int64) * chunk + 1_int64
+                     hi_i = min(numA, lo_i + chunk - 1_int64)
+                     c_loc = 0_int64
+                     do i = lo_i, hi_i
+                        if( keep_mask(i) /= 0_int8 ) c_loc = c_loc + 1_int64
+                     end do
+                     tcnt(t_id) = c_loc
+                  end do
+                  !$omp end parallel do
+                  kept_count = 0_int64
+                  do t_id = 1, nt
+                     toff(t_id) = kept_count
+                     kept_count = kept_count + tcnt(t_id)
+                  end do
+                  if( kept_count == 0_int64 ) then
+                     call ClearLayer( output_layer )
+                     output_layer%layerState = ior( output_layer%layerState, LAYER_STATE_HEAL )
+                  else
+                     allocate( output_layer%layer_boxes( kept_count ), stat=alloc_status )
+                     if( alloc_status /= 0 ) error stop "ALLOCATION FAILED in CalculateTopologicalSelect (GPU)"
+                     !$omp parallel do if(nt > 1) num_threads(nt) private(t_id, lo_i, hi_i, i, pos_i) schedule(static, 1)
+                     do t_id = 1, nt
+                        if( tcnt(t_id) == 0_int64 ) cycle
+                        lo_i = int(t_id - 1, int64) * chunk + 1_int64
+                        hi_i = min(numA, lo_i + chunk - 1_int64)
+                        pos_i = toff(t_id)
+                        do i = lo_i, hi_i
+                           if( keep_mask(i) /= 0_int8 ) then
+                              pos_i = pos_i + 1_int64
+                              output_layer%layer_boxes(pos_i) = input_layer_A%layer_boxes(i)
+                           end if
+                        end do
+                     end do
+                     !$omp end parallel do
+                     output_layer%n_used = kept_count
+                     output_layer%n_alloc = kept_count
+                     output_layer%device_resident = .false.
+                     output_layer%layerState = LAYER_STATE_HEAL
+                     if( LayerHas( input_layer_A, LAYER_STATE_SORT ) ) &
+                          output_layer%layerState = ior( output_layer%layerState, LAYER_STATE_SORT )
+                  end if
+                  deallocate(tcnt, toff)
+                end block
                 deallocate(keep_mask)
                 return
              end if
@@ -273,7 +305,6 @@ contains
        output_layer%n_alloc = output_layer%n_used
        output_layer%device_resident = .false.
        output_layer%layerState = LAYER_STATE_HEAL
-       call PreprocessLayer( output_layer )
     end if
   end subroutine CalculateTopologicalSelect
 
@@ -303,8 +334,8 @@ contains
     integer :: e
     logical :: select_it, purely_inside, purely_outside, coinc_in, coinc_out
 
-    call PreprocessLayer( input_layer_A )
-    call PreprocessLayer( input_layer_B )
+    call EnsureLayerHealed( input_layer_A )
+    call EnsureLayerRTree( input_layer_B )
     numA = input_layer_A%n_used
     numB = input_layer_B%n_used
     call LayerDeviceRelease( output_layer )   !> output arrays are replaced below
@@ -323,6 +354,87 @@ contains
 
     if( numA == 0 ) then
        call ClearLayer( output_layer ); output_layer%layerState = ior(output_layer%layerState,LAYER_STATE_HEAL); return
+    end if
+
+    if( numB > 0 .and. allocated(input_layer_B%tree%tree_nodes) ) then
+       block
+         integer(int64) :: numNodesB, kept_edges, chunk, lo_i, hi_i, c_loc, pos_i
+         integer(int8), allocatable :: emask(:,:)
+         integer(int32) :: gpu_ovf
+         integer(int64), allocatable :: tcnt(:), toff(:)
+         integer :: nt, t_id, ee
+         numNodesB = size(input_layer_B%tree%tree_nodes, kind=int64)
+         if( numNodesB > 0 .and. input_layer_B%tree%root_index > 0 .and. gpu_offload_enabled(numA) ) then
+            allocate(emask(4, numA), stat=alloc_status)
+            if( alloc_status == 0 ) then
+               gpu_ovf = 0_int32
+               call LayerDeviceEnsure( input_layer_A, input_layer_B )
+               call ComputeEdgeSelectGPU(input_layer_B%tree%tree_nodes, numNodesB, &
+                    input_layer_B%layer_boxes(1:numB), numB, input_layer_B%tree%root_index, &
+                    input_layer_A%layer_boxes(1:numA), numA, topo_op, emask, gpu_ovf)
+               call LayerDeviceDone( input_layer_A, input_layer_B )
+               if( gpu_ovf == 0_int32 ) then
+                  nt = max(1, omp_get_max_threads())
+                  if( numA < 65536_int64 ) nt = 1
+                  allocate(tcnt(nt), toff(nt))
+                  tcnt = 0_int64
+                  chunk = (numA + int(nt, int64) - 1_int64) / int(nt, int64)
+                  !$omp parallel do if(nt > 1) num_threads(nt) private(t_id, lo_i, hi_i, i, ee, c_loc) schedule(static, 1)
+                  do t_id = 1, nt
+                     lo_i = int(t_id - 1, int64) * chunk + 1_int64
+                     hi_i = min(numA, lo_i + chunk - 1_int64)
+                     c_loc = 0_int64
+                     do i = lo_i, hi_i
+                        do ee = 1, 4
+                           if( emask(ee, i) /= 0_int8 ) c_loc = c_loc + 1_int64
+                        end do
+                     end do
+                     tcnt(t_id) = c_loc
+                  end do
+                  !$omp end parallel do
+                  kept_edges = 0_int64
+                  do t_id = 1, nt
+                     toff(t_id) = kept_edges
+                     kept_edges = kept_edges + tcnt(t_id)
+                  end do
+                  if( kept_edges == 0_int64 ) then
+                     call ClearLayer( output_layer )
+                     output_layer%layerState = ior( output_layer%layerState, LAYER_STATE_HEAL )
+                  else
+                     allocate( output_layer%layer_boxes( kept_edges ), stat=alloc_status )
+                     if( alloc_status /= 0 ) error stop "ALLOCATION FAILED in CalculateTopologicalEdgeSelect (GPU)"
+                     !$omp parallel do if(nt > 1) num_threads(nt) private(t_id, lo_i, hi_i, i, ee, pos_i, abox, ex1, ey1, ex2, ey2, ebox) schedule(static, 1)
+                     do t_id = 1, nt
+                        if( tcnt(t_id) == 0_int64 ) cycle
+                        lo_i = int(t_id - 1, int64) * chunk + 1_int64
+                        hi_i = min(numA, lo_i + chunk - 1_int64)
+                        pos_i = toff(t_id)
+                        do i = lo_i, hi_i
+                           abox = input_layer_A%layer_boxes(i)
+                           do ee = 1, 4
+                              if( emask(ee, i) /= 0_int8 ) then
+                                 call edge_from_box(abox, ee, ex1, ey1, ex2, ey2)
+                                 call edge_to_box(ex1, ey1, ex2, ey2, ee, ebox)
+                                 pos_i = pos_i + 1_int64
+                                 output_layer%layer_boxes(pos_i) = ebox
+                              end if
+                           end do
+                        end do
+                     end do
+                     !$omp end parallel do
+                     output_layer%n_used = kept_edges
+                     output_layer%n_alloc = kept_edges
+                     output_layer%device_resident = .false.
+                     output_layer%layerState = LAYER_STATE_HEAL
+                  end if
+                  deallocate(tcnt, toff, emask)
+                  do tid = 1, nthreads; call ClearLayer(buffers(tid)); end do
+                  return
+               end if
+               deallocate(emask)
+            end if
+         end if
+       end block
     end if
 
     if( numB == 0 .or. .not. allocated(input_layer_B%tree%tree_nodes) ) then
@@ -381,7 +493,6 @@ contains
        output_layer%n_alloc = output_layer%n_used
        output_layer%device_resident = .false.
        output_layer%layerState = LAYER_STATE_HEAL
-       call PreprocessLayer( output_layer )
     end if
   end subroutine CalculateTopologicalEdgeSelect
 

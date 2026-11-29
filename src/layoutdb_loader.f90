@@ -77,6 +77,12 @@ module LayoutDBLoaderModule
      ! Layers dropped because the design already holds max_layers layers
      integer        :: n_skipped = 0
      integer(int64) :: skipped_boxes = 0_int64
+     ! Optional DAG demand-load filter (skip layers not referenced by CTR)
+     logical                  :: use_filter = .false.
+     type(hash_type), pointer :: filter_ht => null()
+     character(len=256)       :: filter_prefix = ''
+     integer                  :: n_filtered_layers = 0
+     integer(int64)           :: filtered_boxes = 0_int64
      integer(c_int) :: skip_layer(32) = 0_c_int
      integer(c_int) :: skip_dtype(32) = 0_c_int
   end type ldb_load_ctx
@@ -134,6 +140,35 @@ contains
 
        ! 3. Cold path: first time seeing this (layer_num, datatype)
        if (layer_idx == 0) then
+          if (ctx%use_filter .and. associated(ctx%filter_ht)) then
+             block
+               character(len=64) :: f1, f2, f3, f4
+               integer :: fval
+               logical :: f1ok, f2ok, f3ok, f4ok
+               write(f1, '("L",I0,"_D",I0)') layer_num, datatype
+               if (layer_num < 0_c_int) f1 = 'INSTANCES'
+               write(f2, '("L",I0,"_",I0)')  layer_num, datatype
+               write(f3, '(I0,":",I0)')      layer_num, datatype
+               write(f4, '(I0,"_",I0)')      layer_num, datatype
+               call hash_get(ctx%filter_ht, trim(ctx%filter_prefix)//trim(f1), fval, f1ok)
+               call hash_get(ctx%filter_ht, trim(ctx%filter_prefix)//trim(f2), fval, f2ok)
+               call hash_get(ctx%filter_ht, trim(ctx%filter_prefix)//trim(f3), fval, f3ok)
+               call hash_get(ctx%filter_ht, trim(ctx%filter_prefix)//trim(f4), fval, f4ok)
+               if (.not. (f1ok .or. f2ok .or. f3ok .or. f4ok)) then
+                  if (ctx%tab_idx(slot) == 0) then
+                     ctx%tab_layer(slot) = layer_num
+                     ctx%tab_dtype(slot) = datatype
+                     ctx%tab_idx(slot)   = -2
+                  end if
+                  ctx%n_filtered_layers = ctx%n_filtered_layers + 1
+                  ctx%filtered_boxes    = ctx%filtered_boxes + 1_int64
+                  ctx%last_layer_num    = layer_num
+                  ctx%last_datatype     = datatype
+                  ctx%last_layer_idx    = -2
+                  return
+               end if
+             end block
+          end if
           if (ctx%num_unique_layers >= ctx%max_layers) then
              ! Remember the skipped layer so it is reported and later boxes hit the table.
              ctx%n_skipped = ctx%n_skipped + 1
@@ -179,6 +214,13 @@ contains
           end block
        end if
 
+       if (layer_idx == -2) then
+          ctx%filtered_boxes = ctx%filtered_boxes + 1_int64
+          ctx%last_layer_num = layer_num
+          ctx%last_datatype  = datatype
+          ctx%last_layer_idx = -2
+          return
+       end if
        if (layer_idx < 0) then
           ctx%skipped_boxes = ctx%skipped_boxes + 1_int64
           return
@@ -769,12 +811,14 @@ contains
     end do
   end subroutine LoadLayoutDBFile
 
-  subroutine LoadLayoutDBFileHier(load_design, MAX_LAYERS, compact, view_cell, info)
+  subroutine LoadLayoutDBFileHier(load_design, MAX_LAYERS, compact, view_cell, info, filter_ht, filter_prefix)
     type(Design), intent(inout), target :: load_design
     integer, intent(in)                 :: MAX_LAYERS
     logical, intent(in), optional       :: compact
     character(len=*), intent(in), optional :: view_cell   !> flatten from this cell (default: all tops)
     type(LayoutViewInfo), intent(inout), optional, target :: info
+    type(hash_type), intent(in), optional, target :: filter_ht
+    character(len=*), intent(in), optional :: filter_prefix
     type(c_ptr)               :: fh
     type(ldb_load_ctx), target :: ctx
     type(c_funptr)            :: cb
@@ -785,6 +829,11 @@ contains
     call load_ldb_common(load_design, MAX_LAYERS, fh, ctx)
     if (.not. c_associated(fh)) return
     if (present(compact)) ctx%compact = compact
+    if (present(filter_ht) .and. present(filter_prefix)) then
+       ctx%use_filter    = .true.
+       ctx%filter_ht     => filter_ht
+       ctx%filter_prefix = trim(filter_prefix)
+    end if
     cb = c_funloc(box_callback)
     topc(1) = c_null_char
     if (present(info)) then
@@ -828,6 +877,10 @@ contains
     end if
     write(*,'(A,I0,A,A)') 'INFO: Hierarchically loaded ', ctx%num_unique_layers, &
          ' unique layers from ', trim(load_design%fileName)
+    if (ctx%use_filter .and. ctx%n_filtered_layers > 0) then
+       write(*,'(A,I0,A,I0,A)') 'INFO: DAG demand-load skipped ', ctx%n_filtered_layers, &
+            ' unused OASIS/GDS layer(s) (', ctx%filtered_boxes, ' boxes)'
+    end if
     call report_skipped_layers(ctx)
     do i = 1, ctx%num_unique_layers
        write(*,'(A,I0,A,A,A,I0,A)') '  Layer ', i, ': ', trim(load_design%layerNames(i)), &

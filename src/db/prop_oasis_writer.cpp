@@ -42,6 +42,8 @@
 #include <cstring>
 #include <map>
 #include <string>
+#include <thread>
+#include <atomic>
 #include <unordered_map>
 #include <vector>
 
@@ -625,14 +627,45 @@ struct OasisPropWriter {
             if ((int64_t)c.present.size() != npoly) { err = "column " + c.name + " has wrong length"; return false; }
         }
         const int64_t CHUNK = 200000;  // bound memory on huge layers
+        unsigned nthr = std::thread::hardware_concurrency();
+        if (nthr == 0) nthr = 1;
         for (int64_t base = 0; base < npoly; base += CHUNK) {
             int64_t n = std::min(CHUNK, npoly - base);
             std::vector<Shape> shapes((size_t)n);
             std::vector<std::string> props((size_t)n);
-            for (int64_t i = 0; i < n; ++i) {
-                int64_t p = base + i;
-                if (!shape_of(p, shapes[(size_t)i])) { err = "polygon " + std::to_string(p + 1) + ": cannot trace outline (overlapping boxes?)"; return false; }
-                props[(size_t)i] = props_of(p);
+            std::atomic<int64_t> fail_p{ -1 };
+            unsigned nw = (n >= 4096 && nthr > 1) ? std::min<unsigned>(nthr, 16) : 1;
+            if (nw == 1) {
+                for (int64_t i = 0; i < n; ++i) {
+                    if (!shape_of(base + i, shapes[(size_t)i])) { fail_p.store(base + i); break; }
+                }
+            } else {
+                std::vector<std::thread> threads;
+                threads.reserve(nw);
+                int64_t step = (n + (int64_t)nw - 1) / (int64_t)nw;
+                for (unsigned t = 0; t < nw; ++t) {
+                    int64_t lo = (int64_t)t * step;
+                    int64_t hi = std::min(n, lo + step);
+                    if (lo >= hi) break;
+                    threads.emplace_back([&, lo, hi]() {
+                        for (int64_t i = lo; i < hi; ++i) {
+                            if (fail_p.load(std::memory_order_relaxed) >= 0) return;
+                            if (!shape_of(base + i, shapes[(size_t)i])) {
+                                int64_t exp = -1;
+                                fail_p.compare_exchange_strong(exp, base + i);
+                                return;
+                            }
+                        }
+                    });
+                }
+                for (auto& th : threads) th.join();
+            }
+            if (fail_p.load() >= 0) {
+                err = "polygon " + std::to_string(fail_p.load() + 1) + ": cannot trace outline (overlapping boxes?)";
+                return false;
+            }
+            if (!cols.empty()) {
+                for (int64_t i = 0; i < n; ++i) props[(size_t)i] = props_of(base + i);
             }
             // Group polygons with identical shape and property records within chunk.
             std::unordered_map<std::string, size_t> gid;
