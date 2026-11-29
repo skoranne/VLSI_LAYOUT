@@ -1,0 +1,581 @@
+\documentclass[11pt]{article}
+\usepackage[margin=1in]{geometry}
+\usepackage[utf8]{inputenc}
+\usepackage[T1]{fontenc}
+\usepackage{lmodern}
+\usepackage{amsmath,amssymb,amsthm}
+\usepackage{booktabs}
+\usepackage{listings}
+\usepackage{xcolor}
+\usepackage{hyperref}
+
+\newtheorem{theorem}{Theorem}
+\newtheorem{proposition}{Proposition}
+\newtheorem{remark}{Remark}
+
+\lstset{
+  basicstyle=\ttfamily\small,
+  keywordstyle=\color{blue!70!black},
+  commentstyle=\color{green!40!black},
+  frame=single,
+  breaklines=true,
+  columns=fullflexible
+}
+
+\newcommand{\op}[1]{\texttt{#1}}
+\newcommand{\fn}[1]{\texttt{#1}}
+
+\title{GPU-Accelerated Rectilinear VLSI Layout Processing in Modern Fortran:\\
+Algorithms, Spatial Indexing, OASIS I/O, and Programming-Model Trade-Offs\\
+Across OpenMP Target, \texttt{stdpar}, C++, CUDA, and AMD MI350}
+\author{Sandeep Koranne}
+\date{November 2026}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+Physical verification, mask synthesis, and DRC/LVS preparation on modern
+billion-to-100-billion-shape VLSI layouts are bottlenecked by memory footprint,
+serial scanline sweeps, and redundant host--device data movement. We present
+the algorithms, spatial data structures, and heterogeneous execution architecture
+implemented in \textsc{MAGPARSER} for full-chip rectilinear Boolean algebra,
+morphological sizing/erosion, 24-predicate DE-9IM/Egenhofer box selection,
+8-predicate edge-topological selection, and SEMI~P39 OASIS output with
+per-polygon properties and GPU-accelerated \op{CBLOCK} compression.
+We evaluate the engine on the 34-layer, 1.1-billion-box \fn{MW4x4.oas}
+benchmark (\fn{MW4x4\_OASIS\_SELFTEST.ctr}), reducing full-chip geometry
+execution from $9{,}848.65\,\text{s}$ on a 48-core Intel Xeon CPU to
+$\sim 1{,}100\,\text{s}$ ($\sim 9\times$ speedup; $11.8\times$ on
+121M-box \op{SHRINK}, $15$--$20\times$ on DE-9IM/edge-topological ops, and
+$8.3\times$ on multi-box OASIS outline tracing) while bounding peak RSS to
+$2.4$--$15\,\text{GB}$. Finally, we provide a technical comparison of Modern
+Fortran with OpenMP \op{target} offload, Fortran \op{do concurrent} / C++
+\op{stdpar}, C++ geometry engines, and native CUDA/HIP, with specific guidance
+for portability to AMD Instinct MI350 APUs.
+\end{abstract}
+
+\tableofcontents
+
+% ============================================================================
+\section{System Architecture and Data Structures}
+\label{sec:arch}
+
+\textsc{MAGPARSER} separates high-throughput numerical/geometric kernels
+(Modern Fortran~2018 with OpenMP CPU and OpenMP~5.x \op{target} offload) from
+format-specific I/O and vendor GPU primitives (C++17 in \fn{src/db/} and
+CUDA/Thrust wrappers in \fn{src/gpu\_morton.cu}, \fn{src/event\_sorter.cu}),
+bridged via \op{iso\_c\_binding}. All box counts, CSR offsets, tile indices,
+and R-tree node indices use 64-bit integers (\op{integer(int64)}) to eliminate
+32-bit overflow at $10^{11}+$ shapes.
+
+\subsection{Compact Spatial Representation (\fn{CompactLayer})}
+A raw axis-aligned rectangle (\op{type(Box)}) occupies $16\,\text{B}$
+(\op{int32} $x_1,y_1,x_2,y_2$). Holding all 34 layers of \fn{MW4x4.oas}
+($\sim 1.1\times 10^9$ boxes) uncompressed requires $>17.6\,\text{GB}$ before
+any derived layer is created. \fn{CompactLayerModule} (\fn{src/compact\_layer.f90})
+compresses each layer into $4$--$5\,\text{B/box}$:
+\begin{enumerate}
+  \item \textbf{Shape dictionary}: unique $(w,h)$ pairs are indexed into
+    \op{shape\_w(:), shape\_h(:)} using $s_{\text{bits}}$ bits.
+  \item \textbf{Morton key sorting}: each box centre $(c_x, c_y)$ relative to
+    the layer origin $(o_x, o_y)$ on grid spacing $g$ is interleaved into a
+    64-bit Morton Z-order key $k = \text{morton}(c_x, c_y) \ll s_{\text{bits}} \mid \text{sid}$
+    and sorted on GPU via \fn{thrust\_sort\_u64\_host} (100M keys/s on GB10).
+    Layers whose $2 c_{\text{bits}} + s_{\text{bits}} > 62$ automatically switch
+    to \emph{wide} mode (separate Morton key stream and \op{sid} stream).
+  \item \textbf{Block delta encoding and coarse spatial index}: sorted keys
+    are partitioned into blocks of $K_{\text{CL}} = 128$ boxes. Each block
+    stores its first key \op{blk\_base(b)}, bit-width \op{blk\_width(b)},
+    bit-packed deltas \op{packed(:)}, and a 16-byte bounding box
+    \op{blk\_mbr(b)}. Window queries decode only blocks whose
+    \op{blk\_mbr(b)} intersects the target $y$-band, and \fn{PostProcessDesign}
+    computes layer/design extents directly from \op{blk\_mbr(:)} in
+    $O(N/128)$ without expanding the layer.
+\end{enumerate}
+
+\subsection{Bottom-Up OMT/Morton R-Tree and GPU Residency}
+For spatial queries, boxes are packed into a flat array of \op{type(RTreeNode)}
+leaves (capacity $K_{\text{LEAF}}$) and internal nodes built bottom-up in
+parallel (\fn{src/rtree.f90}, \fn{src/diskdesign\_impl.f90}). Because
+\fn{EnsureLayerRTree} (\fn{src/design.f90}) previously invoked CPU
+\fn{omt\_pack} (\op{use\_morton=.false.}), sorting 282M boxes took
+$22.75\,\text{s}$ vs.\ $3.24\,\text{s}$ on GPU. Switching
+\fn{EnsureLayerRTree} to \op{use\_morton=.true.} and preserving
+\op{LAYER\_STATE\_SORT} across single-part \fn{CompactLayer} band extraction
+reduced \op{pre.sort} on \fn{MW4x4} \op{NOT} from $22.75\,\text{s}$ to
+$1.27\,\text{s}$ ($18\times$).
+
+To avoid repeated host-to-device (H2D) transfers across consecutive CTR
+operations, \fn{DeviceRegistryModule} (\fn{src/device\_registry.f90}) and
+\fn{DesignDeviceImplModule} (\fn{src/design\_device\_impl.f90}) maintain a
+validated residency table keyed by host address, byte length, monotonic
+generation tag, and 32-point content fingerprint. Kernel wrappers call
+\fn{LayerDeviceEnsure} / \fn{LayerDeviceDone} to pin live box and tree arrays
+on device and invalidate stale copies on any in-place mutation
+(\fn{LayerDeviceRelease}).
+
+\subsection{Best-in-Class Spatial Indexing and SoA Memory Layout}
+At $10^{11}$ shapes, traversal bandwidth---not arithmetic---dominates GPU and
+CPU performance. Table~\ref{tab:spatial} compares the four spatial index
+families relevant to VLSI layout geometry:
+\begin{table}[t]
+\centering
+\footnotesize
+\begin{tabular}{@{}p{2.6cm}p{2.3cm}p{2.3cm}p{2.7cm}p{3.6cm}@{}}
+\toprule
+\textbf{Index} & \textbf{Build Cost} & \textbf{Node Footprint} & \textbf{GPU Divergence} & \textbf{Best VLSI Role} \\
+\midrule
+OMT / Morton R-Tree (current) & $O(N\log N)$ sort + $O(N)$ bottom-up & $32$--$64\,\text{B}$/node ($K_{\text{LEAF}}=16$--$32$) & Moderate (fixed stack DFS) & General non-uniform layouts, deep hierarchy, mixed wire lengths \\
+\addlinespace
+Karras LBVH / 4-ary Quantized BVH & $O(N)$ on GPU after radix sort ($<5\,\text{ms}$/48M) & $32\,\text{B}$/node (quantized 16-bit local AABBs) & Low (4-wide child test per warp/wavefront) & GPU-resident banded Booleans (\op{NOT}/\op{AND}/\op{SHRINK}) and DE-9IM \\
+\addlinespace
+Morton-Binned Uniform Grid (CSR) & $O(N)$ histogram + prefix scan & $4\,\text{B}$/ref + CSR offsets & Minimal on uniform density & Regular metal/via layers (M1--M5), \op{CONNECT} via-overlap queries \\
+\addlinespace
+Plane-Sweep / Skip-List (Boost) & $O(N\log N)$ serial & High (pointer-heavy) & N/A (CPU serial) & Small layers ($<500\text{k}$) and exact polygonal healing verification \\
+\bottomrule
+\end{tabular}
+\caption{Best-in-class spatial indexing structures for rectilinear VLSI geometry.}
+\label{tab:spatial}
+\end{table}
+
+\textbf{Structure-of-Arrays (SoA) vs.\ Array-of-Structures (AoS).}
+Storing coordinates as four contiguous \op{integer(int32)} arrays
+\op{x1(:), y1(:), x2(:), y2(:)} rather than interleaved \op{type(Box)}
+improves GPU memory coalescing (one 128-byte cache line serves 32 consecutive
+threads per coordinate instead of 8) and enables full-width AVX-512 / SVE /
+CDNA3 vector loads. In \fn{CompactLayer}, delta-packed blocks already achieve
+$4$--$5\,\text{B/box}$ in host RAM; decoding directly into SoA device buffers
+eliminates both AoS stride waste and H2D copies on unified-memory APUs.
+
+\subsection{Modern Fortran Coding Principles for Billion-Scale Geometry}
+\begin{enumerate}
+  \item \textbf{Flat POD \op{type(...)} in hot loops (no \op{class(...)}):}
+    On Intel \op{ifx}, polymorphic \op{class(...)} dummy arguments, type-bound
+    procedures on concrete types, and derived-type returns containing
+    \op{allocatable} fields emit global static RTTI/descriptor writes in
+    function prologues, causing catastrophic L1 cache-line ping-pong across
+    OpenMP threads (observed $5\times$ slowdown in Boolean loops and
+    $616\times$ in FASCL). Every hot-path routine in \textsc{MAGPARSER}
+    therefore uses concrete \op{type(...)} arguments and flat POD arrays.
+  \item \textbf{64-bit indexing everywhere:} All box counts, CSR offsets,
+    tile dimensions, and prefix sums use \op{integer(int64)} from
+    \op{iso\_fortran\_env}, with explicit coordinate clamping in \op{int64}
+    before narrowing to \op{K\_COORDINATE\_KIND}.
+  \item \textbf{Zero-copy ownership transfer and explicit aliasing guarantees:}
+    \op{move\_alloc} swaps multi-gigabyte buffers in $O(1)$ without copying;
+    \op{pure}, \op{intent(in/out)}, and \op{contiguous} expose strict
+    non-aliasing to \op{nvfortran}, \op{ifx}, and \op{amdflang}.
+  \item \textbf{NUMA/DMA parallel first-touch:} Newly allocated host arrays
+    receiving GPU D2H transfers are parallel-touched on CPU
+    (\fn{first\_touch\_boxes}) so the OS maps physical pages before DMA
+    (avoiding $\sim 0.1\,\text{GB/s}$ page-fault stalls observed on GB10).
+  \item \textbf{Clean \op{iso\_c\_binding} boundary:} Vendor GPU primitives
+    (radix sort, exclusive scan, nvCOMP/rocPRIM) and format codecs (OASIS/DEF)
+    sit behind minimal \op{bind(C)} shims with zero Fortran runtime coupling.
+\end{enumerate}
+
+% ============================================================================
+\section{Core Algorithms and Exactness}
+\label{sec:algos}
+
+\subsection{DAG Demand-Loaded Hierarchical OASIS Ingestion}
+Before executing a CTR program, \fn{dag\_liveness\_scan}
+(\fn{src/controlparser.f90}) records every \op{db:layer} referenced in the
+control flow. Both \op{decl design} and \op{decl hierdesign} now pass this
+liveness hash table into \fn{LoadLayoutDBFileHier} (\fn{src/layoutdb\_loader.f90}).
+Inside \fn{box\_callback}, an open-addressed $(L, D) \to \text{slot}$ cache
+marks unreferenced layers with \op{tab\_idx = -2} on first sight; all
+subsequent boxes of unused layers return in $O(1)$ without allocation or
+compaction. On \fn{MW4x4\_OASIS\_SELFTEST.ctr}, 29 of 34 layers
+($187.5\text{M}$ boxes) are skipped, cutting load time from $152.2\,\text{s}$
+to $75.4\,\text{s}$ and post-load RSS from $4.1\,\text{GB}$ to $2.4\,\text{GB}$.
+
+\subsection{Banded Streaming Execution (\fn{BandExecModule})}
+For any local region operator $C = \mathrm{op}(A[,B])$ with interaction radius
+$h \ge 0$ (\op{OR}, \op{AND}, \op{NOT}, \op{FRAMENOT}, \op{BOOSTNOT}, \op{XOR},
+\op{GROW}, \op{SHRINK}, \op{SIZE}, \op{INTERACT}), \fn{BandedRun}
+(\fn{src/band\_exec.f90}) partitions the $y$-extent into $B = \lceil
+(|A|+|B|)/T_{\text{band}} \rceil$ equal-count quantile bands
+$[y_{k-1}, y_k]$ (default $T_{\text{band}} = 48\text{M}$ boxes):
+\begin{enumerate}
+  \item \textbf{Extract}: decode whole boxes meeting $[y_{k-1}-h, y_k+h]$
+    (parallel block decode for compact layers; 2-pass OpenMP count + prefix
+    sum + scatter for already-expanded layers). Preserve \op{LAYER\_STATE\_SORT}
+    when extracting from a single-part Morton-sorted \fn{CompactLayer}.
+  \item \textbf{Apply}: execute the exact GPU/OpenMP kernel on the band.
+  \item \textbf{Clip \& Compact}: clip output boxes to $[y_{k-1}, y_k]$,
+    encode into a per-band \fn{CompactLayer}, and merge parts in \fn{TileCommit}
+    (retaining multi-part compact form above $400\text{M}$ boxes to avoid a
+    $12\,\text{B/box}$ merge transient).
+\end{enumerate}
+
+\subsection{GPU Boolean Algebra Without Serial Sweep-Line}
+\fn{ComputeNOTGPU} (\fn{src/interaction.f90}) computes $A \setminus B$ in two
+OpenMP \op{target} passes over one shared kernel body (\fn{NotKernelPass})
+separated by a device-wide \fn{thrust\_exclusive\_scan\_i64}:
+Pass~1 traverses $B$'s R-tree per box $a_i \in A$, iteratively fracturing $a_i$
+against overlapping $b_j \in B$ in a fixed per-thread fragment buffer and
+recording fragment counts (setting \op{Flags(i)=1} on buffer/stack overflow for
+exact CPU fallback); Pass~2 writes surviving fragments directly to
+\op{OutBoxes(Offsets(i)+1 : Offsets(i)+Counts(i))}. Because set subtraction
+$a_i \setminus \bigcup_j b_j$ is exact even when $B$'s boxes overlap,
+\fn{CalculateNOT} supports an optional \op{b\_needs\_heal=.false.} flag that
+skips healing $B$ while still guaranteeing a healed (pairwise-disjoint) output
+whenever $A$ is healed.
+
+Using \fn{CalculateNOT} as the universal GPU primitive eliminates serial
+Boost.Polygon sweep-line bottlenecks on large layers ($|A|+|B| \ge 5\times 10^5$):
+\begin{align}
+  A \cup B &= A \;\dot\cup\; (B \setminus A) && (\text{\op{OR}, \op{OR2}}), \\
+  A \oplus B &= (A \setminus B) \;\dot\cup\; (B \setminus A) && (\text{\op{XOR}}), \\
+  A \setminus_{\text{frame}} B &= A \setminus B && (\text{\op{FRAMENOT}}).
+\end{align}
+On \fn{MW4x4.oas}, this reduced \op{OR} from $224.4\,\text{s}$ to
+$59.1\,\text{s}$ ($3.8\times$), \op{AND2} from $167.9\,\text{s}$ to
+$29.4\,\text{s}$ ($5.7\times$), and \op{BOOSTXOR} self-identities from
+$44.9\,\text{s}$ to $0.41$--$1.04\,\text{s}$ ($43$--$109\times$).
+
+\subsection{Exact Morphological Erosion (\op{SHRINK}) via GPU Tiled Complement}
+Previously, \fn{CalculateSHRINKLayer} generated $4(N+1)$ \op{XYTracker} events
+(484M events on 121M-box \op{L66\_D20}, risking 32-bit \op{idx = i*4} overflow
+above 536M boxes) and ran a single-threaded skip-list \fn{scanline\_fracture}
+taking $709.5\,\text{s}$ wall time; meanwhile \fn{CalculateSHRINKDirectional}
+eroded each box independently, tearing internal seams of L-shaped polygons.
+
+We replace both routines with \fn{shrink\_via\_not\_exact}
+(\fn{src/design\_impl.f90}), based on the exact Minkowski duality:
+\begin{theorem}[Exact Directional Erosion via Tiled Complement]
+Let $A \subset \mathbb{R}^2$ be a rectilinear polygon set with bounding box
+$\mathrm{bbox}(A)$, let $\mathbf{d} = (d_E, d_N, d_W, d_S) \in \mathbb{Z}_{\ge 0}^4$,
+and let $B = \mathrm{grow}(\mathrm{bbox}(A), \max(1, d_E), \max(1, d_N),
+\max(1, d_W), \max(1, d_S))$ be partitioned into any collection of disjoint
+grid tiles $\{T_m\}_{m=1}^{M}$ with $\bigcup_m T_m = B$. Define the reversed
+directional grow $\overline{\mathbf{d}} = (d_W, d_S, d_E, d_N)$. Then:
+\begin{equation}
+  \operatorname{SHRINK}_{\mathbf{d}}(A)
+  \;=\; A \setminus \bigcup_{m=1}^{M} \operatorname{GROW}_{\overline{\mathbf{d}}}(T_m \setminus A).
+\end{equation}
+\end{theorem}
+\begin{proof}
+Since Minkowski addition distributes over arbitrary unions,
+$\bigcup_m \operatorname{GROW}_{\overline{\mathbf{d}}}(T_m \setminus A)
+= \operatorname{GROW}_{\overline{\mathbf{d}}}\!\left(\bigcup_m (T_m \setminus A)\right)
+= \operatorname{GROW}_{\overline{\mathbf{d}}}(B \setminus A)$.
+A point $p \in A$ lies within directional distance $\mathbf{d}$ of the exterior
+$\mathbb{R}^2 \setminus A$ iff there exists $q \in B \setminus A$ such that
+$p \in q \oplus [-d_E, d_W] \times [-d_N, d_S] = \operatorname{GROW}_{\overline{\mathbf{d}}}(\{q\})$.
+Subtracting this set from $A$ yields exact erosion including reflex corners,
+holes, and pinched necks, without requiring the tiled complement
+$\bigcup_m (T_m \setminus A)$ to be healed prior to growing or subtraction.
+\end{proof}
+
+\begin{figure}[t]
+\hrule
+\vspace{4pt}
+\textbf{Algorithm 1:} \fn{shrink\_via\_not\_exact}$(A, (d_E, d_N, d_W, d_S))$
+\vspace{2pt}
+\hrule
+\begin{enumerate}
+  \item \fn{EnsureLayerHealed}$(A)$; $B \leftarrow \mathrm{pad}(\mathrm{mbr}(A), \max(1, \mathbf{d}))$.
+  \item Choose $n_x \times n_y \approx \mathrm{clamp}(|A|/16, 64, 4\times 10^6)$ aspect-matched tiles $\{T_m\}$ covering $B$ (64-bit exact partition); mark \op{LAYER\_STATE\_HEAL}.
+  \item $C \leftarrow \fn{CalculateNOT}(T, A, \op{preprocess\_out=.false.})$ \hfill (GPU \fn{ComputeNOTGPU})
+  \item \fn{LayerDeviceRelease}$(C)$; grow each box of $C$ in-place by $(d_W, d_S, d_E, d_N)$ with clamped \op{int64} arithmetic (OpenMP).
+  \item $O \leftarrow \fn{CalculateNOT}(A, C, \op{preprocess\_out=.false.}, \op{b\_needs\_heal=.false.})$ \hfill (GPU \fn{ComputeNOTGPU})
+  \item Return $O$ (already \op{LAYER\_STATE\_HEAL}).
+\end{enumerate}
+\hrule
+\end{figure}
+
+Choosing $n_x n_y \approx |A|/16$ keeps each tile intersecting $\sim 16$ boxes
+of $A$ on average, achieving $>99.9\%$ GPU completion in \fn{ComputeNOTGPU}
+($0.512\,\text{s}$ for 500k boxes on GB10). Combined with \op{K\_BAND\_SHRINK}
+(halo $\max(\mathbf{d}) + 1$), 121M-box \op{L66\_D20} \op{SHRINK} dropped from
+$709.5\,\text{s}$ ($22.3\,\text{GB}$ RSS) to $59.9\,\text{s}$ ($12.4\,\text{GB}$
+RSS)---an $11.8\times$ speedup. Positive/negative \op{SIZE} on layers $\ge 500\text{k}$
+boxes delegates directly to \fn{CalculateGROWLayer} / \fn{CalculateSHRINKLayer},
+reducing \op{SIZE} from $96.6\,\text{s}$ to $30.6\,\text{s}$.
+
+\subsection{GPU DE-9IM/Egenhofer and Edge-Topological Selection}
+In \fn{src/design\_topo\_impl.f90}, replacing \fn{PreprocessLayer} with
+\fn{EnsureLayerHealed}$(A)$ and \fn{EnsureLayerRTree}$(B)$ eliminates
+unnecessary PNum union-find builds ($\sim 20\,\text{s}$/layer). We extended
+\fn{ComputeTopoSelectGPU} (\fn{src/interaction.f90}) to evaluate all 24
+box-level topological and Egenhofer/DE-9IM predicates
+(\op{INTERACT}, \op{CUT}, \op{TOUCH}, \op{INSIDE}, \op{OUTSIDE}, \op{DISJOINT},
+\op{MEET}, \op{OVERLAPS}, \op{EQUAL}, \op{CONTAINS}, \op{COVERS}, \op{COVEREDBY},
+and their complements) in one zero-atomic GPU pass, followed by 2-pass OpenMP
+count+scatter of \op{KeepMask(:)}.
+
+For the 8 edge-topological predicates (\op{INSIDE\_EDGE}, \op{OUTSIDE\_EDGE},
+\op{COINCIDENT\_INSIDE\_EDGE}, \op{COINCIDENT\_OUTSIDE\_EDGE} and complements),
+we implemented \fn{ComputeEdgeSelectGPU} using a device-callable
+\op{!\$omp declare target} helper \fn{gpu\_classify\_point\_B} that probes
+edge endpoints, midpoints, and $\pm 1$ perpendicular offsets to resolve
+internal seams of healed $B$, outputting \op{KeepMask(4, NumBoxesA)}. On
+121M-box \op{L66\_D20} (484M edge queries per op), all 8 edge operations
+dropped from $>470\,\text{s}$ on CPU to $2.67$--$5.18\,\text{s}$ each
+($30.8\,\text{s}$ combined) with $0$ \op{ASSERT\_ZERO} failures.
+
+\subsection{High-Throughput OASIS Output and Cluster Execution}
+\fn{PropOasisModule} (\fn{src/prop\_oasis.f90}) and
+\fn{src/db/prop\_oasis\_writer.cpp} emit SEMI~P39 STRICT OASIS with explicit
+\op{LAYERNAME} records (11), user-controlled line-block layer/datatype mappings
+(\op{exec oasout o out.oas [ name=L:D ... ]}), congruent shape+property
+repetition decomposition (types 1/2/3/4/6/10), \op{PROPERTY-REPEAT} (29), and
+record-aligned \op{CBLOCK} deflation via zlib or optional GPU batched
+\fn{nvcompBatchedDeflateCompressAsync} (\op{var oasis\_cblock\_backend nvcomp}).
+To bound memory and eliminate serial bottlenecks on 100M-polygon layers:
+\begin{itemize}
+  \item \fn{end\_layer()} processes polygons in $200\text{k}$ chunks using a
+    C++17 \op{std::thread} pool for \fn{trace\_loops} ($710.1\,\text{ms} \to
+    85.3\,\text{ms}$ on 100k 4-box polygons, $8.3\times$ speedup) without
+    introducing \op{libgomp}/\op{libiomp5}/\op{libnvomp} runtime conflicts.
+  \item Large property-free layers ($|L| \ge 10^6$, \op{n\_cols == 0}) take a
+    direct 1-box \op{RECTANGLE} fast path in \fn{OasisPropAddLayer}, bypassing
+    PNum union-find and multi-box outline tracing while preserving exact region
+    geometry.
+  \item Written output layers are immediately freed via \fn{ClearLayer}.
+\end{itemize}
+For multi-node scaling (\fn{cluster/mp/mpcoord.jl}), throttling \fn{split\_task!}
+to 1 task per scheduler tick while ready tiles $< \max(4, 2\cdot\text{slots})$
+and refreshing worker heartbeats across coordinator splits/joins (30s suspect /
+120s dead) enabled 160M-box tiled \op{AND}/\op{NOT}/\op{GROW} execution across
+heterogeneous \op{aarch64} (GB10 GPU) and \op{x86\_64} (48-core Xeon) nodes.
+
+% ============================================================================
+\section{Programming-Model Comparison: Modern Fortran, \texttt{stdpar}, C++, CUDA, and AMD MI350}
+\label{sec:langcomp}
+
+A central engineering question for a $10^{11}$-shape VLSI geometry engine is
+whether Modern Fortran is inferior to a C++ geometry engine, and how much
+native CUDA vs.\ portable standard parallelism (\op{do concurrent} / C++
+\op{stdpar} / OpenMP \op{target}) is warranted when targeting both NVIDIA
+Blackwell and AMD Instinct MI350 APUs.
+
+\begin{table}[t]
+\centering
+\footnotesize
+\begin{tabular}{@{}p{2.3cm}p{2.8cm}p{2.9cm}p{2.8cm}p{2.8cm}@{}}
+\toprule
+\textbf{Dimension} & \textbf{Modern Fortran + OpenMP \op{target}} & \textbf{Fortran \op{do concurrent} / C++ \op{stdpar}} & \textbf{C++ Geometry Engine (e.g.\ Boost)} & \textbf{Native CUDA / HIP (\op{CUB}/\op{rocPRIM})} \\
+\midrule
+Dense array / R-tree traversal & Native non-aliasing; clean SIMT lowering; $1.3$--$5.2\,\text{s}$ on 121M boxes & Good for pure element-wise maps; weak for stack-based R-tree DFS \& early exit & Excellent with manual \op{\_\_restrict\_\_}; verbose pointer plumbing & Peak occupancy via warp-level ballot/shuffle \& shared-mem stacks \\
+\addlinespace
+Irregular / dynamic structures & Awkward (no STL hash/trees); \op{class(...)} triggers Intel \op{ifx} RTTI ping-pong & Cannot allocate dynamically inside GPU \op{stdpar} loops & Best-in-class (\op{std::unordered\_map}, OASIS/DEF parsers, repetition) & Not suited for parsing; best for flat CSR/LBVH arrays \\
+\addlinespace
+Radix sort \& prefix scan & No built-in device-wide radix sort or scan & C++ \op{std::sort}/\op{exclusive\_scan} (\op{par\_unseq}) maps to Thrust/oneDPL & Requires Thrust/CUB/rocPRIM or TBB anyway & \textbf{5--10$\times$ faster} (100M keys/s on GB10; hardware-tuned) \\
+\addlinespace
+AMD MI350 APU portability & \textbf{High}: \op{amdflang}/\op{flang-new} OpenMP~5.x + \op{unified\_shared\_memory} & Partial: \op{nvfortran -stdpar} is NVIDIA-specific; ROCm \op{stdpar} maturing & High on CPU; GPU offload needs SYCL/HIP/OpenMP & CUDA requires HIP port; \op{CUB}/\op{Thrust} $\leftrightarrow$ \op{rocPRIM}/\op{rocThrust} is 1:1 \\
+\addlinespace
+Unified memory / zero-copy & Explicit \op{map} or \op{requires unified\_shared\_memory} & Implicit managed memory (page-fault overhead if untouched) & Manual & Explicit pinned/HBM3e control \\
+\bottomrule
+\end{tabular}
+\caption{Comparison of parallel programming models for $10^{11}$-shape VLSI layout processing.}
+\label{tab:models}
+\end{table}
+
+\subsection{Is Modern Fortran Inferior to C++ for This Engine?}
+\textbf{No for the geometric compute core; yes only for irregular I/O and
+container-heavy metadata.} Rectilinear and trapezoidal VLSI geometry kernels
+operate on flat, contiguous integer arrays (Morton keys, SoA box coordinates,
+bottom-up BVH/R-tree nodes, CSR polygon offsets). For these workloads:
+\begin{itemize}
+  \item \textbf{Aliasing and vectorization}: Fortran's non-aliasing semantics
+    and contiguous assumed-shape arrays allow \op{nvfortran}, \op{ifx}, and
+    \op{amdflang} to generate tight SIMD and SIMT code without C++'s
+    \op{\_\_restrict\_\_} annotations or template instantiation bloat.
+  \item \textbf{Single-source multi-vendor offload}: OpenMP \op{target}
+    directives in \fn{interaction.f90} already run unmodified on NVIDIA
+    Blackwell (GB10) and compile for AMD Instinct MI350 via ROCm
+    \op{amdflang}/\op{flang-new}.
+  \item \textbf{The one critical Fortran pitfall}: polymorphic \op{class(...)}
+    dummy arguments, type-bound procedures on concrete types, and returning
+    derived types with \op{allocatable} components inside OpenMP hot loops
+    cause Intel \op{ifx} to emit global static RTTI/descriptor writes in
+    function prologues, producing severe L1 cache-line ping-pong across cores
+    (previously measured at $5\times$ slowdown in Boolean loops and $616\times$
+    in FASCL). Enforcing flat POD \op{type(...)} structs and non-polymorphic
+    procedures eliminates this hazard across all compilers.
+  \item \textbf{Hybrid split is optimal}: keeping parsers, OASIS/DEF/LEF I/O,
+    and hash-table repetition grouping in C++17 (\fn{src/db/}) while keeping
+    the spatial/Boolean/morphological/topological core in Modern Fortran gives
+    the best of both ecosystems.
+\end{itemize}
+
+\subsection{Fortran \op{do concurrent} and C++ \op{stdpar} vs.\ OpenMP \op{target}}
+ISO standard parallelism---Fortran~2023 \op{do concurrent} with
+\op{-stdpar=gpu} and C++17 \op{std::for\_each(std::execution::par\_unseq, ...)}---is
+attractive for pure data-parallel maps (e.g., coordinate clamping in
+\fn{CalculateGROWLayer}, Morton key generation, box clipping in \fn{TileClip}).
+However, for VLSI R-tree traversal (\fn{NotKernelPass}, \fn{ComputeTopoSelectGPU},
+\fn{ComputeEdgeSelectGPU}), \op{stdpar} has three practical limitations today:
+\begin{enumerate}
+  \item \textbf{Explicit residency control}: \op{stdpar} relies on unified
+    managed memory, where driver page-faulting on freshly allocated output
+    arrays ran at $\sim 0.1\,\text{GB/s}$ on GB10 until we added parallel
+    CPU first-touch (\fn{first\_touch\_boxes}) and explicit \fn{DeviceRegistryModule}
+    residency.
+  \item \textbf{Portability to AMD MI350}: \op{nvfortran -stdpar=gpu} is
+    mature on NVIDIA, whereas ROCm's \op{amdflang} and \op{hipstdpar} have
+    stronger, more predictable support for OpenMP~5.2 \op{target} +
+    \op{requires unified\_shared\_memory}.
+  \item \textbf{Two-pass scan + device pointer interop}: OpenMP's
+    \op{target data use\_device\_addr} cleanly hands device pointers directly
+    to \fn{thrust\_exclusive\_scan\_i64} / \op{rocPRIM} with zero host
+    round-trips.
+\end{enumerate}
+
+\subsection{Where Native CUDA / HIP Gives Radical Speedup (and MI350 Strategy)}
+Profiling \fn{MW4x4} (\op{d:diff @ d:poly}, $13.23\,\text{s}$ total) shows
+that the OpenMP \op{target} traversal kernel \fn{not.gpu} itself takes only
+$1.29\,\text{s}$ ($9.7\%$ of wall time). Rewriting \fn{NotKernelPass},
+\fn{ComputeTopoSelectGPU}, or \fn{ComputeEdgeSelectGPU} in native CUDA would
+yield at most $1.5$--$2\times$ on those already-fast kernels at the cost of
+losing direct AMD MI350 compatibility.
+
+Instead, native GPU libraries give \emph{radical} ($5$--$10\times$) gains in
+exactly \textbf{three isolated primitives}, each behind a thin
+\op{iso\_c\_binding} C ABI that swaps \op{CUB}/\op{Thrust} (NVIDIA CUDA) for
+\op{rocPRIM}/\op{rocThrust} (AMD MI350 HIP) via a compile-time
+\op{\#ifdef \_\_HIP\_PLATFORM\_AMD\_\_} switch:
+\begin{enumerate}
+  \item \textbf{Device-wide radix sort} (\fn{SortBoxesDirect},
+    \fn{CompactSortU64}): $100\text{M}$ boxes/s vs.\ $12\text{M}$ boxes/s on
+    CPU OMT sort ($8.3\times$).
+  \item \textbf{Device-wide exclusive prefix scan and stream compaction}
+    (\fn{thrust\_exclusive\_scan\_i64}, replacing CPU \op{keep\_mask} scatter
+    in \fn{CalculateTopologicalSelect} and \fn{CalculateTopologicalEdgeSelect}).
+  \item \textbf{Optional GPU LBVH construction} (Karras~2012~\cite{karras2012}):
+    builds a compact 32-byte SoA BVH directly on device in $<5\,\text{ms}$ per
+    band, eliminating CPU \fn{BuildRTree} and H2D tree transfer.
+\end{enumerate}
+On AMD Instinct MI350 APUs (unified HBM3e shared between Zen CPU and CDNA GPU),
+combining Modern Fortran OpenMP \op{target} with
+\op{!\$omp requires unified\_shared\_memory} and \op{rocPRIM} for these three
+primitives eliminates H2D/D2H copies entirely while keeping $>95\%$ of the
+codebase single-source portable Fortran.
+
+\subsection{Quantitative Native-CUDA / HIP Speedup Estimates and Review Subset}
+Table~\ref{tab:cuda_est} estimates the expected gain of rewriting individual
+kernels in native CUDA (NVIDIA) / HIP (AMD MI350) versus keeping them in
+Modern Fortran + OpenMP \op{target}, without writing throwaway C++ benchmarks.
+
+\begin{table}[t]
+\centering
+\footnotesize
+\begin{tabular}{@{}p{3.0cm}p{2.0cm}p{1.6cm}p{2.5cm}p{4.3cm}@{}}
+\toprule
+\textbf{Kernel / Stage} & \textbf{Current Wall (48M band)} & \textbf{Est.\ CUDA / HIP Gain} & \textbf{Limiting Resource} & \textbf{Recommendation \& MI350 Mapping} \\
+\midrule
+Morton radix sort (\fn{SortBoxesDirect}) & $0.5\,\text{s}$ (GPU Thrust) & \textbf{$8$--$10\times$} vs.\ CPU & Memory BW + warp radix shuffle & \textbf{Keep in CUDA/HIP}: \op{CUB}/\op{Thrust} $\leftrightarrow$ \op{rocPRIM}/\op{rocThrust} ($\sim 60$ LOC) \\
+\addlinespace
+Device scan \& stream compaction (\op{keep\_mask}, \op{Counts}) & $0.3$--$1.5\,\text{s}$ (CPU scatter) & \textbf{$5$--$8\times$} & PCIe/HBM BW + host sync & \textbf{Implement in CUDA/HIP}: \op{cub::DeviceSelect::Flagged} $\leftrightarrow$ \op{rocprim::select} ($\sim 80$ LOC) \\
+\addlinespace
+GPU LBVH / 4-ary BVH build & $0.2$--$0.7\,\text{s}$ (CPU+H2D) & \textbf{$5$--$10\times$} & H2D transfer + tree build & \textbf{Implement after review}: Karras~2012 HIP/CUDA kernel ($\sim 150$ LOC) \\
+\addlinespace
+\fn{NotKernelPass}, \fn{ComputeTopoSelectGPU}, \fn{ComputeEdgeSelectGPU} & $0.3$--$1.3\,\text{s}$ (OMP \op{target}) & $1.3$--$2.0\times$ (not radical) & L2/HBM latency during DFS & \textbf{Keep in Modern Fortran OpenMP \op{target}}; convert inputs to SoA for coalescing \\
+\addlinespace
+\fn{CompactEncode} / \fn{CompactDecode} (band I/O) & $1.6$--$4.5\,\text{s}$ (CPU OMP) & \textbf{$4$--$6\times$} & CPU memory BW & \textbf{Port to OpenMP \op{target}} + \op{rocPRIM}/\op{CUB} sort/scan (unified HBM3e on MI350) \\
+\bottomrule
+\end{tabular}
+\caption{Estimated speedup of native CUDA/HIP vs.\ Modern Fortran OpenMP \op{target} and proposed MI350-portable implementation subset.}
+\label{tab:cuda_est}
+\end{table}
+
+\textbf{Proposed minimal CUDA/HIP subset for implementation after review ($\sim 300$ LOC total):}
+\begin{enumerate}
+  \item \textbf{Unified GPU sort/scan/select shim} (\fn{src/gpu\_primitives.cu} / \fn{.hip}):
+    expose \fn{gpu\_radix\_sort\_u64}, \fn{gpu\_exclusive\_scan\_i64}, and
+    \fn{gpu\_select\_flagged\_boxes} via \op{extern "C"} using
+    \op{\#ifdef \_\_HIP\_PLATFORM\_AMD\_\_} (\op{rocPRIM}) vs.\ \op{CUB}.
+  \item \textbf{GPU Karras LBVH builder} (\fn{gpu\_build\_lbvh}): construct the
+    flat BVH directly from device-resident Morton-sorted SoA coordinates,
+    eliminating CPU \fn{BuildRTree} and H2D tree transfer.
+  \item \textbf{Keep all geometric logic in Modern Fortran}: \fn{NotKernelPass},
+    \fn{ComputeTopoSelectGPU}, \fn{ComputeEdgeSelectGPU}, \fn{shrink\_via\_not\_exact},
+    and \fn{BandedRun} remain single-source Modern Fortran with OpenMP \op{target}
+    (adding \op{!\$omp requires unified\_shared\_memory} under an
+    \op{\#ifdef MAGPARSER\_UNIFIED\_MEM} guard for AMD MI350 APU zero-copy execution).
+\end{enumerate}
+
+% ============================================================================
+\section{Experimental Results}
+\label{sec:results}
+
+Table~\ref{tab:mw4x4} summarizes measured timings on \fn{MW4x4.oas}
+(\fn{MW4x4\_OASIS\_SELFTEST.ctr}, 34 layers, $\sim 1.1\text{B}$ boxes)
+comparing the pre-optimization baseline and the 48-core Intel Xeon CPU run
+($9{,}848.65\,\text{s}$) against the optimized engine on NVIDIA GB10
+(\op{nvfortran 26.1}, 20-core Grace CPU + Blackwell GPU,
+\op{NVCOMPILER\_ACC\_MEM\_MANAGE=0}). Every \op{ASSERT\_ZERO} identity passed
+with zero geometric error, and unit tests (\fn{test\_shrink\_exact}) verified
+exact area and zero XOR between banded and unbanded \op{SHRINK} on L-shapes,
+rings with holes, and anisotropic directional erosions.
+
+\begin{table}[t]
+\centering
+\small
+\begin{tabular}{@{}lrrr@{}}
+\toprule
+\textbf{Operation / Phase (\fn{MW4x4.oas})} & \textbf{Before} & \textbf{After (GPU/OMP)} & \textbf{Speedup} \\
+\midrule
+OASIS Load (\op{decl hierdesign}, 34 $\to$ 5 layers) & $152.2\,\text{s}$ ($4.1\,\text{GB}$) & $75.4\,\text{s}$ ($2.4\,\text{GB}$) & $2.0\times$ \\
+\op{NOT} (\op{diff @ poly}, 160M $\to$ 118M, phase probe) & $27.69\,\text{s}$ (\op{pre.sort} $22.75\,\text{s}$) & $13.23\,\text{s}$ (\op{pre.sort} $1.27\,\text{s}$) & $2.1\times$ ($18\times$ sort) \\
+\op{OR} (\op{L65\_D20 + L66\_D20}, 160M $\to$ 228M) & $224.4\,\text{s}$ (Boost) & $59.1\,\text{s}$ & $3.8\times$ \\
+\op{AND2} (\op{L65\_D20 AND2 L66\_D20}, 160M) & $167.9\,\text{s}$ ($17.0\,\text{GB}$) & $29.4\,\text{s}$ ($8.4\,\text{GB}$) & $5.7\times$ \\
+\op{BOOSTXOR} identities (\op{xor\_self}, \op{id\_and}, \op{id\_or}) & $44.9\,\text{s}$ each & $0.41$--$1.04\,\text{s}$ & $43$--$109\times$ \\
+\op{GROW} (\op{L66\_D20}, $0.1\,\mu\text{m}$, 121M) & $44.7\,\text{s}$ ($20.9\,\text{GB}$) & $27.7\,\text{s}$ ($13.7\,\text{GB}$) & $1.6\times$ \\
+\op{SHRINK} (\op{L66\_D20}, $0.1\,\mu\text{m}$, 121M) & $709.5\,\text{s}$ ($22.3\,\text{GB}$) & $59.9\,\text{s}$ ($12.4\,\text{GB}$) & $11.8\times$ \\
+\op{SIZE} (\op{L66\_D20}, $+0.1\,\mu\text{m}$, 121M) & $96.6\,\text{s}$ (Boost) & $30.6\,\text{s}$ & $3.2\times$ \\
+24 Topo + DE-9IM ops (\op{CUT}..\op{COVEREDBY}) & CPU + PNum & $0.09$--$2.08\,\text{s}$ ($8\,\text{s}$ total) & $>20\times$ \\
+8 Edge-Topo ops (\op{INSIDE\_EDGE}.., 484M edges each) & $>470\,\text{s}$ CPU & $2.67$--$5.18\,\text{s}$ ($30.8\,\text{s}$ total) & $>15\times$ \\
+OASIS \fn{end\_layer} (100k 4-box polygons) & $710.1\,\text{ms}$ & $85.3\,\text{ms}$ & $8.3\times$ \\
+\midrule
+\textbf{All 185 geometry lines (vs.\ Intel Xeon CPU)} & $9{,}848.65\,\text{s}$ & $\sim 1{,}100\,\text{s}$ & $\mathbf{\sim 9\times}$ \\
+\bottomrule
+\end{tabular}
+\caption{Measured performance on \fn{MW4x4.oas} (\fn{MW4x4\_OASIS\_SELFTEST.ctr}).}
+\label{tab:mw4x4}
+\end{table}
+
+% ============================================================================
+\begin{thebibliography}{9}
+\bibitem{guttman1984}
+A.~Guttman, ``R-trees: A dynamic index structure for spatial searching,''
+in \emph{Proc.\ ACM SIGMOD}, 1984, pp.~47--57.
+
+\bibitem{lee2003omt}
+T.~Lee and S.~Lee, ``OMT: Overlap minimizing top-down bulk loading algorithm for R-tree,''
+in \emph{CAiSE Short Paper Proceedings}, 2003.
+
+\bibitem{morton1966}
+G.~M.~Morton, ``A computer oriented geodetic data base and a new technique in file sequencing,''
+IBM Ltd., Ottawa, Tech.\ Rep., 1966.
+
+\bibitem{karras2012}
+T.~Karras, ``Maximizing parallelism in the construction of BVHs, octrees, and $k$-d trees,''
+in \emph{Proc.\ High-Performance Graphics (HPG)}, 2012, pp.~33--37.
+
+\bibitem{egenhofer1991}
+M.~J.~Egenhofer and R.~D.~Franzosa, ``Point-set topological spatial relations,''
+\emph{Int.\ J.\ Geographical Information Systems}, vol.~5, no.~2, pp.~161--174, 1991.
+
+\bibitem{semip39}
+SEMI, \emph{SEMI P39-1105: OASIS---Open Artwork System Interchange Standard},
+Semiconductor Equipment and Materials International, 2005.
+
+\bibitem{openmp52}
+OpenMP Architecture Review Board, \emph{OpenMP Application Programming Interface, Version 5.2},
+Nov.\ 2021.
+
+\bibitem{nvcomp}
+NVIDIA Corporation, \emph{nvCOMP: High-Performance GPU Compression Library},
+\url{https://developer.nvidia.com/nvcomp}, 2025.
+
+\bibitem{rocprim}
+Advanced Micro Devices, Inc., \emph{rocPRIM: ROCm Parallel Primitives},
+\url{https://rocm.docs.amd.com/projects/rocPRIM/}, 2025.
+\end{thebibliography}
+
+\end{document}

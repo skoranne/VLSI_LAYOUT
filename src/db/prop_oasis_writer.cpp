@@ -1039,11 +1039,18 @@ void fpo_set_cblock_backend(void* h, int32_t backend) {
 int32_t fpo_begin_layer(void* h, const char* lname, int64_t layer, int64_t datatype, int64_t npoly,
                         const int64_t* poly_start, int64_t nbox, const int64_t* boxes) {
     auto* w = (OasisPropWriter*)h;
+    for (const auto& prev : w->layernames) {
+        if (prev.second.first == layer && prev.second.second == datatype) {
+            fprintf(stderr, "WARNING: OASIS duplicate layer/datatype %lld/%lld in %s: '%s' collides with '%s'\n",
+                    (long long)layer, (long long)datatype, w->path.c_str(),
+                    lname ? lname : "", prev.first.c_str());
+            break;
+        }
+    }
     w->layer = layer; w->datatype = datatype; w->npoly = npoly; w->nbox = nbox;
     w->poly_start_ptr = poly_start;
     w->boxes_ptr = boxes;
     w->cols.clear();
-    (void)lname;
     return 0;
 }
 

@@ -2351,11 +2351,20 @@ contains
             if( st /= 0 ) return
          end do
       end if
-      ! reject duplicate names
+      ! reject duplicate layer names or duplicate (layer, datatype) assignments
       do j = 1, nent
          do p = j+1, nent
             if( trim(names(j)) == trim(names(p)) ) then
                st = 1; emsg = 'oasout: duplicate layer mapping for '//trim(names(j))
+               return
+            end if
+            if( lnos(j) == lnos(p) .and. dts(j) == dts(p) ) then
+               block
+                 character(len=64) :: ldbuf
+                 write(ldbuf, '(I0,A,I0)') lnos(j), '/', dts(j)
+                 st = 1
+                 emsg = 'oasout: duplicate layer/datatype '//trim(ldbuf)//' for '//trim(names(j))//' and '//trim(names(p))
+               end block
                return
             end if
          end do
