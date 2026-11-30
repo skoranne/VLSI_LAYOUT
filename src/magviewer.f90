@@ -64,139 +64,49 @@ module DrawUsingOpenGL
   integer, parameter, public :: K_MAX_OPENGL_CAPACITY = 500000
   real(c_double), parameter  :: K_AUTO_LOD_ZOOM_RATIO = 0.015_c_double
 
+
+  ! Renderer (viewer_gl.c): OpenGL 3.3 core on macOS, fixed-function GL elsewhere
   interface
-     subroutine glClear(mask) bind(C, name="glClear")
-       import :: c_int
-       integer(c_int), value :: mask
-     end subroutine glClear
-
-     subroutine glClearColor(red, green, blue, alpha) bind(C, name="glClearColor")
-       import :: c_float
-       real(c_float), value :: red, green, blue, alpha
-     end subroutine glClearColor
-
-     subroutine glBegin(mode) bind(C, name="glBegin")
-       import :: c_int
-       integer(c_int), value :: mode
-     end subroutine glBegin
-
-     subroutine glEnd() bind(C, name="glEnd")
-     end subroutine glEnd
-
-     subroutine glColor3f(red, green, blue) bind(C, name="glColor3f")
-       import :: c_float
-       real(c_float), value :: red, green, blue
-     end subroutine glColor3f
-
-     subroutine glColor4f(red, green, blue, alpha) bind(C, name="glColor4f")
-       import :: c_float
-       real(c_float), value :: red, green, blue, alpha
-     end subroutine glColor4f
-
-     subroutine glBlendFunc(sfactor, dfactor) bind(C, name="glBlendFunc")
-       import :: c_int
-       integer(c_int), value :: sfactor, dfactor
-     end subroutine glBlendFunc
-
-     subroutine glVertex2f(x, y) bind(C, name="glVertex2f")
-       import :: c_float
-       real(c_float), value :: x, y
-     end subroutine glVertex2f
-
-     subroutine glEnable(cap) bind(C, name="glEnable")
-       import :: c_int
-       integer(c_int), value :: cap
-     end subroutine glEnable
-
-     subroutine glDisable(cap) bind(C, name="glDisable")
-       import :: c_int
-       integer(c_int), value :: cap
-     end subroutine glDisable
-
-     subroutine glViewport(x, y, width, height) bind(C, name="glViewport")
-       import :: c_int
-       integer(c_int), value :: x, y, width, height
-     end subroutine glViewport
-
-     subroutine glMatrixMode(mode) bind(C, name="glMatrixMode")
-       import :: c_int
-       integer(c_int), value :: mode
-     end subroutine glMatrixMode
-
-     subroutine glLoadIdentity() bind(C, name="glLoadIdentity")
-     end subroutine glLoadIdentity
-
-     subroutine glOrtho(left, right, bottom, top, zNear, zFar) bind(C, name="glOrtho")
-       import :: c_double
-       real(c_double), value :: left, right, bottom, top, zNear, zFar
-     end subroutine glOrtho
-
-     subroutine glEnableClientState(array_type) bind(C, name="glEnableClientState")
-       import :: c_int
-       integer(c_int), value :: array_type
-     end subroutine glEnableClientState
-
-     subroutine glDisableClientState(array_type) bind(C, name="glDisableClientState")
-       import :: c_int
-       integer(c_int), value :: array_type
-     end subroutine glDisableClientState
-
-     subroutine glVertexPointer(size, array_type, stride, pointer) bind(C, name="glVertexPointer")
-       import :: c_int, c_ptr
-       integer(c_int), value :: size, array_type, stride
-       type(c_ptr), value    :: pointer
-     end subroutine glVertexPointer
-
-     subroutine glDrawArrays(mode, first, count) bind(C, name="glDrawArrays")
-       import :: c_int
-       integer(c_int), value :: mode, first, count
-     end subroutine glDrawArrays
-
-     subroutine glPolygonMode(face, mode) bind(C, name="glPolygonMode")
-       import :: c_int
-       integer(c_int), value :: face, mode
-     end subroutine glPolygonMode
-  end interface
-
-  interface
-     subroutine viewer_core_set_ortho(left, right, bottom, top) bind(C, name="viewer_core_set_ortho")
-       import :: c_float
-       real(c_float), value :: left, right, bottom, top
-     end subroutine viewer_core_set_ortho
-     subroutine viewer_core_set_viewport(x, y, w, h) bind(C, name="viewer_core_set_viewport")
+     subroutine viewer_gfx_init() bind(C, name="viewer_gfx_init")
+     end subroutine viewer_gfx_init
+     subroutine viewer_gfx_set_viewport(x, y, w, h) bind(C, name="viewer_gfx_set_viewport")
        import :: c_int
        integer(c_int), value :: x, y, w, h
-     end subroutine viewer_core_set_viewport
-     subroutine viewer_core_clear(r, g, b, a) bind(C, name="viewer_core_clear")
+     end subroutine viewer_gfx_set_viewport
+     subroutine viewer_gfx_set_ortho(left, right, bottom, top) bind(C, name="viewer_gfx_set_ortho")
+       import :: c_double
+       real(c_double), value :: left, right, bottom, top
+     end subroutine viewer_gfx_set_ortho
+     subroutine viewer_gfx_clear(r, g, b, a) bind(C, name="viewer_gfx_clear")
        import :: c_float
        real(c_float), value :: r, g, b, a
-     end subroutine viewer_core_clear
-     subroutine viewer_core_draw_quads_int(verts, count_quads, cr, cg, cb, ca, outline) bind(C, name="viewer_core_draw_quads_int")
-       import :: c_int, c_float, c_ptr
-       type(c_ptr), value :: verts
-       integer(c_int), value :: count_quads, outline
-       real(c_float), value :: cr, cg, cb, ca
-     end subroutine viewer_core_draw_quads_int
-     subroutine viewer_core_fill_rect(x1, y1, x2, y2) bind(C, name="viewer_core_fill_rect")
-       import :: c_float
-       real(c_float), value :: x1, y1, x2, y2
-     end subroutine viewer_core_fill_rect
-     subroutine viewer_core_set_color(r, g, b, a) bind(C, name="viewer_core_set_color")
+     end subroutine viewer_gfx_clear
+     subroutine viewer_gfx_set_color(r, g, b, a) bind(C, name="viewer_gfx_set_color")
        import :: c_float
        real(c_float), value :: r, g, b, a
-     end subroutine viewer_core_set_color
-     subroutine viewer_core_draw_triangles_int(verts, count_tris, cr, cg, cb, ca) bind(C, name="viewer_core_draw_triangles_int")
-       import :: c_int, c_float, c_ptr
-       type(c_ptr), value :: verts
-       integer(c_int), value :: count_tris
-       real(c_float), value :: cr, cg, cb, ca
-     end subroutine viewer_core_draw_triangles_int
-     subroutine viewer_core_draw_line_loop_int(verts, count_verts, cr, cg, cb, ca, linew) bind(C, name="viewer_core_draw_line_loop_int")
-       import :: c_int, c_float, c_ptr
-       type(c_ptr), value :: verts
-       integer(c_int), value :: count_verts
-       real(c_float), value :: cr, cg, cb, ca, linew
-     end subroutine viewer_core_draw_line_loop_int
+     end subroutine viewer_gfx_set_color
+     !> nbox boxes of 8 ints (x1,y1 x2,y1 x2,y2 x1,y2) in the current colour; outline /= 0: edges
+     subroutine viewer_gfx_draw_boxes(verts, nbox, outline) bind(C, name="viewer_gfx_draw_boxes")
+       import :: c_int
+       integer(c_int), intent(in) :: verts(*)
+       integer(c_int), value :: nbox, outline
+     end subroutine viewer_gfx_draw_boxes
+     subroutine viewer_gfx_fill_rect(x1, y1, x2, y2) bind(C, name="viewer_gfx_fill_rect")
+       import :: c_double
+       real(c_double), value :: x1, y1, x2, y2
+     end subroutine viewer_gfx_fill_rect
+     !> xy: 3*ntri (x, y) pairs
+     subroutine viewer_gfx_draw_triangles(xy, ntri) bind(C, name="viewer_gfx_draw_triangles")
+       import :: c_double, c_int
+       real(c_double), intent(in) :: xy(*)
+       integer(c_int), value :: ntri
+     end subroutine viewer_gfx_draw_triangles
+     subroutine viewer_gfx_draw_line_loop(xy, n, width) bind(C, name="viewer_gfx_draw_line_loop")
+       import :: c_double, c_int, c_float
+       real(c_double), intent(in) :: xy(*)
+       integer(c_int), value :: n
+       real(c_float), value :: width
+     end subroutine viewer_gfx_draw_line_loop
   end interface
 
 
@@ -298,30 +208,8 @@ module DrawUsingOpenGL
        import :: c_int
        integer(c_int), value :: n
      end subroutine viewer_swap_interval
-     subroutine glLineWidth(w) bind(C, name="glLineWidth")
-       import :: c_float
-       real(c_float), value :: w
-     end subroutine glLineWidth
   end interface
 
-
-  ! OpenGL constants
-  integer(c_int), parameter :: GL_COLOR_BUFFER_BIT    = int(z'00004000', c_int)
-  integer(c_int), parameter :: GL_QUADS               = int(z'00000007', c_int)
-  integer(c_int), parameter :: GL_LINES               = int(z'00000001', c_int)
-  integer(c_int), parameter :: GL_LINE_LOOP           = int(z'00000002', c_int)
-  integer(c_int), parameter :: GL_TRIANGLES           = int(z'00000004', c_int)
-  integer(c_int), parameter :: GL_PROJECTION          = int(z'1701', c_int)
-  integer(c_int), parameter :: GL_MODELVIEW           = int(z'1700', c_int)
-  integer(c_int), parameter :: GL_VERTEX_ARRAY        = int(z'8074', c_int)
-  integer(c_int), parameter :: GL_BLEND               = int(z'0BE2', c_int)
-  integer(c_int), parameter :: GL_SRC_ALPHA           = int(z'0302', c_int)
-  integer(c_int), parameter :: GL_ONE_MINUS_SRC_ALPHA = int(z'0303', c_int)
-  integer(c_int), parameter :: GL_DEPTH_TEST          = int(z'0B71', c_int)
-  integer(c_int), parameter :: GL_INT                 = int(z'1404', c_int)
-  integer(c_int), parameter :: GL_FRONT_AND_BACK      = int(z'0408', c_int)
-  integer(c_int), parameter :: GL_LINE                = int(z'1B01', c_int)
-  integer(c_int), parameter :: GL_FILL                = int(z'1B02', c_int)
 
   ! GLFW key and mouse constants
   integer(c_int), parameter :: GLFW_PRESS             = 1_c_int
@@ -546,19 +434,14 @@ contains
 
   subroutine fill_rect(x1, y1, x2, y2)
     real, intent(in) :: x1, y1, x2, y2
-    call viewer_core_fill_rect(x1, y1, x2, y2, 1.0_c_float, 1.0_c_float, 1.0_c_float, 1.0_c_float)
+    call viewer_gfx_fill_rect(real(x1, c_double), real(y1, c_double), real(x2, c_double), real(y2, c_double))
   end subroutine fill_rect
 
   !> Pixel projection over the viewport (x0, y0, w, h); y grows upward.
   subroutine pixel_projection(x0, y0, w, h)
     integer(c_int), intent(in) :: x0, y0, w, h
-    call glViewport(x0, y0, w, h)
-    call glMatrixMode(GL_PROJECTION)
-    call glLoadIdentity()
-    call glOrtho(0.0_c_double, real(w, c_double), 0.0_c_double, real(h, c_double), &
-         -1.0_c_double, 1.0_c_double)
-    call glMatrixMode(GL_MODELVIEW)
-    call glLoadIdentity()
+    call viewer_gfx_set_viewport(x0, y0, w, h)
+    call viewer_gfx_set_ortho(0.0_c_double, real(w, c_double), 0.0_c_double, real(h, c_double))
   end subroutine pixel_projection
 
   !> Mean and 95th percentile of the last min(n, K_RING) samples.
@@ -757,10 +640,11 @@ contains
     type(CameraState), intent(in)        :: cam
     logical, intent(in)                  :: tree_mode, outlines
     integer :: i, k, ns
+    integer(c_int) :: nb
     real(c_double) :: wsum
 
-    call viewer_core_set_viewport(ui_width, 0_c_int, main_width, win_h)
-    call viewer_core_set_ortho(real(cam%left, c_float), real(cam%right, c_float), real(cam%bottom, c_float), real(cam%top, c_float))
+    call viewer_gfx_set_viewport(ui_width, 0_c_int, main_width, win_h)
+    call viewer_gfx_set_ortho(cam%left, cam%right, cam%bottom, cam%top)
 
     if (associated(tiled)) then
        if (any(layers(1:n_layers)%density .and. layers(1:n_layers)%visible)) then
@@ -769,7 +653,7 @@ contains
                   cam%left, cam%bottom, cam%zoom, int(main_width), int(win_h), density_img)
              density_stale = .false.
           end if
-          ! TODO(core): viewer_draw_rgb not yet implemented in core; skip density overlay
+          call viewer_draw_rgb(ui_width, 0_c_int, main_width, win_h, density_img)
           return
        end if
     end if
@@ -777,30 +661,32 @@ contains
        if (.not. layers(i)%visible) cycle
        if (layers(i)%vbo_count <= 0 .or. .not. allocated(layers(i)%vbo_verts)) cycle
 
+       nb = int(layers(i)%vbo_count, c_int)
+
        if (layers(i)%outline_only .and. .not. tree_mode) then
-          call viewer_core_draw_quads_int(c_loc(layers(i)%vbo_verts(1)), int(layers(i)%vbo_count, c_int), &
-               layers(i)%color(1), layers(i)%color(2), layers(i)%color(3), 0.9_c_float, 1_c_int)
+          call viewer_gfx_set_color(layers(i)%color(1), layers(i)%color(2), layers(i)%color(3), 0.9_c_float)
+          call viewer_gfx_draw_boxes(layers(i)%vbo_verts, nb, 1_c_int)
           cycle
        end if
        if (tree_mode) then
-          call viewer_core_draw_quads_int(c_loc(layers(i)%vbo_verts(1)), int(layers(i)%vbo_count, c_int), &
-               layers(i)%color(1), layers(i)%color(2), layers(i)%color(3), 0.75_c_float, 0_c_int)
+          call viewer_gfx_set_color(layers(i)%color(1), layers(i)%color(2), layers(i)%color(3), 0.75_c_float)
        else
-          call viewer_core_draw_quads_int(c_loc(layers(i)%vbo_verts(1)), int(layers(i)%vbo_count, c_int), &
-               layers(i)%color(1), layers(i)%color(2), layers(i)%color(3), layers(i)%alpha, 0_c_int)
+          call viewer_gfx_set_color(layers(i)%color(1), layers(i)%color(2), layers(i)%color(3), layers(i)%alpha)
        end if
+       call viewer_gfx_draw_boxes(layers(i)%vbo_verts, nb, 0_c_int)
 
        if (outlines) then
-          ! Outline only when boxes are at least ~4 pixels wide on average (sampled)
+          ! Outline only when boxes are at least ~4 pixels wide on average (sampled), otherwise
+          ! the edges of millions of tiny boxes hide the fill.
           ns = min(64, layers(i)%vbo_count)
           wsum = 0.0_c_double
           do k = 0, ns - 1
              wsum = wsum + abs(real(layers(i)%vbo_verts(8*k + 3) - layers(i)%vbo_verts(8*k + 1), c_double))
           end do
           if (ns > 0 .and. wsum / real(max(1, ns), c_double) >= 4.0_c_double * cam%zoom) then
-             call viewer_core_draw_quads_int(c_loc(layers(i)%vbo_verts(1)), int(layers(i)%vbo_count, c_int), &
-                  0.6_c_float * layers(i)%color(1), 0.6_c_float * layers(i)%color(2), &
-                  0.6_c_float * layers(i)%color(3), 1.0_c_float, 1_c_int)
+             call viewer_gfx_set_color(0.6_c_float * layers(i)%color(1), 0.6_c_float * layers(i)%color(2), &
+                  0.6_c_float * layers(i)%color(3), 1.0_c_float)
+             call viewer_gfx_draw_boxes(layers(i)%vbo_verts, nb, 1_c_int)
           end if
        end if
     end do
@@ -818,7 +704,8 @@ contains
     type(Box) :: v
     integer(int64) :: gx0, gx1, gy0, gy1, gx, gy, b, k, i, bxi, byi, drawn
     real(c_double) :: a
-    real(c_float) :: px(3), py(3)
+    real(c_double) :: px(3), py(3)
+    real(c_double), allocatable :: tri(:)
     integer :: o
     integer, parameter :: K_MAX_MARKERS = 200000
     v = cam%to_view_box()
@@ -829,49 +716,37 @@ contains
       gx1 = min(int(pl%gnx - 1, int64), (int(v%x2, int64) - pl%gx0) / pl%gs)
       gy1 = min(int(pl%gny - 1, int64), (int(v%y2, int64) - pl%gy0) / pl%gs)
       drawn = 0
-      block
-        integer, allocatable :: tri_verts(:)
-        integer :: tri_count
-        tri_count = 0
-        allocate(tri_verts(K_MAX_MARKERS * 3 * 2))
-        outer2: do gy = gy0, gy1
-           do gx = gx0, gx1
-              b = gy * pl%gnx + gx + 1
-              do k = pl%gstart(b), pl%gstart(b + 1) - 1
-                 i = pl%gitems(k)
-                 bxi = max(gx0, (pl%bx1(i) - pl%gx0) / pl%gs)
-                 byi = max(gy0, (pl%by1(i) - pl%gy0) / pl%gs)
-                 if (bxi /= gx .or. byi /= gy) cycle
-                 a = real(pl%tri(i), c_double)
-                 if (a < 4.0_c_double * cam%zoom) cycle
-                 o = int(pl%orient(i))
-                 if (o < 0) cycle
-                 call marker_xy(o, 0.0_c_double, 0.0_c_double, px(1), py(1))
-                 call marker_xy(o, a, 0.0_c_double, px(2), py(2))
-                 call marker_xy(o, 0.0_c_double, 0.5_c_double * a, px(3), py(3))
-                 px = px + real(pl%ox(i), c_float); py = py + real(pl%oy(i), c_float)
-                 tri_verts(tri_count*6+1) = nint(px(1)); tri_verts(tri_count*6+2) = nint(py(1))
-                 tri_verts(tri_count*6+3) = nint(px(2)); tri_verts(tri_count*6+4) = nint(py(2))
-                 tri_verts(tri_count*6+5) = nint(px(3)); tri_verts(tri_count*6+6) = nint(py(3))
-                 tri_count = tri_count + 1
-                 if (tri_count >= K_MAX_MARKERS) exit outer2
-              end do
-           end do
-        end do outer2
-        if (tri_count > 0) call viewer_core_draw_triangles_int(c_loc(tri_verts(1)), int(tri_count, c_int), &
-             1.0_c_float, 0.85_c_float, 0.2_c_float, 0.55_c_float)
-        deallocate(tri_verts)
-      end block
+      allocate(tri(6 * K_MAX_MARKERS))
+      outer: do gy = gy0, gy1
+         do gx = gx0, gx1
+            b = gy * pl%gnx + gx + 1
+            do k = pl%gstart(b), pl%gstart(b + 1) - 1
+               i = pl%gitems(k)
+               ! a placement spans several buckets: draw it from the first one in view only
+               bxi = max(gx0, (pl%bx1(i) - pl%gx0) / pl%gs)
+               byi = max(gy0, (pl%by1(i) - pl%gy0) / pl%gs)
+               if (bxi /= gx .or. byi /= gy) cycle
+               a = real(pl%tri(i), c_double)
+               if (a < 4.0_c_double * cam%zoom) cycle
+               o = int(pl%orient(i))
+               if (o < 0) cycle
+               call marker_xy(o, 0.0_c_double, 0.0_c_double, px(1), py(1))
+               call marker_xy(o, a, 0.0_c_double, px(2), py(2))
+               call marker_xy(o, 0.0_c_double, 0.5_c_double * a, px(3), py(3))
+               px = px + real(pl%ox(i), c_double); py = py + real(pl%oy(i), c_double)
+               tri(6*drawn+1:6*drawn+6) = [px(1), py(1), px(2), py(2), px(3), py(3)]
+               drawn = drawn + 1
+               if (drawn >= K_MAX_MARKERS) exit outer
+            end do
+         end do
+      end do outer
+      call viewer_gfx_set_color(1.0_c_float, 0.85_c_float, 0.2_c_float, 0.55_c_float)
+      if (drawn > 0) call viewer_gfx_draw_triangles(tri, int(drawn, c_int))
       if (hover > 0_int64 .and. hover <= pl%n) then
          i = hover
-         block
-           integer :: lverts(8)
-           lverts = [nint(real(pl%bx1(i),c_float)), nint(real(pl%by1(i),c_float)), &
-                     nint(real(pl%bx2(i),c_float)), nint(real(pl%by1(i),c_float)), &
-                     nint(real(pl%bx2(i),c_float)), nint(real(pl%by2(i),c_float)), &
-                     nint(real(pl%bx1(i),c_float)), nint(real(pl%by2(i),c_float))]
-           call viewer_core_draw_line_loop_int(c_loc(lverts(1)), 4_c_int, 0.3_c_float, 1.0_c_float, 1.0_c_float, 1.0_c_float, 2.0_c_float)
-         end block
+         call viewer_gfx_set_color(0.3_c_float, 1.0_c_float, 1.0_c_float, 1.0_c_float)
+         call viewer_gfx_draw_line_loop(real([pl%bx1(i), pl%by1(i), pl%bx2(i), pl%by1(i), &
+              pl%bx2(i), pl%by2(i), pl%bx1(i), pl%by2(i)], c_double), 4_c_int, 2.0_c_float)
       end if
     end associate
   contains
@@ -879,14 +754,14 @@ contains
     subroutine marker_xy(code, x, y, ox, oy)
       integer, intent(in) :: code
       real(c_double), intent(in) :: x, y
-      real(c_float), intent(out) :: ox, oy
+      real(c_double), intent(out) :: ox, oy
       real(c_double) :: yy
       yy = merge(-y, y, code >= 4)
       select case (mod(code, 4))
-      case (0); ox = real(x, c_float);   oy = real(yy, c_float)
-      case (1); ox = real(-yy, c_float); oy = real(x, c_float)
-      case (2); ox = real(-x, c_float);  oy = real(-yy, c_float)
-      case default; ox = real(yy, c_float); oy = real(-x, c_float)
+      case (0); ox = x;   oy = yy
+      case (1); ox = -yy; oy = x
+      case (2); ox = -x;  oy = -yy
+      case default; ox = yy; oy = -x
       end select
     end subroutine marker_xy
   end subroutine RenderPlacementMarkers
@@ -933,15 +808,14 @@ contains
     real(c_double) :: ix1, iy1, ix2, iy2
 
     side = max(1_c_int, min(ui_width, bot_h))
-    call viewer_core_set_viewport(0_c_int, 0_c_int, side, side)
+    call viewer_gfx_set_viewport(0_c_int, 0_c_int, side, side)
 
     mbr_w    = max(1.0_c_double, real(mbr%x2, c_double) - real(mbr%x1, c_double))
     mbr_h    = max(1.0_c_double, real(mbr%y2, c_double) - real(mbr%y1, c_double))
     mbr_cx   = 0.5_c_double * (real(mbr%x1, c_double) + real(mbr%x2, c_double))
     mbr_cy   = 0.5_c_double * (real(mbr%y1, c_double) + real(mbr%y2, c_double))
     half_dim = 0.5_c_double * max(mbr_w, mbr_h) * 1.05_c_double
-    call viewer_core_set_ortho(real(mbr_cx - half_dim, c_float), real(mbr_cx + half_dim, c_float), &
-         real(mbr_cy - half_dim, c_float), real(mbr_cy + half_dim, c_float))
+    call viewer_gfx_set_ortho(mbr_cx - half_dim, mbr_cx + half_dim, mbr_cy - half_dim, mbr_cy + half_dim)
 
     if (associated(tiled)) then           ! whole design from the density pyramid
        if (minimap_side /= side .or. .not. allocated(minimap_vis)) then
@@ -958,10 +832,10 @@ contains
           minimap_side = side
           minimap_vis = layers(1:n_layers)%visible
        end if
-       ! TODO(core): skip density image blit in core
+       call viewer_draw_rgb(0_c_int, 0_c_int, side, side, minimap_img)
     else
-       call viewer_core_set_color(0.1_c_float, 0.1_c_float, 0.1_c_float, 1.0_c_float)
-       call viewer_core_fill_rect(real(mbr%x1, c_float), real(mbr%y1, c_float), real(mbr%x2, c_float), real(mbr%y2, c_float))
+       call viewer_gfx_set_color(0.1_c_float, 0.1_c_float, 0.1_c_float, 1.0_c_float)
+       call viewer_gfx_fill_rect(real(mbr%x1, c_double), real(mbr%y1, c_double), real(mbr%x2, c_double), real(mbr%y2, c_double))
     end if
 
     cur_w  = real(current_view%x2, c_double) - real(current_view%x1, c_double)
@@ -974,14 +848,8 @@ contains
     ix1 = max(real(mbr%x1, c_double), cx - 0.5_c_double * draw_w); ix2 = min(real(mbr%x2, c_double), cx + 0.5_c_double * draw_w)
     iy1 = max(real(mbr%y1, c_double), cy - 0.5_c_double * draw_h); iy2 = min(real(mbr%y2, c_double), cy + 0.5_c_double * draw_h)
 
-    block
-      integer :: rv(8)
-      rv = [nint(real(ix1,c_float)), nint(real(iy1,c_float)), &
-            nint(real(ix2,c_float)), nint(real(iy1,c_float)), &
-            nint(real(ix2,c_float)), nint(real(iy2,c_float)), &
-            nint(real(ix1,c_float)), nint(real(iy2,c_float))]
-      call viewer_core_draw_line_loop_int(c_loc(rv(1)), 4_c_int, 1.0_c_float, 1.0_c_float, 0.0_c_float, 1.0_c_float, 1.0_c_float)
-    end block
+    call viewer_gfx_set_color(1.0_c_float, 1.0_c_float, 0.0_c_float, 1.0_c_float)
+    call viewer_gfx_draw_line_loop([ix1, iy1, ix2, iy1, ix2, iy2, ix1, iy2], 4_c_int, 1.0_c_float)
   end subroutine RenderMinimap
 
 
@@ -997,15 +865,15 @@ contains
 
     call pixel_projection(0_c_int, y0, ui_width, list_h)
     w = real(ui_width)
-    call viewer_core_set_color(0.12_c_float, 0.12_c_float, 0.14_c_float, 1.0_c_float)
+    call viewer_gfx_set_color(0.12_c_float, 0.12_c_float, 0.14_c_float, 1.0_c_float)
     call fill_rect(0.0, 0.0, w, real(list_h))
 
     ! header
     yt = real(list_h) - real(K_HEADER_H)
-    call viewer_core_set_color(0.30_c_float, 0.30_c_float, 0.34_c_float, 1.0_c_float)
+    call viewer_gfx_set_color(0.30_c_float, 0.30_c_float, 0.34_c_float, 1.0_c_float)
     call fill_rect(2.0, yt + 2.0, w * 0.5 - 1.0, real(list_h) - 2.0)
     call fill_rect(w * 0.5 + 1.0, yt + 2.0, w - 2.0, real(list_h) - 2.0)
-    call glColor3f(1.0_c_float, 1.0_c_float, 1.0_c_float)
+    call viewer_gfx_set_color(1.0_c_float, 1.0_c_float, 1.0_c_float, 1.0_c_float)
     write(hdr, '(A,I0,A)') 'ALL (', n_layers, ')'
     call draw_text(8.0, yt + 6.0, trim(hdr))
     call draw_text(w * 0.5 + 8.0, yt + 6.0, 'NONE')
@@ -1016,20 +884,20 @@ contains
        if (i > n_layers) exit
        yt = real(list_h) - real(K_HEADER_H) - real(row * K_ROW_H)
        if (i == active_layer) then
-          call viewer_core_set_color(0.22_c_float, 0.22_c_float, 0.28_c_float, 1.0_c_float)
-    call fill_rect(0.0, yt, w, yt + real(K_ROW_H))
+          call viewer_gfx_set_color(0.22_c_float, 0.22_c_float, 0.28_c_float, 1.0_c_float)
+          call fill_rect(0.0, yt, w, yt + real(K_ROW_H))
        end if
        if (layers(i)%visible) then
-          call glColor3f(layers(i)%color(1), layers(i)%color(2), layers(i)%color(3))
+          call viewer_gfx_set_color(layers(i)%color(1), layers(i)%color(2), layers(i)%color(3), 1.0_c_float)
        else
-          call glColor3f(0.25_c_float * layers(i)%color(1), 0.25_c_float * layers(i)%color(2), &
-               0.25_c_float * layers(i)%color(3))
+          call viewer_gfx_set_color(0.25_c_float * layers(i)%color(1), 0.25_c_float * layers(i)%color(2), &
+               0.25_c_float * layers(i)%color(3), 1.0_c_float)
        end if
        call fill_rect(6.0, yt + 3.0, 26.0, yt + real(K_ROW_H) - 3.0)
        if (layers(i)%visible) then
-          call glColor3f(0.95_c_float, 0.95_c_float, 0.95_c_float)
+          call viewer_gfx_set_color(0.95_c_float, 0.95_c_float, 0.95_c_float, 1.0_c_float)
        else
-          call glColor3f(0.45_c_float, 0.45_c_float, 0.45_c_float)
+          call viewer_gfx_set_color(0.45_c_float, 0.45_c_float, 0.45_c_float, 1.0_c_float)
        end if
        write(hdr, '(I3)') i
        call draw_text(30.0, yt + 3.0, hdr(1:3))
@@ -1037,7 +905,7 @@ contains
             max(1, (ui_width - 66_c_int) / FONT_W))))
     end do
     if (scroll > 0 .or. scroll + nrows < n_layers) then
-       call glColor3f(0.6_c_float, 0.6_c_float, 0.6_c_float)
+       call viewer_gfx_set_color(0.6_c_float, 0.6_c_float, 0.6_c_float, 1.0_c_float)
        write(hdr, '(I0,A,I0,A,I0)') scroll + 1, '-', min(n_layers, scroll + nrows), ' of ', n_layers
        call draw_text(w - 8.0 * real(len_trim(hdr)) - 6.0, 2.0, trim(hdr))
     end if
@@ -1059,7 +927,7 @@ contains
 
     call pixel_projection(ui_width, 0_c_int, main_width, win_h)
     u = vstats%unit_per_um
-    call viewer_core_set_color(0.0_c_float, 0.0_c_float, 0.0_c_float, 0.70_c_float)
+    call viewer_gfx_set_color(0.0_c_float, 0.0_c_float, 0.0_c_float, 0.70_c_float)
     call fill_rect(0.0, 0.0, real(main_width), real(K_STATUS_H))
     k = int(mod(max(0_int64, vstats%frames - 1), int(K_RING, int64))) + 1
     last = vstats%frame_ms(k)
@@ -1075,12 +943,12 @@ contains
        if (.not. tiled%geometry) line = trim(line) // ' | density'
     end if
     if (len_trim(vstats%view) > 0) line = trim(line) // ' | ' // trim(vstats%view)
-    call glColor3f(0.9_c_float, 0.9_c_float, 0.6_c_float)
+    call viewer_gfx_set_color(0.9_c_float, 0.9_c_float, 0.6_c_float, 1.0_c_float)
     call draw_text(6.0, 3.0, trim(adjustl(line)))
     if (associated(placements) .and. hover > 0_int64 .and. in_view) then
-       call viewer_core_set_color(0.0_c_float, 0.0_c_float, 0.0_c_float, 0.70_c_float)
-    call fill_rect(0.0, real(K_STATUS_H), real(main_width), real(2 * K_STATUS_H))
-       call glColor3f(0.4_c_float, 1.0_c_float, 1.0_c_float)
+       call viewer_gfx_set_color(0.0_c_float, 0.0_c_float, 0.0_c_float, 0.70_c_float)
+       call fill_rect(0.0, real(K_STATUS_H), real(main_width), real(2 * K_STATUS_H))
+       call viewer_gfx_set_color(0.4_c_float, 1.0_c_float, 1.0_c_float, 1.0_c_float)
        call draw_text(6.0, real(K_STATUS_H) + 3.0, trim(placement_line(hover)))
     end if
 
@@ -1097,9 +965,9 @@ contains
           hits = hits + tiled%hits; misses = misses + tiled%misses
        end if
        call ReadProcessMemoryUsage(vm_kb, rss_kb)
-       call viewer_core_set_color(0.0_c_float, 0.0_c_float, 0.0_c_float, 0.70_c_float)
-    call fill_rect(real(main_width) - 330.0, real(win_h) - 156.0, real(main_width) - 4.0, real(win_h) - 4.0)
-       call glColor3f(0.6_c_float, 1.0_c_float, 0.6_c_float)
+       call viewer_gfx_set_color(0.0_c_float, 0.0_c_float, 0.0_c_float, 0.70_c_float)
+       call fill_rect(real(main_width) - 330.0, real(win_h) - 156.0, real(main_width) - 4.0, real(win_h) - 4.0)
+       call viewer_gfx_set_color(0.6_c_float, 1.0_c_float, 0.6_c_float, 1.0_c_float)
        write(line, '(A,F6.1,A,F7.2,A,F7.2)') 'fps', 1000.0_real64 / max(0.01_real64, fa), &
             '  load s', vstats%load_s, '  1st s', vstats%first_frame_s
        call draw_text(real(main_width) - 324.0, real(win_h) - 20.0, trim(line))
@@ -1130,9 +998,9 @@ contains
     end if
 
     if (show_help) then
-       call viewer_core_set_color(0.0_c_float, 0.0_c_float, 0.05_c_float, 0.85_c_float)
-    call fill_rect(20.0, real(win_h) - 30.0 - real(K_NHELP * 15), 680.0, real(win_h) - 20.0)
-       call glColor3f(1.0_c_float, 1.0_c_float, 1.0_c_float)
+       call viewer_gfx_set_color(0.0_c_float, 0.0_c_float, 0.05_c_float, 0.85_c_float)
+       call fill_rect(20.0, real(win_h) - 30.0 - real(K_NHELP * 15), 680.0, real(win_h) - 20.0)
+       call viewer_gfx_set_color(1.0_c_float, 1.0_c_float, 1.0_c_float, 1.0_c_float)
        do i = 1, K_NHELP
           call draw_text(28.0, real(win_h) - 22.0 - real(i * 15), trim(HELP_LINES(i)))
        end do
@@ -1280,9 +1148,7 @@ contains
     call viewer_input_install(window)
     call viewer_text_set_font(FONT_BITS)
     if (bench) call viewer_swap_interval(0_c_int)
-    call glDisable(GL_DEPTH_TEST)
-    call glEnable(GL_BLEND)
-    call glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA)
+    call viewer_gfx_init()
 
     cam%win_w = max(1.0_c_double, real(win_w0, c_double) - real(ui_width, c_double))
     cam%win_h = max(1.0_c_double, real(win_h0, c_double))
@@ -1487,9 +1353,8 @@ contains
 
        ! --- draw ---
        td0 = wall_seconds()
-       call glViewport(0_c_int, 0_c_int, live_win_x, live_win_y)
-       call glClearColor(0.08_c_float, 0.08_c_float, 0.10_c_float, 1.0_c_float)
-       call glClear(GL_COLOR_BUFFER_BIT)
+       call viewer_gfx_set_viewport(0_c_int, 0_c_int, live_win_x, live_win_y)
+       call viewer_gfx_clear(0.08_c_float, 0.08_c_float, 0.10_c_float, 1.0_c_float)
        call RenderMainViewport(n_layers, layers, ui_width, main_width, live_win_y, cam, tree_mode, outlines)
        call RenderMinimap(mbr, current_view, ui_width, side, n_layers, layers)
        call RenderLayerPanel(n_layers, layers, active_layer, scroll, ui_width, side, list_h)
