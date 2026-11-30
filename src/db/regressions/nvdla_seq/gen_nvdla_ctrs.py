@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 import os
-BASE = "/scratch1/skoranne/LARGE_DESIGNS/NV_NVDLA_top_out/NV_NVDLA_top.oas"
+BASE = "${NV_NVDLA_BASE_OASIS:-/scratch1/skoranne/LARGE_DESIGNS/NV_NVDLA_top_out/NV_NVDLA_top.oas}"
 OUTDIR = os.path.dirname(os.path.abspath(__file__))
 # Chosen layers (manageable counts): role -> (layer,datatype,name)
 # L72_D20 count=43294, L65_D20 316152, L71_D20 239276, L70_D20 366321, L69_D20 630737
@@ -189,7 +189,7 @@ for name, ctr_name, wrapper, ninst, mode in CASES:
     w(f"var debug 1")
     w("systeminfo")
     if wrapper:
-        w(f"decl hierdesign d = {BASE} {OUTDIR}/{wrapper}")
+        w(f"decl hierdesign d = {BASE} {db/regressions/nvdla_seq/{wrapper}")
     else:
         w(f"decl hierdesign d = {BASE}")
     w("decl memory m = nothing")

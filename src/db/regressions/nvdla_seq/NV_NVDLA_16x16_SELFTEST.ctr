@@ -1,5 +1,5 @@
 # NV_NVDLA_top self-checking regression: NV_NVDLA_16x16
-# Base: /scratch1/skoranne/LARGE_DESIGNS/NV_NVDLA_top_out/NV_NVDLA_top.oas
+# Base: ${NV_NVDLA_BASE_OASIS:-/scratch1/skoranne/LARGE_DESIGNS/NV_NVDLA_top_out/NV_NVDLA_top.oas}
 # Array wrapper: NV_NVDLA_16x16.oas (256 instances, random rotations, deterministic seed)
 # Uses sequential multi-file load: base library + wrapper top
 # Mode: light
@@ -10,7 +10,7 @@ var dag_gc 1
 var abort_on_assert_zero 2
 var debug 1
 systeminfo
-decl hierdesign d = /scratch1/skoranne/LARGE_DESIGNS/NV_NVDLA_top_out/NV_NVDLA_top.oas /home/skoranne/GITHUB/VLSI_LAYOUT/src/db/regressions/nvdla_seq/NV_NVDLA_16x16.oas
+decl hierdesign d = ${NV_NVDLA_BASE_OASIS:-/scratch1/skoranne/LARGE_DESIGNS/NV_NVDLA_top_out/NV_NVDLA_top.oas} db/regressions/nvdla_seq/NV_NVDLA_16x16.oas
 decl memory m = nothing
 decl output o = NV_NVDLA_16x16_output.oas
 info

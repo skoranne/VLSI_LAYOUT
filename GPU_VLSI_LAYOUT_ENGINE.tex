@@ -216,6 +216,13 @@ hierarchical flatten through \fn{LoadLayoutDBFileHier}
 (\fn{src/layoutdb\_loader.f90}) and \fn{ldb\_iterate\_boxes\_hier}.  DAG
 demand-load filtering and compact-layer loading apply to the merged result.
 
+To keep CTR files portable across machines with different filesystem roots,
+\fn{ExpandEnvVars} in \fn{controlparser.f90} expands \op{\$VAR},
+\op{\$\{VAR\}}, and \op{\$\{VAR:-default\}} in file-path arguments of
+\op{decl design/hierdesign/output} and \op{exec oasout/propdump}.  NV\_NVDLA
+CTRs use \op{\$\{NV\_NVDLA\_BASE\_OASIS:-...\}} so the same checked-in CTR
+selects the local OASIS path via an environment variable.
+
 For regression coverage, \fn{src/db/regressions/nvdla\_seq/} provides
 self-checking NV\_NVDLA\_top testcases.  The 165\,MB base OASIS is kept
 external; tiny wrapper OASIS files place an empty \op{NV\_NVDLA\_top} stub in

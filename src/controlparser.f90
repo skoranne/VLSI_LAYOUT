@@ -123,6 +123,63 @@ contains
     end if
   end subroutine LoadDesignFileByExtHier
 
+  subroutine ExpandEnvVars(s)
+    character(len=*), intent(inout) :: s
+    character(len=4096) :: out, vname, defval, vval
+    integer :: i, n, j, k, vlen, st
+    logical :: has_default
+    out = ''; i = 1; n = len_trim(s)
+    do while (i <= n)
+      if (s(i:i) == '$') then
+        if (i < n .and. s(i+1:i+1) == '{') then
+          j = index(s(i+2:n), '}')
+          if (j == 0) then; out = trim(out)//s(i:i); i = i+1; cycle; end if
+          j = i+1+j  ! position of '}'
+          vname = s(i+2:j-1)
+          has_default = .false.; defval = ''
+          k = index(vname, ':-')
+          if (k > 0) then
+            has_default = .true.
+            defval = vname(k+2:)
+            vname = vname(1:k-1)
+          end if
+          call get_environment_variable(trim(vname), vval, vlen, st)
+          if (st == 0 .and. vlen >= 0) then
+            out = trim(out)//vval(1:vlen)
+          else if (has_default) then
+            out = trim(out)//trim(defval)
+          else
+            out = trim(out)//s(i:j)
+          end if
+          i = j+1
+        else
+          j = i+1
+          do while (j <= n)
+            if ((s(j:j) >= 'A' .and. s(j:j) <= 'Z') .or. (s(j:j) >= 'a' .and. s(j:j) <= 'z') .or. &
+                (s(j:j) >= '0' .and. s(j:j) <= '9') .or. s(j:j) == '_') then
+              j = j+1
+            else
+              exit
+            end if
+          end do
+          if (j == i+1) then; out = trim(out)//'$'; i=i+1; cycle; end if
+          vname = s(i+1:j-1)
+          call get_environment_variable(trim(vname), vval, vlen, st)
+          if (st == 0 .and. vlen >= 0) then
+            out = trim(out)//vval(1:vlen)
+          else
+            out = trim(out)//s(i:j-1)
+          end if
+          i = j
+        end if
+      else
+        out = trim(out)//s(i:i)
+        i = i+1
+      end if
+    end do
+    s = trim(out)
+  end subroutine ExpandEnvVars
+
   subroutine ensure_layer_capacity(d, idx)
     type(Design), intent(inout) :: d
     integer, intent(in) :: idx
@@ -807,22 +864,25 @@ contains
              pos = index( rest, ' ' )          
              keyword = adjustl(rest(pos+2:))
              pos = index( keyword, ' ' )
-             write(*,*) 'Generating output in MAGIC file: ', trim(keyword(1:pos)) !> file
-             design_dbs(db_count)%design_direction = DESIGN_DIRECTION_OUTPUT
-             !write(*,*) 'Setting direction of ', db_count, ' to ', design_dbs(db_count)%design_direction
-             !call hash_create(design_dbs(db_count)%ht, MAX_LAYERS )
-             !allocate( design_dbs(db_count)%layers( MAX_LAYERS ) )
-             !> we also want output association of layer data with disk
-             design_dbs(db_count)%fileName = trim(keyword(1:pos))
-             !> An output file is normally written by this run: read it only if it
-             !> already exists, otherwise start with an empty design (like a memory db).
              block
+               character(len=1024) :: fname_tmp
                logical :: out_exists
-               inquire( file=trim(keyword(1:pos)), exist=out_exists )
+               fname_tmp = trim(keyword(1:pos))
+               call ExpandEnvVars(fname_tmp)
+               write(*,*) 'Generating output in MAGIC file: ', trim(fname_tmp) !> file
+               design_dbs(db_count)%design_direction = DESIGN_DIRECTION_OUTPUT
+               !write(*,*) 'Setting direction of ', db_count, ' to ', design_dbs(db_count)%design_direction
+               !call hash_create(design_dbs(db_count)%ht, MAX_LAYERS )
+               !allocate( design_dbs(db_count)%layers( MAX_LAYERS ) )
+               !> we also want output association of layer data with disk
+               design_dbs(db_count)%fileName = trim(fname_tmp)
+               !> An output file is normally written by this run: read it only if it
+               !> already exists, otherwise start with an empty design (like a memory db).
+               inquire( file=trim(fname_tmp), exist=out_exists )
                if( out_exists ) then
                   call LoadDesignFileByExt(design_dbs(db_count), MAX_LAYERS)
                else
-                  write(*,*) 'INFO: output file does not exist yet, starting empty: ', trim(keyword(1:pos))
+                  write(*,*) 'INFO: output file does not exist yet, starting empty: ', trim(fname_tmp)
                   allocate( design_dbs(db_count)%layerNames( MAX_LAYERS ) )
                   design_dbs(db_count)%layerNames = ''
                   call hash_create(design_dbs(db_count)%ht, MAX_LAYERS )
@@ -842,7 +902,12 @@ contains
              keyword = adjustl(rest(pos+2:))
              pos = index( keyword, ' ' )
              !write(*,*) 'DB file handle = ', trim(keyword(1:pos)) !> file
-             design_dbs(db_count)%fileName = trim(keyword(1:pos))
+             block
+               character(len=1024) :: fname_tmp
+               fname_tmp = trim(keyword(1:pos))
+               call ExpandEnvVars(fname_tmp)
+               design_dbs(db_count)%fileName = trim(fname_tmp)
+             end block
              block
                integer :: ref_cnt, whole_flag
                logical :: has_refs, is_whole
@@ -883,6 +948,7 @@ contains
                      fpart = trim(filespec(1:fp-1)); filespec = adjustl(filespec(fp+1:))
                   end if
                   if( len_trim(fpart) == 0 ) cycle
+                  call ExpandEnvVars(fpart)
                   block
                     character(len=1024), allocatable :: tmpf(:)
                     allocate(tmpf(fnfiles+1))
@@ -2134,6 +2200,7 @@ contains
     tok = ''
     ntok = 0
     rest = adjustl(args)
+    call ExpandEnvVars(rest)
     do while( len_trim(rest) > 0 .and. ntok < 6 )
        k = index( trim(rest), ' ' )
        ntok = ntok + 1
