@@ -230,8 +230,24 @@ $1{\times}1$, $2{\times}2$, $4{\times}4$, $8{\times}8$, and $16{\times}16$
 grids with deterministic pseudo-random rotations.  Each CTR loads
 \op{BASE.oas + WRAPPER.oas} sequentially and runs ASSERT\_ZERO boolean,
 identity, topological, and edge self-checks (lighter check sets for larger
-arrays).  Verified: small sequential smoke test, NV\_NVDLA BASE and
-$2{\times}2$ pass.
+arrays).  Example (\fn{NV\_NVDLA\_2x2\_SELFTEST.ctr}, abbreviated):
+\begin{verbatim}
+var abort_on_assert_zero 2
+decl hierdesign d = ${NV_NVDLA_BASE_OASIS:-/scratch1/.../NV_NVDLA_top.oas} db/regressions/nvdla_seq/NV_NVDLA_2x2.oas
+decl memory m = nothing
+# A AND (B NOT A) == 0 (self-check)
+exec run m:bnot = d:L66_D20 @ d:L65_D20
+exec run m:self = d:L65_D20 * m:bnot
+exec run m:az   = m:self ASSERT_ZERO nothing
+# complement: INTERACT union NOT_INTERACT == A
+exec run m:ti  = d:L65_D20 INTERACT d:L66_D20
+exec run m:nti = d:L65_D20 NOT_INTERACT d:L66_D20
+exec run m:eq  = (m:ti + m:nti) ^ d:L65_D20
+exec run m:az2 = m:eq ASSERT_ZERO nothing
+flush
+end
+\end{verbatim}
+Verified: small sequential smoke test, NV\_NVDLA BASE and $2{\times}2$ pass.
 
 \subsection{Banded Streaming Execution (\fn{BandExecModule})}
 For any local region operator $C = \mathrm{op}(A[,B])$ with interaction radius
