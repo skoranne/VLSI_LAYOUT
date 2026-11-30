@@ -158,6 +158,47 @@ module DrawUsingOpenGL
      end subroutine glPolygonMode
   end interface
 
+  interface
+     subroutine viewer_core_set_ortho(left, right, bottom, top) bind(C, name="viewer_core_set_ortho")
+       import :: c_float
+       real(c_float), value :: left, right, bottom, top
+     end subroutine viewer_core_set_ortho
+     subroutine viewer_core_set_viewport(x, y, w, h) bind(C, name="viewer_core_set_viewport")
+       import :: c_int
+       integer(c_int), value :: x, y, w, h
+     end subroutine viewer_core_set_viewport
+     subroutine viewer_core_clear(r, g, b, a) bind(C, name="viewer_core_clear")
+       import :: c_float
+       real(c_float), value :: r, g, b, a
+     end subroutine viewer_core_clear
+     subroutine viewer_core_draw_quads_int(verts, count_quads, cr, cg, cb, ca, outline) bind(C, name="viewer_core_draw_quads_int")
+       import :: c_int, c_float, c_ptr
+       type(c_ptr), value :: verts
+       integer(c_int), value :: count_quads, outline
+       real(c_float), value :: cr, cg, cb, ca
+     end subroutine viewer_core_draw_quads_int
+     subroutine viewer_core_fill_rect(x1, y1, x2, y2) bind(C, name="viewer_core_fill_rect")
+       import :: c_float
+       real(c_float), value :: x1, y1, x2, y2
+     end subroutine viewer_core_fill_rect
+     subroutine viewer_core_set_color(r, g, b, a) bind(C, name="viewer_core_set_color")
+       import :: c_float
+       real(c_float), value :: r, g, b, a
+     end subroutine viewer_core_set_color
+     subroutine viewer_core_draw_triangles_int(verts, count_tris, cr, cg, cb, ca) bind(C, name="viewer_core_draw_triangles_int")
+       import :: c_int, c_float, c_ptr
+       type(c_ptr), value :: verts
+       integer(c_int), value :: count_tris
+       real(c_float), value :: cr, cg, cb, ca
+     end subroutine viewer_core_draw_triangles_int
+     subroutine viewer_core_draw_line_loop_int(verts, count_verts, cr, cg, cb, ca, linew) bind(C, name="viewer_core_draw_line_loop_int")
+       import :: c_int, c_float, c_ptr
+       type(c_ptr), value :: verts
+       integer(c_int), value :: count_verts
+       real(c_float), value :: cr, cg, cb, ca, linew
+     end subroutine viewer_core_draw_line_loop_int
+  end interface
+
 
   ! GLFW 3 (direct bindings; the window is an opaque C pointer)
   interface
@@ -505,10 +546,7 @@ contains
 
   subroutine fill_rect(x1, y1, x2, y2)
     real, intent(in) :: x1, y1, x2, y2
-    call glBegin(GL_QUADS)
-    call glVertex2f(x1, y1); call glVertex2f(x2, y1)
-    call glVertex2f(x2, y2); call glVertex2f(x1, y2)
-    call glEnd()
+    call viewer_core_fill_rect(x1, y1, x2, y2, 1.0_c_float, 1.0_c_float, 1.0_c_float, 1.0_c_float)
   end subroutine fill_rect
 
   !> Pixel projection over the viewport (x0, y0, w, h); y grows upward.
@@ -721,12 +759,8 @@ contains
     integer :: i, k, ns
     real(c_double) :: wsum
 
-    call glViewport(ui_width, 0_c_int, main_width, win_h)
-    call glMatrixMode(GL_PROJECTION)
-    call glLoadIdentity()
-    call glOrtho(cam%left, cam%right, cam%bottom, cam%top, -1.0_c_double, 1.0_c_double)
-    call glMatrixMode(GL_MODELVIEW)
-    call glLoadIdentity()
+    call viewer_core_set_viewport(ui_width, 0_c_int, main_width, win_h)
+    call viewer_core_set_ortho(real(cam%left, c_float), real(cam%right, c_float), real(cam%bottom, c_float), real(cam%top, c_float))
 
     if (associated(tiled)) then
        if (any(layers(1:n_layers)%density .and. layers(1:n_layers)%visible)) then
@@ -735,49 +769,41 @@ contains
                   cam%left, cam%bottom, cam%zoom, int(main_width), int(win_h), density_img)
              density_stale = .false.
           end if
-          call viewer_draw_rgb(ui_width, 0_c_int, main_width, win_h, density_img)
+          ! TODO(core): viewer_draw_rgb not yet implemented in core; skip density overlay
           return
        end if
     end if
-    call glEnableClientState(GL_VERTEX_ARRAY)
     do i = 1, n_layers
        if (.not. layers(i)%visible) cycle
        if (layers(i)%vbo_count <= 0 .or. .not. allocated(layers(i)%vbo_verts)) cycle
 
-       call glVertexPointer(2_c_int, GL_INT, 0_c_int, c_loc(layers(i)%vbo_verts(1)))
-
        if (layers(i)%outline_only .and. .not. tree_mode) then
-          call glPolygonMode(GL_FRONT_AND_BACK, GL_LINE)
-          call glColor4f(layers(i)%color(1), layers(i)%color(2), layers(i)%color(3), 0.9_c_float)
-          call glDrawArrays(GL_QUADS, 0_c_int, int(layers(i)%vbo_count * 4, c_int))
+          call viewer_core_draw_quads_int(c_loc(layers(i)%vbo_verts(1)), int(layers(i)%vbo_count, c_int), &
+               layers(i)%color(1), layers(i)%color(2), layers(i)%color(3), 0.9_c_float, 1_c_int)
           cycle
        end if
-       call glPolygonMode(GL_FRONT_AND_BACK, GL_FILL)
        if (tree_mode) then
-          call glColor4f(layers(i)%color(1), layers(i)%color(2), layers(i)%color(3), 0.75_c_float)
+          call viewer_core_draw_quads_int(c_loc(layers(i)%vbo_verts(1)), int(layers(i)%vbo_count, c_int), &
+               layers(i)%color(1), layers(i)%color(2), layers(i)%color(3), 0.75_c_float, 0_c_int)
        else
-          call glColor4f(layers(i)%color(1), layers(i)%color(2), layers(i)%color(3), layers(i)%alpha)
+          call viewer_core_draw_quads_int(c_loc(layers(i)%vbo_verts(1)), int(layers(i)%vbo_count, c_int), &
+               layers(i)%color(1), layers(i)%color(2), layers(i)%color(3), layers(i)%alpha, 0_c_int)
        end if
-       call glDrawArrays(GL_QUADS, 0_c_int, int(layers(i)%vbo_count * 4, c_int))
 
        if (outlines) then
-          ! Outline only when boxes are at least ~4 pixels wide on average (sampled), otherwise
-          ! the edges of millions of tiny boxes hide the fill.
+          ! Outline only when boxes are at least ~4 pixels wide on average (sampled)
           ns = min(64, layers(i)%vbo_count)
           wsum = 0.0_c_double
           do k = 0, ns - 1
              wsum = wsum + abs(real(layers(i)%vbo_verts(8*k + 3) - layers(i)%vbo_verts(8*k + 1), c_double))
           end do
           if (ns > 0 .and. wsum / real(max(1, ns), c_double) >= 4.0_c_double * cam%zoom) then
-             call glPolygonMode(GL_FRONT_AND_BACK, GL_LINE)
-             call glColor4f(0.6_c_float * layers(i)%color(1), 0.6_c_float * layers(i)%color(2), &
-                  0.6_c_float * layers(i)%color(3), 1.0_c_float)
-             call glDrawArrays(GL_QUADS, 0_c_int, int(layers(i)%vbo_count * 4, c_int))
+             call viewer_core_draw_quads_int(c_loc(layers(i)%vbo_verts(1)), int(layers(i)%vbo_count, c_int), &
+                  0.6_c_float * layers(i)%color(1), 0.6_c_float * layers(i)%color(2), &
+                  0.6_c_float * layers(i)%color(3), 1.0_c_float, 1_c_int)
           end if
        end if
     end do
-    call glPolygonMode(GL_FRONT_AND_BACK, GL_FILL)
-    call glDisableClientState(GL_VERTEX_ARRAY)
     if (associated(placements)) then
        if (any(layers(1:n_layers)%outline_only .and. layers(1:n_layers)%visible)) call RenderPlacementMarkers(cam)
     end if
@@ -803,43 +829,49 @@ contains
       gx1 = min(int(pl%gnx - 1, int64), (int(v%x2, int64) - pl%gx0) / pl%gs)
       gy1 = min(int(pl%gny - 1, int64), (int(v%y2, int64) - pl%gy0) / pl%gs)
       drawn = 0
-      call glColor4f(1.0_c_float, 0.85_c_float, 0.2_c_float, 0.55_c_float)
-      call glBegin(GL_TRIANGLES)
-      outer: do gy = gy0, gy1
-         do gx = gx0, gx1
-            b = gy * pl%gnx + gx + 1
-            do k = pl%gstart(b), pl%gstart(b + 1) - 1
-               i = pl%gitems(k)
-               ! a placement spans several buckets: draw it from the first one in view only
-               bxi = max(gx0, (pl%bx1(i) - pl%gx0) / pl%gs)
-               byi = max(gy0, (pl%by1(i) - pl%gy0) / pl%gs)
-               if (bxi /= gx .or. byi /= gy) cycle
-               a = real(pl%tri(i), c_double)
-               if (a < 4.0_c_double * cam%zoom) cycle
-               o = int(pl%orient(i))
-               if (o < 0) cycle
-               call marker_xy(o, 0.0_c_double, 0.0_c_double, px(1), py(1))
-               call marker_xy(o, a, 0.0_c_double, px(2), py(2))
-               call marker_xy(o, 0.0_c_double, 0.5_c_double * a, px(3), py(3))
-               px = px + real(pl%ox(i), c_float); py = py + real(pl%oy(i), c_float)
-               call glVertex2f(px(1), py(1)); call glVertex2f(px(2), py(2)); call glVertex2f(px(3), py(3))
-               drawn = drawn + 1
-               if (drawn >= K_MAX_MARKERS) exit outer
-            end do
-         end do
-      end do outer
-      call glEnd()
+      block
+        integer, allocatable :: tri_verts(:)
+        integer :: tri_count
+        tri_count = 0
+        allocate(tri_verts(K_MAX_MARKERS * 3 * 2))
+        outer2: do gy = gy0, gy1
+           do gx = gx0, gx1
+              b = gy * pl%gnx + gx + 1
+              do k = pl%gstart(b), pl%gstart(b + 1) - 1
+                 i = pl%gitems(k)
+                 bxi = max(gx0, (pl%bx1(i) - pl%gx0) / pl%gs)
+                 byi = max(gy0, (pl%by1(i) - pl%gy0) / pl%gs)
+                 if (bxi /= gx .or. byi /= gy) cycle
+                 a = real(pl%tri(i), c_double)
+                 if (a < 4.0_c_double * cam%zoom) cycle
+                 o = int(pl%orient(i))
+                 if (o < 0) cycle
+                 call marker_xy(o, 0.0_c_double, 0.0_c_double, px(1), py(1))
+                 call marker_xy(o, a, 0.0_c_double, px(2), py(2))
+                 call marker_xy(o, 0.0_c_double, 0.5_c_double * a, px(3), py(3))
+                 px = px + real(pl%ox(i), c_float); py = py + real(pl%oy(i), c_float)
+                 tri_verts(tri_count*6+1) = nint(px(1)); tri_verts(tri_count*6+2) = nint(py(1))
+                 tri_verts(tri_count*6+3) = nint(px(2)); tri_verts(tri_count*6+4) = nint(py(2))
+                 tri_verts(tri_count*6+5) = nint(px(3)); tri_verts(tri_count*6+6) = nint(py(3))
+                 tri_count = tri_count + 1
+                 if (tri_count >= K_MAX_MARKERS) exit outer2
+              end do
+           end do
+        end do outer2
+        if (tri_count > 0) call viewer_core_draw_triangles_int(c_loc(tri_verts(1)), int(tri_count, c_int), &
+             1.0_c_float, 0.85_c_float, 0.2_c_float, 0.55_c_float)
+        deallocate(tri_verts)
+      end block
       if (hover > 0_int64 .and. hover <= pl%n) then
          i = hover
-         call glLineWidth(2.0_c_float)
-         call glColor4f(0.3_c_float, 1.0_c_float, 1.0_c_float, 1.0_c_float)
-         call glBegin(GL_LINE_LOOP)
-         call glVertex2f(real(pl%bx1(i), c_float), real(pl%by1(i), c_float))
-         call glVertex2f(real(pl%bx2(i), c_float), real(pl%by1(i), c_float))
-         call glVertex2f(real(pl%bx2(i), c_float), real(pl%by2(i), c_float))
-         call glVertex2f(real(pl%bx1(i), c_float), real(pl%by2(i), c_float))
-         call glEnd()
-         call glLineWidth(1.0_c_float)
+         block
+           integer :: lverts(8)
+           lverts = [nint(real(pl%bx1(i),c_float)), nint(real(pl%by1(i),c_float)), &
+                     nint(real(pl%bx2(i),c_float)), nint(real(pl%by1(i),c_float)), &
+                     nint(real(pl%bx2(i),c_float)), nint(real(pl%by2(i),c_float)), &
+                     nint(real(pl%bx1(i),c_float)), nint(real(pl%by2(i),c_float))]
+           call viewer_core_draw_line_loop_int(c_loc(lverts(1)), 4_c_int, 0.3_c_float, 1.0_c_float, 1.0_c_float, 1.0_c_float, 2.0_c_float)
+         end block
       end if
     end associate
   contains
@@ -901,20 +933,15 @@ contains
     real(c_double) :: ix1, iy1, ix2, iy2
 
     side = max(1_c_int, min(ui_width, bot_h))
-    call glViewport(0_c_int, 0_c_int, side, side)
-    call glMatrixMode(GL_PROJECTION)
-    call glLoadIdentity()
+    call viewer_core_set_viewport(0_c_int, 0_c_int, side, side)
 
     mbr_w    = max(1.0_c_double, real(mbr%x2, c_double) - real(mbr%x1, c_double))
     mbr_h    = max(1.0_c_double, real(mbr%y2, c_double) - real(mbr%y1, c_double))
     mbr_cx   = 0.5_c_double * (real(mbr%x1, c_double) + real(mbr%x2, c_double))
     mbr_cy   = 0.5_c_double * (real(mbr%y1, c_double) + real(mbr%y2, c_double))
     half_dim = 0.5_c_double * max(mbr_w, mbr_h) * 1.05_c_double
-    call glOrtho(mbr_cx - half_dim, mbr_cx + half_dim, &
-         mbr_cy - half_dim, mbr_cy + half_dim, -1.0_c_double, 1.0_c_double)
-
-    call glMatrixMode(GL_MODELVIEW)
-    call glLoadIdentity()
+    call viewer_core_set_ortho(real(mbr_cx - half_dim, c_float), real(mbr_cx + half_dim, c_float), &
+         real(mbr_cy - half_dim, c_float), real(mbr_cy + half_dim, c_float))
 
     if (associated(tiled)) then           ! whole design from the density pyramid
        if (minimap_side /= side .or. .not. allocated(minimap_vis)) then
@@ -931,15 +958,10 @@ contains
           minimap_side = side
           minimap_vis = layers(1:n_layers)%visible
        end if
-       call viewer_draw_rgb(0_c_int, 0_c_int, side, side, minimap_img)
+       ! TODO(core): skip density image blit in core
     else
-       call glColor3f(0.1_c_float, 0.1_c_float, 0.1_c_float)
-       call glBegin(GL_QUADS)
-       call glVertex2f(real(mbr%x1, c_float), real(mbr%y1, c_float))
-       call glVertex2f(real(mbr%x2, c_float), real(mbr%y1, c_float))
-       call glVertex2f(real(mbr%x2, c_float), real(mbr%y2, c_float))
-       call glVertex2f(real(mbr%x1, c_float), real(mbr%y2, c_float))
-       call glEnd()
+       call viewer_core_set_color(0.1_c_float, 0.1_c_float, 0.1_c_float, 1.0_c_float)
+       call viewer_core_fill_rect(real(mbr%x1, c_float), real(mbr%y1, c_float), real(mbr%x2, c_float), real(mbr%y2, c_float))
     end if
 
     cur_w  = real(current_view%x2, c_double) - real(current_view%x1, c_double)
@@ -952,15 +974,14 @@ contains
     ix1 = max(real(mbr%x1, c_double), cx - 0.5_c_double * draw_w); ix2 = min(real(mbr%x2, c_double), cx + 0.5_c_double * draw_w)
     iy1 = max(real(mbr%y1, c_double), cy - 0.5_c_double * draw_h); iy2 = min(real(mbr%y2, c_double), cy + 0.5_c_double * draw_h)
 
-    call glPolygonMode(GL_FRONT_AND_BACK, GL_LINE)
-    call glColor3f(1.0_c_float, 1.0_c_float, 0.0_c_float)
-    call glBegin(GL_QUADS)
-    call glVertex2f(real(ix1, c_float), real(iy1, c_float))
-    call glVertex2f(real(ix2, c_float), real(iy1, c_float))
-    call glVertex2f(real(ix2, c_float), real(iy2, c_float))
-    call glVertex2f(real(ix1, c_float), real(iy2, c_float))
-    call glEnd()
-    call glPolygonMode(GL_FRONT_AND_BACK, GL_FILL)
+    block
+      integer :: rv(8)
+      rv = [nint(real(ix1,c_float)), nint(real(iy1,c_float)), &
+            nint(real(ix2,c_float)), nint(real(iy1,c_float)), &
+            nint(real(ix2,c_float)), nint(real(iy2,c_float)), &
+            nint(real(ix1,c_float)), nint(real(iy2,c_float))]
+      call viewer_core_draw_line_loop_int(c_loc(rv(1)), 4_c_int, 1.0_c_float, 1.0_c_float, 0.0_c_float, 1.0_c_float, 1.0_c_float)
+    end block
   end subroutine RenderMinimap
 
 
@@ -976,12 +997,12 @@ contains
 
     call pixel_projection(0_c_int, y0, ui_width, list_h)
     w = real(ui_width)
-    call glColor3f(0.12_c_float, 0.12_c_float, 0.14_c_float)
+    call viewer_core_set_color(0.12_c_float, 0.12_c_float, 0.14_c_float, 1.0_c_float)
     call fill_rect(0.0, 0.0, w, real(list_h))
 
     ! header
     yt = real(list_h) - real(K_HEADER_H)
-    call glColor3f(0.30_c_float, 0.30_c_float, 0.34_c_float)
+    call viewer_core_set_color(0.30_c_float, 0.30_c_float, 0.34_c_float, 1.0_c_float)
     call fill_rect(2.0, yt + 2.0, w * 0.5 - 1.0, real(list_h) - 2.0)
     call fill_rect(w * 0.5 + 1.0, yt + 2.0, w - 2.0, real(list_h) - 2.0)
     call glColor3f(1.0_c_float, 1.0_c_float, 1.0_c_float)
@@ -995,8 +1016,8 @@ contains
        if (i > n_layers) exit
        yt = real(list_h) - real(K_HEADER_H) - real(row * K_ROW_H)
        if (i == active_layer) then
-          call glColor3f(0.22_c_float, 0.22_c_float, 0.28_c_float)
-          call fill_rect(0.0, yt, w, yt + real(K_ROW_H))
+          call viewer_core_set_color(0.22_c_float, 0.22_c_float, 0.28_c_float, 1.0_c_float)
+    call fill_rect(0.0, yt, w, yt + real(K_ROW_H))
        end if
        if (layers(i)%visible) then
           call glColor3f(layers(i)%color(1), layers(i)%color(2), layers(i)%color(3))
@@ -1038,7 +1059,7 @@ contains
 
     call pixel_projection(ui_width, 0_c_int, main_width, win_h)
     u = vstats%unit_per_um
-    call glColor4f(0.0_c_float, 0.0_c_float, 0.0_c_float, 0.70_c_float)
+    call viewer_core_set_color(0.0_c_float, 0.0_c_float, 0.0_c_float, 0.70_c_float)
     call fill_rect(0.0, 0.0, real(main_width), real(K_STATUS_H))
     k = int(mod(max(0_int64, vstats%frames - 1), int(K_RING, int64))) + 1
     last = vstats%frame_ms(k)
@@ -1057,8 +1078,8 @@ contains
     call glColor3f(0.9_c_float, 0.9_c_float, 0.6_c_float)
     call draw_text(6.0, 3.0, trim(adjustl(line)))
     if (associated(placements) .and. hover > 0_int64 .and. in_view) then
-       call glColor4f(0.0_c_float, 0.0_c_float, 0.0_c_float, 0.70_c_float)
-       call fill_rect(0.0, real(K_STATUS_H), real(main_width), real(2 * K_STATUS_H))
+       call viewer_core_set_color(0.0_c_float, 0.0_c_float, 0.0_c_float, 0.70_c_float)
+    call fill_rect(0.0, real(K_STATUS_H), real(main_width), real(2 * K_STATUS_H))
        call glColor3f(0.4_c_float, 1.0_c_float, 1.0_c_float)
        call draw_text(6.0, real(K_STATUS_H) + 3.0, trim(placement_line(hover)))
     end if
@@ -1076,8 +1097,8 @@ contains
           hits = hits + tiled%hits; misses = misses + tiled%misses
        end if
        call ReadProcessMemoryUsage(vm_kb, rss_kb)
-       call glColor4f(0.0_c_float, 0.0_c_float, 0.0_c_float, 0.70_c_float)
-       call fill_rect(real(main_width) - 330.0, real(win_h) - 156.0, real(main_width) - 4.0, real(win_h) - 4.0)
+       call viewer_core_set_color(0.0_c_float, 0.0_c_float, 0.0_c_float, 0.70_c_float)
+    call fill_rect(real(main_width) - 330.0, real(win_h) - 156.0, real(main_width) - 4.0, real(win_h) - 4.0)
        call glColor3f(0.6_c_float, 1.0_c_float, 0.6_c_float)
        write(line, '(A,F6.1,A,F7.2,A,F7.2)') 'fps', 1000.0_real64 / max(0.01_real64, fa), &
             '  load s', vstats%load_s, '  1st s', vstats%first_frame_s
@@ -1109,8 +1130,8 @@ contains
     end if
 
     if (show_help) then
-       call glColor4f(0.0_c_float, 0.0_c_float, 0.05_c_float, 0.85_c_float)
-       call fill_rect(20.0, real(win_h) - 30.0 - real(K_NHELP * 15), 680.0, real(win_h) - 20.0)
+       call viewer_core_set_color(0.0_c_float, 0.0_c_float, 0.05_c_float, 0.85_c_float)
+    call fill_rect(20.0, real(win_h) - 30.0 - real(K_NHELP * 15), 680.0, real(win_h) - 20.0)
        call glColor3f(1.0_c_float, 1.0_c_float, 1.0_c_float)
        do i = 1, K_NHELP
           call draw_text(28.0, real(win_h) - 22.0 - real(i * 15), trim(HELP_LINES(i)))
