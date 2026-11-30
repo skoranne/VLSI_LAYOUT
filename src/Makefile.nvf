@@ -91,7 +91,9 @@ DEP_FILES = $(ALL_OBJS:.o=.d)
 
 all: MAGPARSER.exe
 # This target writes a small .f90 module containing the hash
-version_mod.f90: ../.git/HEAD ../.git/index
+# git rev-parse: in a git worktree .git is a file, not a directory
+GIT_DIR_PATH := $(shell git rev-parse --git-dir 2>/dev/null)
+version_mod.f90: $(wildcard $(GIT_DIR_PATH)/HEAD $(GIT_DIR_PATH)/index)
 	@echo "module version_mod" > $@
 	@echo "  implicit none" >> $@
 	@echo "  character(len=*), parameter :: commit_hash = '$(GIT_HASH)'" >> $@
@@ -217,8 +219,9 @@ test_layout_files.exe: test_layout_files.f90 viewer_tiles.o $(LIBRARY) db/liblay
 	$(FORTRAN_COMPILER) $(FCFLAGS) test_layout_files.f90 viewer_tiles.o $(LIBRARY) -o $@ $(LDFLAGS) $(LDLIBS)
 viewer_tiles.o: viewer_tiles.f90 $(LIBRARY)
 	$(FORTRAN_COMPILER) $(FCFLAGS) -c viewer_tiles.f90 -o $@
-MAGVIEWER.exe: magviewer.f90 $(LIBRARY) viewer_gl.o viewer_font.o viewer_tiles.o db/liblayoutdb.a
-	$(FORTRAN_COMPILER) $(FCFLAGS) magviewer.f90 viewer_font.o viewer_tiles.o $(LIBRARY) viewer_gl.o $(GLFW_LIB) $(LIBGL) -ldl -lm -o MAGVIEWER.exe $(LDFLAGS) $(LDLIBS)
+include viewer_ui.mk
+MAGVIEWER.exe: magviewer.f90 $(LIBRARY) viewer_gl.o viewer_font.o viewer_tiles.o $(UI_OBJS) db/liblayoutdb.a
+	$(FORTRAN_COMPILER) $(FCFLAGS) magviewer.f90 viewer_font.o viewer_tiles.o $(LIBRARY) viewer_gl.o $(UI_OBJS) $(GLFW_LIB) $(LIBGL) $(UI_LIBS) -ldl -lm -o MAGVIEWER.exe $(LDFLAGS) $(LDLIBS)
 
 # Any-angle exact kernel unit tests
 test_wide_int.exe: test_wide_int.o $(LIBRARY)
