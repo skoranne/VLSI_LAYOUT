@@ -296,7 +296,8 @@ contains
       !$omp parallel do private(leafboxes, number_leaves, j, k, found) reduction(.or.:BIG_FAIL)
       over_all_boxes: do i = 1, num_boxes
          number_leaves = 0
-         leafboxes = 0
+         !> no `leafboxes = 0`: SearchTree fills leafboxes(1:number_leaves) and only that
+         !> range is read; zeroing 64K int64 (512 KiB) per query box dominated the loop
          found = .false.
 
          call SearchTree( tree_nodes, root_index, sorted_boxes(i), leafboxes, number_leaves )

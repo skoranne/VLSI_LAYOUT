@@ -999,7 +999,7 @@ contains
   ! =========================================================================
   function calculate_union_area_sl(boxes) result(area)
     type(Box), intent(in) :: boxes(:)
-    integer(kind=real64)  :: area
+    integer(kind=int64)  :: area
 
     integer :: n, i, ev_idx
     type(Event), allocatable :: events(:)

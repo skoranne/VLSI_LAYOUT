@@ -102,12 +102,18 @@ contains
     integer(kind=int64), intent(in) :: x, y
     integer(kind=int64) :: rx, ry
 
-    rx = self%root(x)
-    ry = self%root(y)
+    ! Elements that were never inserted are inserted here. root() returns i for an
+    ! uninserted i, so the old `rx == 0` guard could never fire: merging uninserted
+    ! x < y set arr(y) = x while arr(x) stayed 0, and the next root(y) walked to arr(0).
+    ! (ComputeInteractionsGPU merges without inserting.)
+    if (self%arr(x) == 0_int64) self%arr(x) = x
+    if (self%arr(y) == 0_int64) self%arr(y) = y
 
-    if (rx == 0_int64 .or. ry == 0_int64) then
-       stop "ERROR: attempt to merge a singleton that has not been inserted."
-    end if
+    ! Compress both query paths so later root() calls stay short.
+    call self%reduce(x)
+    call self%reduce(y)
+    rx = self%arr(x)
+    ry = self%arr(y)
 
     if (rx == ry) return                ! already in the same set
 
@@ -181,7 +187,9 @@ contains
   end subroutine uf_fullreduce_int64
 
   !=================================================================
-  !  Count the number of distinct roots (i.e. the number of sets).
+  !  Count the number of distinct labels. This is the number of sets only
+  !  after fullreduce (labels 1..R); before it, a child of a non-root
+  !  contributes its parent as an extra value.
   !=================================================================
   pure function uf_count_roots_int64 (self) result(nroots)
     class(UnionFind), intent(in) :: self
