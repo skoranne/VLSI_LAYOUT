@@ -67,6 +67,10 @@ module DrawUsingOpenGL
   !> the visible layers change.
   integer(int8), allocatable :: density_img(:), minimap_img(:)
   logical :: density_stale = .true.
+  !> Bounding box of the whole layout (all layers and placements, before the 2% fit margin),
+  !> drawn as a white frame so empty regions that still count towards the extent are visible.
+  real(c_double) :: chip_box(4) = 0.0_c_double
+  logical :: have_chip_box = .false.
   integer :: minimap_side = -1
   logical, allocatable :: minimap_vis(:)
 
@@ -736,6 +740,7 @@ contains
              density_stale = .false.
           end if
           call viewer_draw_rgb(ui_width, 0_c_int, main_width, win_h, density_img)
+          call RenderChipBox()
           return
        end if
     end if
@@ -775,7 +780,16 @@ contains
     if (associated(placements)) then
        if (any(layers(1:n_layers)%outline_only .and. layers(1:n_layers)%visible)) call RenderPlacementMarkers(cam)
     end if
+    call RenderChipBox()
   end subroutine RenderMainViewport
+
+  !> White frame around the layout's bounding box (current world projection).
+  subroutine RenderChipBox()
+    if (.not. have_chip_box) return
+    call viewer_gfx_set_color(1.0_c_float, 1.0_c_float, 1.0_c_float, 1.0_c_float)
+    call viewer_gfx_draw_line_loop([chip_box(1), chip_box(2), chip_box(3), chip_box(2), &
+         chip_box(3), chip_box(4), chip_box(1), chip_box(4)], 4_c_int, 2.0_c_float)
+  end subroutine RenderChipBox
 
   !> Placement (0,0) markers: a right triangle in the placed cell's coordinates with the long
   !> leg on +x and the short leg on +y, transformed with the placement, so R90 / MX / ... can
@@ -1203,6 +1217,8 @@ contains
     if (.not. mbr%is_valid()) then
        mbr%x1 = 0; mbr%y1 = 0; mbr%x2 = 1000; mbr%y2 = 1000
     else
+       chip_box = real([mbr%x1, mbr%y1, mbr%x2, mbr%y2], c_double)
+       have_chip_box = .true.
        mbr_span = max(real(mbr%x2 - mbr%x1, c_double), real(mbr%y2 - mbr%y1, c_double)) * 0.02_c_double
        call box_grow(mbr, int(max(1.0_c_double, mbr_span), kind=K_COORDINATE_KIND), &
             int(max(1.0_c_double, mbr_span), kind=K_COORDINATE_KIND))

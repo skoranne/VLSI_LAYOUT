@@ -1,0 +1,17 @@
+% Stand-alone build of the MAGVIEWER chapter (checks that it compiles on its own).
+%   cd <repo root> && pdflatex -output-directory=docs/magviewer docs/magviewer/magviewer_standalone.tex
+% In a book: \input{docs/magviewer/ch_magviewer} (see the header of that file for packages).
+\documentclass[11pt,letterpaper,oneside]{report}
+\usepackage[margin=1in]{geometry}
+\usepackage[T1]{fontenc}
+\usepackage[utf8]{inputenc}
+\usepackage{lmodern}
+\usepackage{booktabs}
+\usepackage{listings}
+\usepackage{xcolor}
+\usepackage{tikz}
+\usetikzlibrary{arrows.meta,positioning,fit}
+\usepackage[hidelinks]{hyperref}
+\begin{document}
+\input{docs/magviewer/ch_magviewer}
+\end{document}
