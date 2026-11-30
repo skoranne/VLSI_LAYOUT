@@ -1,0 +1,42 @@
+# NV_NVDLA_top self-checking regression: NV_NVDLA_16x16
+# Base: /scratch1/skoranne/LARGE_DESIGNS/NV_NVDLA_top_out/NV_NVDLA_top.oas
+# Array wrapper: NV_NVDLA_16x16.oas (256 instances, random rotations, deterministic seed)
+# Uses sequential multi-file load: base library + wrapper top
+# Mode: light
+program nv_nvdla_16x16_selftest
+var temp_folder /tmp/nv_nvdla_16x16_selftest/
+var temporary_layers 2
+var dag_gc 1
+var abort_on_assert_zero 2
+var debug 1
+systeminfo
+decl hierdesign d = /scratch1/skoranne/LARGE_DESIGNS/NV_NVDLA_top_out/NV_NVDLA_top.oas /home/skoranne/GITHUB/VLSI_LAYOUT/src/db/regressions/nvdla_seq/NV_NVDLA_16x16.oas
+decl memory m = nothing
+decl output o = NV_NVDLA_16x16_output.oas
+info
+
+# --- Light self-checking identities (large array) ---
+exec run m:xor_a = d:L72_D20 ^ d:L72_D20
+exec run m:az_xor_a = m:xor_a ASSERT_ZERO nothing
+exec run m:not_a = d:L72_D20 @ d:L72_D20
+exec run m:az_not_a = m:not_a ASSERT_ZERO nothing
+exec run m:xor_b = d:L71_D20 ^ d:L71_D20
+exec run m:az_xor_b = m:xor_b ASSERT_ZERO nothing
+exec run m:not_b = d:L71_D20 @ d:L71_D20
+exec run m:az_not_b = m:not_b ASSERT_ZERO nothing
+exec run m:xor_c = d:L70_D20 ^ d:L70_D20
+exec run m:az_xor_c = m:xor_c ASSERT_ZERO nothing
+exec run m:not_c = d:L70_D20 @ d:L70_D20
+exec run m:az_not_c = m:not_c ASSERT_ZERO nothing
+exec run m:bnot_ab = d:L71_D20 @ d:L72_D20
+exec run m:self_ab = d:L72_D20 * m:bnot_ab
+exec run m:az_self_ab = m:self_ab ASSERT_ZERO nothing
+exec run m:bnot_bc = d:L70_D20 @ d:L71_D20
+exec run m:self_bc = d:L71_D20 * m:bnot_bc
+exec run m:az_self_bc = m:self_bc ASSERT_ZERO nothing
+exec run m:and_self = d:L72_D20 * d:L72_D20
+exec run m:id_and = m:and_self ^ d:L72_D20
+exec run m:az_ida = m:id_and ASSERT_ZERO nothing
+
+flush
+end

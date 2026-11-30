@@ -75,15 +75,19 @@ contains
     end if
   end subroutine LoadDesignFileByExt
 
-  subroutine LoadDesignFileByExtHier(load_design, MAX_LAYERS, filter_ht, filter_prefix)
+  subroutine LoadDesignFileByExtHier(load_design, MAX_LAYERS, filter_ht, filter_prefix, lib_files, n_libs)
     type(Design), intent(inout) :: load_design
     integer, intent(in) :: MAX_LAYERS
     type(hash_type), intent(in), optional, target :: filter_ht
     character(len=*), intent(in), optional :: filter_prefix
+    character(len=*), intent(in), optional :: lib_files(:)
+    integer, intent(in), optional :: n_libs
     character(len=:), allocatable :: fn, ext, lower_ext
-    integer :: dot, i
+    integer :: dot, i, nlibs
     logical :: filtered
     fn = trim(load_design%fileName)
+    nlibs = 0
+    if( present(n_libs) ) nlibs = n_libs
     dot = index(fn, '.', back=.true.)
     ext = ''
     if(dot > 0) ext = fn(dot+1:)
@@ -95,9 +99,18 @@ contains
     if(lower_ext == 'gds' .or. lower_ext == 'gdsii' .or. lower_ext == 'oas' .or. lower_ext == 'oasis') then
        write(*,*) 'INFO: CTR loading GDSII/OASIS design (hierarchical flatten): ', trim(fn)
        if( filtered ) then
-          call LoadLayoutDBFileHier(load_design, MAX_LAYERS, filter_ht=filter_ht, filter_prefix=filter_prefix)
+          if( nlibs > 0 .and. present(lib_files) ) then
+             call LoadLayoutDBFileHier(load_design, MAX_LAYERS, filter_ht=filter_ht, filter_prefix=filter_prefix, &
+                  lib_files=lib_files, n_libs=nlibs)
+          else
+             call LoadLayoutDBFileHier(load_design, MAX_LAYERS, filter_ht=filter_ht, filter_prefix=filter_prefix)
+          end if
        else
-          call LoadLayoutDBFileHier(load_design, MAX_LAYERS)
+          if( nlibs > 0 .and. present(lib_files) ) then
+             call LoadLayoutDBFileHier(load_design, MAX_LAYERS, lib_files=lib_files, n_libs=nlibs)
+          else
+             call LoadLayoutDBFileHier(load_design, MAX_LAYERS)
+          end if
        end if
        if( AnyAngleEnabled() ) call LoadAnyAngleLayers(load_design, fn)
        call PostProcessDesign(load_design, MAX_LAYERS, min(hash_nitems(load_design%ht), MAX_LAYERS), filtered)
@@ -855,22 +868,49 @@ contains
              allocate( design_dbs( db_count )%designName, source = trim(adjustl(rest(1:pos-1))))
              pos = index( rest, ' ' )
              keyword = adjustl(rest(pos+2:))
-             pos = index( keyword, ' ' )
-             design_dbs(db_count)%fileName = trim(keyword(1:pos))
              block
-               integer :: ref_cnt, whole_flag
-               logical :: has_refs, is_whole
-               has_refs = .false.; is_whole = .false.; ref_cnt = 0
-               if( dag_gc_on .and. .not. dag_has_tech ) then
-                  call hash_get( dag_whole_db, trim(design_dbs(db_count)%designName), whole_flag, is_whole )
-                  call hash_get( dag_db_refs, trim(design_dbs(db_count)%designName), ref_cnt, has_refs )
-               end if
-               if( dag_gc_on .and. .not. dag_has_tech .and. .not. is_whole .and. has_refs .and. ref_cnt > 0 ) then
-                  call LoadDesignFileByExtHier(design_dbs(db_count), MAX_LAYERS, dag_last_use, &
-                       trim(design_dbs(db_count)%designName)//':')
-               else
-                  call LoadDesignFileByExtHier(design_dbs(db_count), MAX_LAYERS)
-               end if
+               character(len=1024) :: filespec, fpart
+               integer :: fp, fnfiles
+               character(len=1024), allocatable :: fnames(:)
+               fnfiles = 0
+               allocate(fnames(0))
+               filespec = trim(adjustl(keyword))
+               do while( len_trim(filespec) > 0 )
+                  fp = index(filespec, ' ')
+                  if( fp == 0 ) then
+                     fpart = trim(filespec); filespec = ''
+                  else
+                     fpart = trim(filespec(1:fp-1)); filespec = adjustl(filespec(fp+1:))
+                  end if
+                  if( len_trim(fpart) == 0 ) cycle
+                  block
+                    character(len=1024), allocatable :: tmpf(:)
+                    allocate(tmpf(fnfiles+1))
+                    if( fnfiles > 0 ) tmpf(1:fnfiles) = fnames
+                    tmpf(fnfiles+1) = fpart
+                    call move_alloc(tmpf, fnames)
+                    fnfiles = fnfiles + 1
+                  end block
+               end do
+               if( fnfiles == 0 ) error stop "hierdesign: missing filename"
+               design_dbs(db_count)%fileName = trim(fnames(fnfiles))
+               block
+                 integer :: ref_cnt, whole_flag
+                 logical :: has_refs, is_whole
+                 has_refs = .false.; is_whole = .false.; ref_cnt = 0
+                 if( dag_gc_on .and. .not. dag_has_tech ) then
+                    call hash_get( dag_whole_db, trim(design_dbs(db_count)%designName), whole_flag, is_whole )
+                    call hash_get( dag_db_refs, trim(design_dbs(db_count)%designName), ref_cnt, has_refs )
+                 end if
+                 if( dag_gc_on .and. .not. dag_has_tech .and. .not. is_whole .and. has_refs .and. ref_cnt > 0 ) then
+                    call LoadDesignFileByExtHier(design_dbs(db_count), MAX_LAYERS, dag_last_use, &
+                         trim(design_dbs(db_count)%designName)//':', lib_files=fnames(1:max(0,fnfiles-1)), n_libs=max(0,fnfiles-1))
+                 else
+                    call LoadDesignFileByExtHier(design_dbs(db_count), MAX_LAYERS, &
+                         lib_files=fnames(1:max(0,fnfiles-1)), n_libs=max(0,fnfiles-1))
+                 end if
+               end block
+               if( allocated(fnames) ) deallocate(fnames)
              end block
              if( len_trim(current_tech) > 0 ) call ApplyTechAliases( design_dbs(db_count), current_tech )
              db_count = db_count + 1

@@ -811,7 +811,7 @@ contains
     end do
   end subroutine LoadLayoutDBFile
 
-  subroutine LoadLayoutDBFileHier(load_design, MAX_LAYERS, compact, view_cell, info, filter_ht, filter_prefix)
+  subroutine LoadLayoutDBFileHier(load_design, MAX_LAYERS, compact, view_cell, info, filter_ht, filter_prefix, lib_files, n_libs)
     type(Design), intent(inout), target :: load_design
     integer, intent(in)                 :: MAX_LAYERS
     logical, intent(in), optional       :: compact
@@ -819,12 +819,15 @@ contains
     type(LayoutViewInfo), intent(inout), optional, target :: info
     type(hash_type), intent(in), optional, target :: filter_ht
     character(len=*), intent(in), optional :: filter_prefix
+    character(len=*), intent(in), optional :: lib_files(:)
+    integer, intent(in), optional :: n_libs
     type(c_ptr)               :: fh
     type(ldb_load_ctx), target :: ctx
     type(c_funptr)            :: cb
     integer(c_int)            :: rc
     character(kind=c_char)    :: topc(1)
-    integer                   :: i
+    integer                   :: i, ilib, nlibs
+    type(c_ptr), allocatable  :: lib_fhs(:)
 
     call load_ldb_common(load_design, MAX_LAYERS, fh, ctx)
     if (.not. c_associated(fh)) return
@@ -834,6 +837,38 @@ contains
        ctx%filter_ht     => filter_ht
        ctx%filter_prefix = trim(filter_prefix)
     end if
+    nlibs = 0
+    if (present(n_libs)) nlibs = n_libs
+    if (nlibs > 0 .and. present(lib_files)) then
+       allocate(lib_fhs(nlibs))
+       lib_fhs = c_null_ptr
+       do ilib = 1, nlibs
+          block
+            character(kind=c_char), allocatable :: cpath(:)
+            character(kind=c_char) :: errbuf(512)
+            integer(c_size_t) :: esz
+            integer :: k, n
+            type(ldb_open_opts_c_t) :: opts
+            n = len_trim(lib_files(ilib))
+            allocate(cpath(n + 1))
+            do k = 1, n
+               cpath(k) = lib_files(ilib)(k:k)
+            end do
+            cpath(n + 1) = c_null_char
+            errbuf = c_null_char; esz = 512_c_size_t
+            opts%flags = LDB_OPEN_PROPERTY_F + LDB_OPEN_LOW_MEMORY_F
+            opts%large_cell_box_threshold = 100000_c_int64_t
+            lib_fhs(ilib) = ldb_open_opts_c(cpath, opts, errbuf, esz)
+            if (.not. c_associated(lib_fhs(ilib))) then
+               write(*,'(A,A)') 'ERROR: failed to open library file: ', trim(lib_files(ilib))
+            else
+               rc = ldb_attach_library_c(fh, lib_fhs(ilib))
+               write(*,'(A,A,A,I0)') 'INFO: Attached library ', trim(lib_files(ilib)), ' rc=', rc
+            end if
+          end block
+       end do
+    end if
+
     cb = c_funloc(box_callback)
     topc(1) = c_null_char
     if (present(info)) then
@@ -867,6 +902,12 @@ contains
        rc = ldb_iterate_boxes_hier_c(fh, topc, -1_c_int, cb, c_loc(ctx))
     end if
     call ldb_close_c(fh)
+    if (allocated(lib_fhs)) then
+       do ilib = 1, size(lib_fhs)
+          if (c_associated(lib_fhs(ilib))) call ldb_close_c(lib_fhs(ilib))
+       end do
+       deallocate(lib_fhs)
+    end if
     call trim_design_layers(load_design, ctx%num_unique_layers)
     if (ctx%compact .and. ctx%interleaved) then
        do i = 1, ctx%num_unique_layers

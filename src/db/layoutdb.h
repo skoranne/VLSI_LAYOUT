@@ -32,6 +32,10 @@ typedef struct {
 
 ldb_file_t* ldb_open(const char* path, char* errbuf, size_t errbuf_sz);
 ldb_file_t* ldb_open_opts(const char* path, const ldb_open_opts_t* opts, char* errbuf, size_t errbuf_sz);
+/* Attach a previously opened layout file as an external cell library for `f`.
+   Missing or empty-stub cell references in `f` resolve from attached libraries
+   (most recently attached first). Caller retains ownership of `lib`. */
+int ldb_attach_library(ldb_file_t* f, ldb_file_t* lib);
 void ldb_close(ldb_file_t* f);
 int ldb_format(const ldb_file_t* f); /* 1=GDSII, 2=OASIS, 0=unknown */
 int ldb_is_strict(const ldb_file_t* f); /* 1 if OASIS STRICT mode indicated/enforced */

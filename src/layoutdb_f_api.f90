@@ -86,6 +86,13 @@ module layoutdb_f_api
        type(c_ptr), value :: out_fp
      end function ldb_print_propnames_c
 
+     function ldb_attach_library_c(f, lib) bind(C, name="ldb_attach_library")
+       import :: c_ptr, c_int
+       integer(c_int) :: ldb_attach_library_c
+       type(c_ptr), value :: f
+       type(c_ptr), value :: lib
+     end function ldb_attach_library_c
+
      function ldb_iterate_boxes_hier_c(f, top_cell, depth, cb, ud) bind(C, name="ldb_iterate_boxes_hier")
        import :: c_ptr, c_funptr, c_int, c_char
        integer(c_int) :: ldb_iterate_boxes_hier_c

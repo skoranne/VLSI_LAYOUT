@@ -191,6 +191,41 @@ compaction. On \fn{MW4x4\_OASIS\_SELFTEST.ctr}, 29 of 34 layers
 ($187.5\text{M}$ boxes) are skipped, cutting load time from $152.2\,\text{s}$
 to $75.4\,\text{s}$ and post-load RSS from $4.1\,\text{GB}$ to $2.4\,\text{GB}$.
 
+\subsection{Sequential Multi-File Hierarchical Load and External Cell Libraries}
+Large designs are often split across OASIS/GDSII files: a base library contains
+leaf/standard cells and a top file places them.  \fn{ldb\_attach\_library}
+(\fn{src/db/layoutdb.cpp}) attaches one or more previously opened
+\fn{LdbFile} handles as non-owning external cell libraries to a primary file.
+During hierarchical flattening and extent/summary queries
+(\fn{layoutdb.cpp}, \fn{layoutdb\_hier.cpp}), \fn{ldb\_find\_cell\_with\_libs}
+resolves a referenced cell name by searching the primary file first; if the
+cell is absent or an empty stub and external libraries are attached, libraries
+are searched most-recently-attached first and the first non-empty definition is
+used.  Cycle guards remain name-based, so a stub in the top file cannot mask
+the real library definition.
+
+The MAGPARSER CTR front end exposes this as sequential multi-file
+\op{hierdesign} input:
+\begin{verbatim}
+decl hierdesign d = BASE_LIB.oas TOP.oas
+decl hierdesign d = LIB1.oas LIB2.oas TOP.oas
+\end{verbatim}
+\fn{ParseControlFile} splits the file list, loads earlier files as library
+\fn{LdbFile}s, attaches them to the final top file, then runs the normal
+hierarchical flatten through \fn{LoadLayoutDBFileHier}
+(\fn{src/layoutdb\_loader.f90}) and \fn{ldb\_iterate\_boxes\_hier}.  DAG
+demand-load filtering and compact-layer loading apply to the merged result.
+
+For regression coverage, \fn{src/db/regressions/nvdla\_seq/} provides
+self-checking NV\_NVDLA\_top testcases.  The 165\,MB base OASIS is kept
+external; tiny wrapper OASIS files place an empty \op{NV\_NVDLA\_top} stub in
+$1{\times}1$, $2{\times}2$, $4{\times}4$, $8{\times}8$, and $16{\times}16$
+grids with deterministic pseudo-random rotations.  Each CTR loads
+\op{BASE.oas + WRAPPER.oas} sequentially and runs ASSERT\_ZERO boolean,
+identity, topological, and edge self-checks (lighter check sets for larger
+arrays).  Verified: small sequential smoke test, NV\_NVDLA BASE and
+$2{\times}2$ pass.
+
 \subsection{Banded Streaming Execution (\fn{BandExecModule})}
 For any local region operator $C = \mathrm{op}(A[,B])$ with interaction radius
 $h \ge 0$ (\op{OR}, \op{AND}, \op{NOT}, \op{FRAMENOT}, \op{BOOSTNOT}, \op{XOR},

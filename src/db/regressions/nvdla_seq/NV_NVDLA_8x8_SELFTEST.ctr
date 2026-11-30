@@ -1,0 +1,63 @@
+# NV_NVDLA_top self-checking regression: NV_NVDLA_8x8
+# Base: /scratch1/skoranne/LARGE_DESIGNS/NV_NVDLA_top_out/NV_NVDLA_top.oas
+# Array wrapper: NV_NVDLA_8x8.oas (64 instances, random rotations, deterministic seed)
+# Uses sequential multi-file load: base library + wrapper top
+# Mode: medium
+program nv_nvdla_8x8_selftest
+var temp_folder /tmp/nv_nvdla_8x8_selftest/
+var temporary_layers 2
+var dag_gc 1
+var abort_on_assert_zero 2
+var debug 1
+systeminfo
+decl hierdesign d = /scratch1/skoranne/LARGE_DESIGNS/NV_NVDLA_top_out/NV_NVDLA_top.oas /home/skoranne/GITHUB/VLSI_LAYOUT/src/db/regressions/nvdla_seq/NV_NVDLA_8x8.oas
+decl memory m = nothing
+decl output o = NV_NVDLA_8x8_output.oas
+info
+
+# --- Boolean basics ---
+exec run o:dp_or = d:L65_D20 + d:L66_D20
+exec run o:dp_and = d:L65_D20 * d:L66_D20
+exec run o:dp_not = d:L65_D20 @ d:L66_D20
+exec run o:dp_xor = d:L65_D20 ^ d:L66_D20
+
+# --- Identities ---
+exec run m:bnot_dp = d:L66_D20 @ d:L65_D20
+exec run m:self_dp = d:L65_D20 * m:bnot_dp
+exec run m:az_dp = m:self_dp ASSERT_ZERO nothing
+exec run m:bnot_lm = d:L71_D20 @ d:L70_D20
+exec run m:self_lm = d:L70_D20 * m:bnot_lm
+exec run m:az_lm = m:self_lm ASSERT_ZERO nothing
+exec run m:bnot_m12 = d:L72_D20 @ d:L71_D20
+exec run m:self_m12 = d:L71_D20 * m:bnot_m12
+exec run m:az_m12 = m:self_m12 ASSERT_ZERO nothing
+exec run m:xor_self = d:L65_D20 ^ d:L65_D20
+exec run m:az_xs = m:xor_self ASSERT_ZERO nothing
+exec run m:not_self = d:L65_D20 @ d:L65_D20
+exec run m:az_ns = m:not_self ASSERT_ZERO nothing
+exec run m:and_self = d:L65_D20 * d:L65_D20
+exec run m:id_and = m:and_self ^ d:L65_D20
+exec run m:az_ida = m:id_and ASSERT_ZERO nothing
+exec run m:or_self = d:L65_D20 + d:L65_D20
+exec run m:id_or = m:or_self ^ d:L65_D20
+exec run m:az_ido = m:id_or ASSERT_ZERO nothing
+
+# --- Topological complements ---
+exec run m:ti = d:L65_D20 INTERACT d:L66_D20
+exec run m:nti = d:L65_D20 NOT_INTERACT d:L66_D20
+exec run m:tic = m:ti * m:nti
+exec run m:tiaz = m:tic ASSERT_ZERO nothing
+exec run m:to = d:L65_D20 OUTSIDE d:L66_D20
+exec run m:nto = d:L65_D20 NOT_OUTSIDE d:L66_D20
+exec run m:toc = m:to * m:nto
+exec run m:toaz = m:toc ASSERT_ZERO nothing
+exec run m:dj = d:L65_D20 DISJOINT d:L66_D20
+exec run m:ndj = d:L65_D20 NOT_DISJOINT d:L66_D20
+exec run m:djc = m:dj * m:ndj
+exec run m:djaz = m:djc ASSERT_ZERO nothing
+exec run m:tiu = m:ti + m:nti
+exec run m:tieq = m:tiu ^ d:L65_D20
+exec run m:tieqaz = m:tieq ASSERT_ZERO nothing
+
+flush
+end

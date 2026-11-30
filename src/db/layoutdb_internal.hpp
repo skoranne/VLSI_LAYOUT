@@ -103,7 +103,38 @@ struct LdbFile {
     std::vector<LdbProperty> file_properties;
     std::string error;
     size_t mem_bytes_extra = 0;
+    std::vector<LdbFile*> external_libs; // non-owning; resolved most-recent-first for missing/stub cells
 };
+
+static inline bool ldb_cell_nonempty(const LdbCell& c) {
+    return !c.boxes.empty() || !c.boxes_compact.empty() || c.boxes_on_disk ||
+           !c.instances.empty() || !c.polys.empty() || !c.texts.empty();
+}
+
+static inline LdbCell* ldb_find_cell_with_libs(LdbFile* f, const std::string& cname) {
+    if (!f) return nullptr;
+    auto it = f->cell_index.find(cname);
+    if (it != f->cell_index.end()) {
+        LdbCell* c = &f->cells[it->second];
+        if (ldb_cell_nonempty(*c) || f->external_libs.empty()) return c;
+        for (auto rit = f->external_libs.rbegin(); rit != f->external_libs.rend(); ++rit) {
+            LdbFile* lib = *rit;
+            if (!lib || lib == f) continue;
+            auto lit = lib->cell_index.find(cname);
+            if (lit != lib->cell_index.end() && ldb_cell_nonempty(lib->cells[lit->second]))
+                return &lib->cells[lit->second];
+        }
+        return c;
+    }
+    for (auto rit = f->external_libs.rbegin(); rit != f->external_libs.rend(); ++rit) {
+        LdbFile* lib = *rit;
+        if (!lib || lib == f) continue;
+        auto lit = lib->cell_index.find(cname);
+        if (lit != lib->cell_index.end() && ldb_cell_nonempty(lib->cells[lit->second]))
+            return &lib->cells[lit->second];
+    }
+    return nullptr;
+}
 
 static inline void ldb_extent_add_point(ldb_extent_t& e, int64_t x, int64_t y) {
     if (!e.valid) { e.xmin=e.xmax=x; e.ymin=e.ymax=y; e.valid=1; }

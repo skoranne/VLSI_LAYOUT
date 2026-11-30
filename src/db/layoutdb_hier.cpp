@@ -78,12 +78,12 @@ static bool cell_extent_flat(LdbFile* f, const std::string& cname,
                              ldb_extent_t& out){
     auto mit = memo.find(cname);
     if(mit != memo.end()){ out = mit->second; return out.valid; }
-    auto it = f->cell_index.find(cname);
-    if(it == f->cell_index.end()){ out.valid=0; memo[cname]=out; return false; }
+    LdbCell* cp = ldb_find_cell_with_libs(f, cname);
+    if(!cp){ out.valid=0; memo[cname]=out; return false; }
     // cycle guard
     if(visiting.count(cname)){ out.valid=0; return false; }
     visiting.insert(cname);
-    auto& cell = f->cells[it->second];
+    auto& cell = *cp;
     ldb_extent_t ext{0,0,0,0,0};
     // local geometry bbox
     {
@@ -118,11 +118,11 @@ static bool cell_extent_flat(LdbFile* f, const std::string& cname,
 static void hier_iter_cell(LdbFile* f, const std::string& cname, const ldbflat::Affine& cur_tr,
                            int depth, int max_depth, ldb_box_cb cb, void* ud,
                            std::set<std::string>& visiting, int64_t& approx){
-    auto it = f->cell_index.find(cname);
-    if(it == f->cell_index.end()) return;
+    LdbCell* cp = ldb_find_cell_with_libs(f, cname);
+    if(!cp) return;
     if(visiting.count(cname)) return; // cycle guard
     visiting.insert(cname);
-    auto& cell = f->cells[it->second];
+    auto& cell = *cp;
     // emit local geometry transformed
     {
         std::vector<LdbBoxElem> scratch;
@@ -268,9 +268,9 @@ extern "C" int64_t ldb_cell_placements(ldb_file_t* fh, const char* cell){
 extern "C" int ldb_iterate_cell_view(ldb_file_t* fh, const char* cell, ldb_box_cb cb, void* ud){
     auto* f=(LdbFile*)fh; if(!f||!cb) return -1;
     std::string name = resolve_cell(fh, cell);
-    auto it = f->cell_index.find(name);
-    if(it == f->cell_index.end()) return -2;
-    auto& c = f->cells[it->second];
+    LdbCell* cp = ldb_find_cell_with_libs(f, name);
+    if(!cp) return -2;
+    auto& c = *cp;
     {
         std::vector<LdbBoxElem> scratch;
         for(auto& b : cell_boxes(c, scratch)) if(b.kind <= 2) cb(ud, name.c_str(), b.layer, b.datatype, b.kind, b.x1,b.y1,b.x2,b.y2);
@@ -300,11 +300,11 @@ static const LayerCount& flat_counts(LdbFile* f, const std::string& cname,
     static const LayerCount empty;
     auto m = memo.find(cname);
     if(m != memo.end()) return m->second;
-    auto it = f->cell_index.find(cname);
-    if(it == f->cell_index.end() || visiting.count(cname)) return empty;
+    LdbCell* cp = ldb_find_cell_with_libs(f, cname);
+    if(!cp || visiting.count(cname)) return empty;
     visiting.insert(cname);
     LayerCount cnt;
-    auto& c = f->cells[it->second];
+    auto& c = *cp;
     {
         std::vector<LdbBoxElem> scratch;
         for(auto& b : cell_boxes(c, scratch)) if(b.kind <= 2) ++cnt[{b.layer,b.datatype}];
@@ -321,8 +321,8 @@ static const LayerCount& flat_counts(LdbFile* f, const std::string& cname,
 extern "C" int ldb_layer_summary_hier(ldb_file_t* fh, const char* cell, ldb_layer_summary_cb cb, void* ud){
     auto* f=(LdbFile*)fh; if(!f||!cb) return -1;
     std::string name = resolve_cell(fh, cell);
-    auto it = f->cell_index.find(name);
-    if(it == f->cell_index.end()) return -2;
+    LdbCell* root_cp = ldb_find_cell_with_libs(f, name);
+    if(!root_cp) return -2;
     std::unordered_map<std::string, LayerCount> memo;
     std::set<std::string> visiting;
     LayerCount flat = flat_counts(f, name, memo, visiting);
@@ -330,22 +330,21 @@ extern "C" int ldb_layer_summary_hier(ldb_file_t* fh, const char* cell, ldb_laye
     LayerCount own;
     {
         std::vector<LdbBoxElem> scratch;
-        for(auto& b : cell_boxes(f->cells[it->second], scratch)) if(b.kind <= 2) ++own[{b.layer,b.datatype}];
+        for(auto& b : cell_boxes(*root_cp, scratch)) if(b.kind <= 2) ++own[{b.layer,b.datatype}];
     }
     std::set<std::string> below; std::vector<std::string> stack{name};
     while(!stack.empty()){
         std::string n = stack.back(); stack.pop_back();
         if(!below.insert(n).second) continue;
-        auto ci = f->cell_index.find(n);
-        if(ci == f->cell_index.end()) continue;
-        for(auto& in : f->cells[ci->second].instances) stack.push_back(in.ref_name);
+        LdbCell* cp = ldb_find_cell_with_libs(f, n);
+        if(!cp) continue;
+        for(auto& in : cp->instances) stack.push_back(in.ref_name);
     }
     LayerCount ncells;
     for(auto& n : below){
-        auto ci = f->cell_index.find(n);
-        if(ci == f->cell_index.end()) continue;
-        auto& lc = f->cells[ci->second];
-        for(auto& kv : lc.layer_ext) if(kv.second.valid) ++ncells[kv.first];
+        LdbCell* cp = ldb_find_cell_with_libs(f, n);
+        if(!cp) continue;
+        for(auto& kv : cp->layer_ext) if(kv.second.valid) ++ncells[kv.first];
     }
     for(auto& kv : flat){
         auto o = own.find(kv.first); auto nc = ncells.find(kv.first);
@@ -357,9 +356,9 @@ extern "C" int ldb_layer_summary_hier(ldb_file_t* fh, const char* cell, ldb_laye
 extern "C" int ldb_iterate_placements(ldb_file_t* fh, const char* cell, ldb_placement_cb cb, void* ud){
     auto* f=(LdbFile*)fh; if(!f||!cb) return -1;
     std::string name = resolve_cell(fh, cell);
-    auto it = f->cell_index.find(name);
-    if(it == f->cell_index.end()) return -2;
-    auto& c = f->cells[it->second];
+    LdbCell* cp = ldb_find_cell_with_libs(f, name);
+    if(!cp) return -2;
+    auto& c = *cp;
     std::unordered_map<std::string, ldb_extent_t> memo;
     for(auto& in : c.instances){
         ldb_extent_t e{0,0,0,0,0};

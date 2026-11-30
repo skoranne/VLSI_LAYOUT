@@ -239,6 +239,22 @@ extern "C" ldb_file_t* ldb_open_opts(const char* path, const ldb_open_opts_t* op
     return do_open(path, opts, errbuf, errbuf_sz);
 }
 
+extern "C" int ldb_attach_library(ldb_file_t* fh, ldb_file_t* libh) {
+    auto* f = (LdbFile*)fh;
+    auto* lib = (LdbFile*)libh;
+    if (!f || !lib || f == lib) return -1;
+    for (auto* existing : f->external_libs) {
+        if (existing == lib) return 0;
+    }
+    if (f->dbu_per_micron > 0.0 && lib->dbu_per_micron > 0.0 &&
+        std::fabs(f->dbu_per_micron - lib->dbu_per_micron) > 1e-6 * std::max(f->dbu_per_micron, lib->dbu_per_micron)) {
+        fprintf(stderr, "WARNING: ldb_attach_library: DBU mismatch (%.6g vs %.6g steps/um)\n",
+                f->dbu_per_micron, lib->dbu_per_micron);
+    }
+    f->external_libs.push_back(lib);
+    return 0;
+}
+
 extern "C" void ldb_close(ldb_file_t* fh) {
     auto* f = (LdbFile*)fh; if(!f) return;
     if (f->map && f->map!=MAP_FAILED) ::munmap(f->map, f->size);
@@ -358,22 +374,21 @@ static std::vector<size_t> ldb_flat_roots(LdbFile* f){
     return roots;
 }
 
-// Walk the hierarchy below `ci` with the composed map `acc` (see flat_xform.hpp): `leaf` is
+// Walk the hierarchy below `cname` with the composed map `acc` (see flat_xform.hpp): `leaf` is
 // called for every cell reached, with the map of that cell into the root.
 template <class Leaf>
-static void ldb_flat_walk(LdbFile* f, size_t ci, const ldbflat::Affine& acc, std::vector<char>& on_stack, Leaf& leaf){
-    if(ci >= f->cells.size() || on_stack[ci]) return;      // cycle guard
-    on_stack[ci] = 1;
-    auto& c = f->cells[ci];
-    leaf(c, acc);
-    for(const auto& inst: c.instances){
-        auto it = f->cell_index.find(inst.ref_name);
-        if(it == f->cell_index.end()) continue;
+static void ldb_flat_walk(LdbFile* f, const std::string& cname, const ldbflat::Affine& acc,
+                          std::unordered_set<std::string>& on_stack, Leaf& leaf){
+    LdbCell* cp = ldb_find_cell_with_libs(f, cname);
+    if(!cp || on_stack.count(cname)) return;      // missing or cycle guard
+    on_stack.insert(cname);
+    leaf(*cp, acc);
+    for(const auto& inst: cp->instances){
         for(int64_t row=0; row<std::max<int64_t>(1,inst.tr.rows); row++)
             for(int64_t col=0; col<std::max<int64_t>(1,inst.tr.cols); col++)
-                ldb_flat_walk(f, it->second, ldbflat::compose(acc, ldbflat::from_placement(inst.tr, col, row)), on_stack, leaf);
+                ldb_flat_walk(f, inst.ref_name, ldbflat::compose(acc, ldbflat::from_placement(inst.tr, col, row)), on_stack, leaf);
     }
-    on_stack[ci] = 0;
+    on_stack.erase(cname);
 }
 
 // Flattened boxes from the top cell(s), labelled with the top cell name. Orthogonal
@@ -382,7 +397,7 @@ static void ldb_flat_walk(LdbFile* f, size_t ci, const ldbflat::Affine& acc, std
 extern "C" int ldb_iterate_boxes_flat(ldb_file_t* fh, ldb_box_cb cb, void* ud){
     auto* f=(LdbFile*)fh; if(!f||!cb) return -1;
     int64_t approx = 0;
-    std::vector<char> on_stack(f->cells.size(), 0);
+    std::unordered_set<std::string> on_stack;
     std::vector<ldbgeom::Rect> strips;
     for(size_t root: ldb_flat_roots(f)){
         const char* top_cell = f->cells[root].name.c_str();
@@ -404,7 +419,7 @@ extern "C" int ldb_iterate_boxes_flat(ldb_file_t* fh, ldb_box_cb cb, void* ud){
                 }
             }
         };
-        ldb_flat_walk(f, root, ldbflat::Affine(), on_stack, leaf);
+        ldb_flat_walk(f, f->cells[root].name, ldbflat::Affine(), on_stack, leaf);
     }
     if(approx > 0)
         fprintf(stderr, "WARNING: ldb_iterate_boxes_flat: %lld boxes under non-orthogonal placements "
@@ -449,7 +464,7 @@ extern "C" int ldb_iterate_polygons(ldb_file_t* fh, ldb_poly_cb cb, void* ud){
 // emitted as their outline polygons (ldbflat::path_outline), not as centrelines.
 extern "C" int ldb_iterate_polygons_flat(ldb_file_t* fh, ldb_poly_cb cb, void* ud){
     auto* f=(LdbFile*)fh; if(!f||!cb) return -1;
-    std::vector<char> on_stack(f->cells.size(), 0);
+    std::unordered_set<std::string> on_stack;
     std::vector<int64_t> xs, ys;
     std::vector<std::vector<LdbPoint>> outl;
     for(size_t root: ldb_flat_roots(f)){
@@ -479,7 +494,7 @@ extern "C" int ldb_iterate_polygons_flat(ldb_file_t* fh, ldb_poly_cb cb, void* u
                 for(auto& b: ldb_load_boxes_on_demand(c)) emit_box(acc, b);
             }
         };
-        ldb_flat_walk(f, root, ldbflat::Affine(), on_stack, leaf);
+        ldb_flat_walk(f, f->cells[root].name, ldbflat::Affine(), on_stack, leaf);
     }
     return 0;
 }
@@ -494,7 +509,7 @@ extern "C" int ldb_iterate_texts(ldb_file_t* fh, ldb_text_cb cb, void* ud) {
 
 extern "C" int ldb_iterate_texts_flat(ldb_file_t* fh, ldb_text_cb cb, void* ud) {
     auto* f = (LdbFile*)fh; if (!f || !cb) return -1;
-    std::vector<char> on_stack(f->cells.size(), 0);
+    std::unordered_set<std::string> on_stack;
     for (size_t root : ldb_flat_roots(f)) {
         const char* top_cell = f->cells[root].name.c_str();
         auto leaf = [&](LdbCell& c, const ldbflat::Affine& acc) {
@@ -504,7 +519,7 @@ extern "C" int ldb_iterate_texts_flat(ldb_file_t* fh, ldb_text_cb cb, void* ud) 
                 cb(ud, top_cell, t.layer, t.texttype, x, y, t.str.c_str());
             }
         };
-        ldb_flat_walk(f, root, ldbflat::Affine(), on_stack, leaf);
+        ldb_flat_walk(f, f->cells[root].name, ldbflat::Affine(), on_stack, leaf);
     }
     return 0;
 }
