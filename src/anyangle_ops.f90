@@ -30,6 +30,7 @@ module AnyAngleOpsModule
   use TrapPNumModule
   use TrapTopoModule
   use TrapMorphModule
+  use TrapCompactModule, only: TrapColdDecode
   use TrapPredModule
   implicit none
   private
@@ -307,7 +308,7 @@ contains
     type(TrapList) :: res(1)
     type(TrapMergeStats) :: st
     integer(int32) :: ops(1)
-    real(real64) :: t0
+    real(real64) :: t0, tp, tb, ts
     t0 = omp_get_wtime()
     status = 0
     call layer_polys(A, npA, poA, xA, yA)
@@ -317,9 +318,11 @@ contains
     else
        call layer_polys(B, npB, poB, xB, yB)
     end if
+    tp = omp_get_wtime()
     ops(1) = op
     st = TrapMergeStats()
     call TrapBooleanPolygons(npA, poA, xA, yA, npB, poB, xB, yB, 1, ops, res, st, status)
+    tb = omp_get_wtime()
     deallocate(poA, xA, yA, poB, xB, yB)
     if (status /= 0 .or. st%anomalies /= 0) then
        write(*, '(A,I0,A,I0)') 'ERROR: anyangle Boolean failed: status=', status, ' anomalies=', st%anomalies
@@ -328,10 +331,43 @@ contains
        return
     end if
     call store_traps(out, res(1)%t, res(1)%n)
+    call aa_release_heap()
+    ts = omp_get_wtime()
+    if (aa_profile()) write(*, '(A,11(A,F0.3))') 'PROFILE: anyangle bool', ' polys=', tp - t0, &
+         ' edges=', st%t_edges, ' grid=', st%t_grid, ' cross=', st%t_cross, ' hot=', st%t_hot, &
+         ' hits=', st%t_hits, ' frag=', st%t_frag, ' sweep=', st%t_sweep, ' stitch=', st%t_stitch, &
+         ' store=', ts - tb, ' total=', ts - t0
     write(*, '(A,I0,A,I0,A,I0,A,I0,A,I0,A,F0.3,A)') 'INFO: anyangle op=', op, ' polygons=', st%polygons, &
          ' crossings=', st%crossings, ' inexact=', st%crossings_inexact, ' trapezoids=', res(1)%n, &
          ' (', omp_get_wtime() - t0, ' s)'
   end subroutine AnyAngleBoolean
+
+  !> After an any-angle operation: drop the sweep arenas and return free heap pages to the OS
+  !> (glibc keeps freed blocks of the per-thread arenas; on a shared machine the resident set
+  !> would otherwise stay at the high-water mark of the largest operation).
+  subroutine aa_release_heap()
+    interface
+       integer(c_int) function malloc_trim(pad) bind(c, name='malloc_trim')
+         import :: c_int, c_size_t
+         integer(c_size_t), value :: pad
+       end function malloc_trim
+    end interface
+    integer(c_int) :: r
+    call TrapReleaseArenas()
+    r = malloc_trim(0_c_size_t)
+  end subroutine aa_release_heap
+
+  logical function aa_profile()
+    character(len=8) :: v
+    integer :: ln, ist
+    logical, save :: init = .false., on = .false.
+    if (.not. init) then
+       call get_environment_variable('MAGPARSER_AA_PROFILE', v, ln, ist)
+       on = (ist == 0 .and. ln > 0 .and. v(1:1) /= '0')
+       init = .true.
+    end if
+    aa_profile = on
+  end function aa_profile
 
   !> Store a canonical trapezoid set in L: all boxes -> box layer, else any-angle layer.
   subroutine store_traps(L, t, n)
@@ -392,7 +428,11 @@ contains
     integer(int32), allocatable :: rec(:, :)
     integer(c_int64_t) :: st(8)
     type(c_ptr) :: h
-    if (L%raw_np > 0) then                       !> loaded any-angle layer: its source polygons
+    if (L%raw_np > 0 .and. L%raw_cache_n >= 0 .and. L%raw_cache_n /= L%n_traps) then
+       deallocate(L%raw_off, L%raw_x, L%raw_y)   !> stale outline cache
+       L%raw_np = 0; L%raw_cache_n = -1
+    end if
+    if (L%raw_np > 0) then                       !> loaded any-angle layer (source polygons) or cached outlines
        np = L%raw_np
        ntv = L%raw_off(np + 1) - 1
        allocate(poff(np + 1), px(max(ntv, 1_int64)), py(max(ntv, 1_int64)))
@@ -408,6 +448,7 @@ contains
     nb = L%n_used
     nt = 0; ntv = 0
     if (L%n_traps > 0) then
+       call TrapLayerWarm(L)
        call TrapRecords(L%traps, L%n_traps, rec)
        st = 0
        h = ldb_trapset_polys(L%n_traps, rec, st)
@@ -438,8 +479,26 @@ contains
     if (nt > 0) then
        px(v0 + 1:v0 + ntv) = tx(1:ntv); py(v0 + 1:v0 + ntv) = ty(1:ntv)
        deallocate(tpo, tx, ty)
+       !> a result layer is usually an operand of several later operations (memoised CTR
+       !> sub-terms): keep its outlines so the trapezoid -> polygon export runs once
+       if (nb == 0 .and. aa_polycache()) then
+          call store_raw(L, np, poff, px, py)
+          L%raw_cache_n = L%n_traps
+       end if
     end if
   end subroutine layer_polys
+
+  logical function aa_polycache()
+    character(len=8) :: v
+    integer :: ln, ist
+    logical, save :: init = .false., on = .true.
+    if (.not. init) then
+       call get_environment_variable('MAGPARSER_AA_POLYCACHE', v, ln, ist)
+       if (ist == 0 .and. ln > 0) on = v(1:1) /= '0'
+       init = .true.
+    end if
+    aa_polycache = on
+  end function aa_polycache
 
   ! ------------------------------------------------------------------ topologicals
 
@@ -738,6 +797,7 @@ contains
     integer(int64), allocatable :: poff(:), px(:), py(:)
     type(TrapMergeStats) :: st
     status = 0
+    call TrapLayerWarm(L)
     if (L%n_traps > 0) then
        n = L%n_traps
        allocate(t(n)); t(1:n) = L%traps(1:n)
@@ -783,6 +843,7 @@ contains
     type(LayerMeasures), intent(out) :: m
     type(TrapPolys) :: P
     integer(int64) :: a2
+    call TrapLayerWarm(L)
     call TrapPNum(L%traps, L%n_traps, P)
     call TrapPolyOutline(L%traps, L%n_traps, P)
     m%boxes = L%n_traps
@@ -801,7 +862,18 @@ contains
   integer(int64) function AnyAngleDigest(L) result(h)
     type(Layer), intent(in) :: L
     integer(int64) :: i
+    type(Trapezoid), allocatable :: tw(:)
+    integer :: st
     h = 0
+    if (L%is_tcold) then                         !> digest of a cold layer: decode a private copy
+       call TrapColdDecode(L%tcold, tw, st)
+       !$omp parallel do reduction(+:h)
+       do i = 1, L%n_traps
+          h = h + trap_hash(tw(i))
+       end do
+       !$omp end parallel do
+       return
+    end if
     !$omp parallel do reduction(+:h)
     do i = 1, L%n_traps
        h = h + trap_hash(L%traps(i))

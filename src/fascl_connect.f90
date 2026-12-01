@@ -374,6 +374,7 @@ contains
     else
        S%n = L%n_used
     end if
+    if( L%is_tcold ) error stop "layer_pieces: cold trapezoid layer (LayerEnsureProperties warms it)"
     allocate( S%t(max(S%n,1_int64)), S%ord(max(S%n,1_int64)), S%x1(max(S%n,1_int64)), &
          S%y1(max(S%n,1_int64)), S%x2(max(S%n,1_int64)), S%y2(max(S%n,1_int64)) )
     !$omp parallel do

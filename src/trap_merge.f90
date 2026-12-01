@@ -120,7 +120,7 @@ module TrapMergeModule
   type(Sweep), allocatable, save :: g_sw(:)
 
   public :: TrapMergePolygons, TrapBuildEdges, TrapSnapRound, TrapSweepUnion
-  public :: TrapBooleanPolygons
+  public :: TrapBooleanPolygons, TrapReleaseArenas
   public :: TrapMergeStatsLine, TrapConcatEdges, TrapInside, wpack, wunpack, free_set
 
 
@@ -214,6 +214,12 @@ contains
     call free_set(F)
     st%t_total = omp_get_wtime() - t0
   end subroutine TrapBooleanPolygons
+
+  !> Free the per-thread sweep arenas (kept between the bands of one operation; between
+  !> operations they only pin the high-water mark of the largest band ever swept).
+  subroutine TrapReleaseArenas()
+    if (allocated(g_sw)) deallocate(g_sw)
+  end subroutine TrapReleaseArenas
 
   function TrapMergeStatsLine(st) result(s)
     type(TrapMergeStats), intent(in) :: st

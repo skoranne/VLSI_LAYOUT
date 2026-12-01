@@ -30,14 +30,17 @@ L2 = 'A=L65_D20,B=L66_D20'
 L3 = 'A=L65_D20,B=L66_D20,C=L68_D16'
 
 
-def case(name, tier, layers, rtier, design=None, array=None, anyangle=False, thin='0', per_ctr=400, shard=None):
+def case(name, tier, layers, rtier, design=None, array=None, anyangle=False, thin='0', per_ctr=400, shard=None,
+         script=None):
     return dict(name=name, tier=tier, layers=layers, rtier=rtier, design=design, array=array,
-                anyangle=anyangle, thin=thin, per_ctr=per_ctr, shard=shard)
+                anyangle=anyangle, thin=thin, per_ctr=per_ctr, shard=shard, script=script)
 
 
 def cases():
     C = [
         # ---- quick (minutes): run before every acceptance test
+        case('q_cgal_gold_clips', 'quick', '', '', script=[os.path.join(HERE, 'cgal_gold', 'run_cgal_gold.sh'),
+                                                             '--xcheck', '12']),
         case('q_sdt_r000_box4', 'quick', L4, 'quick', design=SDT),
         case('q_sdt16s_r090_aa', 'quick', L2, 'quick', design=SDT16S % 90, anyangle=True),
         case('q_sdt16s_r015_aa', 'quick', L2, 'quick', design=SDT16S % 15, anyangle=True, thin='auto'),
@@ -73,6 +76,13 @@ def cases():
 def run_case(c, out, exe, mw):
     d = os.path.join(out, c['name'])
     os.makedirs(d, exist_ok=True)
+    if c['script']:
+        t0 = time.time()
+        p = subprocess.run(c['script'], capture_output=True, text=True)
+        open(os.path.join(d, 'run.out'), 'w').write(p.stdout + p.stderr)
+        info = [l for l in p.stdout.splitlines() if l.startswith('==') or 'FAIL' in l][:12]
+        return dict(name=c['name'], status='PASS' if p.returncode == 0 else 'FAIL', rc=p.returncode,
+                    seconds=round(time.time() - t0, 1), info=info)
     g = [sys.executable, GEN, 'gen', '--out', d, '--layers', c['layers'], '--tier', c['rtier'],
          '--per-ctr', str(c['per_ctr']), '--thin', c['thin']]
     g += ['--array', c['array'][0], c['array'][1]] if c['array'] else ['--design', c['design']]
@@ -113,7 +123,7 @@ def main():
         sel = [c for c in cases() if c['name'] in want]
     if a.cmd == 'list':
         for c in sel:
-            src = c['array'][0] + ' [' + c['array'][1] + ']' if c['array'] else c['design']
+            src = ' '.join(c['script']) if c['script'] else (c['array'][0] + ' [' + c['array'][1] + ']' if c['array'] else c['design'])
             print(f"{c['name']:34s} {c['rtier']:5s} thin={c['thin']:4s} {c['layers']:40s} {src}")
         print(f'{len(sel)} case(s) in tier {a.tier}')
         return

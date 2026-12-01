@@ -644,8 +644,8 @@ int trapset_run(int64_t n, const int32_t* rec, int64_t* stats, TrapSink& sink) {
     int nth = (int)std::thread::hardware_concurrency();
     if (const char* e = std::getenv("OMP_NUM_THREADS")) { int v = std::atoi(e); if (v > 0) nth = v; }
     nth = std::max(1, nth);
-    auto parallel_for = [&](int64_t cnt, const std::function<void(int64_t, int64_t)>& f) {
-        const int k = (int)std::max<int64_t>(1, std::min<int64_t>(nth, cnt / 65536 + 1));
+    auto parallel_for = [&](int64_t cnt, const std::function<void(int64_t, int64_t)>& f, int64_t grain = 65536) {
+        const int k = (int)std::max<int64_t>(1, std::min<int64_t>(nth, cnt / grain + 1));
         std::vector<std::thread> th;
         for (int t = 0; t < k; ++t) th.emplace_back([&, t]() { f(cnt * t / k, cnt * (t + 1) / k); });
         for (auto& x : th) x.join();
@@ -663,6 +663,7 @@ int trapset_run(int64_t n, const int32_t* rec, int64_t* stats, TrapSink& sink) {
             rat[(size_t)i] = (char)m;
         }
     });
+    const double tj_rat = secs(tA);
     // Join across rational corners: a bottom corner (row y1) and a top corner (row y2) of the
     // trapezoid below, on the same side line, must pair up one to one. Entries are sorted by a
     // 64-bit hash of (row, line, side); equal hashes are compared exactly.
@@ -692,43 +693,75 @@ int trapset_run(int64_t n, const int32_t* rec, int64_t* stats, TrapSink& sink) {
             }
         }
     });
-    // bucket by the top 12 hash bits, sort buckets in parallel
+    const double tj_ent = secs(tA);
+    // bucket by the top 12 hash bits (parallel counting scatter), sort buckets in parallel
+    const int NB = 4096;
+    std::vector<int64_t> bc((size_t)NB + 1, 0);
     {
-        const int NB = 4096;
-        std::vector<int64_t> bc((size_t)NB + 1, 0);
-        for (auto& e : E) bc[(size_t)(e.h >> 52) + 1]++;
-        for (int b = 0; b < NB; ++b) bc[(size_t)b + 1] += bc[(size_t)b];
+        const int nt = (int)std::max<int64_t>(1, std::min<int64_t>(nth, ne / 65536 + 1));
+        std::vector<std::vector<int64_t>> tc((size_t)nt, std::vector<int64_t>((size_t)NB, 0));
+        auto rng = [&](int t, int64_t& a, int64_t& b) { a = ne * t / nt; b = ne * (t + 1) / nt; };
+        { std::vector<std::thread> th;
+          for (int t = 0; t < nt; ++t) th.emplace_back([&, t]() { int64_t a, b; rng(t, a, b);
+              for (int64_t i = a; i < b; ++i) tc[(size_t)t][(size_t)(E[(size_t)i].h >> 52)]++; });
+          for (auto& x : th) x.join(); }
+        for (int b = 0; b < NB; ++b) {
+            int64_t sum = 0;
+            for (int t = 0; t < nt; ++t) sum += tc[(size_t)t][(size_t)b];
+            bc[(size_t)b + 1] = bc[(size_t)b] + sum;
+        }
+        // per-thread write cursors: bucket start + counts of lower threads (stable order)
+        for (int b = 0; b < NB; ++b) {
+            int64_t pos = bc[(size_t)b];
+            for (int t = 0; t < nt; ++t) { const int64_t c = tc[(size_t)t][(size_t)b]; tc[(size_t)t][(size_t)b] = pos; pos += c; }
+        }
         std::vector<Ent> S2((size_t)ne);
-        { std::vector<int64_t> pos(bc.begin(), bc.end() - 1);
-          for (auto& e : E) S2[(size_t)pos[(size_t)(e.h >> 52)]++] = e; }
+        { std::vector<std::thread> th;
+          for (int t = 0; t < nt; ++t) th.emplace_back([&, t]() { int64_t a, b; rng(t, a, b);
+              for (int64_t i = a; i < b; ++i) S2[(size_t)tc[(size_t)t][(size_t)(E[(size_t)i].h >> 52)]++] = E[(size_t)i]; });
+          for (auto& x : th) x.join(); }
         E.swap(S2);
         auto lt = [](const Ent& a, const Ent& b) { return a.h != b.h ? a.h < b.h : (a.top != b.top ? a.top < b.top : a.id < b.id); };
         parallel_for(NB, [&](int64_t a, int64_t b) {
             for (int64_t q = a; q < b; ++q) std::sort(E.begin() + bc[(size_t)q], E.begin() + bc[(size_t)q + 1], lt);
-        });
+        }, 1);
     }
+    const double tj_sort = secs(tA);
     std::vector<int64_t> par((size_t)n);
     std::iota(par.begin(), par.end(), (int64_t)0);
-    for (int64_t p = 0; p < ne;) {
-        int64_t q = p;
-        while (q < ne && E[(size_t)q].h == E[(size_t)p].h) ++q;
-        // pair every top corner with the bottom corner of the same exact key
-        for (int64_t a = p; a < q; ++a) {
-            if (!E[(size_t)a].top) continue;
-            const LineKey ka = key_of(E[(size_t)a].id, 1, E[(size_t)a].right);
-            int64_t m = -1;
-            for (int64_t b = p; b < q; ++b) {
-                if (E[(size_t)b].top || E[(size_t)b].right != E[(size_t)a].right || E[(size_t)b].id < 0) continue;
-                if (key_of(E[(size_t)b].id, 0, E[(size_t)b].right) == ka) { m = b; break; }
+    // pair every top corner with the bottom corner of the same exact key. Equal-hash runs never
+    // straddle a bucket, so buckets are matched in parallel; the matches (top id -> bottom id,
+    // stored in the top entry) are then joined by a serial union-find in bucket order.
+    std::vector<int64_t> mate((size_t)ne, -1);
+    std::atomic<int64_t> pair_anom{0};
+    parallel_for(NB, [&](int64_t qa, int64_t qb) {
+        int64_t an = 0;
+        for (int64_t p = bc[(size_t)qa]; p < bc[(size_t)qb];) {
+            int64_t q = p;
+            while (q < bc[(size_t)qb] && E[(size_t)q].h == E[(size_t)p].h) ++q;
+            for (int64_t a = p; a < q; ++a) {
+                if (!E[(size_t)a].top) continue;
+                const LineKey ka = key_of(E[(size_t)a].id, 1, E[(size_t)a].right);
+                int64_t m = -1;
+                for (int64_t b = p; b < q; ++b) {
+                    if (E[(size_t)b].top || E[(size_t)b].right != E[(size_t)a].right || E[(size_t)b].id < 0) continue;
+                    if (key_of(E[(size_t)b].id, 0, E[(size_t)b].right) == ka) { m = b; break; }
+                }
+                if (m < 0) { an++; continue; }
+                mate[(size_t)a] = E[(size_t)m].id;
+                E[(size_t)m].id = -1 - E[(size_t)m].id;         // consumed
             }
-            if (m < 0) { out.st.anomalies++; continue; }
-            par[(size_t)find(par, E[(size_t)a].id)] = find(par, E[(size_t)m].id);
-            E[(size_t)m].id = -1 - E[(size_t)m].id;             // consumed
+            for (int64_t b = p; b < q; ++b) if (!E[(size_t)b].top && E[(size_t)b].id >= 0) an++;
+            p = q;
         }
-        for (int64_t b = p; b < q; ++b) if (!E[(size_t)b].top && E[(size_t)b].id >= 0) out.st.anomalies++;
-        p = q;
-    }
+        pair_anom += an;
+    }, 1);
+    out.st.anomalies += pair_anom.load();
+    for (int64_t a = 0; a < ne; ++a)
+        if (mate[(size_t)a] >= 0) par[(size_t)find(par, E[(size_t)a].id)] = find(par, mate[(size_t)a]);
+    { std::vector<int64_t>().swap(mate); }
     { std::vector<Ent>().swap(E); }
+    const double tj_pair = secs(tA);
     // groups
     std::vector<int64_t> root((size_t)n), cnt((size_t)n, 0);
     for (int64_t i = 0; i < n; ++i) { root[(size_t)i] = find(par, i); cnt[(size_t)root[(size_t)i]]++; }
@@ -800,7 +833,8 @@ int trapset_run(int64_t n, const int32_t* rec, int64_t* stats, TrapSink& sink) {
     }
     if (dump) std::fclose(dump);
     if (std::getenv("LDB_TRAPOUT_TIMING"))
-        std::fprintf(stderr, "trapset: join %.3f s, polygons %.3f s (%d threads), write %.3f s\n", t_join, t_poly, nth, secs(tC));
+        std::fprintf(stderr, "trapset: join %.3f s (rat %.3f ent %.3f sort %.3f pair %.3f), polygons %.3f s (%d threads), write %.3f s\n",
+                     t_join, tj_rat, tj_ent, tj_sort, tj_pair, t_poly, nth, secs(tC));
     if (stats) {
         stats[0] = out.st.trap_records; stats[1] = out.st.polygons; stats[2] = out.st.poly_vertices;
         stats[3] = out.st.groups; stats[4] = out.st.holes; stats[5] = out.st.max_group; stats[6] = out.st.anomalies;

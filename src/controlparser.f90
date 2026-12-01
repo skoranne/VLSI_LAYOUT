@@ -39,6 +39,7 @@ module ControlModule
   use PropOasisModule
   use AnyAngleOpsModule
   use ArrayStmtModule, only: ArrayDeclToHier
+  use TrapCompactModule, only: TrapColdBytes
   use iso_fortran_env, only: int32, int64, real64
   implicit none
   public :: ParseControlFile, GetLayerFromDBName
@@ -503,6 +504,7 @@ contains
     minx = 0; miny = 0; maxx = 0; maxy = 0
     associate( L => design_dbs(dbi)%layers(li) )
       if( L%is_compact ) call LayerExpand( L )
+      call TrapLayerWarm( L )
       if( LayerIsAnyAngle( L ) ) then
          ! compute from traps if present, else boxes
          if( L%n_traps > 0 ) then
@@ -2693,6 +2695,13 @@ contains
           if( .not. allocated( dbs(d)%layers ) ) cycle
           do l = 1, size( dbs(d)%layers )
              associate( L_ => dbs(d)%layers(l) )
+               if( L_%n_traps >= 65536_int64 .and. .not. L_%is_tcold ) then   !> warm trapezoid layer
+                  total = total + TrapLayerExpandedBytes( L_ )
+                  if( L_%last_use < oldest ) then
+                     oldest = L_%last_use; bd = d; bl = l
+                  end if
+                  cycle
+               end if
                if( L_%is_compact .or. L_%n_used < 65536_int64 ) cycle
                total = total + LayerExpandedBytes( L_ )
                if( L_%last_use < oldest ) then
@@ -2701,11 +2710,54 @@ contains
              end associate
           end do
        end do
+       if( mem_report_on() ) call mem_report( dbs, ndb, total )
        if( total <= budget .or. bd == 0 ) exit
+       if( dbs(bd)%layers(bl)%n_traps >= 65536_int64 .and. .not. dbs(bd)%layers(bl)%is_tcold ) then
+          call TrapLayerCold( dbs(bd)%layers(bl) )
+          if( .not. dbs(bd)%layers(bl)%is_tcold ) dbs(bd)%layers(bl)%last_use = huge(oldest)
+          cycle
+       end if
        call LayerCompact( dbs(bd)%layers(bl) )
        if( .not. dbs(bd)%layers(bl)%is_compact ) dbs(bd)%layers(bl)%last_use = huge(oldest)  !> not encodable: skip
     end do
   end subroutine enforce_compact_budget
+
+  logical function mem_report_on()
+    character(len=8) :: ev
+    integer :: evlen, evstat
+    logical, save :: init = .false., on = .false.
+    if( .not. init ) then
+       call get_environment_variable( 'MAGPARSER_MEM_REPORT', ev, evlen, evstat )
+       on = ( evstat == 0 .and. evlen > 0 .and. ev(1:1) /= '0' )
+       init = .true.
+    end if
+    mem_report_on = on
+  end function mem_report_on
+
+  !> MAGPARSER_MEM_REPORT=1: per-line layer memory census (warm/cold trapezoids, outline caches,
+  !> boxes, compact boxes) to find what holds the resident set.
+  subroutine mem_report( dbs, ndb, budget_total )
+    type(Design), intent(in), target :: dbs(:)
+    integer, intent(in) :: ndb
+    integer(kind=int64), intent(in) :: budget_total
+    integer(kind=int64) :: tw, tc, rw, bx, nl
+    integer :: d, l
+    tw = 0; tc = 0; rw = 0; bx = 0; nl = 0
+    do d = 1, min( ndb, size(dbs) )
+       if( .not. allocated( dbs(d)%layers ) ) cycle
+       do l = 1, size( dbs(d)%layers )
+          associate( L_ => dbs(d)%layers(l) )
+            if( allocated( L_%traps ) ) tw = tw + 40_int64 * size( L_%traps, kind=int64 )
+            if( L_%is_tcold ) tc = tc + TrapColdBytes( L_%tcold )
+            if( allocated( L_%raw_x ) ) rw = rw + 8_int64 * size( L_%raw_x, kind=int64 )
+            bx = bx + LayerExpandedBytes( L_ )
+            if( allocated( L_%traps ) .or. L_%is_tcold .or. L_%n_used > 0 ) nl = nl + 1
+          end associate
+       end do
+    end do
+    write(*,'(A,I0,A,5(F0.2,A),I0)') 'MEMREPORT layers=', nl, ' traps_warm=', tw/1.0d9, ' GB cold=', tc/1.0d9, &
+         ' GB raw=', rw/1.0d9, ' GB boxes=', bx/1.0d9, ' GB counted=', budget_total/1.0d9, ' GB', 0
+  end subroutine mem_report
 
   logical function dag_gc_enabled()
     character(len=8) :: ev

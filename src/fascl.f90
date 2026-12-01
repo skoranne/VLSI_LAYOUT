@@ -1586,6 +1586,7 @@ contains
     integer(int64) :: h, i
     logical :: dropped
     h = 0
+    call TrapLayerWarm( L )
     !$omp parallel do reduction(+:h)
     do i = 1, L%n_traps
        h = h + trap_hash( L%traps(i) )

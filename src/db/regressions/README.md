@@ -99,6 +99,14 @@ Acceptance gate for algorithmic changes: `src/regress/stress/accept.sh [quick|fu
   replicas), `full` (all relations), `rot400` (373 rotated MW/SDT16S designs, 1/20 shards),
   `large` (MW4x4 replicated 4x4 and 16x16 at 0/15/30 deg: extent/range gate today).
 - `memwatch.py`: SIGSTOP/SIGCONT on MemAvailable, kill on job RSS cap (shared GB10).
+- `cgal_gold/run_cgal_gold.sh [--xcheck N]`: exact CGAL (Epeck `Polygon_set_2`) golden over the
+  212 any-angle gold clips: E = A op B exactly, our result C must satisfy C in E(+)S_1/2 and
+  E(-)S_1/2 in C (exact Minkowski tube check, one snap rounding); exact areas cross-checked
+  against the independent Fraction gold (`regress/anyangle/gold/gold_check.py`). Today: 0 of 212
+  failures for the engine, KLayout's merged-then-Boolean flow leaves the 1/2 tube on 46.
+- Memory: idle trapezoid layers go to a lossless zstd cold form (`trap_compact.f90`, ~10.8 B per
+  trapezoid instead of 40) when the expanded working set exceeds `MAGPARSER_COMPACT_BUDGET_GB`.
+- Profiling: `MAGPARSER_AA_PROFILE=1` prints the per-phase time of every any-angle Boolean.
 
 CTR array replication (any angle):
 ```
