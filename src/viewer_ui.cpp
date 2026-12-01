@@ -102,7 +102,7 @@ ViewState g_state;
 
 // ------------------------------------------------------------------ commands to Fortran
 enum CmdKind { CMD_SET_VIEW = 1, CMD_FIT = 2, CMD_ZOOM = 3, CMD_CENTER = 4, CMD_LAYER = 5,
-               CMD_ALL_LAYERS = 6, CMD_SOLO = 7, CMD_PLACEMENT_AT = 8, CMD_QUIT = 10 };
+               CMD_ALL_LAYERS = 6, CMD_SOLO = 7, CMD_PLACEMENT_AT = 8, CMD_QUIT = 10, CMD_ERROR = 11 };
 struct Cmd {
     int id = 0, kind = 0;
     double a[4] = {0, 0, 0, 0};
@@ -366,6 +366,11 @@ const Tool TOOLS[] = {
     {"placement_at", "In a hierarchical (cell) view: the placement (instance name, cell, origin, orientation) "
                      "at (x, y) in micrometres.",
      R"({"type":"object","properties":{"x":{"type":"number"},"y":{"type":"number"}},"required":["x","y"]})", false},
+    {"goto_error", "With an error overlay (--errors FILE.oas from db_netxcheck / MAGPARSER exec netxcheck): "
+                   "show error number index (1-based), or the next (step 1) / previous (step -1) one, or with "
+                   "x, y the error at that point (micrometres). Returns the error: kind (SHORT, OPEN, GAP, "
+                   "PIN_CONFLICT, UNCONNECTED_PIN), both net names, layers, shapes and location.",
+     R"({"type":"object","properties":{"index":{"type":"integer"},"step":{"type":"integer"},"x":{"type":"number"},"y":{"type":"number"}}})", false},
     {"screenshot", "An image of the layout area as it is drawn now (PNG). Optional path also saves it to a file.",
      R"({"type":"object","properties":{"path":{"type":"string"}}})", false},
     {"notify_user", "Show a message to the user in the MAGVIEWER prompt bar.",
@@ -463,6 +468,11 @@ ToolOut exec_tool(const std::string& name, const json& args) {
     } else if (name == "placement_at") {
         if (!need({"x", "y"})) return o;
         o.text = run_cmd(CMD_PLACEMENT_AT, args["x"], args["y"]);
+    } else if (name == "goto_error") {
+        // a0: mode (1 index, 2 step, 3 at point), a1..a2: values
+        if (args.contains("x") && args.contains("y")) o.text = run_cmd(CMD_ERROR, 3, args["x"], args["y"]);
+        else if (args.contains("index")) o.text = run_cmd(CMD_ERROR, 1, args["index"]);
+        else o.text = run_cmd(CMD_ERROR, 2, args.value("step", 1));
     } else if (name == "screenshot") {
         std::string png; int w = 0, h = 0;
         if (!capture_png(png, w, h)) { o.error = true; o.text = "screenshot failed"; return o; }
@@ -499,7 +509,7 @@ ToolOut exec_tool(const std::string& name, const json& args) {
 const char* SYSTEM_PROMPT =
     "You are the assistant built into MAGVIEWER, a viewer for VLSI layouts (Magic, GDSII, OASIS). "
     "Coordinates are in micrometres (um). You can change what the viewer shows with the tools: set_view, "
-    "fit_view, zoom, center_view, set_layers, and read it with get_context, list_layers, placement_at. "
+    "fit_view, zoom, center_view, set_layers, goto_error, and read it with get_context, list_layers, placement_at. "
     "When the user refers to 'this' or 'here', use the context or call get_context. Answer briefly and "
     "say what you changed.";
 

@@ -48,6 +48,7 @@ struct LdbInstance {
     LdbTransform tr;
     std::string name;    // placement (DEF component) name from its properties, if any
     std::vector<std::pair<std::string, std::string>> props;   // (property name, values joined by ' ')
+    std::vector<std::pair<std::string, std::vector<std::string>>> propv;   // (property name, each value)
 };
 
 // Placement name carried by a property: GDS/Magic attribute 61 (OASIS S_GDS_PROPERTY "61 name")
@@ -63,7 +64,12 @@ struct LdbProperty {
     int target_kind = 0; // 0=file,1=cell,2=element,3=instance
     std::string cell;
     std::string name;
-    std::string value;
+    std::string value;                 // values joined by ' '
+    std::vector<std::string> values;   // each value (numbers in decimal; OASIS reals with %.17g)
+    std::vector<uint8_t> types;        // OASIS property value type of each value (0-15)
+    // element properties (OASIS): the element they follow, as a range in LdbCell::boxes (0),
+    // polys (1) or texts (2); -1 unknown (more than one entry when the element has a repetition)
+    int elem_kind = -1; size_t elem_lo = 0, elem_hi = 0;
 };
 
 struct LdbCell {

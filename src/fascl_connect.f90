@@ -20,7 +20,7 @@ module FASCLConnectModule
   use FASCLModule, only: LayerEnsureProperties
   use TechStackModule, only: TechDefNames, current_tech
   use CommonModule, only: GetPrecision
-  use iso_c_binding, only: c_char, c_int32_t, c_int64_t, c_null_char
+  use iso_c_binding, only: c_char, c_int32_t, c_int64_t, c_null_char, c_double
   use TrapezoidModule, only: Trapezoid, trap_from_box_coords, trap_mbr, trap_overlap_positive
   implicit none
   private
@@ -50,9 +50,41 @@ module FASCLConnectModule
   integer, parameter :: K_STACK = 512
 
   public :: ConnectNew, ConnectCompute, NetInfoPrint, ConnectValidate, DefCheck
+  public :: Def2OasisInfo, NetXCheckFile, NetXCheckAfterConnect
+
+  !> var netxcheck 0|1|strict: after a CONNECT on layers of a DEF2OASIS file (db_def2oasis),
+  !> cross-check the extracted nets against the file's net properties (DefCheck with the file as
+  !> the DEF, and the shape-level check of db/net_xcheck.cpp); strict = 2 stops on errors.
+  integer, public, save :: netxcheck_mode = 1
+  type(PropString), allocatable, save :: netx_done(:)   !> files already checked after CONNECT
+  integer, save :: n_netx_done = 0
 
   !> db/def_probe.cpp
   interface
+     integer(c_int32_t) function fnx_info( path, schema, design, dlen, writer, wlen ) bind(C, name='fnx_info')
+       import :: c_char, c_int32_t
+       character(kind=c_char), intent(in) :: path(*)
+       integer(c_int32_t), intent(out) :: schema
+       character(kind=c_char), intent(out) :: design(*), writer(*)
+       integer(c_int32_t), value :: dlen, wlen
+     end function fnx_info
+     integer(c_int32_t) function fnx_check( path, out_oas, csv, stats, report, rlen ) bind(C, name='fnx_check')
+       import :: c_char, c_int32_t, c_int64_t
+       character(kind=c_char), intent(in) :: path(*), out_oas(*), csv(*)
+       integer(c_int64_t), intent(out) :: stats(16)
+       character(kind=c_char), intent(out) :: report(*)
+       integer(c_int32_t), value :: rlen
+     end function fnx_check
+     integer(c_int32_t) function fnx_layout_dbu( path, dbu ) bind(C, name='fdef_layout_dbu')
+       import :: c_char, c_int32_t, c_double
+       character(kind=c_char), intent(in) :: path(*)
+       real(c_double), intent(out) :: dbu
+     end function fnx_layout_dbu
+     integer(c_int32_t) function fnx_error( buf, n ) bind(C, name='fnx_error')
+       import :: c_char, c_int32_t
+       character(kind=c_char), intent(out) :: buf(*)
+       integer(c_int32_t), value :: n
+     end function fnx_error
      integer(c_int32_t) function fdef_open( path, layers, lefs, nprobe, nnet, nskip, units ) bind(C, name='fdef_open')
        import :: c_char, c_int32_t, c_int64_t
        character(kind=c_char), intent(in) :: path(*), layers(*), lefs(*)
@@ -730,5 +762,109 @@ contains
     write(*,'(A,I0,A,I0,A,I0,A,F9.3,A,F9.3,A)') 'DEFCHECK RESULT: opens=', stats(7), ' shorts=', stats(10), &
          ' misses=', stats(3), '  cpu=', t1 - t0, ' s wall=', real(c1-c0, real64)/real(cr, real64), ' s'
   end subroutine DefCheck
+
+  !> Is `path` an OASIS data lake written by db_def2oasis (global file property DEF2OASIS)?
+  !> Reads the file properties only. design / writer: from that property.
+  logical function Def2OasisInfo( path, design, schema, writer )
+    character(len=*), intent(in) :: path
+    character(len=*), intent(out) :: design, writer
+    integer, intent(out) :: schema
+    character(kind=c_char, len=512) :: d, w
+    integer(c_int32_t) :: sc, rc
+    integer :: k
+    Def2OasisInfo = .false.; design = ''; writer = ''; schema = 0
+    k = len_trim(path)
+    if( k < 4 ) return
+    if( path(k-3:k) /= '.oas' .and. path(k-3:k) /= '.OAS' ) return
+    d = ''; w = ''
+    rc = fnx_info( trim(path)//c_null_char, sc, d, int(len(d), c_int32_t), w, int(len(w), c_int32_t) )
+    if( rc /= 1 ) return
+    k = index( d, c_null_char ); if( k > 0 ) d(k:) = ' '
+    k = index( w, c_null_char ); if( k > 0 ) w(k:) = ' '
+    design = trim(d); writer = trim(w); schema = int(sc)
+    Def2OasisInfo = .true.
+  end function Def2OasisInfo
+
+  !> Shape-level cross-check of a DEF2OASIS file (db/net_xcheck.cpp): geometric nets of the
+  !> flattened design against its net properties. Shorts (exact overlap of the two shapes where
+  !> two nets meet), opens (every piece, closest points between pieces), pin conflicts and LEF
+  !> pins the DEF leaves unconnected go to the error OASIS out_oas (layer 1000, property
+  !> NETX_ERROR with both net names; MAGVIEWER --errors). stats as fnx_check.
+  subroutine NetXCheckFile( path, out_oas, csv, stats, status, msg )
+    character(len=*), intent(in) :: path, out_oas, csv
+    integer(int64), intent(out) :: stats(16)
+    integer, intent(out) :: status
+    character(len=:), allocatable, intent(out) :: msg
+    integer(c_int64_t) :: cs(16)
+    character(kind=c_char, len=16384) :: rep
+    character(kind=c_char, len=1024) :: eb
+    integer(c_int32_t) :: rc, ln
+    integer :: p0, p1, k
+    status = 0; msg = ''; stats = 0
+    rep = ''
+    rc = fnx_check( trim(path)//c_null_char, trim(out_oas)//c_null_char, trim(csv)//c_null_char, cs, rep, &
+         int(len(rep), c_int32_t) )
+    if( rc /= 0 ) then
+       ln = fnx_error( eb, int(len(eb), c_int32_t) )
+       status = 1; msg = 'netxcheck: '//eb(1:max(0, min(int(ln), len(eb))))
+       return
+    end if
+    stats = cs
+    k = index( rep, c_null_char ); if( k == 0 ) k = len_trim(rep) + 1
+    p0 = 1
+    do while( p0 < k )
+       p1 = index( rep(p0:k-1), achar(10) )
+       if( p1 == 0 ) then
+          write(*,'(A)') rep(p0:k-1); exit
+       end if
+       write(*,'(A)') rep(p0:p0+p1-2)
+       p0 = p0 + p1
+    end do
+  end subroutine NetXCheckFile
+
+  !> After CONNECT record `rec` (members Ls): when its first member's db was read from a
+  !> DEF2OASIS file, cross-check once per file (var netxcheck): the extracted nets against the
+  !> file's net properties (DefCheck), and the shape-level check (NetXCheckFile) writing
+  !> <db>_netxcheck.oas. Returns status /= 0 only in strict mode with errors.
+  subroutine NetXCheckAfterConnect( rec, Ls, dbname, path, status, msg )
+    integer, intent(in) :: rec
+    type(LayerPtr), intent(inout) :: Ls(:)
+    character(len=*), intent(in) :: dbname, path
+    integer, intent(out) :: status
+    character(len=:), allocatable, intent(out) :: msg
+    character(len=512) :: design, writer
+    integer :: schema, k, st2
+    integer(int64) :: dstats(16), xstats(16)
+    character(len=:), allocatable :: m2
+    real(c_double) :: ldbu
+    status = 0; msg = ''
+    if( netxcheck_mode == 0 ) return
+    if( .not. Def2OasisInfo( path, design, schema, writer ) ) return
+    do k = 1, n_netx_done
+       if( netx_done(k)%s == trim(path) ) return
+    end do
+    if( .not. allocated( netx_done ) ) allocate( netx_done(8) )
+    if( n_netx_done == size(netx_done) ) call PropStringsGrow( netx_done, 2*n_netx_done, n_netx_done )
+    n_netx_done = n_netx_done + 1
+    netx_done(n_netx_done)%s = trim(path)
+    write(*,'(A,A,A,I0,A,A,A,A,A)') 'INFO: ', trim(path), ' is a DEF2OASIS data lake (schema ', schema, ', ', &
+         trim(writer), ', design ', trim(design), '): cross-checking CONNECT against its net properties'
+    dstats = 0
+    ldbu = 0
+    if( fnx_layout_dbu( trim(path)//c_null_char, ldbu ) /= 0 ) ldbu = 0
+    call DefCheck( rec, Ls, trim(path), '', '', real(ldbu, real64), dstats, st2, m2 )
+    if( st2 /= 0 ) write(*,'(A,A)') 'INFO: netxcheck: the per-net check against CONNECT was skipped: ', m2
+    call NetXCheckFile( trim(path), trim(dbname)//'_netxcheck.oas', '', xstats, st2, m2 )
+    if( st2 /= 0 ) then
+       write(*,'(A,A)') 'WARNING: ', m2
+       return
+    end if
+    if( netxcheck_mode == 2 ) then
+       if( xstats(9) + xstats(11) + xstats(13) + dstats(7) + dstats(10) > 0 ) then
+          status = 1
+          msg = 'netxcheck strict: the layout does not match its net properties (see '//trim(dbname)//'_netxcheck.oas)'
+       end if
+    end if
+  end subroutine NetXCheckAfterConnect
 
 end module FASCLConnectModule

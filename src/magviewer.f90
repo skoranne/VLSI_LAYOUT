@@ -42,6 +42,11 @@
 !  instance name (S_GDS_PROPERTY 61, e.g. the DEF component from db_def2oas), cell, origin and
 !  orientation ('i' prints it). Layers that only occur inside cells are listed "(in cells)".
 !  CLI: --flatten (expand the hierarchy while reading), --cell NAME (view another cell).
+!  --errors FILE.oas overlays an error OASIS (db_netxcheck / MAGPARSER exec netxcheck: layer
+!  1000, NETX_ERROR properties) on the layout: SHORT red, OPEN orange, GAP yellow, PIN_CONFLICT
+!  magenta, UNCONNECTED_PIN cyan; each marker is drawn at least a few pixels wide. The hover line
+!  shows the error under the cursor (both net names); n / N go to the next / previous error, e
+!  hides or shows the markers.
 
 module DrawUsingOpenGL
   use, intrinsic :: iso_fortran_env, only: int8, int32, int64, real64
@@ -73,6 +78,17 @@ module DrawUsingOpenGL
   logical :: have_chip_box = .false.
   integer :: minimap_side = -1
   logical, allocatable :: minimap_vis(:)
+
+  !> Error markers (--errors): boxes in the layout's database units, kind = datatype on layer
+  !> 1000 (0 SHORT, 1 OPEN, 2 GAP, 3 PIN_CONFLICT, 4 SHORT_SHAPE, 5 UNCONNECTED_PIN), one text
+  !> line each (from the NETX_ERROR property). err_cur: the error n / N went to last.
+  integer, public :: n_err = 0
+  real(c_double), allocatable :: err_box(:,:)
+  integer, allocatable :: err_kind(:)
+  character(len=480), allocatable :: err_text(:)
+  integer :: err_cur = 0, err_hover = 0
+  logical :: err_on = .true.
+  character(len=512), public :: err_file = ''
 
   integer, parameter, public :: K_MAX_OPENGL_CAPACITY = 500000
   real(c_double), parameter  :: K_AUTO_LOD_ZOOM_RATIO = 0.015_c_double
@@ -122,6 +138,35 @@ module DrawUsingOpenGL
        integer(c_int), value :: n
        real(c_float), value :: width
      end subroutine viewer_gfx_draw_line_loop
+  end interface
+  interface
+     integer(c_int32_t) function fnx_markers_open(path, unit) bind(C, name="fnx_markers_open")
+       import :: c_char, c_int32_t, c_double
+       character(kind=c_char), intent(in) :: path(*)
+       real(c_double), intent(out) :: unit
+     end function fnx_markers_open
+     integer(c_int32_t) function fnx_marker(i, box, layer, datatype, text, tlen) bind(C, name="fnx_marker")
+       import :: c_char, c_int32_t, c_int64_t
+       integer(c_int32_t), value :: i
+       integer(c_int64_t), intent(out) :: box(4)
+       integer(c_int32_t), intent(out) :: layer, datatype
+       character(kind=c_char), intent(out) :: text(*)
+       integer(c_int32_t), value :: tlen
+     end function fnx_marker
+     integer(c_int32_t) function fnx_info(path, schema, design, dlen, writer, wlen) bind(C, name="fnx_info")
+       import :: c_char, c_int32_t
+       character(kind=c_char), intent(in) :: path(*)
+       integer(c_int32_t), intent(out) :: schema
+       character(kind=c_char), intent(out) :: design(*), writer(*)
+       integer(c_int32_t), value :: dlen, wlen
+     end function fnx_info
+     subroutine fnx_markers_close() bind(C, name="fnx_markers_close")
+     end subroutine fnx_markers_close
+     integer(c_int32_t) function fnx_error(buf, n) bind(C, name="fnx_error")
+       import :: c_char, c_int32_t
+       character(kind=c_char), intent(out) :: buf(*)
+       integer(c_int32_t), value :: n
+     end function fnx_error
   end interface
 
 
@@ -304,10 +349,12 @@ module DrawUsingOpenGL
   integer(c_int), parameter :: GLFW_KEY_MINUS         = 45_c_int
   integer(c_int), parameter :: GLFW_KEY_EQUAL         = 61_c_int
   integer(c_int), parameter :: GLFW_KEY_A             = 65_c_int
+  integer(c_int), parameter :: GLFW_KEY_E             = 69_c_int
   integer(c_int), parameter :: GLFW_KEY_F             = 70_c_int
   integer(c_int), parameter :: GLFW_KEY_G             = 71_c_int
   integer(c_int), parameter :: GLFW_KEY_H             = 72_c_int
   integer(c_int), parameter :: GLFW_KEY_I             = 73_c_int
+  integer(c_int), parameter :: GLFW_KEY_N             = 78_c_int
   integer(c_int), parameter :: GLFW_KEY_O             = 79_c_int
   integer(c_int), parameter :: GLFW_KEY_P             = 80_c_int
   integer(c_int), parameter :: GLFW_KEY_Q             = 81_c_int
@@ -330,7 +377,7 @@ module DrawUsingOpenGL
   integer(c_int), parameter :: K_HEADER_H  = 22_c_int
   integer(c_int), parameter :: K_STATUS_H  = 18_c_int
 
-  integer, parameter :: K_NHELP = 29
+  integer, parameter :: K_NHELP = 31
   character(len=80), parameter :: HELP_LINES(K_NHELP) = [character(len=80) :: &
        'MAGVIEWER keys', &
        '  arrows                 pan (hold)', &
@@ -350,6 +397,8 @@ module DrawUsingOpenGL
        '  /                      print cursor position (um and database units)', &
        '  i                      print the placement under the cursor (cell view)', &
        '  h                      key map overlay on / off', &
+       '  n / N                  next / previous error (--errors FILE.oas)', &
+       '  e                      error markers on / off', &
        '  ?                      print this key map to the terminal', &
        '  q or Esc               quit', &
        '', &
@@ -425,6 +474,7 @@ module DrawUsingOpenGL
   type(ViewerStats), public :: vstats
 
   public :: SimpleWindow, UpdateVisibleLayerCaches, PrintKeyMap, PrintPerfReport, wall_seconds
+  public :: LoadErrorMarkers, fnx_info
 
 contains
 
@@ -781,7 +831,145 @@ contains
        if (any(layers(1:n_layers)%outline_only .and. layers(1:n_layers)%visible)) call RenderPlacementMarkers(cam)
     end if
     call RenderChipBox()
+    call RenderErrorMarkers(cam)
   end subroutine RenderMainViewport
+
+  !> Read the error OASIS `path` (markers in its own units, scaled to the layout's).
+  subroutine LoadErrorMarkers(path)
+    character(len=*), intent(in) :: path
+    real(c_double) :: unit, sc
+    integer(c_int32_t) :: n, i, l, dt, ln
+    integer(c_int64_t) :: b(4)
+    character(kind=c_char, len=480) :: t
+    character(kind=c_char, len=512) :: eb
+    integer :: cnt(0:5), k
+    n = fnx_markers_open(trim(path) // c_null_char, unit)
+    if (n < 0) then
+       ln = fnx_error(eb, int(len(eb), c_int32_t))
+       write(*,'(A,A)') 'ERROR: --errors: ', eb(1:max(0, min(int(ln), len(eb))))
+       return
+    end if
+    sc = vstats%unit_per_um / max(1.0e-9_c_double, unit)
+    if (allocated(err_box)) deallocate(err_box, err_kind, err_text)
+    allocate(err_box(4, max(1, n)), err_kind(max(1, n)), err_text(max(1, n)))
+    n_err = 0; cnt = 0
+    do i = 0, n - 1
+       t = ''
+       ln = fnx_marker(i, b, l, dt, t, int(len(t), c_int32_t))
+       if (ln < 0) cycle
+       n_err = n_err + 1
+       err_box(:, n_err) = real(b, c_double) * sc
+       err_kind(n_err) = int(dt)
+       if (l /= 1000_c_int32_t .or. dt < 0 .or. dt > 5) err_kind(n_err) = 0
+       k = index(t, c_null_char); if (k > 0) t(k:) = ' '
+       err_text(n_err) = t
+       cnt(err_kind(n_err)) = cnt(err_kind(n_err)) + 1
+    end do
+    call fnx_markers_close()
+    err_file = path
+    write(*,'(A,A,A,I0,A,I0,A,I0,A,I0,A,I0,A,I0,A)') 'INFO: MAGVIEWER errors ', trim(path), ': ', n_err, &
+         ' markers (SHORT ', cnt(0), ', OPEN ', cnt(1), ', GAP ', cnt(2), ', PIN_CONFLICT ', cnt(3), &
+         ', UNCONNECTED_PIN ', cnt(5), ', short shapes ', cnt(4), '); n / N: next / previous, e: on / off'
+  end subroutine LoadErrorMarkers
+
+  !> Marker colour by kind.
+  subroutine err_color(k, alpha)
+    integer, intent(in) :: k
+    real(c_float), intent(in) :: alpha
+    select case (k)
+    case (0); call viewer_gfx_set_color(1.00_c_float, 0.10_c_float, 0.10_c_float, alpha)
+    case (1); call viewer_gfx_set_color(1.00_c_float, 0.55_c_float, 0.00_c_float, alpha)
+    case (2); call viewer_gfx_set_color(1.00_c_float, 1.00_c_float, 0.20_c_float, alpha)
+    case (3); call viewer_gfx_set_color(1.00_c_float, 0.20_c_float, 1.00_c_float, alpha)
+    case (4); call viewer_gfx_set_color(1.00_c_float, 0.45_c_float, 0.45_c_float, alpha)
+    case default; call viewer_gfx_set_color(0.20_c_float, 1.00_c_float, 1.00_c_float, alpha)
+    end select
+  end subroutine err_color
+
+  !> Marker i as drawn: grown about its centre to at least `px` pixels (zoom = dbu per pixel).
+  pure subroutine err_draw_box(i, zoom, px, x1, y1, x2, y2)
+    integer, intent(in) :: i
+    real(c_double), intent(in) :: zoom, px
+    real(c_double), intent(out) :: x1, y1, x2, y2
+    real(c_double) :: m, c
+    m = px * zoom
+    x1 = err_box(1, i); y1 = err_box(2, i); x2 = err_box(3, i); y2 = err_box(4, i)
+    if (x2 - x1 < m) then
+       c = 0.5_c_double * (x1 + x2); x1 = c - 0.5_c_double * m; x2 = c + 0.5_c_double * m
+    end if
+    if (y2 - y1 < m) then
+       c = 0.5_c_double * (y1 + y2); y1 = c - 0.5_c_double * m; y2 = c + 0.5_c_double * m
+    end if
+  end subroutine err_draw_box
+
+  !> Error markers on top of the layout: OPEN bounding boxes as outlines, the rest filled and
+  !> outlined (short shapes outlined only), at least 7 pixels; the hovered and the current
+  !> error get a white frame.
+  subroutine RenderErrorMarkers(cam)
+    type(CameraState), intent(in) :: cam
+    integer :: i, pass, drawn
+    real(c_double) :: x1, y1, x2, y2
+    integer, parameter :: K_MAX_DRAWN = 20000
+    if (n_err <= 0 .or. .not. err_on) return
+    drawn = 0
+    do pass = 1, 2           ! short shapes and open boxes below, the exact errors on top
+       do i = 1, n_err
+          if ((pass == 1) .neqv. (err_kind(i) == 4 .or. err_kind(i) == 1)) cycle
+          call err_draw_box(i, cam%zoom, 7.0_c_double, x1, y1, x2, y2)
+          if (x2 < cam%left .or. x1 > cam%right .or. y2 < cam%bottom .or. y1 > cam%top) cycle
+          drawn = drawn + 1
+          if (drawn > K_MAX_DRAWN) exit
+          if (err_kind(i) /= 4 .and. err_kind(i) /= 1) then
+             call err_color(err_kind(i), 0.55_c_float)
+             call viewer_gfx_fill_rect(x1, y1, x2, y2)
+          end if
+          call err_color(err_kind(i), 1.0_c_float)
+          call viewer_gfx_draw_line_loop([x1, y1, x2, y1, x2, y2, x1, y2], 4_c_int, &
+               merge(1.0_c_float, 2.0_c_float, err_kind(i) == 4 .or. err_kind(i) == 1))
+       end do
+    end do
+    do pass = 1, 2
+       i = merge(err_hover, err_cur, pass == 1)
+       if (i < 1 .or. i > n_err) cycle
+       call err_draw_box(i, cam%zoom, 11.0_c_double, x1, y1, x2, y2)
+       call viewer_gfx_set_color(1.0_c_float, 1.0_c_float, 1.0_c_float, 1.0_c_float)
+       call viewer_gfx_draw_line_loop([x1, y1, x2, y1, x2, y2, x1, y2], 4_c_int, 2.0_c_float)
+    end do
+  end subroutine RenderErrorMarkers
+
+  !> The error under (x, y): the smallest drawn marker containing it, exact errors before
+  !> short shapes and open boxes (0: none).
+  integer function ErrorAt(x, y, zoom)
+    real(c_double), intent(in) :: x, y, zoom
+    integer :: i
+    real(c_double) :: x1, y1, x2, y2, a, best
+    integer :: rank, best_rank
+    ErrorAt = 0
+    if (n_err <= 0 .or. .not. err_on) return
+    best = huge(1.0_c_double); best_rank = 9
+    do i = 1, n_err
+       call err_draw_box(i, zoom, 7.0_c_double, x1, y1, x2, y2)
+       if (x < x1 .or. x > x2 .or. y < y1 .or. y > y2) cycle
+       rank = merge(1, 0, err_kind(i) == 4 .or. err_kind(i) == 1)
+       a = (x2 - x1) * (y2 - y1)
+       if (rank < best_rank .or. (rank == best_rank .and. a < best)) then
+          ErrorAt = i; best = a; best_rank = rank
+       end if
+    end do
+  end function ErrorAt
+
+  !> n / N: the next / previous error that is not a short's shape (dir +1 / -1); 0 if none.
+  integer function NextError(dir)
+    integer, intent(in) :: dir
+    integer :: k, i
+    NextError = 0
+    do k = 1, n_err
+       i = modulo(err_cur - 1 + dir * k, n_err) + 1
+       if (err_kind(i) /= 4) then
+          NextError = i; return
+       end if
+    end do
+  end function NextError
 
   !> White frame around the layout's bounding box (current world projection).
   subroutine RenderChipBox()
@@ -1046,6 +1234,15 @@ contains
        call fill_rect(0.0, real(K_STATUS_H), real(main_width), real(2 * K_STATUS_H))
        call viewer_gfx_set_color(0.4_c_float, 1.0_c_float, 1.0_c_float, 1.0_c_float)
        call draw_text(6.0, real(K_STATUS_H) + 3.0, trim(placement_line(hover)))
+    end if
+    k = err_hover
+    if (k < 1 .or. .not. in_view) k = err_cur
+    if (k >= 1 .and. k <= n_err .and. err_on) then
+       i = merge(2, 1, associated(placements) .and. hover > 0_int64 .and. in_view)
+       call viewer_gfx_set_color(0.0_c_float, 0.0_c_float, 0.0_c_float, 0.80_c_float)
+       call fill_rect(0.0, real(i * K_STATUS_H), real(main_width), real((i + 1) * K_STATUS_H))
+       call err_color(err_kind(k), 1.0_c_float)
+       call draw_text(6.0, real(i * K_STATUS_H) + 3.0, trim(err_text(k)))
     end if
 
     if (show_hud) then
@@ -1357,6 +1554,17 @@ contains
                 show_hud = .not. show_hud
              case (GLFW_KEY_H)
                 show_help = .not. show_help
+             case (GLFW_KEY_E)
+                err_on = .not. err_on
+                if (n_err == 0) write(*,'(A)') 'MAGVIEWER: no error markers (--errors FILE.oas)'
+             case (GLFW_KEY_N)
+                idx = NextError(merge(-1, 1, shift))
+                if (idx > 0) then
+                   err_cur = idx; err_on = .true.
+                   call GoToError(idx); dirty = .true.
+                else
+                   write(*,'(A)') 'MAGVIEWER: no error markers (--errors FILE.oas)'
+                end if
              case (GLFW_KEY_I)
                 if (associated(placements) .and. hover > 0_int64) then
                    write(*,'(A,A)') 'MAGVIEWER: ', trim(placement_line(hover))
@@ -1451,6 +1659,8 @@ contains
        hover = 0_int64
        if (associated(placements) .and. in_view) &
             hover = PlacementAt(placements, int(mouse_world%x, int64), int(mouse_world%y, int64))
+       err_hover = 0
+       if (in_view) err_hover = ErrorAt(mouse_world%x, mouse_world%y, cam%zoom)
 
        ! --- query (index -> vertex buffers) ---
        tq0 = wall_seconds()
@@ -1476,6 +1686,7 @@ contains
             show_hud, show_help, tree_mode)
        hover_txt = ''
        if (associated(placements) .and. hover > 0_int64) hover_txt = placement_line(hover)
+       if (err_hover > 0) hover_txt = trim(err_text(err_hover))
        block
          real(c_double) :: u
          u = vstats%unit_per_um
@@ -1583,12 +1794,42 @@ contains
                out = 'no placement there'
             end if
          end if
+      case (11)                                      ! error overlay: a1 mode (1 index, 2 step, 3 at x y)
+         li = 0
+         if (n_err <= 0) then
+            out = 'no error overlay: start MAGVIEWER with --errors FILE.oas'
+            return
+         end if
+         select case (nint(a(1)))
+         case (1); li = nint(a(2)); if (li < 1 .or. li > n_err) li = 0
+         case (2); li = NextError(merge(-1, 1, a(2) < 0.0_c_double))
+         case (3); li = ErrorAt(a(2) * u, a(3) * u, cam%zoom)
+         end select
+         if (li > 0) then
+            err_cur = li; err_on = .true.
+            call GoToError(li); dirty = .true.
+            write(out, '(A,I0,A,I0,A,A)') 'error ', li, ' of ', n_err, ': ', trim(err_text(li))
+         else
+            out = 'no such error'
+         end if
       case (10)
          should_quit = .true.
       case default
          out = 'error: unknown command'
       end select
     end subroutine RunUICommand
+
+    !> Zoom to error i (its box, at least 2 um or 40 times its size, around it) and print it.
+    subroutine GoToError(i)
+      integer, intent(in) :: i
+      real(c_double) :: cx, cy, h
+      type(Box) :: vb
+      cx = 0.5_c_double * (err_box(1, i) + err_box(3, i)); cy = 0.5_c_double * (err_box(2, i) + err_box(4, i))
+      h = max(1.0_c_double * vstats%unit_per_um, 6.0_c_double * max(err_box(3, i) - err_box(1, i), err_box(4, i) - err_box(2, i)))
+      vb = Box(clamp_coord(cx - h), clamp_coord(cy - h), clamp_coord(cx + h), clamp_coord(cy + h))
+      call cam%fit_to_mbr(vb)
+      write(*,'(A,I0,A,I0,A,A)') 'MAGVIEWER: error ', i, ' of ', n_err, ': ', trim(err_text(i))
+    end subroutine GoToError
 
     integer(K_COORDINATE_KIND) function clamp_coord(v)
       real(c_double), intent(in) :: v
@@ -1633,9 +1874,9 @@ end module DrawUsingOpenGL
 
 program magviewer
   use, intrinsic :: iso_fortran_env, only: int64, real64
-  use, intrinsic :: iso_c_binding,   only: c_int
-  use DrawUsingOpenGL,              only: DrawnLayer, SimpleWindow, UpdateVisibleLayerCaches, K_MAX_OPENGL_CAPACITY, &
-                                          vstats, PrintKeyMap, wall_seconds, tiled, placements
+  use, intrinsic :: iso_c_binding,   only: c_int, c_char, c_int32_t, c_null_char
+  use DrawUsingOpenGL,              only: fnx_info, DrawnLayer, SimpleWindow, UpdateVisibleLayerCaches, K_MAX_OPENGL_CAPACITY, &
+                                          vstats, PrintKeyMap, wall_seconds, tiled, placements, LoadErrorMarkers
   use LayoutFilesModule,            only: OasisTables, SidecarLayer
   use ViewerTileSourceModule,       only: TiledLayout
   use CompressedSpatialIndexModule, only: CompressedSpatialIndex, K_CSI_DEFAULT_CACHE
@@ -1675,6 +1916,7 @@ program magviewer
   type(LayoutViewInfo) :: vinfo
   type(LayoutPlacements), target :: pls
   character(len=256)   :: view_cell
+  character(len=512)   :: errors_path
   integer, allocatable :: order(:)
   type(CompressedSpatialIndex), allocatable, target :: empty_idx(:)
   integer :: n_extra, n_total, ia, ib
@@ -1686,11 +1928,13 @@ program magviewer
   narg = command_argument_count()
   if (narg < 1) then
      write(*,'(A)') 'Usage: MAGVIEWER.exe <layout.mag|layout.gds|layout.oas|layer.bin|layer.snap> ' // &
-          '[max_layers] [--flatten] [--cell NAME] [--info|--headless] [--keys]'
+          '[max_layers] [--flatten] [--cell NAME] [--errors ERRORS.oas] [--info|--headless] [--keys]'
      write(*,'(A)') '  GDS/OASIS with placements open as a cell view of the top cell (its own shapes,' // &
           ' placements as outlines);'
      write(*,'(A)') '  --flatten (alias --hier, -H) expands the hierarchy while reading; --cell NAME' // &
           ' views (or flattens from) another cell.'
+     write(*,'(A)') '  --errors ERRORS.oas overlays the error markers of db_netxcheck / MAGPARSER exec netxcheck' // &
+          ' (n / N next / previous error, e on / off).'
      stop 1
   end if
 
@@ -1699,6 +1943,7 @@ program magviewer
   use_hier      = .false.
   headless_info = .false.
   view_cell     = ''
+  errors_path   = ''
 
   iarg = 0
   do while (iarg < narg)
@@ -1717,6 +1962,13 @@ program magviewer
         call get_command_argument(iarg, view_cell, status=ios)
         if (ios /= 0 .or. len_trim(view_cell) == 0) then
            write(*,'(A)') 'ERROR: --cell needs a cell name'
+           stop 2
+        end if
+     case ('--errors', '-errors')
+        iarg = iarg + 1
+        call get_command_argument(iarg, errors_path, status=ios)
+        if (ios /= 0 .or. len_trim(errors_path) == 0) then
+           write(*,'(A)') 'ERROR: --errors needs an error OASIS file (db_netxcheck / exec netxcheck)'
            stop 2
         end if
      case ('--info', '--headless')
@@ -1758,6 +2010,23 @@ program magviewer
 
   vstats%file = trim(filename)
   vstats%format = trim(fext)
+  ! a DEF2OASIS data lake (db_def2oasis) opens on its design, not on one of the unused LEF
+  ! abstract cells that are top cells too
+  if (len_trim(view_cell) == 0 .and. (trim(fext) == 'oas' .or. trim(fext) == 'oasis')) then
+     block
+       character(kind=c_char, len=256) :: dn, wn
+       integer(c_int32_t) :: sch
+       dn = ''; wn = ''
+       if (fnx_info(trim(filename) // c_null_char, sch, dn, int(len(dn), c_int32_t), wn, int(len(wn), c_int32_t)) == 1) then
+          j = index(dn, c_null_char); if (j > 0) dn(j:) = ' '
+          if (len_trim(dn) > 0) then
+             view_cell = trim(dn)
+             write(*,'(A,I0,A)') 'INFO: DEF2OASIS data lake (schema ', sch, '): viewing its design cell ' &
+                  // trim(view_cell) // ' (--cell to choose another)'
+          end if
+       end if
+     end block
+  end if
   if (trim(fext) == 'oas' .or. trim(fext) == 'oasis') then
      vstats%format = 'OASIS'
      if (tables%open(trim(filename))) then
@@ -1943,6 +2212,7 @@ program magviewer
   do i = 1, num_layers
      write(*,'(A,I4,2X,A)') '  ', i, trim(drawn_layers(i)%label)
   end do
+  if (len_trim(errors_path) > 0) call LoadErrorMarkers(trim(errors_path))
   if (headless_info) then
      do i = 1, num_layers
         call drawn_layers(i)%chunk_cache%init(K_CSI_DEFAULT_CACHE)

@@ -280,6 +280,59 @@ the OpenLane `mkALU.oas` is 0 on every layer except 81/14: that is a marker box 
 flow adds and is not in the DEF.
 Regression: `regressions/def2oas_mkALU.sh [--klayout-xor]`.
 
+## db_def2oasis / db_oasis2def: lossless LEF/DEF <-> OASIS data lake
+
+`db_def2oasis in.def[.gz] out.oas --lef tech.lef --lef cells.lef ... --cells lib.gds --map sky130A.map [--check-connectivity]`
+and `db_oasis2def in.oas out.def [--lef-dir DIR]` turn a DEF, its LEFs and the library GDS into one
+OASIS file and back.
+
+- **What the OASIS holds.**
+  - Wires are 2-point PATHs in DEF connectivity order.
+  - Vias are placements of `VIA_<name>` cells.
+  - Pins and labels are on the KLayout map layers.
+  - Component names are property 61.
+  - Every LEF/DEF statement is kept as a typed property.
+  - The schema is in `DEF_OASIS_SCHEMA.md`, the parsers in `lefdef_model.{hpp,cpp}`.
+- **Results on SDT_16** (221k components, 51k nets, 678k wire segments).
+  - DEF → OASIS takes 6 s and writes 11.7 MB. OASIS → DEF + LEF takes 10.5 s and 3.1 GB.
+  - The rebuilt DEF and LEFs are semantically equal to the originals, and the second OASIS is
+    byte-identical to the first.
+  - A KLayout XOR against the flow's GDS is 0 on all 32 layers, and the labels match.
+- **Global file property.** Every file starts with `DEF2OASIS [schema 2, "db_def2oasis", "2.0",
+  design, units, #nets, #components, #pins]`. `ldb_oas_info_fileprop` reads file properties
+  (following CBLOCKs) without loading the layout.
+
+## db_netxcheck: geometry against the data lake's net properties
+
+`db_netxcheck in.oas [errors.oas] [--csv f] [--max-per-pair N] [--max N] [--lines N]` takes a
+DEF2OASIS file (exit 0 clean, 1 errors, 2 failure).
+
+1. It flattens the design and connects every conductor shape without looking at properties. This
+   includes the library cells' own metal and the cuts.
+2. It checks the result against `DEF_NET`, `DEF_PIN` and the LEF pins of each component, taken
+   through the DEF connections.
+3. It reports each SHORT at the exact overlap of the two shapes where the nets meet, with both net
+   names. Each OPEN is reported piece by piece, with the closest points between pieces (GAP). It
+   also reports PIN_CONFLICT and UNCONNECTED_PIN.
+
+The errors go to an OASIS file on layer 1000, with a `NETX_ERROR` property per marker. Overlay it
+with `MAGVIEWER in.oas --errors errors.oas` (n / N next / previous error, e on / off, hover line
+with both nets), or in KLayout. The library is `net_xcheck.{hpp,cpp}` (C API `fnx_*`). MAGPARSER
+uses it:
+
+- `CONNECT` on a data lake cross-checks itself (`var netxcheck`).
+- `exec netxcheck`.
+- `exec defcheck <db:layer> self`.
+
+`def_probe.cpp` accepts a data lake in place of a DEF. See `DEF_OASIS_SCHEMA.md`.
+- **Relation to `db_def2oas`.** db_def2oas, described above, is kept unchanged for the mkALU
+  regression; it is one-way and lossy.
+
+Regression: `regressions/def2oas_rt/run_roundtrip.sh [--klayout]`. Its first two cases (`data/coverage.def`,
+and the small routed SKY130 design `data/bubblesort.def.gz`) use only files in the repository (`data/sky130_mini`)
+and take about 15 s. `run_corpus.py` runs the same checks over a list of DEFs; 61 SKY130 designs from 0.1 MB
+to 313 MB passed.
+
 ## MPW_MERGE: multi-project-wafer shuttle assembly
 
 `MPW_MERGE` combines the per-slot OASIS files of an MPW shuttle into one OASIS
