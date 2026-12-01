@@ -41,7 +41,9 @@ include DEPENDENCIES.txt
 FORCE:
 all: MAGPARSER.exe
 
-version_mod.f90: ../.git/HEAD ../.git/index
+# git rev-parse: in a git worktree .git is a file, not a directory
+GIT_DIR_PATH := $(shell git rev-parse --git-dir 2>/dev/null)
+version_mod.f90: $(wildcard $(GIT_DIR_PATH)/HEAD $(GIT_DIR_PATH)/index)
 	@echo "module version_mod" > $@
 	@echo "  implicit none" >> $@
 	@echo "  character(len=*), parameter :: commit_hash = '$(GIT_HASH)'" >> $@

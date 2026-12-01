@@ -13,8 +13,17 @@
 !       MAGVIEWER_SCREENSHOT=out.ppm  write the first complete frame and exit (or the last
 !                                     benchmark frame with MAGVIEWER_BENCH)
 !       MAGVIEWER_BENCH=1             scripted zoom/pan path; prints per-step query/draw ms
+!       MAGVIEWER_BENCH=redraw        20 redraws of the start view (draw cost without queries)
 !       MAGVIEWER_EGL=1               create the GL context through EGL (X servers without GLX)
+!       MAGVIEWER_GL=auto|core|legacy renderer: OpenGL 3.3 core (default), fixed-function fallback
+!                                     (Linux only; auto falls back when 3.3 is unavailable)
 !       MAGVIEWER_HUD=1, MAGVIEWER_HELP=1  start with the HUD / key-map overlay shown
+!       MAGVIEWER_UI=0                no menus / layer panel / assistant bar (Dear ImGui, viewer_ui.cpp)
+!       MAGVIEWER_LLM=file.json       assistant endpoints (default ~/.magviewer/llm.json, then
+!                                     ~/.juliaxls/llm.json); Ollama or OpenAI-compatible, tool calling
+!       MAGVIEWER_MCP=0, MAGVIEWER_MCP_PORT=8791  MCP server on 127.0.0.1 (bearer token in
+!                                     ~/.magviewer/mcp_token) for Claude Code: Assistant > Connect
+!       MAGVIEWER_PROMPT='...'        send one assistant prompt after the first frame (tests)
 !       MAGVIEWER_VIEW=x1,y1,x2,y2    start view in um (tests, benchmarks)
 !       MAGVIEWER_KEYS='g 3 ?'        key presses injected after the first frame (tests);
 !                                     tokens: a letter/digit/symbol, PgUp, PgDn, Esc, S-<x> (Shift)
@@ -58,104 +67,61 @@ module DrawUsingOpenGL
   !> the visible layers change.
   integer(int8), allocatable :: density_img(:), minimap_img(:)
   logical :: density_stale = .true.
+  !> Bounding box of the whole layout (all layers and placements, before the 2% fit margin),
+  !> drawn as a white frame so empty regions that still count towards the extent are visible.
+  real(c_double) :: chip_box(4) = 0.0_c_double
+  logical :: have_chip_box = .false.
   integer :: minimap_side = -1
   logical, allocatable :: minimap_vis(:)
 
   integer, parameter, public :: K_MAX_OPENGL_CAPACITY = 500000
   real(c_double), parameter  :: K_AUTO_LOD_ZOOM_RATIO = 0.015_c_double
 
+
+  ! Renderer (viewer_gl.c): OpenGL 3.3 core on macOS, fixed-function GL elsewhere
   interface
-     subroutine glClear(mask) bind(C, name="glClear")
+     subroutine viewer_gfx_init() bind(C, name="viewer_gfx_init")
+     end subroutine viewer_gfx_init
+     subroutine viewer_gfx_set_viewport(x, y, w, h) bind(C, name="viewer_gfx_set_viewport")
        import :: c_int
-       integer(c_int), value :: mask
-     end subroutine glClear
-
-     subroutine glClearColor(red, green, blue, alpha) bind(C, name="glClearColor")
-       import :: c_float
-       real(c_float), value :: red, green, blue, alpha
-     end subroutine glClearColor
-
-     subroutine glBegin(mode) bind(C, name="glBegin")
-       import :: c_int
-       integer(c_int), value :: mode
-     end subroutine glBegin
-
-     subroutine glEnd() bind(C, name="glEnd")
-     end subroutine glEnd
-
-     subroutine glColor3f(red, green, blue) bind(C, name="glColor3f")
-       import :: c_float
-       real(c_float), value :: red, green, blue
-     end subroutine glColor3f
-
-     subroutine glColor4f(red, green, blue, alpha) bind(C, name="glColor4f")
-       import :: c_float
-       real(c_float), value :: red, green, blue, alpha
-     end subroutine glColor4f
-
-     subroutine glBlendFunc(sfactor, dfactor) bind(C, name="glBlendFunc")
-       import :: c_int
-       integer(c_int), value :: sfactor, dfactor
-     end subroutine glBlendFunc
-
-     subroutine glVertex2f(x, y) bind(C, name="glVertex2f")
-       import :: c_float
-       real(c_float), value :: x, y
-     end subroutine glVertex2f
-
-     subroutine glEnable(cap) bind(C, name="glEnable")
-       import :: c_int
-       integer(c_int), value :: cap
-     end subroutine glEnable
-
-     subroutine glDisable(cap) bind(C, name="glDisable")
-       import :: c_int
-       integer(c_int), value :: cap
-     end subroutine glDisable
-
-     subroutine glViewport(x, y, width, height) bind(C, name="glViewport")
-       import :: c_int
-       integer(c_int), value :: x, y, width, height
-     end subroutine glViewport
-
-     subroutine glMatrixMode(mode) bind(C, name="glMatrixMode")
-       import :: c_int
-       integer(c_int), value :: mode
-     end subroutine glMatrixMode
-
-     subroutine glLoadIdentity() bind(C, name="glLoadIdentity")
-     end subroutine glLoadIdentity
-
-     subroutine glOrtho(left, right, bottom, top, zNear, zFar) bind(C, name="glOrtho")
+       integer(c_int), value :: x, y, w, h
+     end subroutine viewer_gfx_set_viewport
+     subroutine viewer_gfx_set_ortho(left, right, bottom, top) bind(C, name="viewer_gfx_set_ortho")
        import :: c_double
-       real(c_double), value :: left, right, bottom, top, zNear, zFar
-     end subroutine glOrtho
-
-     subroutine glEnableClientState(array_type) bind(C, name="glEnableClientState")
+       real(c_double), value :: left, right, bottom, top
+     end subroutine viewer_gfx_set_ortho
+     subroutine viewer_gfx_clear(r, g, b, a) bind(C, name="viewer_gfx_clear")
+       import :: c_float
+       real(c_float), value :: r, g, b, a
+     end subroutine viewer_gfx_clear
+     subroutine viewer_gfx_set_color(r, g, b, a) bind(C, name="viewer_gfx_set_color")
+       import :: c_float
+       real(c_float), value :: r, g, b, a
+     end subroutine viewer_gfx_set_color
+     !> nbox boxes of 8 ints (x1,y1 x2,y1 x2,y2 x1,y2) in the current colour; outline /= 0: edges
+     !> slot > 0: keep the boxes in GPU buffer `slot`, uploaded again only when gen or nbox change
+     subroutine viewer_gfx_draw_boxes(slot, gen, verts, nbox, outline) bind(C, name="viewer_gfx_draw_boxes")
        import :: c_int
-       integer(c_int), value :: array_type
-     end subroutine glEnableClientState
-
-     subroutine glDisableClientState(array_type) bind(C, name="glDisableClientState")
-       import :: c_int
-       integer(c_int), value :: array_type
-     end subroutine glDisableClientState
-
-     subroutine glVertexPointer(size, array_type, stride, pointer) bind(C, name="glVertexPointer")
-       import :: c_int, c_ptr
-       integer(c_int), value :: size, array_type, stride
-       type(c_ptr), value    :: pointer
-     end subroutine glVertexPointer
-
-     subroutine glDrawArrays(mode, first, count) bind(C, name="glDrawArrays")
-       import :: c_int
-       integer(c_int), value :: mode, first, count
-     end subroutine glDrawArrays
-
-     subroutine glPolygonMode(face, mode) bind(C, name="glPolygonMode")
-       import :: c_int
-       integer(c_int), value :: face, mode
-     end subroutine glPolygonMode
+       integer(c_int), value :: slot, gen
+       integer(c_int), intent(in) :: verts(*)
+       integer(c_int), value :: nbox, outline
+     end subroutine viewer_gfx_draw_boxes
+     subroutine viewer_gfx_fill_rect(x1, y1, x2, y2) bind(C, name="viewer_gfx_fill_rect")
+       import :: c_double
+       real(c_double), value :: x1, y1, x2, y2
+     end subroutine viewer_gfx_fill_rect
+     !> xy: 3*ntri (x, y) pairs
+     subroutine viewer_gfx_draw_triangles(xy, ntri) bind(C, name="viewer_gfx_draw_triangles")
+       import :: c_double, c_int
+       real(c_double), intent(in) :: xy(*)
+       integer(c_int), value :: ntri
+     end subroutine viewer_gfx_draw_triangles
+     subroutine viewer_gfx_draw_line_loop(xy, n, width) bind(C, name="viewer_gfx_draw_line_loop")
+       import :: c_double, c_int, c_float
+       real(c_double), intent(in) :: xy(*)
+       integer(c_int), value :: n
+       real(c_float), value :: width
+     end subroutine viewer_gfx_draw_line_loop
   end interface
 
 
@@ -211,13 +177,81 @@ module DrawUsingOpenGL
      end subroutine glfwWaitEventsTimeout
      subroutine viewer_glfw_errors() bind(C, name="viewer_glfw_errors")
      end subroutine viewer_glfw_errors
-     subroutine viewer_context_hints() bind(C, name="viewer_context_hints")
-     end subroutine viewer_context_hints
+     !> Window + current context; picks the core or legacy renderer (MAGVIEWER_GL). Null on failure.
+     type(c_ptr) function viewer_create_window(w, h, title) bind(C, name="viewer_create_window")
+       import :: c_ptr, c_int, c_char
+       integer(c_int), value :: w, h
+       character(kind=c_char), intent(in) :: title(*)
+     end function viewer_create_window
      integer(c_int) function viewer_input_script(s, n) bind(C, name="viewer_input_script")
        import :: c_char, c_int
        character(kind=c_char), intent(in) :: s(*)
        integer(c_int), value :: n
      end function viewer_input_script
+  end interface
+
+  ! Menus, prompt bar, language model and MCP server (viewer_ui.cpp); canvas = window between them
+  interface
+     integer(c_int) function viewer_ui_init(win) bind(C, name="viewer_ui_init")
+       import :: c_ptr, c_int
+       type(c_ptr), value :: win
+     end function viewer_ui_init
+     subroutine viewer_ui_shutdown() bind(C, name="viewer_ui_shutdown")
+     end subroutine viewer_ui_shutdown
+     subroutine viewer_ui_new_frame() bind(C, name="viewer_ui_new_frame")
+     end subroutine viewer_ui_new_frame
+     subroutine viewer_ui_render() bind(C, name="viewer_ui_render")
+     end subroutine viewer_ui_render
+     integer(c_int) function viewer_ui_kbd_captured() bind(C, name="viewer_ui_kbd_captured")
+       import :: c_int
+     end function viewer_ui_kbd_captured
+     subroutine viewer_canvas_size(win, w, h) bind(C, name="viewer_canvas_size")
+       import :: c_ptr, c_int
+       type(c_ptr), value :: win
+       integer(c_int), intent(out) :: w, h
+     end subroutine viewer_canvas_size
+     subroutine viewer_cursor_pos(win, x, y) bind(C, name="viewer_cursor_pos")
+       import :: c_ptr, c_double
+       type(c_ptr), value :: win
+       real(c_double), intent(out) :: x, y
+     end subroutine viewer_cursor_pos
+     subroutine viewer_ui_set_info(file, nf, cell, nc, x1, y1, x2, y2, total_boxes, load_s) bind(C, name="viewer_ui_set_info")
+       import :: c_char, c_int, c_double, c_long_long
+       character(kind=c_char), intent(in) :: file(*), cell(*)
+       integer(c_int), value :: nf, nc
+       real(c_double), value :: x1, y1, x2, y2, load_s
+       integer(c_long_long), value :: total_boxes
+     end subroutine viewer_ui_set_info
+     subroutine viewer_ui_set_layer_count(n) bind(C, name="viewer_ui_set_layer_count")
+       import :: c_int
+       integer(c_int), value :: n
+     end subroutine viewer_ui_set_layer_count
+     subroutine viewer_ui_set_layer(i, label, n, r, g, b, visible) bind(C, name="viewer_ui_set_layer")
+       import :: c_int, c_char, c_float
+       integer(c_int), value :: i, n, visible
+       character(kind=c_char), intent(in) :: label(*)
+       real(c_float), value :: r, g, b
+     end subroutine viewer_ui_set_layer
+     subroutine viewer_ui_set_view(x1, y1, x2, y2, um_per_px, cx, cy, in_view, boxes, frame_ms, hover, nh) &
+          bind(C, name="viewer_ui_set_view")
+       import :: c_double, c_int, c_long_long, c_char
+       real(c_double), value :: x1, y1, x2, y2, um_per_px, cx, cy, frame_ms
+       integer(c_int), value :: in_view, nh
+       integer(c_long_long), value :: boxes
+       character(kind=c_char), intent(in) :: hover(*)
+     end subroutine viewer_ui_set_view
+     integer(c_int) function viewer_ui_next_command(kind, a, s, slen, ns) bind(C, name="viewer_ui_next_command")
+       import :: c_int, c_double, c_char
+       integer(c_int), intent(out) :: kind, ns
+       real(c_double), intent(out) :: a(4)
+       character(kind=c_char), intent(out) :: s(*)
+       integer(c_int), value :: slen
+     end function viewer_ui_next_command
+     subroutine viewer_ui_command_done(id, text, n) bind(C, name="viewer_ui_command_done")
+       import :: c_int, c_char
+       integer(c_int), value :: id, n
+       character(kind=c_char), intent(in) :: text(*)
+     end subroutine viewer_ui_command_done
   end interface
 
   ! C helpers (viewer_gl.c): input queue, bitmap text, screenshot
@@ -257,30 +291,8 @@ module DrawUsingOpenGL
        import :: c_int
        integer(c_int), value :: n
      end subroutine viewer_swap_interval
-     subroutine glLineWidth(w) bind(C, name="glLineWidth")
-       import :: c_float
-       real(c_float), value :: w
-     end subroutine glLineWidth
   end interface
 
-
-  ! OpenGL constants
-  integer(c_int), parameter :: GL_COLOR_BUFFER_BIT    = int(z'00004000', c_int)
-  integer(c_int), parameter :: GL_QUADS               = int(z'00000007', c_int)
-  integer(c_int), parameter :: GL_LINES               = int(z'00000001', c_int)
-  integer(c_int), parameter :: GL_LINE_LOOP           = int(z'00000002', c_int)
-  integer(c_int), parameter :: GL_TRIANGLES           = int(z'00000004', c_int)
-  integer(c_int), parameter :: GL_PROJECTION          = int(z'1701', c_int)
-  integer(c_int), parameter :: GL_MODELVIEW           = int(z'1700', c_int)
-  integer(c_int), parameter :: GL_VERTEX_ARRAY        = int(z'8074', c_int)
-  integer(c_int), parameter :: GL_BLEND               = int(z'0BE2', c_int)
-  integer(c_int), parameter :: GL_SRC_ALPHA           = int(z'0302', c_int)
-  integer(c_int), parameter :: GL_ONE_MINUS_SRC_ALPHA = int(z'0303', c_int)
-  integer(c_int), parameter :: GL_DEPTH_TEST          = int(z'0B71', c_int)
-  integer(c_int), parameter :: GL_INT                 = int(z'1404', c_int)
-  integer(c_int), parameter :: GL_FRONT_AND_BACK      = int(z'0408', c_int)
-  integer(c_int), parameter :: GL_LINE                = int(z'1B01', c_int)
-  integer(c_int), parameter :: GL_FILL                = int(z'1B02', c_int)
 
   ! GLFW key and mouse constants
   integer(c_int), parameter :: GLFW_PRESS             = 1_c_int
@@ -383,6 +395,7 @@ module DrawUsingOpenGL
      real(c_float)                          :: alpha       = 0.5_c_float
      integer(c_int), allocatable            :: vbo_verts(:)
      integer                                :: vbo_count   = 0
+     integer                                :: vbo_gen     = 0      !< bumped on every refill (GPU buffer cache key)
      logical                                :: cache_valid = .false.
      logical                                :: density     = .false.  ! drawn from the density image
      logical                                :: outline_only = .false. ! placement outlines (cell view)
@@ -505,22 +518,14 @@ contains
 
   subroutine fill_rect(x1, y1, x2, y2)
     real, intent(in) :: x1, y1, x2, y2
-    call glBegin(GL_QUADS)
-    call glVertex2f(x1, y1); call glVertex2f(x2, y1)
-    call glVertex2f(x2, y2); call glVertex2f(x1, y2)
-    call glEnd()
+    call viewer_gfx_fill_rect(real(x1, c_double), real(y1, c_double), real(x2, c_double), real(y2, c_double))
   end subroutine fill_rect
 
   !> Pixel projection over the viewport (x0, y0, w, h); y grows upward.
   subroutine pixel_projection(x0, y0, w, h)
     integer(c_int), intent(in) :: x0, y0, w, h
-    call glViewport(x0, y0, w, h)
-    call glMatrixMode(GL_PROJECTION)
-    call glLoadIdentity()
-    call glOrtho(0.0_c_double, real(w, c_double), 0.0_c_double, real(h, c_double), &
-         -1.0_c_double, 1.0_c_double)
-    call glMatrixMode(GL_MODELVIEW)
-    call glLoadIdentity()
+    call viewer_gfx_set_viewport(x0, y0, w, h)
+    call viewer_gfx_set_ortho(0.0_c_double, real(w, c_double), 0.0_c_double, real(h, c_double))
   end subroutine pixel_projection
 
   !> Mean and 95th percentile of the last min(n, K_RING) samples.
@@ -678,6 +683,7 @@ contains
                layers(i)%chunk_cache, layers(i)%vbo_verts, layers(i)%vbo_count, K_MAX_OPENGL_CAPACITY)
        end if
        layers(i)%cache_valid = .true.
+       layers(i)%vbo_gen = layers(i)%vbo_gen + 1
     end do
     !$omp end parallel do
   end subroutine UpdateVisibleLayerCaches
@@ -704,6 +710,7 @@ contains
        if (geometry) call tiled%geometry_quads(i, current_view, min_span, layers(i)%vbo_verts, &
             layers(i)%vbo_count, K_MAX_OPENGL_CAPACITY * 8)
        layers(i)%cache_valid = .true.
+       layers(i)%vbo_gen = layers(i)%vbo_gen + 1
     end do
     !$omp end parallel do
   end subroutine UpdateTiledLayerCaches
@@ -719,14 +726,11 @@ contains
     type(CameraState), intent(in)        :: cam
     logical, intent(in)                  :: tree_mode, outlines
     integer :: i, k, ns
+    integer(c_int) :: nb
     real(c_double) :: wsum
 
-    call glViewport(ui_width, 0_c_int, main_width, win_h)
-    call glMatrixMode(GL_PROJECTION)
-    call glLoadIdentity()
-    call glOrtho(cam%left, cam%right, cam%bottom, cam%top, -1.0_c_double, 1.0_c_double)
-    call glMatrixMode(GL_MODELVIEW)
-    call glLoadIdentity()
+    call viewer_gfx_set_viewport(ui_width, 0_c_int, main_width, win_h)
+    call viewer_gfx_set_ortho(cam%left, cam%right, cam%bottom, cam%top)
 
     if (associated(tiled)) then
        if (any(layers(1:n_layers)%density .and. layers(1:n_layers)%visible)) then
@@ -736,29 +740,27 @@ contains
              density_stale = .false.
           end if
           call viewer_draw_rgb(ui_width, 0_c_int, main_width, win_h, density_img)
+          call RenderChipBox()
           return
        end if
     end if
-    call glEnableClientState(GL_VERTEX_ARRAY)
     do i = 1, n_layers
        if (.not. layers(i)%visible) cycle
        if (layers(i)%vbo_count <= 0 .or. .not. allocated(layers(i)%vbo_verts)) cycle
 
-       call glVertexPointer(2_c_int, GL_INT, 0_c_int, c_loc(layers(i)%vbo_verts(1)))
+       nb = int(layers(i)%vbo_count, c_int)
 
        if (layers(i)%outline_only .and. .not. tree_mode) then
-          call glPolygonMode(GL_FRONT_AND_BACK, GL_LINE)
-          call glColor4f(layers(i)%color(1), layers(i)%color(2), layers(i)%color(3), 0.9_c_float)
-          call glDrawArrays(GL_QUADS, 0_c_int, int(layers(i)%vbo_count * 4, c_int))
+          call viewer_gfx_set_color(layers(i)%color(1), layers(i)%color(2), layers(i)%color(3), 0.9_c_float)
+          call viewer_gfx_draw_boxes(int(i, c_int), int(layers(i)%vbo_gen, c_int), layers(i)%vbo_verts, nb, 1_c_int)
           cycle
        end if
-       call glPolygonMode(GL_FRONT_AND_BACK, GL_FILL)
        if (tree_mode) then
-          call glColor4f(layers(i)%color(1), layers(i)%color(2), layers(i)%color(3), 0.75_c_float)
+          call viewer_gfx_set_color(layers(i)%color(1), layers(i)%color(2), layers(i)%color(3), 0.75_c_float)
        else
-          call glColor4f(layers(i)%color(1), layers(i)%color(2), layers(i)%color(3), layers(i)%alpha)
+          call viewer_gfx_set_color(layers(i)%color(1), layers(i)%color(2), layers(i)%color(3), layers(i)%alpha)
        end if
-       call glDrawArrays(GL_QUADS, 0_c_int, int(layers(i)%vbo_count * 4, c_int))
+       call viewer_gfx_draw_boxes(int(i, c_int), int(layers(i)%vbo_gen, c_int), layers(i)%vbo_verts, nb, 0_c_int)
 
        if (outlines) then
           ! Outline only when boxes are at least ~4 pixels wide on average (sampled), otherwise
@@ -769,19 +771,25 @@ contains
              wsum = wsum + abs(real(layers(i)%vbo_verts(8*k + 3) - layers(i)%vbo_verts(8*k + 1), c_double))
           end do
           if (ns > 0 .and. wsum / real(max(1, ns), c_double) >= 4.0_c_double * cam%zoom) then
-             call glPolygonMode(GL_FRONT_AND_BACK, GL_LINE)
-             call glColor4f(0.6_c_float * layers(i)%color(1), 0.6_c_float * layers(i)%color(2), &
+             call viewer_gfx_set_color(0.6_c_float * layers(i)%color(1), 0.6_c_float * layers(i)%color(2), &
                   0.6_c_float * layers(i)%color(3), 1.0_c_float)
-             call glDrawArrays(GL_QUADS, 0_c_int, int(layers(i)%vbo_count * 4, c_int))
+             call viewer_gfx_draw_boxes(int(i, c_int), int(layers(i)%vbo_gen, c_int), layers(i)%vbo_verts, nb, 1_c_int)
           end if
        end if
     end do
-    call glPolygonMode(GL_FRONT_AND_BACK, GL_FILL)
-    call glDisableClientState(GL_VERTEX_ARRAY)
     if (associated(placements)) then
        if (any(layers(1:n_layers)%outline_only .and. layers(1:n_layers)%visible)) call RenderPlacementMarkers(cam)
     end if
+    call RenderChipBox()
   end subroutine RenderMainViewport
+
+  !> White frame around the layout's bounding box (current world projection).
+  subroutine RenderChipBox()
+    if (.not. have_chip_box) return
+    call viewer_gfx_set_color(1.0_c_float, 1.0_c_float, 1.0_c_float, 1.0_c_float)
+    call viewer_gfx_draw_line_loop([chip_box(1), chip_box(2), chip_box(3), chip_box(2), &
+         chip_box(3), chip_box(4), chip_box(1), chip_box(4)], 4_c_int, 2.0_c_float)
+  end subroutine RenderChipBox
 
   !> Placement (0,0) markers: a right triangle in the placed cell's coordinates with the long
   !> leg on +x and the short leg on +y, transformed with the placement, so R90 / MX / ... can
@@ -792,7 +800,8 @@ contains
     type(Box) :: v
     integer(int64) :: gx0, gx1, gy0, gy1, gx, gy, b, k, i, bxi, byi, drawn
     real(c_double) :: a
-    real(c_float) :: px(3), py(3)
+    real(c_double) :: px(3), py(3)
+    real(c_double), allocatable :: tri(:)
     integer :: o
     integer, parameter :: K_MAX_MARKERS = 200000
     v = cam%to_view_box()
@@ -803,8 +812,7 @@ contains
       gx1 = min(int(pl%gnx - 1, int64), (int(v%x2, int64) - pl%gx0) / pl%gs)
       gy1 = min(int(pl%gny - 1, int64), (int(v%y2, int64) - pl%gy0) / pl%gs)
       drawn = 0
-      call glColor4f(1.0_c_float, 0.85_c_float, 0.2_c_float, 0.55_c_float)
-      call glBegin(GL_TRIANGLES)
+      allocate(tri(6 * K_MAX_MARKERS))
       outer: do gy = gy0, gy1
          do gx = gx0, gx1
             b = gy * pl%gnx + gx + 1
@@ -821,25 +829,20 @@ contains
                call marker_xy(o, 0.0_c_double, 0.0_c_double, px(1), py(1))
                call marker_xy(o, a, 0.0_c_double, px(2), py(2))
                call marker_xy(o, 0.0_c_double, 0.5_c_double * a, px(3), py(3))
-               px = px + real(pl%ox(i), c_float); py = py + real(pl%oy(i), c_float)
-               call glVertex2f(px(1), py(1)); call glVertex2f(px(2), py(2)); call glVertex2f(px(3), py(3))
+               px = px + real(pl%ox(i), c_double); py = py + real(pl%oy(i), c_double)
+               tri(6*drawn+1:6*drawn+6) = [px(1), py(1), px(2), py(2), px(3), py(3)]
                drawn = drawn + 1
                if (drawn >= K_MAX_MARKERS) exit outer
             end do
          end do
       end do outer
-      call glEnd()
+      call viewer_gfx_set_color(1.0_c_float, 0.85_c_float, 0.2_c_float, 0.55_c_float)
+      if (drawn > 0) call viewer_gfx_draw_triangles(tri, int(drawn, c_int))
       if (hover > 0_int64 .and. hover <= pl%n) then
          i = hover
-         call glLineWidth(2.0_c_float)
-         call glColor4f(0.3_c_float, 1.0_c_float, 1.0_c_float, 1.0_c_float)
-         call glBegin(GL_LINE_LOOP)
-         call glVertex2f(real(pl%bx1(i), c_float), real(pl%by1(i), c_float))
-         call glVertex2f(real(pl%bx2(i), c_float), real(pl%by1(i), c_float))
-         call glVertex2f(real(pl%bx2(i), c_float), real(pl%by2(i), c_float))
-         call glVertex2f(real(pl%bx1(i), c_float), real(pl%by2(i), c_float))
-         call glEnd()
-         call glLineWidth(1.0_c_float)
+         call viewer_gfx_set_color(0.3_c_float, 1.0_c_float, 1.0_c_float, 1.0_c_float)
+         call viewer_gfx_draw_line_loop(real([pl%bx1(i), pl%by1(i), pl%bx2(i), pl%by1(i), &
+              pl%bx2(i), pl%by2(i), pl%bx1(i), pl%by2(i)], c_double), 4_c_int, 2.0_c_float)
       end if
     end associate
   contains
@@ -847,14 +850,14 @@ contains
     subroutine marker_xy(code, x, y, ox, oy)
       integer, intent(in) :: code
       real(c_double), intent(in) :: x, y
-      real(c_float), intent(out) :: ox, oy
+      real(c_double), intent(out) :: ox, oy
       real(c_double) :: yy
       yy = merge(-y, y, code >= 4)
       select case (mod(code, 4))
-      case (0); ox = real(x, c_float);   oy = real(yy, c_float)
-      case (1); ox = real(-yy, c_float); oy = real(x, c_float)
-      case (2); ox = real(-x, c_float);  oy = real(-yy, c_float)
-      case default; ox = real(yy, c_float); oy = real(-x, c_float)
+      case (0); ox = x;   oy = yy
+      case (1); ox = -yy; oy = x
+      case (2); ox = -x;  oy = -yy
+      case default; ox = yy; oy = -x
       end select
     end subroutine marker_xy
   end subroutine RenderPlacementMarkers
@@ -901,20 +904,14 @@ contains
     real(c_double) :: ix1, iy1, ix2, iy2
 
     side = max(1_c_int, min(ui_width, bot_h))
-    call glViewport(0_c_int, 0_c_int, side, side)
-    call glMatrixMode(GL_PROJECTION)
-    call glLoadIdentity()
+    call viewer_gfx_set_viewport(0_c_int, 0_c_int, side, side)
 
     mbr_w    = max(1.0_c_double, real(mbr%x2, c_double) - real(mbr%x1, c_double))
     mbr_h    = max(1.0_c_double, real(mbr%y2, c_double) - real(mbr%y1, c_double))
     mbr_cx   = 0.5_c_double * (real(mbr%x1, c_double) + real(mbr%x2, c_double))
     mbr_cy   = 0.5_c_double * (real(mbr%y1, c_double) + real(mbr%y2, c_double))
     half_dim = 0.5_c_double * max(mbr_w, mbr_h) * 1.05_c_double
-    call glOrtho(mbr_cx - half_dim, mbr_cx + half_dim, &
-         mbr_cy - half_dim, mbr_cy + half_dim, -1.0_c_double, 1.0_c_double)
-
-    call glMatrixMode(GL_MODELVIEW)
-    call glLoadIdentity()
+    call viewer_gfx_set_ortho(mbr_cx - half_dim, mbr_cx + half_dim, mbr_cy - half_dim, mbr_cy + half_dim)
 
     if (associated(tiled)) then           ! whole design from the density pyramid
        if (minimap_side /= side .or. .not. allocated(minimap_vis)) then
@@ -933,13 +930,8 @@ contains
        end if
        call viewer_draw_rgb(0_c_int, 0_c_int, side, side, minimap_img)
     else
-       call glColor3f(0.1_c_float, 0.1_c_float, 0.1_c_float)
-       call glBegin(GL_QUADS)
-       call glVertex2f(real(mbr%x1, c_float), real(mbr%y1, c_float))
-       call glVertex2f(real(mbr%x2, c_float), real(mbr%y1, c_float))
-       call glVertex2f(real(mbr%x2, c_float), real(mbr%y2, c_float))
-       call glVertex2f(real(mbr%x1, c_float), real(mbr%y2, c_float))
-       call glEnd()
+       call viewer_gfx_set_color(0.1_c_float, 0.1_c_float, 0.1_c_float, 1.0_c_float)
+       call viewer_gfx_fill_rect(real(mbr%x1, c_double), real(mbr%y1, c_double), real(mbr%x2, c_double), real(mbr%y2, c_double))
     end if
 
     cur_w  = real(current_view%x2, c_double) - real(current_view%x1, c_double)
@@ -952,15 +944,8 @@ contains
     ix1 = max(real(mbr%x1, c_double), cx - 0.5_c_double * draw_w); ix2 = min(real(mbr%x2, c_double), cx + 0.5_c_double * draw_w)
     iy1 = max(real(mbr%y1, c_double), cy - 0.5_c_double * draw_h); iy2 = min(real(mbr%y2, c_double), cy + 0.5_c_double * draw_h)
 
-    call glPolygonMode(GL_FRONT_AND_BACK, GL_LINE)
-    call glColor3f(1.0_c_float, 1.0_c_float, 0.0_c_float)
-    call glBegin(GL_QUADS)
-    call glVertex2f(real(ix1, c_float), real(iy1, c_float))
-    call glVertex2f(real(ix2, c_float), real(iy1, c_float))
-    call glVertex2f(real(ix2, c_float), real(iy2, c_float))
-    call glVertex2f(real(ix1, c_float), real(iy2, c_float))
-    call glEnd()
-    call glPolygonMode(GL_FRONT_AND_BACK, GL_FILL)
+    call viewer_gfx_set_color(1.0_c_float, 1.0_c_float, 0.0_c_float, 1.0_c_float)
+    call viewer_gfx_draw_line_loop([ix1, iy1, ix2, iy1, ix2, iy2, ix1, iy2], 4_c_int, 1.0_c_float)
   end subroutine RenderMinimap
 
 
@@ -976,15 +961,15 @@ contains
 
     call pixel_projection(0_c_int, y0, ui_width, list_h)
     w = real(ui_width)
-    call glColor3f(0.12_c_float, 0.12_c_float, 0.14_c_float)
+    call viewer_gfx_set_color(0.12_c_float, 0.12_c_float, 0.14_c_float, 1.0_c_float)
     call fill_rect(0.0, 0.0, w, real(list_h))
 
     ! header
     yt = real(list_h) - real(K_HEADER_H)
-    call glColor3f(0.30_c_float, 0.30_c_float, 0.34_c_float)
+    call viewer_gfx_set_color(0.30_c_float, 0.30_c_float, 0.34_c_float, 1.0_c_float)
     call fill_rect(2.0, yt + 2.0, w * 0.5 - 1.0, real(list_h) - 2.0)
     call fill_rect(w * 0.5 + 1.0, yt + 2.0, w - 2.0, real(list_h) - 2.0)
-    call glColor3f(1.0_c_float, 1.0_c_float, 1.0_c_float)
+    call viewer_gfx_set_color(1.0_c_float, 1.0_c_float, 1.0_c_float, 1.0_c_float)
     write(hdr, '(A,I0,A)') 'ALL (', n_layers, ')'
     call draw_text(8.0, yt + 6.0, trim(hdr))
     call draw_text(w * 0.5 + 8.0, yt + 6.0, 'NONE')
@@ -995,20 +980,20 @@ contains
        if (i > n_layers) exit
        yt = real(list_h) - real(K_HEADER_H) - real(row * K_ROW_H)
        if (i == active_layer) then
-          call glColor3f(0.22_c_float, 0.22_c_float, 0.28_c_float)
+          call viewer_gfx_set_color(0.22_c_float, 0.22_c_float, 0.28_c_float, 1.0_c_float)
           call fill_rect(0.0, yt, w, yt + real(K_ROW_H))
        end if
        if (layers(i)%visible) then
-          call glColor3f(layers(i)%color(1), layers(i)%color(2), layers(i)%color(3))
+          call viewer_gfx_set_color(layers(i)%color(1), layers(i)%color(2), layers(i)%color(3), 1.0_c_float)
        else
-          call glColor3f(0.25_c_float * layers(i)%color(1), 0.25_c_float * layers(i)%color(2), &
-               0.25_c_float * layers(i)%color(3))
+          call viewer_gfx_set_color(0.25_c_float * layers(i)%color(1), 0.25_c_float * layers(i)%color(2), &
+               0.25_c_float * layers(i)%color(3), 1.0_c_float)
        end if
        call fill_rect(6.0, yt + 3.0, 26.0, yt + real(K_ROW_H) - 3.0)
        if (layers(i)%visible) then
-          call glColor3f(0.95_c_float, 0.95_c_float, 0.95_c_float)
+          call viewer_gfx_set_color(0.95_c_float, 0.95_c_float, 0.95_c_float, 1.0_c_float)
        else
-          call glColor3f(0.45_c_float, 0.45_c_float, 0.45_c_float)
+          call viewer_gfx_set_color(0.45_c_float, 0.45_c_float, 0.45_c_float, 1.0_c_float)
        end if
        write(hdr, '(I3)') i
        call draw_text(30.0, yt + 3.0, hdr(1:3))
@@ -1016,7 +1001,7 @@ contains
             max(1, (ui_width - 66_c_int) / FONT_W))))
     end do
     if (scroll > 0 .or. scroll + nrows < n_layers) then
-       call glColor3f(0.6_c_float, 0.6_c_float, 0.6_c_float)
+       call viewer_gfx_set_color(0.6_c_float, 0.6_c_float, 0.6_c_float, 1.0_c_float)
        write(hdr, '(I0,A,I0,A,I0)') scroll + 1, '-', min(n_layers, scroll + nrows), ' of ', n_layers
        call draw_text(w - 8.0 * real(len_trim(hdr)) - 6.0, 2.0, trim(hdr))
     end if
@@ -1038,7 +1023,7 @@ contains
 
     call pixel_projection(ui_width, 0_c_int, main_width, win_h)
     u = vstats%unit_per_um
-    call glColor4f(0.0_c_float, 0.0_c_float, 0.0_c_float, 0.70_c_float)
+    call viewer_gfx_set_color(0.0_c_float, 0.0_c_float, 0.0_c_float, 0.70_c_float)
     call fill_rect(0.0, 0.0, real(main_width), real(K_STATUS_H))
     k = int(mod(max(0_int64, vstats%frames - 1), int(K_RING, int64))) + 1
     last = vstats%frame_ms(k)
@@ -1054,12 +1039,12 @@ contains
        if (.not. tiled%geometry) line = trim(line) // ' | density'
     end if
     if (len_trim(vstats%view) > 0) line = trim(line) // ' | ' // trim(vstats%view)
-    call glColor3f(0.9_c_float, 0.9_c_float, 0.6_c_float)
+    call viewer_gfx_set_color(0.9_c_float, 0.9_c_float, 0.6_c_float, 1.0_c_float)
     call draw_text(6.0, 3.0, trim(adjustl(line)))
     if (associated(placements) .and. hover > 0_int64 .and. in_view) then
-       call glColor4f(0.0_c_float, 0.0_c_float, 0.0_c_float, 0.70_c_float)
+       call viewer_gfx_set_color(0.0_c_float, 0.0_c_float, 0.0_c_float, 0.70_c_float)
        call fill_rect(0.0, real(K_STATUS_H), real(main_width), real(2 * K_STATUS_H))
-       call glColor3f(0.4_c_float, 1.0_c_float, 1.0_c_float)
+       call viewer_gfx_set_color(0.4_c_float, 1.0_c_float, 1.0_c_float, 1.0_c_float)
        call draw_text(6.0, real(K_STATUS_H) + 3.0, trim(placement_line(hover)))
     end if
 
@@ -1076,9 +1061,9 @@ contains
           hits = hits + tiled%hits; misses = misses + tiled%misses
        end if
        call ReadProcessMemoryUsage(vm_kb, rss_kb)
-       call glColor4f(0.0_c_float, 0.0_c_float, 0.0_c_float, 0.70_c_float)
+       call viewer_gfx_set_color(0.0_c_float, 0.0_c_float, 0.0_c_float, 0.70_c_float)
        call fill_rect(real(main_width) - 330.0, real(win_h) - 156.0, real(main_width) - 4.0, real(win_h) - 4.0)
-       call glColor3f(0.6_c_float, 1.0_c_float, 0.6_c_float)
+       call viewer_gfx_set_color(0.6_c_float, 1.0_c_float, 0.6_c_float, 1.0_c_float)
        write(line, '(A,F6.1,A,F7.2,A,F7.2)') 'fps', 1000.0_real64 / max(0.01_real64, fa), &
             '  load s', vstats%load_s, '  1st s', vstats%first_frame_s
        call draw_text(real(main_width) - 324.0, real(win_h) - 20.0, trim(line))
@@ -1109,9 +1094,9 @@ contains
     end if
 
     if (show_help) then
-       call glColor4f(0.0_c_float, 0.0_c_float, 0.05_c_float, 0.85_c_float)
+       call viewer_gfx_set_color(0.0_c_float, 0.0_c_float, 0.05_c_float, 0.85_c_float)
        call fill_rect(20.0, real(win_h) - 30.0 - real(K_NHELP * 15), 680.0, real(win_h) - 20.0)
-       call glColor3f(1.0_c_float, 1.0_c_float, 1.0_c_float)
+       call viewer_gfx_set_color(1.0_c_float, 1.0_c_float, 1.0_c_float, 1.0_c_float)
        do i = 1, K_NHELP
           call draw_text(28.0, real(win_h) - 22.0 - real(i * 15), trim(HELP_LINES(i)))
        end do
@@ -1178,11 +1163,15 @@ contains
     real(c_double) :: mbr_span, max_zoom, ex, ey
     real(real64)   :: tf0, tq0, tq, td0, td
     logical :: tree_mode, dirty, should_quit, any_input, outlines, show_hud, show_help, in_view
-    logical :: bench, shot_pending, shift
+    logical :: bench, bench_redraw, shot_pending, shift
     character(len=512) :: shot_path, envv, keys_script
     logical :: keys_pending
     character(len=24)  :: bench_kind
     integer(K_COORDINATE_KIND) :: min_span
+    integer(c_int) :: ui_on, cmd_id, cmd_kind, cmd_ns
+    real(c_double) :: cmd_a(4)
+    character(len=1024) :: cmd_s
+    character(len=320)  :: cmd_out, hover_txt
 
     if (n_layers <= 0) then
        write(*,'(A)') 'INFO: MAGVIEWER has 0 layers to display.'
@@ -1209,12 +1198,13 @@ contains
     end if
     bench = env_set('MAGVIEWER_BENCH', envv)
     if (bench) bench = (envv(1:1) /= '0')
+    bench_redraw = bench .and. envv(1:6) == 'redraw'   ! fixed view, 20 redraws (GPU draw cost alone)
     shot_pending = env_set('MAGVIEWER_SCREENSHOT', shot_path)
     if (env_set('MAGVIEWER_HUD', envv)) show_hud = (envv(1:1) /= '0')
     keys_pending = env_set('MAGVIEWER_KEYS', keys_script)
     if (env_set('MAGVIEWER_HELP', envv)) show_help = (envv(1:1) /= '0')
     bench_step = 0
-    bench_n = 57
+    bench_n = merge(20, 57, bench_redraw)
 
     ! Global MBR from the compressed index roots
     call mbr%reset_to_infinity()
@@ -1227,6 +1217,8 @@ contains
     if (.not. mbr%is_valid()) then
        mbr%x1 = 0; mbr%y1 = 0; mbr%x2 = 1000; mbr%y2 = 1000
     else
+       chip_box = real([mbr%x1, mbr%y1, mbr%x2, mbr%y2], c_double)
+       have_chip_box = .true.
        mbr_span = max(real(mbr%x2 - mbr%x1, c_double), real(mbr%y2 - mbr%y1, c_double)) * 0.02_c_double
        call box_grow(mbr, int(max(1.0_c_double, mbr_span), kind=K_COORDINATE_KIND), &
             int(max(1.0_c_double, mbr_span), kind=K_COORDINATE_KIND))
@@ -1245,23 +1237,19 @@ contains
 
     call viewer_glfw_errors()
     if (glfwInit() == 0_c_int) error stop 'Error whilst initialising GLFW (is DISPLAY set?)'
-    call viewer_context_hints()
-
-    window = glfwCreateWindow(win_w0, win_h0, 'MAGVIEWER - ' // trim(vstats%file) // &
-         trim(merge(' - ' // vstats%view, repeat(' ', len(vstats%view) + 3), len_trim(vstats%view) > 0)) // c_null_char, &
-         c_null_ptr, c_null_ptr)
+    window = viewer_create_window(win_w0, win_h0, 'MAGVIEWER - ' // trim(vstats%file) // &
+         trim(merge(' - ' // vstats%view, repeat(' ', len(vstats%view) + 3), len_trim(vstats%view) > 0)) // c_null_char)
     if (.not. c_associated(window)) then
        call glfwTerminate()
        error stop 'Error whilst creating GLFW window'
     end if
 
-    call glfwMakeContextCurrent(window)
     call viewer_input_install(window)
     call viewer_text_set_font(FONT_BITS)
     if (bench) call viewer_swap_interval(0_c_int)
-    call glDisable(GL_DEPTH_TEST)
-    call glEnable(GL_BLEND)
-    call glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA)
+    call viewer_gfx_init()
+    ui_on = viewer_ui_init(window)
+    call PublishLayoutInfo(n_layers, layers, mbr)
 
     cam%win_w = max(1.0_c_double, real(win_w0, c_double) - real(ui_width, c_double))
     cam%win_h = max(1.0_c_double, real(win_h0, c_double))
@@ -1284,7 +1272,7 @@ contains
 
     do while (glfwWindowShouldClose(window) == 0_c_int)
        tf0 = wall_seconds()
-       call glfwGetWindowSize(window, live_win_x, live_win_y)
+       call viewer_canvas_size(window, live_win_x, live_win_y)   ! window minus menu and prompt bars
        main_width  = max(1_c_int, live_win_x - ui_width)
        side        = max(1_c_int, min(ui_width, live_win_y / 3_c_int))
        list_h      = max(K_HEADER_H + K_ROW_H, live_win_y - side)
@@ -1300,32 +1288,34 @@ contains
           dirty      = .true.
        end if
 
-       call glfwGetCursorPos(window, mouse_screen%x, mouse_screen%y)
+       call viewer_cursor_pos(window, mouse_screen%x, mouse_screen%y)
        in_view = mouse_screen%x >= real(ui_width, c_double) .and. mouse_screen%x < real(live_win_x, c_double) &
                  .and. mouse_screen%y >= 0.0_c_double .and. mouse_screen%y < real(live_win_y, c_double)
        msv%x = mouse_screen%x - real(ui_width, c_double)
        msv%y = mouse_screen%y
 
-       ! --- held keys: continuous pan / zoom ---
-       if (glfwGetKey(window, GLFW_KEY_DOWN)  == GLFW_PRESS) then
-          cam%pan_y = cam%pan_y + 5.0_c_double * cam%zoom; dirty = .true.; any_input = .true.
-       end if
-       if (glfwGetKey(window, GLFW_KEY_UP)    == GLFW_PRESS) then
-          cam%pan_y = cam%pan_y - 5.0_c_double * cam%zoom; dirty = .true.; any_input = .true.
-       end if
-       if (glfwGetKey(window, GLFW_KEY_RIGHT) == GLFW_PRESS) then
-          cam%pan_x = cam%pan_x - 5.0_c_double * cam%zoom; dirty = .true.; any_input = .true.
-       end if
-       if (glfwGetKey(window, GLFW_KEY_LEFT)  == GLFW_PRESS) then
-          cam%pan_x = cam%pan_x + 5.0_c_double * cam%zoom; dirty = .true.; any_input = .true.
-       end if
-       if (glfwGetKey(window, GLFW_KEY_MINUS) == GLFW_PRESS .or. &
-           glfwGetKey(window, GLFW_KEY_X)     == GLFW_PRESS) then
-          cam%zoom = cam%zoom * 1.02_c_double; dirty = .true.; any_input = .true.
-       end if
-       if (glfwGetKey(window, GLFW_KEY_Z)     == GLFW_PRESS .or. &
-           glfwGetKey(window, GLFW_KEY_EQUAL) == GLFW_PRESS) then
-          cam%zoom = max(1.0e-4_c_double, cam%zoom / 1.02_c_double); dirty = .true.; any_input = .true.
+       ! --- held keys: continuous pan / zoom (not while typing in the prompt bar) ---
+       if (viewer_ui_kbd_captured() == 0) then
+          if (glfwGetKey(window, GLFW_KEY_DOWN)  == GLFW_PRESS) then
+             cam%pan_y = cam%pan_y + 5.0_c_double * cam%zoom; dirty = .true.; any_input = .true.
+          end if
+          if (glfwGetKey(window, GLFW_KEY_UP)    == GLFW_PRESS) then
+             cam%pan_y = cam%pan_y - 5.0_c_double * cam%zoom; dirty = .true.; any_input = .true.
+          end if
+          if (glfwGetKey(window, GLFW_KEY_RIGHT) == GLFW_PRESS) then
+             cam%pan_x = cam%pan_x - 5.0_c_double * cam%zoom; dirty = .true.; any_input = .true.
+          end if
+          if (glfwGetKey(window, GLFW_KEY_LEFT)  == GLFW_PRESS) then
+             cam%pan_x = cam%pan_x + 5.0_c_double * cam%zoom; dirty = .true.; any_input = .true.
+          end if
+          if (glfwGetKey(window, GLFW_KEY_MINUS) == GLFW_PRESS .or. &
+              glfwGetKey(window, GLFW_KEY_X)     == GLFW_PRESS) then
+             cam%zoom = cam%zoom * 1.02_c_double; dirty = .true.; any_input = .true.
+          end if
+          if (glfwGetKey(window, GLFW_KEY_Z)     == GLFW_PRESS .or. &
+              glfwGetKey(window, GLFW_KEY_EQUAL) == GLFW_PRESS) then
+             cam%zoom = max(1.0e-4_c_double, cam%zoom / 1.02_c_double); dirty = .true.; any_input = .true.
+          end if
        end if
 
        ! --- scripted key presses (MAGVIEWER_KEYS) after the first frame, for tests ---
@@ -1418,6 +1408,14 @@ contains
              end if
           end select
        end do
+
+       ! --- commands from the menus, the language model and MCP clients (viewer_ui.cpp) ---
+       do
+          cmd_id = viewer_ui_next_command(cmd_kind, cmd_a, cmd_s, int(len(cmd_s), c_int), cmd_ns)
+          if (cmd_id == 0_c_int) exit
+          call RunUICommand(int(cmd_kind), cmd_a, cmd_out)
+          call viewer_ui_command_done(cmd_id, trim(cmd_out), int(len_trim(cmd_out), c_int))
+       end do
        if (should_quit) exit
 
        ! --- scripted benchmark path ---
@@ -1425,7 +1423,9 @@ contains
           bench_step = bench_step + 1
           ! fit, 8 zoom steps (x0.6) about a point inside a tile, 30 half-screen pans east,
           ! 10 north, 8 zoom steps out
-          if (bench_step == 1) then
+          if (bench_redraw) then
+             bench_kind = 'redraw'
+          else if (bench_step == 1) then
              call cam%fit_to_mbr(mbr); bench_kind = 'fit'
           else if (bench_step <= 9) then
              call cam%zoom_about(0.6_c_double, 0.37_c_double * cam%win_w, 0.40_c_double * cam%win_h)
@@ -1439,7 +1439,7 @@ contains
                   0.5_c_double * cam%win_h)
              bench_kind = 'zoom_out'
           end if
-          dirty = .true.
+          if (.not. bench_redraw) dirty = .true.
        end if
 
        max_zoom = max(1.0_c_double, &
@@ -1466,14 +1466,24 @@ contains
 
        ! --- draw ---
        td0 = wall_seconds()
-       call glViewport(0_c_int, 0_c_int, live_win_x, live_win_y)
-       call glClearColor(0.08_c_float, 0.08_c_float, 0.10_c_float, 1.0_c_float)
-       call glClear(GL_COLOR_BUFFER_BIT)
+       call PublishLayers(n_layers, layers)
+       call viewer_ui_new_frame()                   ! menus and prompt bar for this frame
+       call viewer_gfx_clear(0.08_c_float, 0.08_c_float, 0.10_c_float, 1.0_c_float)
        call RenderMainViewport(n_layers, layers, ui_width, main_width, live_win_y, cam, tree_mode, outlines)
        call RenderMinimap(mbr, current_view, ui_width, side, n_layers, layers)
        call RenderLayerPanel(n_layers, layers, active_layer, scroll, ui_width, side, list_h)
        call RenderOverlays(n_layers, layers, ui_width, main_width, live_win_y, cam, mouse_world, in_view, &
             show_hud, show_help, tree_mode)
+       hover_txt = ''
+       if (associated(placements) .and. hover > 0_int64) hover_txt = placement_line(hover)
+       block
+         real(c_double) :: u
+         u = vstats%unit_per_um
+         call viewer_ui_set_view(cam%left / u, cam%bottom / u, cam%right / u, cam%top / u, cam%zoom / u, &
+              mouse_world%x / u, mouse_world%y / u, merge(1_c_int, 0_c_int, in_view), &
+              int(vstats%boxes_drawn, c_long_long), since_ms(tf0), trim(hover_txt), int(len_trim(hover_txt), c_int))
+       end block
+       call viewer_ui_render()                      ! screenshot requests, then menus / prompt bar on top
        call viewer_finish()                         ! include GPU time in the draw figure
        td = since_ms(td0)
 
@@ -1515,9 +1525,103 @@ contains
     do idx = 1, n_layers
        call layers(idx)%destroy()
     end do
+    call viewer_ui_shutdown()
     call glfwDestroyWindow(window)
     call glfwTerminate()
+
+  contains
+
+    !> Execute one UI / assistant / MCP command (kinds as in viewer_ui.cpp); coordinates in um.
+    subroutine RunUICommand(kind, a, out)
+      integer, intent(in) :: kind
+      real(c_double), intent(in) :: a(4)
+      character(len=*), intent(out) :: out
+      real(c_double) :: u
+      type(Box) :: vb
+      integer :: li
+      integer(int64) :: h
+      u = vstats%unit_per_um
+      out = 'ok'
+      select case (kind)
+      case (1)                                       ! set view x1 y1 x2 y2
+         vb = Box(clamp_coord(min(a(1), a(3)) * u), clamp_coord(min(a(2), a(4)) * u), &
+                  clamp_coord(max(a(1), a(3)) * u), clamp_coord(max(a(2), a(4)) * u))
+         call cam%fit_to_mbr(vb); dirty = .true.
+      case (2)                                       ! fit
+         call cam%fit_to_mbr(mbr); dirty = .true.
+      case (3)                                       ! zoom by factor (> 1: in) about the centre
+         if (a(1) > 0.0_c_double) then
+            call cam%zoom_about(1.0_c_double / a(1), 0.5_c_double * cam%win_w, 0.5_c_double * cam%win_h)
+            dirty = .true.
+         else
+            out = 'error: factor must be > 0'
+         end if
+      case (4)                                       ! centre at x y
+         cam%pan_x = a(1) * u - 0.5_c_double * cam%win_w
+         cam%pan_y = a(2) * u - 0.5_c_double * cam%win_h
+         call cam%update_bounds(); dirty = .true.
+      case (5)                                       ! layer a1 visible a2
+         li = nint(a(1))
+         if (li >= 1 .and. li <= n_layers) then
+            layers(li)%visible = a(2) > 0.5_c_double; dirty = .true.
+         else
+            out = 'error: no such layer'
+         end if
+      case (6)                                       ! all layers on / off
+         call set_all(layers, n_layers, a(1) > 0.5_c_double); dirty = .true.
+      case (7)                                       ! solo
+         li = nint(a(1))
+         call toggle_or_solo(layers, n_layers, li, .true.); dirty = .true.
+      case (8)                                       ! placement at x y
+         if (.not. associated(placements)) then
+            out = 'not a cell view: open a hierarchical file without --flatten to see placements'
+         else
+            h = PlacementAt(placements, int(a(1) * u, int64), int(a(2) * u, int64))
+            if (h > 0_int64) then
+               out = placement_line(h)
+            else
+               out = 'no placement there'
+            end if
+         end if
+      case (10)
+         should_quit = .true.
+      case default
+         out = 'error: unknown command'
+      end select
+    end subroutine RunUICommand
+
+    integer(K_COORDINATE_KIND) function clamp_coord(v)
+      real(c_double), intent(in) :: v
+      clamp_coord = int(max(-real(huge(clamp_coord) - 1, c_double), min(real(huge(clamp_coord) - 1, c_double), v)), &
+           K_COORDINATE_KIND)
+    end function clamp_coord
   end subroutine SimpleWindow
+
+  !> Design facts for the assistant (once).
+  subroutine PublishLayoutInfo(n_layers, layers, mbr)
+    integer, intent(in) :: n_layers
+    type(DrawnLayer), intent(in) :: layers(:)
+    type(Box), intent(in) :: mbr
+    real(c_double) :: u
+    character(len=256) :: cell
+    u = vstats%unit_per_um
+    cell = vstats%view
+    call viewer_ui_set_info(trim(vstats%file), int(len_trim(vstats%file), c_int), trim(cell), int(len_trim(cell), c_int), &
+         mbr%x1 / u, mbr%y1 / u, mbr%x2 / u, mbr%y2 / u, int(vstats%total_boxes, c_long_long), real(vstats%load_s, c_double))
+    call viewer_ui_set_layer_count(int(n_layers, c_int))
+    call PublishLayers(n_layers, layers)
+  end subroutine PublishLayoutInfo
+
+  !> Layer names, colours and visibility for the Layers menu and the assistant (every frame).
+  subroutine PublishLayers(n_layers, layers)
+    integer, intent(in) :: n_layers
+    type(DrawnLayer), intent(in) :: layers(:)
+    integer :: i
+    do i = 1, n_layers
+       call viewer_ui_set_layer(int(i, c_int), trim(layers(i)%label), int(len_trim(layers(i)%label), c_int), &
+            layers(i)%color(1), layers(i)%color(2), layers(i)%color(3), merge(1_c_int, 0_c_int, layers(i)%visible))
+    end do
+  end subroutine PublishLayers
 
   real(real64) function clock_rate_r()
     integer(int64) :: r

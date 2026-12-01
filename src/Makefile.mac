@@ -54,7 +54,9 @@ LIB_OBJS += omp_target_host.o
 
 all: MAGPARSER.exe
 
-version_mod.f90: ../.git/HEAD
+# git rev-parse: in a git worktree .git is a file, not a directory
+GIT_DIR_PATH := $(shell git rev-parse --git-dir 2>/dev/null)
+version_mod.f90: $(wildcard $(GIT_DIR_PATH)/HEAD)
 	@printf 'module version_mod\n' > $@
 	@printf '  implicit none\n' >> $@
 	@printf "  character(len=*), parameter :: commit_hash = '$(GIT_HASH)'\n" >> $@
@@ -128,14 +130,30 @@ gpu_morton.o: gpu_morton.cu
 nurbs_gpu.o: nurbs_gpu/nurbs_gpu.cu nurbs_gpu/nurbs_types.hpp
 	$(CXX) -O3 -std=c++17 -Inurbs_gpu -c -x c++ nurbs_gpu/nurbs_gpu.cu -o $@
 
-# MAGVIEWER (OpenGL/glfw + f90gl wrappers). On macOS this may require glfw/f90gl libraries.
-GLFW_LIBS ?= -lglfw
+# MAGVIEWER: GLFW + OpenGL 3.3 core profile (viewer_gl.c). GLFW 3.3+ headers/dylib: Homebrew
+# (brew install glfw) or override GLFW_PREFIX, e.g. a Julia GLFW_jll artifact directory.
+GLFW_PREFIX ?= $(firstword $(wildcard /usr/local/opt/glfw /opt/homebrew/opt/glfw))
+GLFW_LIBDIR ?= $(GLFW_PREFIX)/lib
+GLFW_INC    ?= $(GLFW_PREFIX)/include
+# The Intel Python env (SNAPPY_PREFIX) ships an older libc++ that must not be loaded next to the
+# system one (it crashes in ImGui/json code). MAGVIEWER.exe therefore links without -L to that env:
+# snappy statically, zstd from ZSTD_PREFIX, zlib and libc++ from the SDK; rpaths replace
+# DYLD_LIBRARY_PATH.
+MAC_SDK        := $(shell xcrun --show-sdk-path)
+VIEWER_LDLIBS  ?= db/liblayoutdb.a $(SNAPPY_PREFIX)/lib/libsnappy.a -L$(ZSTD_PREFIX)/lib -Wl,-rpath,$(ZSTD_PREFIX)/lib \
+                  -lzstd $(MAC_SDK)/usr/lib/libz.tbd $(MAC_SDK)/usr/lib/libc++.tbd -lpthread
 GL_LIBS_MAC ?= -framework OpenGL -framework Cocoa -framework IOKit -framework CoreVideo
-glf90w.o: glf90w.F90
-	$(FC) $(FCFLAGS) -c glf90w.F90 -o $@
+viewer_gl.o: viewer_gl.c
+	$(CC) -O2 -Wall -I$(GLFW_INC) -c viewer_gl.c -o $@
+viewer_font.o: viewer_font.f90
+	$(FC) $(FCFLAGS) -c viewer_font.f90 -o $@
+viewer_tiles.o: viewer_tiles.f90 $(LIBRARY)
+	$(FC) $(FCFLAGS) -c viewer_tiles.f90 -o $@
 
-MAGVIEWER.exe: magviewer.f90 $(LIBRARY) glf90w.o
-	$(FC) $(FCFLAGS) -fpp -qopenmp magviewer.f90 $(LIBRARY) glf90w.o -o MAGVIEWER.exe $(LDFLAGS) $(LDLIBS) $(GLFW_LIBS) $(GL_LIBS_MAC)
+include viewer_ui.mk
+MAGVIEWER.exe: magviewer.f90 $(LIBRARY) viewer_gl.o viewer_font.o viewer_tiles.o $(UI_OBJS) db/liblayoutdb.a
+	$(FC) $(FCFLAGS) magviewer.f90 viewer_font.o viewer_tiles.o $(LIBRARY) viewer_gl.o $(UI_OBJS) -o MAGVIEWER.exe \
+	  $(VIEWER_LDLIBS) -L$(GLFW_LIBDIR) -Wl,-rpath,$(GLFW_LIBDIR) -lglfw -lcurl $(GL_LIBS_MAC)
 
 unit_test: test_contour.exe test_morton.exe test_polygonfracture.exe test_boxmerge.exe test_skiplist.exe
 
