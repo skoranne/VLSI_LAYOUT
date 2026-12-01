@@ -78,7 +78,7 @@ contains
   subroutine delete_node(sl, target_x1, target_x2, target_y1, target_y2)
     type(SkipList), intent(inout) :: sl
     integer(kind=K_COORDINATE_KIND), intent(in) :: target_x1, target_x2, target_y1, target_y2
-    type(SkipListNode), pointer :: curr, temp
+    type(SkipListNode), pointer :: curr
     type(SkipListPointer) :: update(sl%max_level)
     integer :: i
 

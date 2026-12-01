@@ -217,7 +217,7 @@ contains
     integer(kind=int64), intent(in) :: n
     type(CompactLayer), intent(inout) :: cl
     integer, intent(out) :: status
-    integer(kind=int64) :: i, j, ox, oy, g, qmax, wh, nu, nshape
+    integer(kind=int64) :: i, j, ox, oy, g, qmax, wh, nshape
     integer(kind=int64), allocatable :: whk(:)
     integer :: lo, hi, mid
     logical :: bad

@@ -272,7 +272,7 @@ contains
 
     integer(kind=int64) :: u
     logical            :: read_ok
-    integer(kind=int64) :: i, num_boxes
+    integer(kind=int64) :: num_boxes
     if( pos == 1 ) then
        num_boxes = get_number_boxes( stream, pos, ok, .true. ) !> scanning now
        call InitializeCodec( stream )

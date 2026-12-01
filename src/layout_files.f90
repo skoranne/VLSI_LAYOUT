@@ -494,6 +494,9 @@ contains
     integer(c_int64_t), value :: x1, y1, x2, y2
     type(BoxBag), pointer :: bag
     type(Box), allocatable :: grown(:)
+    ! C callback signature fixed by layoutdb (silences ifx remark #7712)
+    associate(unused_ => cell); end associate
+    associate(unused_ => kind); end associate
     call c_f_pointer(ud, bag)
     if (layer /= bag%layer .or. datatype /= bag%datatype) return
     if (bag%n >= size(bag%b, kind=int64)) then

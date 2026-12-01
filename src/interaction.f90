@@ -318,6 +318,9 @@ contains
 #endif
   subroutine DO_INTERACTION(I, J)
     integer(kind=int64) :: I, J
+    ! Dummies kept for interface compatibility (silences ifx remark #7712)
+    associate(unused_ => I); end associate
+    associate(unused_ => J); end associate
     ! Interaction logic goes here
     !$komp atomic
     !count_interactions = count_interactions + 1

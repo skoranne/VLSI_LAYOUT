@@ -408,8 +408,7 @@ contains
     type(BezSpan), intent(out) :: off
     real(real64) :: x0, y0, dx0, dy0, l0, nx0, ny0
     real(real64) :: x1, y1, dx1, dy1, l1, nx1, ny1
-    real(real64) :: p0x, p0y, p2x, p2y, det, s, xm, ym, dxm, dym, lm, nxm, nym, pmx, pmy, tx, ty
-    real(real64) :: q0x, q0y, q2x, q2y, w1
+    real(real64) :: p0x, p0y, p2x, p2y, det, s, xm, ym, dxm, dym, lm, nxm, nym, pmx, pmy
     off = b
     call bez_eval_deriv(b, 0.0_real64, x0, y0, dx0, dy0)
     call bez_eval_deriv(b, 1.0_real64, x1, y1, dx1, dy1)

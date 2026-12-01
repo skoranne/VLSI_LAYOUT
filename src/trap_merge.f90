@@ -258,7 +258,7 @@ contains
     type(TrapMergeStats), intent(inout) :: st
     integer, intent(out) :: status
     integer(int64), intent(in) :: seam, band_rows
-    type(FragSet) :: EA, EB, E, Eb, Fb
+    type(FragSet) :: EA, EB, E, Eband, Fband
     type(TrapMergeStats) :: sk
     type(Trapezoid), allocatable :: tb(:), grow(:)
     integer(int64), allocatable :: nacc(:)
@@ -300,24 +300,24 @@ contains
              if (E%y2(i) >= lo - 1 .and. E%y1(i) <= hi + 1) m = m + 1
           end do
           if (m > 0) then
-             call alloc_set(Eb, m)
+             call alloc_set(Eband, m)
              m = 0
              do i = 1, E%n
                 if (E%y2(i) >= lo - 1 .and. E%y1(i) <= hi + 1) then
                    m = m + 1
-                   Eb%x1(m) = E%x1(i); Eb%y1(m) = E%y1(i); Eb%x2(m) = E%x2(i); Eb%y2(m) = E%y2(i)
-                   Eb%w(m) = E%w(i)
+                   Eband%x1(m) = E%x1(i); Eband%y1(m) = E%y1(i); Eband%x2(m) = E%x2(i); Eband%y2(m) = E%y2(i)
+                   Eband%w(m) = E%w(i)
                 end if
              end do
              sk = TrapMergeStats()
-             call TrapSnapRound(Eb, Fb, sk, seam=seam, rlo=lo, rhi=hi)
-             call free_set(Eb)
+             call TrapSnapRound(Eband, Fband, sk, seam=seam, rlo=lo, rhi=hi)
+             call free_set(Eband)
              st%hot_pixels = st%hot_pixels + sk%hot_pixels
              st%crossings = st%crossings + sk%crossings
              st%anomalies = st%anomalies + sk%anomalies
              do k = 1, nops
                 sk = TrapMergeStats()
-                call TrapSweepUnion(Fb, 0, tb, m, sk, ops(k))
+                call TrapSweepUnion(Fband, 0, tb, m, sk, ops(k))
                 st%anomalies = st%anomalies + sk%anomalies
                 if (m > 0) then
                    if (nacc(k) + m > size(res(k)%t, kind=int64)) then
@@ -329,7 +329,7 @@ contains
                    nacc(k) = nacc(k) + m
                 end if
              end do
-             call free_set(Fb)
+             call free_set(Fband)
           end if
           nb_band = nb_band + 1
           lo = hi
@@ -815,7 +815,7 @@ contains
     integer :: skind
     type(I64Buf), allocatable :: tb(:)
     integer :: nt, tid
-    integer(int64) :: xn1, xn2, fx, fy, rx, ry, den, hx, hy, k1, k2, lo, hi, mid, hkey
+    integer(int64) :: fx, fy, rx, ry, den, hx, hy, k1, k2, lo, hi, mid
     type(i128) :: xn, yn
     logical :: ok
     real(real64) :: t0

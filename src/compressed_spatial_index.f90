@@ -820,11 +820,10 @@ contains
     logical, intent(in), optional                :: already_sorted
 
     logical        :: do_sort
-    integer(int64) :: i, j, c_start, c_end, node_idx
-    integer(int64) :: prev_start, prev_count, cur_start, cur_count, n_internal, int_idx
+    integer(int64) :: i, j, c_start, c_end
+    integer(int64) :: n_internal
     integer(K_COORDINATE_KIND) :: lx1, ly1
     type(Box)      :: agg
-    integer(int16) :: aq_x1, aq_y1, aq_x2, aq_y2
 
     call this%destroy()
     if (n_used <= 0_int64) return

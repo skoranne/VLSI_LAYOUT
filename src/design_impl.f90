@@ -475,7 +475,6 @@ contains
       integer(kind=int64) :: leafboxes(K_MAX_SEARCH_LEAVES) ! better choose a large number
       integer(kind=int64) :: number_leaves
       integer(kind=int64) :: i, j, k, interaction_count, N, total_nodes
-      type(RTreeNode), allocatable:: TreeNodes(:)
       integer(kind=int64) :: RootIndex
       type(Layer), allocatable :: buffers(:)
       type(Box) :: tempBox, bbox

@@ -159,7 +159,7 @@ contains
     integer, intent(out) :: status
     character(len=:), allocatable, intent(out) :: msg
     integer(c_int64_t), allocatable, target :: bx(:), ps(:)
-    integer(int64) :: p, i, k, nb, np, chunk, base, cnt
+    integer(int64) :: i, k, nb, np, chunk, base, cnt
     integer :: c, j, ncols
     logical :: has_props, box_fast
     character(kind=c_char, len=512) :: errbuf

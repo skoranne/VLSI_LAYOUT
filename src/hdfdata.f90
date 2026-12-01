@@ -470,28 +470,48 @@ contains
     implicit none
     character(*),               intent(in) :: filename
     type(Box),   intent(in),target :: boxes(:)
+    ! Stub (built without HDF5): dummies referenced to silence ifx remark #7712
+    associate(unused_ => filename); end associate
+    associate(unused_ => boxes); end associate
   end subroutine saveToHDF
   
   subroutine loadFromHDF(filename, boxes)
     character(*),               intent(in)  :: filename
     type(Box), allocatable, target, intent(out) :: boxes(:)
+    ! Stub (built without HDF5): dummies referenced to silence ifx remark #7712
+    associate(unused_ => filename); end associate
+    allocate(boxes(0))   ! empty result (allocatable intent(out): never associate it unallocated)
   end subroutine loadFromHDF
   subroutine LoadJuliaHDF5(filename, boxes, scaling_factor)
     character(len=*), intent(in)  :: filename
     type(Box), allocatable, intent(out) :: boxes(:)
     integer, intent(in)           :: scaling_factor
+    ! Stub (built without HDF5): dummies referenced to silence ifx remark #7712
+    associate(unused_ => filename); end associate
+    allocate(boxes(0))   ! empty result (allocatable intent(out): never associate it unallocated)
+    associate(unused_ => scaling_factor); end associate
   end subroutine LoadJuliaHDF5
   
   subroutine NewLoadJuliaHDF5(filename, boxes, scaling_factor)
     character(len=*), intent(in)  :: filename
     type(Box), allocatable, intent(out) :: boxes(:)
     integer, intent(in)           :: scaling_factor
+    ! Stub (built without HDF5): dummies referenced to silence ifx remark #7712
+    associate(unused_ => filename); end associate
+    allocate(boxes(0))   ! empty result (allocatable intent(out): never associate it unallocated)
+    associate(unused_ => scaling_factor); end associate
   end subroutine NewLoadJuliaHDF5
   
   subroutine LoadPolygonOffsetsHDF5(filename, X, Y, poly_start, poly_end)
     character(len=*), intent(in)  :: filename
     integer(int32), allocatable, intent(out) :: X(:), Y(:)
     integer(int32), allocatable, intent(out) :: poly_start(:), poly_end(:)
+    ! Stub (built without HDF5): dummies referenced to silence ifx remark #7712
+    associate(unused_ => filename); end associate
+    allocate(X(0))   ! empty result (allocatable intent(out): never associate it unallocated)
+    allocate(Y(0))   ! empty result (allocatable intent(out): never associate it unallocated)
+    allocate(poly_start(0))   ! empty result (allocatable intent(out): never associate it unallocated)
+    allocate(poly_end(0))   ! empty result (allocatable intent(out): never associate it unallocated)
   end subroutine LoadPolygonOffsetsHDF5
   
 end module HDFDataModule
