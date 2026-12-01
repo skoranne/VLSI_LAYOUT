@@ -17,10 +17,12 @@
 ! TrapSweepUnion / TrapSweepMulti on the same F: a strong differential check of both kernels.
 !
 ! Data layout (SoA, int32 indices; all growable):
-!   trapezoids  bot/top points (int64 x, y), left/right fragment (0 = unbounded), DAG leaf,
-!               live flag, visit stamp;
-!   DAG nodes   kind (X point / Y segment / leaf), point (X), fragment or trapezoid (Y, leaf),
-!               lo / hi children (X: below / above, Y: left / right).
+!   trapezoids  bot/top point ids (int32: every corner is a fragment endpoint or +-INF),
+!               left/right fragment (0 = unbounded), DAG leaf, live flag, visit stamp (25 B);
+!   DAG nodes   kind (X point / Y segment / leaf), ref = point id (X), fragment (Y) or
+!               trapezoid (leaf), lo / hi children (X: below / above, Y: left / right), visit
+!               stamp (17 B). RictDropDag frees the DAG and packs the live trapezoids once the
+!               map is built (the windings and the output need only the map).
 ! Insertion locates all trapezoids met by the segment by a stack walk of the DAG (no neighbour
 ! pointers are needed): an X node is passed on to one or both sides depending on the segment's
 ! endpoints, a Y node to the side the segment lies on.
@@ -43,14 +45,14 @@ module RictModule
      ! segments (copied from F, upward: (x1, y1) < (x2, y2) lexicographically in (y, x))
      integer(int64), allocatable :: sx1(:), sy1(:), sx2(:), sy2(:), sw(:)
      integer(int64), allocatable :: sgid(:)               !< fragment index in F
-     ! trapezoids
-     integer(int64), allocatable :: tbx(:), tby(:), ttx(:), tty(:)
+     ! trapezoids: bot / top as point ids (0 = (-INF,-INF), -1 = (+INF,+INF), 2s-1 / 2s = lower /
+     ! upper endpoint of segment s): every trapezoid corner point is a segment endpoint
+     integer(int32), allocatable :: tb(:), tt(:)
      integer(int32), allocatable :: tl(:), tr(:), tnode(:), tstamp(:)
      logical, allocatable :: talive(:)
      ! DAG
      integer(int8), allocatable :: nk(:)
-     integer(int64), allocatable :: npx(:), npy(:)
-     integer(int32), allocatable :: nref(:), nlo(:), nhi(:)
+     integer(int32), allocatable :: nref(:), nlo(:), nhi(:)   ! nref: X point id / Y segment / leaf trap
      integer(int32), allocatable :: nstamp(:)    ! last insertion that visited the node
      ! statistics
      integer(int64) :: visits = 0, maxdepth = 0, anomalies = 0
@@ -63,11 +65,43 @@ module RictModule
      real(real64) :: t_build = 0, t_wind = 0, t_out = 0
   end type RictStats
 
-  public :: RictBuild, RictFree, RictSelectMulti, RictBooleanPolygons, RictStatsLine, RictValidate
+  public :: RictBuild, RictFree, RictDropDag, RictSelectMulti, RictBooleanPolygons, RictStatsLine, RictValidate
 
 contains
 
   ! ======================================================================= helpers
+
+  !> coordinates of a point id (see RictMap)
+  pure integer(int64) function pxi(M, id)
+    type(RictMap), intent(in) :: M
+    integer(int32), intent(in) :: id
+    if (id > 0) then
+       if (iand(id, 1_int32) == 1) then
+          pxi = M%sx1((id + 1) / 2)
+       else
+          pxi = M%sx2(id / 2)
+       end if
+    else if (id == 0) then
+       pxi = -INF
+    else
+       pxi = INF
+    end if
+  end function pxi
+  pure integer(int64) function pyi(M, id)
+    type(RictMap), intent(in) :: M
+    integer(int32), intent(in) :: id
+    if (id > 0) then
+       if (iand(id, 1_int32) == 1) then
+          pyi = M%sy1((id + 1) / 2)
+       else
+          pyi = M%sy2(id / 2)
+       end if
+    else if (id == 0) then
+       pyi = -INF
+    else
+       pyi = INF
+    end if
+  end function pyi
 
   pure logical function plt(ax, ay, bx, by)
     integer(int64), intent(in) :: ax, ay, bx, by
@@ -119,23 +153,22 @@ contains
     call move_alloc(t, a)
   end subroutine grow_l
 
-  integer(int32) function new_trap(M, bx, by, tx, ty, l, r) result(t)
+  integer(int32) function new_trap(M, b, tp, l, r) result(t)
     type(RictMap), intent(inout) :: M
-    integer(int64), intent(in) :: bx, by, tx, ty
-    integer(int32), intent(in) :: l, r
-    integer(int64) :: n, cbx, cby, ctx, cty
-    integer(int32) :: cl, cr
+    integer(int32), intent(in) :: b, tp, l, r
+    integer(int64) :: n
+    integer(int32) :: cb, ct, cl, cr
     ! the arguments may be elements of M's own arrays (e.g. M%tl(d0)): copy them before the
     ! arrays are reallocated
-    cbx = bx; cby = by; ctx = tx; cty = ty; cl = l; cr = r
+    cb = b; ct = tp; cl = l; cr = r
     n = int(M%nt, int64) + 1
-    if (n > size(M%tbx, kind=int64)) then
-       call grow_i64(M%tbx, n); call grow_i64(M%tby, n); call grow_i64(M%ttx, n); call grow_i64(M%tty, n)
+    if (n > size(M%tb, kind=int64)) then
+       call grow_i32(M%tb, n); call grow_i32(M%tt, n)
        call grow_i32(M%tl, n); call grow_i32(M%tr, n); call grow_i32(M%tnode, n); call grow_i32(M%tstamp, n)
        call grow_l(M%talive, n)
     end if
     M%nt = M%nt + 1; t = M%nt
-    M%tbx(t) = cbx; M%tby(t) = cby; M%ttx(t) = ctx; M%tty(t) = cty
+    M%tb(t) = cb; M%tt(t) = ct
     M%tl(t) = cl; M%tr(t) = cr; M%tnode(t) = 0; M%tstamp(t) = 0; M%talive(t) = .true.
   end function new_trap
 
@@ -144,11 +177,11 @@ contains
     integer(int64) :: n
     n = int(M%nn, int64) + 1
     if (n > size(M%nk, kind=int64)) then
-       call grow_i8(M%nk, n); call grow_i64(M%npx, n); call grow_i64(M%npy, n)
+       call grow_i8(M%nk, n)
        call grow_i32(M%nref, n); call grow_i32(M%nlo, n); call grow_i32(M%nhi, n); call grow_i32(M%nstamp, n)
     end if
     M%nn = M%nn + 1; k = M%nn
-    M%nk(k) = NK_LEAF; M%npx(k) = 0; M%npy(k) = 0; M%nref(k) = 0; M%nlo(k) = 0; M%nhi(k) = 0
+    M%nk(k) = NK_LEAF; M%nref(k) = 0; M%nlo(k) = 0; M%nhi(k) = 0
     M%nstamp(k) = 0
   end function new_node
 
@@ -252,10 +285,9 @@ contains
       end if
     end block
     cap = 4*n + 16
-    allocate(M%tbx(cap), M%tby(cap), M%ttx(cap), M%tty(cap), M%tl(cap), M%tr(cap), M%tnode(cap), &
-             M%tstamp(cap), M%talive(cap))
-    allocate(M%nk(3*cap), M%npx(3*cap), M%npy(3*cap), M%nref(3*cap), M%nlo(3*cap), M%nhi(3*cap), M%nstamp(3*cap))
-    t = new_trap(M, -INF, -INF, INF, INF, 0_int32, 0_int32)
+    allocate(M%tb(cap), M%tt(cap), M%tl(cap), M%tr(cap), M%tnode(cap), M%tstamp(cap), M%talive(cap))
+    allocate(M%nk(3*cap), M%nref(3*cap), M%nlo(3*cap), M%nhi(3*cap), M%nstamp(3*cap))
+    t = new_trap(M, 0_int32, -1_int32, 0_int32, 0_int32)
     k = leaf_of(M, t)                                       ! root = node 1
     allocate(perm(max(n, 1_int64)))
     do i = 1, n
@@ -278,9 +310,36 @@ contains
     rs%visits = M%visits
     rs%anomalies = rs%anomalies + M%anomalies
     if (M%anomalies /= 0) write(*, '(a,8(1x,i0))') 'RICT build anomaly types:', M%atype
-    rs%bytes = int(M%nt, int64)*(4*8 + 4*4 + 1) + int(M%nn, int64)*(1 + 2*8 + 4*4) + n*6*8
+    rs%bytes = int(M%nt, int64)*(6*4 + 1) + int(M%nn, int64)*(1 + 4*4) + n*6*8
     rs%t_build = rs%t_build + (omp_get_wtime() - t0)
   end subroutine RictBuild
+
+  !> Free the history DAG and pack the live trapezoids (dead ones are ~2/3 of those created).
+  !> The map alone is enough for windings, selection and output; point location / refinement
+  !> needs the DAG, so call this only when the map is final.
+  subroutine RictDropDag(M)
+    type(RictMap), intent(inout) :: M
+    integer(int32) :: t, k
+    if (allocated(M%nk)) deallocate(M%nk, M%nref, M%nlo, M%nhi, M%nstamp)
+    if (allocated(M%tnode)) deallocate(M%tnode)
+    if (allocated(M%tstamp)) deallocate(M%tstamp)
+    k = 0
+    do t = 1, M%nt
+       if (.not. M%talive(t)) cycle
+       k = k + 1
+       M%tb(k) = M%tb(t); M%tt(k) = M%tt(t); M%tl(k) = M%tl(t); M%tr(k) = M%tr(t)
+    end do
+    M%nt = k
+    call shrink32(M%tb); call shrink32(M%tt); call shrink32(M%tl); call shrink32(M%tr)
+    deallocate(M%talive); allocate(M%talive(max(k, 1_int32))); M%talive = .true.
+  contains
+    subroutine shrink32(a)
+      integer(int32), allocatable, intent(inout) :: a(:)
+      integer(int32), allocatable :: b(:)
+      allocate(b(max(k, 1_int32))); b(1:k) = a(1:k)
+      deallocate(a); call move_alloc(b, a)
+    end subroutine shrink32
+  end subroutine RictDropDag
 
   subroutine RictFree(M)
     type(RictMap), intent(inout) :: M
@@ -293,9 +352,10 @@ contains
     integer(int32), allocatable, save :: stk(:), hit(:), lid(:), rid(:)
     integer(int32) :: sp, nh, nd, t, i, j, cl, cr, a, b, ys, xq, d0, tmp, la, lb
     integer(int64) :: px, py, qx, qy, wx, wy
-    integer(int32) :: o
+    integer(int32) :: o, pid, qid, wid
     if (.not. allocated(stk)) allocate(stk(1024), hit(1024), lid(1024), rid(1024))
     px = M%sx1(s); py = M%sy1(s); qx = M%sx2(s); qy = M%sy2(s)
+    pid = 2*s - 1; qid = 2*s
     ! ---- 1. all trapezoids met by s: stack walk of the DAG
     sp = 1; stk(1) = 1; nh = 0
     do while (sp > 0)
@@ -316,9 +376,10 @@ contains
           end if
        case (NK_X)
           if (sp + 2 > size(stk)) call grow32s(stk, int(sp + 2, int64))
-          if (.not. plt(M%npx(nd), M%npy(nd), qx, qy)) then          ! q <= r: below only
+          wx = pxi(M, M%nref(nd)); wy = pyi(M, M%nref(nd))
+          if (.not. plt(wx, wy, qx, qy)) then                        ! q <= r: below only
              sp = sp + 1; stk(sp) = M%nlo(nd)
-          else if (.not. plt(px, py, M%npx(nd), M%npy(nd))) then     ! p >= r: above only
+          else if (.not. plt(px, py, wx, wy)) then                   ! p >= r: above only
              sp = sp + 1; stk(sp) = M%nhi(nd)
           else
              sp = sp + 1; stk(sp) = M%nlo(nd)
@@ -341,7 +402,7 @@ contains
     do i = 2, nh                                                ! insertion sort: k is small
        tmp = hit(i); j = i - 1
        do while (j >= 1)
-          if (.not. plt(M%tbx(tmp), M%tby(tmp), M%tbx(hit(j)), M%tby(hit(j)))) exit
+          if (.not. plt(pxi(M, M%tb(tmp)), pyi(M, M%tb(tmp)), pxi(M, M%tb(hit(j))), pyi(M, M%tb(hit(j))))) exit
           hit(j + 1) = hit(j); j = j - 1
        end do
        hit(j + 1) = tmp
@@ -350,36 +411,37 @@ contains
        call grow32s(lid, int(nh, int64)); call grow32s(rid, int(nh, int64))
     end if
     d0 = hit(1)
-    if (plt(px, py, M%tbx(d0), M%tby(d0)) .or. .not. plt(qx, qy, M%ttx(hit(nh)), M%tty(hit(nh))) .and. &
-        .not. peq(qx, qy, M%ttx(hit(nh)), M%tty(hit(nh)))) then
+    if (plt(px, py, pxi(M, M%tb(d0)), pyi(M, M%tb(d0))) .or. .not. plt(qx, qy, pxi(M, M%tt(hit(nh))), pyi(M, M%tt(hit(nh)))) .and. &
+        .not. peq(qx, qy, pxi(M, M%tt(hit(nh))), pyi(M, M%tt(hit(nh))))) then
        M%anomalies = M%anomalies + 1; M%atype(2) = M%atype(2) + 1
     end if
     do j = 2, nh
-       if (.not. peq(M%tbx(hit(j)), M%tby(hit(j)), M%ttx(hit(j - 1)), M%tty(hit(j - 1)))) then
+       if (.not. peq(pxi(M, M%tb(hit(j))), pyi(M, M%tb(hit(j))), pxi(M, M%tt(hit(j - 1))), pyi(M, M%tt(hit(j - 1))))) then
           M%anomalies = M%anomalies + 1; M%atype(7) = M%atype(7) + 1
           if (M%atype(7) <= 2) then
              write(*, '(a,i0,a,4(1x,i0),a,i0)') 'RICT chain gap: segment ', s, ' p,q', px, py, qx, qy, ' hits ', nh
              do i = 1, nh
-                write(*, '(a,i0,4(1x,i0),a,2(1x,i0))') '   trap ', hit(i), M%tbx(hit(i)), M%tby(hit(i)), &
-                     M%ttx(hit(i)), M%tty(hit(i)), ' l/r', M%tl(hit(i)), M%tr(hit(i))
+                write(*, '(a,i0,4(1x,i0),a,2(1x,i0))') '   trap ', hit(i), pxi(M, M%tb(hit(i))), pyi(M, M%tb(hit(i))), &
+                     pxi(M, M%tt(hit(i))), pyi(M, M%tt(hit(i))), ' l/r', M%tl(hit(i)), M%tr(hit(i))
              end do
           end if
        end if
     end do
     ! ---- 3. left / right pieces, merged across walls that s cuts off
-    cl = new_trap(M, px, py, qx, qy, M%tl(d0), s)
-    cr = new_trap(M, px, py, qx, qy, s, M%tr(d0))
+    cl = new_trap(M, pid, qid, M%tl(d0), s)
+    cr = new_trap(M, pid, qid, s, M%tr(d0))
     lid(1) = cl; rid(1) = cr
     do j = 2, nh
        t = hit(j)
-       wx = M%tbx(t); wy = M%tby(t)                            ! wall point between j-1 and j
+       wid = M%tb(t)                                           ! wall point between j-1 and j
+       wx = pxi(M, wid); wy = pyi(M, wid)
        o = orient2d(px, py, qx, qy, wx, wy)
        if (o < 0) then                                         ! wall right of s: left piece continues
-          M%ttx(cr) = wx; M%tty(cr) = wy
-          cr = new_trap(M, wx, wy, qx, qy, s, M%tr(t))
+          M%tt(cr) = wid
+          cr = new_trap(M, wid, qid, s, M%tr(t))
        else if (o > 0) then                                    ! wall left of s
-          M%ttx(cl) = wx; M%tty(cl) = wy
-          cl = new_trap(M, wx, wy, qx, qy, M%tl(t), s)
+          M%tt(cl) = wid
+          cl = new_trap(M, wid, qid, M%tl(t), s)
        else
           M%anomalies = M%anomalies + 1; M%atype(3) = M%atype(3) + 1
        end if
@@ -387,9 +449,9 @@ contains
     end do
     ! ---- 4. the bottom / top remainders and the DAG
     a = 0; b = 0
-    if (.not. peq(px, py, M%tbx(d0), M%tby(d0))) a = new_trap(M, M%tbx(d0), M%tby(d0), px, py, M%tl(d0), M%tr(d0))
+    if (.not. peq(px, py, pxi(M, M%tb(d0)), pyi(M, M%tb(d0)))) a = new_trap(M, M%tb(d0), pid, M%tl(d0), M%tr(d0))
     t = hit(nh)
-    if (.not. peq(qx, qy, M%ttx(t), M%tty(t))) b = new_trap(M, qx, qy, M%ttx(t), M%tty(t), M%tl(t), M%tr(t))
+    if (.not. peq(qx, qy, pxi(M, M%tt(t)), pyi(M, M%tt(t)))) b = new_trap(M, qid, M%tt(t), M%tl(t), M%tr(t))
     do j = 1, nh
        t = hit(j)
        nd = M%tnode(t)
@@ -400,23 +462,22 @@ contains
        M%nlo(ys) = la; M%nhi(ys) = lb
        if (nh == 1 .and. b /= 0) then                         ! X(q) above the Y node
           xq = new_node(M)
-          M%nk(xq) = NK_X; M%npx(xq) = qx; M%npy(xq) = qy
+          M%nk(xq) = NK_X; M%nref(xq) = qid
           lb = leaf_of(M, b)
           M%nlo(xq) = ys; M%nhi(xq) = lb
           ys = xq
        else if (j == nh .and. b /= 0) then
           xq = new_node(M)
-          M%nk(xq) = NK_X; M%npx(xq) = qx; M%npy(xq) = qy
+          M%nk(xq) = NK_X; M%nref(xq) = qid
           lb = leaf_of(M, b)
           M%nlo(xq) = ys; M%nhi(xq) = lb
           ys = xq
        end if
        if (j == 1 .and. a /= 0) then                          ! X(p): below -> A, above -> rest
-          M%nk(nd) = NK_X; M%npx(nd) = px; M%npy(nd) = py
           la = leaf_of(M, a)
-          M%nref(nd) = 0; M%nlo(nd) = la; M%nhi(nd) = ys
+          M%nk(nd) = NK_X; M%nref(nd) = pid; M%nlo(nd) = la; M%nhi(nd) = ys
        else                                                    ! the old leaf becomes the subtree root
-          M%nk(nd) = M%nk(ys); M%npx(nd) = M%npx(ys); M%npy(nd) = M%npy(ys)
+          M%nk(nd) = M%nk(ys)
           M%nref(nd) = M%nref(ys); M%nlo(nd) = M%nlo(ys); M%nhi(nd) = M%nhi(ys)
        end if
     end do
@@ -441,20 +502,20 @@ contains
     nbad = 0
     do t = 1, M%nt
        if (.not. M%talive(t)) cycle
-       if (.not. plt(M%tbx(t), M%tby(t), M%ttx(t), M%tty(t))) nbad(1) = nbad(1) + 1
+       if (.not. plt(pxi(M, M%tb(t)), pyi(M, M%tb(t)), pxi(M, M%tt(t)), pyi(M, M%tt(t)))) nbad(1) = nbad(1) + 1
        s = M%tl(t)
        if (s /= 0) then
-          if (plt(M%tbx(t), M%tby(t), M%sx1(s), M%sy1(s)) .or. plt(M%sx2(s), M%sy2(s), M%ttx(t), M%tty(t))) &
+          if (plt(pxi(M, M%tb(t)), pyi(M, M%tb(t)), M%sx1(s), M%sy1(s)) .or. plt(M%sx2(s), M%sy2(s), pxi(M, M%tt(t)), pyi(M, M%tt(t)))) &
                nbad(2) = nbad(2) + 1
-          if (orient2d(M%sx1(s), M%sy1(s), M%sx2(s), M%sy2(s), M%tbx(t), M%tby(t)) > 0 .or. &
-              orient2d(M%sx1(s), M%sy1(s), M%sx2(s), M%sy2(s), M%ttx(t), M%tty(t)) > 0) nbad(3) = nbad(3) + 1
+          if (orient2d(M%sx1(s), M%sy1(s), M%sx2(s), M%sy2(s), pxi(M, M%tb(t)), pyi(M, M%tb(t))) > 0 .or. &
+              orient2d(M%sx1(s), M%sy1(s), M%sx2(s), M%sy2(s), pxi(M, M%tt(t)), pyi(M, M%tt(t))) > 0) nbad(3) = nbad(3) + 1
        end if
        s = M%tr(t)
        if (s /= 0) then
-          if (plt(M%tbx(t), M%tby(t), M%sx1(s), M%sy1(s)) .or. plt(M%sx2(s), M%sy2(s), M%ttx(t), M%tty(t))) &
+          if (plt(pxi(M, M%tb(t)), pyi(M, M%tb(t)), M%sx1(s), M%sy1(s)) .or. plt(M%sx2(s), M%sy2(s), pxi(M, M%tt(t)), pyi(M, M%tt(t)))) &
                nbad(2) = nbad(2) + 1
-          if (orient2d(M%sx1(s), M%sy1(s), M%sx2(s), M%sy2(s), M%tbx(t), M%tby(t)) < 0 .or. &
-              orient2d(M%sx1(s), M%sy1(s), M%sx2(s), M%sy2(s), M%ttx(t), M%tty(t)) < 0) nbad(4) = nbad(4) + 1
+          if (orient2d(M%sx1(s), M%sy1(s), M%sx2(s), M%sy2(s), pxi(M, M%tb(t)), pyi(M, M%tb(t))) < 0 .or. &
+              orient2d(M%sx1(s), M%sy1(s), M%sx2(s), M%sy2(s), pxi(M, M%tt(t)), pyi(M, M%tt(t))) < 0) nbad(4) = nbad(4) + 1
        end if
     end do
     block
@@ -468,8 +529,8 @@ contains
          do t = 1, M%nt
             if (.not. M%talive(t)) cycle
             l = M%tl(t); r = M%tr(t)
-            if (l == 0 .or. r == 0 .or. M%tty(t) <= M%tby(t)) cycle
-            ym = 0.5_real64*(real(M%tby(t), real64) + real(M%tty(t), real64))
+            if (l == 0 .or. r == 0 .or. pyi(M, M%tt(t)) <= pyi(M, M%tb(t))) cycle
+            ym = 0.5_real64*(real(pyi(M, M%tb(t)), real64) + real(pyi(M, M%tt(t)), real64))
             xl = xat(l, ym); xr = xat(r, ym)
             if (xl > xr) then
                nbad(1) = nbad(1) + 1; cycle
@@ -482,8 +543,8 @@ contains
                   nbad(1) = nbad(1) + 1
                   if (shown < 5) then
                      shown = shown + 1
-                     write(*, '(a,i0,a,2(1x,i0),a,2(1x,i0),a,i0,1x,i0,a,i0,a,f0.1)') 'RICT gap trap ', t, ' bot', M%tbx(t), &
-                          M%tby(t), ' top', M%ttx(t), M%tty(t), ' l/r ', l, r, ' inner seg ', u, ' at y=', ym
+                     write(*, '(a,i0,a,2(1x,i0),a,2(1x,i0),a,i0,1x,i0,a,i0,a,f0.1)') 'RICT gap trap ', t, ' bot', pxi(M, M%tb(t)), &
+                          pyi(M, M%tb(t)), ' top', pxi(M, M%tt(t)), pyi(M, M%tt(t)), ' l/r ', l, r, ' inner seg ', u, ' at y=', ym
                   end if
                   exit
                end if
@@ -554,7 +615,7 @@ contains
     ! trapezoids (sheared ties) are never selected.
     do i = 1, cnt(0)                                            ! unbounded on the left: W = 0
        t = lst(off(0) + i)
-       if (M%tty(t) <= M%tby(t)) cycle
+       if (pyi(M, M%tt(t)) <= pyi(M, M%tb(t))) cycle
        known(t) = .true.; nq = nq + 1; q(nq) = t
     end do
     head = 0
@@ -568,7 +629,7 @@ contains
        do while (lo < hi)                                       ! first u with top.y > t.bot.y
           mid = (lo + hi) / 2
           u = lst(mid)
-          if (M%tty(u) > M%tby(t)) then
+          if (pyi(M, M%tt(u)) > pyi(M, M%tb(t))) then
              hi = mid
           else
              lo = mid + 1
@@ -576,8 +637,8 @@ contains
        end do
        do k = lo, off(s) + cnt(s)
           u = lst(k)
-          if (M%tby(u) >= M%tty(t)) exit
-          if (M%tty(u) <= M%tby(u) .or. M%tty(u) <= M%tby(t)) cycle
+          if (pyi(M, M%tb(u)) >= pyi(M, M%tt(t))) exit
+          if (pyi(M, M%tt(u)) <= pyi(M, M%tb(u)) .or. pyi(M, M%tt(u)) <= pyi(M, M%tb(t))) cycle
           if (.not. known(u)) then
              known(u) = .true.; W(u) = W(t) + M%sw(s)
              nq = nq + 1; q(nq) = u
@@ -587,7 +648,7 @@ contains
        end do
     end do
     do t = 1, M%nt
-       if (M%talive(t) .and. M%tty(t) > M%tby(t) .and. .not. known(t)) then
+       if (M%talive(t) .and. pyi(M, M%tt(t)) > pyi(M, M%tb(t)) .and. .not. known(t)) then
           rs%anomalies = rs%anomalies + 1; M%atype(5) = M%atype(5) + 1
        end if
     end do
@@ -609,13 +670,13 @@ contains
        ! left to the next bounding fragment on the right, split where the runs' spans differ
        nraw = 0
        do t = 1, M%nt
-          if (.not. M%talive(t) .or. M%tty(t) <= M%tby(t)) cycle
+          if (.not. M%talive(t) .or. pyi(M, M%tt(t)) <= pyi(M, M%tb(t))) cycle
           if (.not. TrapInside(op, W(t))) cycle
           if (.not. bnd(M%tl(t))) cycle
           if (M%tl(t) == 0) then
              rs%anomalies = rs%anomalies + 1; M%atype(6) = M%atype(6) + 1; cycle
           end if
-          nst = 1; stt(1) = t; sy0(1) = M%tby(t); sy1v(1) = M%tty(t); slb(1) = M%tl(t)
+          nst = 1; stt(1) = t; sy0(1) = pyi(M, M%tb(t)); sy1v(1) = pyi(M, M%tt(t)); slb(1) = M%tl(t)
           do while (nst > 0)
              v = stt(nst); ya = sy0(nst); yb = sy1v(nst); u = slb(nst); nst = nst - 1
              s = M%tr(v)
@@ -636,7 +697,7 @@ contains
              lo = off(s) + 1; hi = off(s) + cnt(s) + 1
              do while (lo < hi)
                 i = (lo + hi) / 2
-                if (M%tty(lst(i)) > ya) then
+                if (pyi(M, M%tt(lst(i))) > ya) then
                    hi = i
                 else
                    lo = i + 1
@@ -644,14 +705,14 @@ contains
              end do
              do i = lo, off(s) + cnt(s)
                 mid = lst(i)
-                if (M%tby(mid) >= yb) exit
-                if (M%tty(mid) <= M%tby(mid) .or. M%tty(mid) <= ya) cycle
+                if (pyi(M, M%tb(mid)) >= yb) exit
+                if (pyi(M, M%tt(mid)) <= pyi(M, M%tb(mid)) .or. pyi(M, M%tt(mid)) <= ya) cycle
                 nst = nst + 1
                 if (nst > size(stt)) then
                    call grow_i32(stt, int(nst, int64)); call grow_i64(sy0, int(nst, int64))
                    call grow_i64(sy1v, int(nst, int64)); call grow_i32(slb, int(nst, int64))
                 end if
-                stt(nst) = mid; sy0(nst) = max(ya, M%tby(mid)); sy1v(nst) = min(yb, M%tty(mid)); slb(nst) = u
+                stt(nst) = mid; sy0(nst) = max(ya, pyi(M, M%tb(mid))); sy1v(nst) = min(yb, pyi(M, M%tt(mid))); slb(nst) = u
              end do
           end do
        end do
@@ -673,7 +734,7 @@ contains
       do ii = 2, size(v)
          x = v(ii); jj = ii - 1
          do while (jj >= 1)
-            if (.not. plt(M%tbx(x), M%tby(x), M%tbx(v(jj)), M%tby(v(jj)))) exit
+            if (.not. plt(pxi(M, M%tb(x)), pyi(M, M%tb(x)), pxi(M, M%tb(v(jj))), pyi(M, M%tb(v(jj))))) exit
             v(jj + 1) = v(jj); jj = jj - 1
          end do
          v(jj + 1) = x
@@ -693,7 +754,7 @@ contains
             i1 = min(i0 + width, n + 1); i2 = min(i0 + 2*width, n + 1)
             a = i0; b = i1; c = i0
             do while (c < i2)
-               if (a < i1 .and. (b >= i2 .or. .not. plt(M%tbx(v(b)), M%tby(v(b)), M%tbx(v(a)), M%tby(v(a))))) then
+               if (a < i1 .and. (b >= i2 .or. .not. plt(pxi(M, M%tb(v(b))), pyi(M, M%tb(v(b))), pxi(M, M%tb(v(a))), pyi(M, M%tb(v(a)))))) then
                   tmpv(c) = v(a); a = a + 1
                else
                   tmpv(c) = v(b); b = b + 1
@@ -746,6 +807,7 @@ contains
     call TrapSnapRound(E, F, st)
     call free_set(E)
     call RictBuild(F, M, rs, seed)
+    call RictDropDag(M)
     block
       integer(int64) :: nb(4)
       if (RictValidate(M, nb) /= 0) then
