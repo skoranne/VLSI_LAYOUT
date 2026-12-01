@@ -119,7 +119,8 @@ struct GroupPoly {
     std::vector<std::pair<std::pair<int64_t, int64_t>, int>> holes_tmp;
     std::vector<LineSeg> lse;
     std::vector<std::pair<int64_t, int64_t>> dirs_tmp, by_y2_flat;
-    std::vector<std::pair<int64_t, int>> nodes_at_flat;
+    std::vector<std::pair<int64_t, int>> nodes_at_flat;      // original loop vertices, sorted by (y, id)
+    std::unordered_map<int64_t, std::vector<int>> nodes_extra;  // bridge vertices by y, insertion order
     std::vector<std::pair<long double, int>> pts_tmp;
     std::vector<char> used2_tmp;
     GroupPoly(const Trap* t) : T(t) {}
@@ -530,6 +531,7 @@ struct GroupPoly {
         out.st.holes += (int64_t)holes.size();
         by_y2_flat.clear();
         nodes_at_flat.clear();
+        nodes_extra.clear();
         for (int64_t i = 0; i < nm; ++i) by_y2_flat.push_back({ (int64_t)T[(size_t)M[i]].y2, M[i] });
         std::sort(by_y2_flat.begin(), by_y2_flat.end());
         for (size_t i = 0; i < nd.size(); ++i) nodes_at_flat.push_back({ nd[i].y, (int)i });
@@ -553,17 +555,26 @@ struct GroupPoly {
             const Trap& z = T[(size_t)tb];
             const Q bl = side_x(z.l, z.y1, z.y1), br = side_x(z.r, z.y1, z.y1);
             int wn = -1; int64_t bestd = INT64_MAX;
-            auto jt = std::lower_bound(nodes_at_flat.begin(), nodes_at_flat.end(), (int64_t)z.y1, cmp_y_int);
-            for (; jt != nodes_at_flat.end() && jt->first == (int64_t)z.y1; ++jt) {
-                const int n = jt->second;
+            auto consider = [&](int n) {
                 const Node& c = nd[(size_t)n];
-                if (qcmp_int(bl, c.x) > 0 || qcmp_int(br, c.x) < 0) continue;
+                if (qcmp_int(bl, c.x) > 0 || qcmp_int(br, c.x) < 0) return;
                 const int64_t ux = vx - c.x, uy = vy - c.y;
                 const Node& p = nd[(size_t)c.prev]; const Node& q = nd[(size_t)c.next];
-                if (!rel_between(q.x - c.x, q.y - c.y, ux, uy, p.x - c.x, p.y - c.y)) continue;
+                if (!rel_between(q.x - c.x, q.y - c.y, ux, uy, p.x - c.x, p.y - c.y)) return;
                 const int64_t d = std::llabs(c.x - vx);
                 if (d < bestd) { bestd = d; wn = n; }
+            };
+            // candidates on row z.y1: bridge vertices added by earlier holes (newest first), then
+            // the original vertices in id order -- the order a sorted vector with front-of-run
+            // insertion would give, so ties pick the same vertex, without its O(n) insert per bridge
+            // (a power mesh is one polygon with ~10^5 holes)
+            {
+                auto ex = nodes_extra.find((int64_t)z.y1);
+                if (ex != nodes_extra.end())
+                    for (auto r = ex->second.rbegin(); r != ex->second.rend(); ++r) consider(*r);
             }
+            auto jt = std::lower_bound(nodes_at_flat.begin(), nodes_at_flat.end(), (int64_t)z.y1, cmp_y_int);
+            for (; jt != nodes_at_flat.end() && jt->first == (int64_t)z.y1; ++jt) consider(jt->second);
             if (wn < 0) { out.st.anomalies++; continue; }
             const int n1 = nd[(size_t)wn].next, hp = nd[(size_t)vh].prev;
             const int vp = (int)nd.size(); nd.push_back({ vx, vy, hp, -1 });
@@ -572,12 +583,8 @@ struct GroupPoly {
             nd[(size_t)hp].next = vp;
             nd[(size_t)n1].prev = wp;
             nd[(size_t)wn].next = vh; nd[(size_t)vh].prev = wn;
-            // insert vp and wp keeping nodes_at_flat sorted by y (rare: only when a polygon has >1 hole)
-            auto ins_node = [&](int64_t ny, int nid) {
-                auto pos = std::lower_bound(nodes_at_flat.begin(), nodes_at_flat.end(), ny, cmp_y_int);
-                nodes_at_flat.insert(pos, { ny, nid });
-            };
-            ins_node(vy, vp); ins_node(nd[(size_t)wp].y, wp);
+            nodes_extra[vy].push_back(vp);
+            nodes_extra[nd[(size_t)wp].y].push_back(wp);
         }
     }
 };
