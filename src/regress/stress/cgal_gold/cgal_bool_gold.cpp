@@ -112,6 +112,10 @@ static PSet fan_evenodd(const Poly& p) {
     }
     return S;
 }
+// all-fan mode: every ring enters as XOR of its fan triangles (always simple polygons). The
+// retry path when CGAL's arrangement throws on a degenerate ring (pinch/antenna/hole touching the
+// outer ring: Arrangement_on_surface_2 "number_of_outer_ccbs() == 1"). Even-odd semantics only.
+static bool g_fan = false;
 // union of shapes (input semantics: covered by any ring); self-intersecting rings are split
 // into simple pieces by the even-odd rule through a symmetric-difference fold
 static PSet union_of(const std::vector<Ring>& R0) {
@@ -119,7 +123,7 @@ static PSet union_of(const std::vector<Ring>& R0) {
     for (auto& r : simple_rings(R0)) {
         Poly p = to_poly(r);
         if (p.size() < 3 || p.area() == 0) continue;
-        if (!p.is_simple()) { S.join(fan_evenodd(p)); continue; }     // self-intersecting shape
+        if (g_fan || !p.is_simple()) { S.join(fan_evenodd(p)); continue; }     // self-intersecting shape
         if (p.orientation() == CGAL::CLOCKWISE) p.reverse_orientation();
         S.join(p);
     }
@@ -130,7 +134,7 @@ static PSet evenodd_of(const std::vector<Ring>& R0) {
     for (auto& r : simple_rings(R0)) {
         Poly p = to_poly(r);
         if (p.size() < 3 || p.area() == 0) continue;
-        if (!p.is_simple()) { S.symmetric_difference(fan_evenodd(p)); continue; }
+        if (g_fan || !p.is_simple()) { S.symmetric_difference(fan_evenodd(p)); continue; }
         if (p.orientation() == CGAL::CLOCKWISE) p.reverse_orientation();
         S.symmetric_difference(p);
     }
@@ -178,30 +182,64 @@ int main(int argc, char** argv) {
     const char* s = txt.c_str();
     J root = parse(s);
     auto Ar = rings(root.get("A")), Br = rings(root.get("B"));
-    PSet A = union_of(Ar), B = union_of(Br);
+    PSet A, B;
+    bool built = false;
+    for (int attempt = 0; attempt < 2 && !built; ++attempt) {
+        g_fan = attempt == 1;
+        try { A = union_of(Ar); B = union_of(Br); built = true; }
+        catch (const std::exception& ex) {
+            std::fprintf(stderr, "cgal_bool_gold: %s: CGAL exception on inputs A/B%s: %s\n", argv[1], g_fan ? " (fan retry)" : "", ex.what());
+        }
+    }
+    if (g_fan && built) std::printf("(inputs A/B built from fan triangles)\n");
+    g_fan = false;
+    if (!built) {
+        std::printf("== cgal_bool_gold %s cand=%s: input ERROR (CGAL exception building A/B)\n", argv[1], cand.c_str());
+        return 3;
+    }
     const CGAL::Bbox_2 bb = bbox_of(Ar, Br);
     const J* C = root.get(cand);
     const FT h = FT(H);   // H is k/2 in practice: exact in binary
-    int fails = 0;
+    int fails = 0, errors = 0;
     for (const char* op : { "OR", "AND", "NOT", "XOR", "BNOTA" }) {
         PSet E;
-        if (!std::strcmp(op, "OR")) { E = A; E.join(B); }
-        else if (!std::strcmp(op, "AND")) { E = A; E.intersection(B); }
-        else if (!std::strcmp(op, "NOT")) { E = A; E.difference(B); }
-        else if (!std::strcmp(op, "XOR")) { E = A; E.symmetric_difference(B); }
-        else { E = B; E.difference(A); }
+        try {
+            if (!std::strcmp(op, "OR")) { E = A; E.join(B); }
+            else if (!std::strcmp(op, "AND")) { E = A; E.intersection(B); }
+            else if (!std::strcmp(op, "NOT")) { E = A; E.difference(B); }
+            else if (!std::strcmp(op, "XOR")) { E = A; E.symmetric_difference(B); }
+            else { E = B; E.difference(A); }
+        } catch (const std::exception& ex) {
+            std::fprintf(stderr, "cgal_bool_gold: %s op=%s: CGAL exception computing the reference: %s\n", argv[1], op, ex.what());
+            ++errors; std::printf("%-5s ERROR (CGAL exception computing the reference)\n", op); continue;
+        }
         const J* cj = C ? C->get(op) : nullptr;
         if (!cj) { std::printf("%-5s area(E)=%.6f  (no candidate)\n", op, CGAL::to_double(area(E))); continue; }
-        PSet Cs = evenodd_of(rings(cj));
-        PSet D = Cs; D.symmetric_difference(E);
-        PSet out = Cs; out.difference(dilate(E, h));          // C outside the H tube of E
-        PSet in = erode(E, h, bb); in.difference(Cs);         // core of E missing from C
-        const bool ok = out.is_empty() && in.is_empty();
+        // CGAL can throw on degenerate rings: retry the candidate in all-fan mode, then report a
+        // tool error for this op (never a silent abort of the whole clip)
+        bool ok = false, done = false;
+        for (int attempt = 0; attempt < 2 && !done; ++attempt) {
+            g_fan = attempt == 1;
+            try {
+                PSet Cs = evenodd_of(rings(cj));
+                PSet D = Cs; D.symmetric_difference(E);
+                PSet out = Cs; out.difference(dilate(E, h));          // C outside the H tube of E
+                PSet in = erode(E, h, bb); in.difference(Cs);         // core of E missing from C
+                ok = out.is_empty() && in.is_empty();
+                std::printf("%-5s area(E)=%.6f area(C)=%.6f dA=%.6f tube(H=%g): %s  [out=%.6f in=%.6f]%s\n", op,
+                            CGAL::to_double(area(E)), CGAL::to_double(area(Cs)), CGAL::to_double(area(D)), H,
+                            ok ? "PASS" : "FAIL", CGAL::to_double(area(out)), CGAL::to_double(area(in)),
+                            g_fan ? "  (candidate as fan triangles)" : "");
+                done = true;
+            } catch (const std::exception& ex) {
+                std::fprintf(stderr, "cgal_bool_gold: %s cand=%s op=%s%s: CGAL exception: %s\n", argv[1], cand.c_str(), op,
+                             g_fan ? " (fan retry)" : "", ex.what());
+            }
+        }
+        g_fan = false;
+        if (!done) { ++errors; std::printf("%-5s ERROR (CGAL exception on candidate, also in fan mode)\n", op); continue; }
         if (!ok) ++fails;
-        std::printf("%-5s area(E)=%.6f area(C)=%.6f dA=%.6f tube(H=%g): %s  [out=%.6f in=%.6f]\n", op,
-                    CGAL::to_double(area(E)), CGAL::to_double(area(Cs)), CGAL::to_double(area(D)), H,
-                    ok ? "PASS" : "FAIL", CGAL::to_double(area(out)), CGAL::to_double(area(in)));
     }
-    std::printf("== cgal_bool_gold %s cand=%s: %d tube failure(s)\n", argv[1], cand.c_str(), fails);
-    return (do_assert && fails) ? 1 : 0;
+    std::printf("== cgal_bool_gold %s cand=%s: %d tube failure(s), %d tool error(s)\n", argv[1], cand.c_str(), fails, errors);
+    return (do_assert && fails) ? 1 : (errors ? 3 : 0);
 }
