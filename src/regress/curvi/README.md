@@ -27,6 +27,7 @@ R0 is a product of primes ≡ 1 (mod 4). The default R0 = 5·13·17·29 = 32045 
 | 5 | ISLIMI | spiral scroll ribbons of tangent arcs with shrinking radius; chirality alternates |
 | 6/7 | KNOT_E/O | rings on even/odd grid points that interlock across the two layers |
 | 8 | HARMONIC | nested concentric integer circles (depth 0..7) whose radii are shared with other layers' grid points |
+| 9 | SHADOW | the SHAMSEH band again; in the OASIS it is flattened with a different chord count, so the two polylines cross at tiny angles; in the DXF the arcs are identical |
 
 Within one layer, loops are disjoint or nested; the generator verifies this on the flattening.
 Overlaps occur only between layers.

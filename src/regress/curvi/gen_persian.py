@@ -41,6 +41,9 @@
 #   7 KNOT_O    rings on the odd grid points: interlocking with KNOT_E
 #   8 HARMONIC  concentric harmonic rings (nested circles, depth 0..k), some radii shared with the
 #               grid points of other layers (vertices exactly on arcs: tangency / incidence)
+#   9 SHADOW    the SHAMSEH and ROSETTE arcs again, flattened with a different chord count: in the
+#               OASIS the two polylines of the same arc cross each other at tiny angles (near-
+#               degenerate crossings, huge denominators); in the DXF they are identical arcs
 import argparse
 import json
 import math
@@ -54,7 +57,7 @@ sys.path.insert(0, os.path.join(HERE, '..', 'dxf'))
 from dxfgen import Dxf  # noqa: E402
 
 LAYERS = [('ROSETTE', 1), ('SHAMSEH', 2), ('GIRIH_A', 3), ('GIRIH_B', 4), ('ISLIMI', 5),
-          ('KNOT_E', 6), ('KNOT_O', 7), ('HARMONIC', 8)]
+          ('KNOT_E', 6), ('KNOT_O', 7), ('HARMONIC', 8), ('SHADOW', 9)]
 
 
 # ----------------------------------------------------------------------------- the divided circle
@@ -354,6 +357,13 @@ class Persian:
         for d, j in enumerate(radii):
             self.add('HARMONIC', d, circle_loop((0, 0), j * R0), circle=((0, 0), j * R0))
 
+    def shadow(self):
+        for lay in ('SHAMSEH', 'ROSETTE'):
+            for d, loop, circ in self.layers[lay]:
+                if lay == 'ROSETTE' or d >= 2:
+                    continue                                  # disjoint from the SHAMSEH band
+                self.layers['SHADOW'].append((d, loop, circ))
+
     def build(self):
         self.rosette()
         self.shamseh()
@@ -362,6 +372,7 @@ class Persian:
         self.islimi()
         self.knots()
         self.harmonics()
+        self.shadow()
 
     # ------------------------------------------------------------------------- validation
     def validate(self, flat):
@@ -399,7 +410,7 @@ class Persian:
                     D.lwpoly(lname, pts, [float(b) for _, b in loop], True)
                     A2.append((-1) ** d * abs(loop_area2(loop)))
                     per.append(loop_perimeter(loop))
-                flat[lname].append(flatten_loop(loop, a.tol))
+                flat[lname].append(flatten_loop(loop, a.tol * (0.37 if lname == 'SHADOW' else 1.0)))
                 depth[lname].append(d)
             truth[lname] = {'layer': lnum, 'area': math.fsum(A2) / 2.0, 'perimeter': math.fsum(per),
                             'loops': len(self.layers[lname])}

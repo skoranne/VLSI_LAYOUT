@@ -6,7 +6,7 @@
 #      OR/AND/NOT/XOR of overlapping layer pairs vs KLayout within 2 dbu
 #   4. MAGPARSER on NAME.oas (var anyangle 1): the same Booleans vs KLayout within 2 dbu
 #   5. RICTCMP: TRAP vs RICT canonical trapezoids bit-identical (2 insertion orders)
-#   run_persian.sh [--quick] [--fold 6,8] [--rot 0,7.3] [--out DIR]
+#   run_persian.sh [--quick] [--fold 6,8] [--rot 0,7.3] [--out DIR] [--gen "extra gen_persian.py args"]
 # Env: MAGPARSER_EXE, DXF2OAS_EXE, RICTCMP_EXE. Exit status = number of failed checks.
 set -u
 HERE="$(cd "$(dirname "$0")" && pwd)"
@@ -14,21 +14,22 @@ SRC="$(cd "$HERE/../.." && pwd)"
 MP="${MAGPARSER_EXE:-$SRC/MAGPARSER.exe}"
 D2O="${DXF2OAS_EXE:-$SRC/db/db_dxf2oas}"
 RC="${RICTCMP_EXE:-$SRC/RICTCMP.exe}"
-FOLD=5,6,7,8,10,12,16; ROT=0,7.3; OUT=""
+FOLD=5,6,7,8,10,12,16; ROT=0,7.3; OUT=""; GEN=""
 while [ $# -gt 0 ]; do
   case "$1" in
     --quick) FOLD=6,7; ROT=0,7.3 ;;
     --fold) FOLD="$2"; shift ;;
     --rot) ROT="$2"; shift ;;
     --out) OUT="$2"; shift ;;
+    --gen) GEN="$2"; shift ;;
   esac
   shift
 done
 for x in "$MP" "$D2O" "$RC"; do [ -x "$x" ] || { echo "[FAIL] persian: $x not built"; exit 1; }; done
 command -v klayout > /dev/null || { echo "[SKIP] persian: klayout not found"; exit 0; }
 if [ -z "$OUT" ]; then OUT="$(mktemp -d)"; trap 'rm -rf -- "${OUT:?}"' EXIT; else mkdir -p "$OUT"; fi
-PAIRS="1:2 1:8 2:8 3:4 4:5 2:5 6:7 6:8 3:7 2:4 5:8"
-python3 "$HERE/gen_persian.py" "$OUT" --fold "$FOLD" --rot "$ROT" || { echo "[FAIL] gen_persian"; exit 1; }
+PAIRS="1:2 1:8 2:8 3:4 4:5 2:5 6:7 6:8 3:7 2:4 5:8 2:9 9:3 9:8"
+python3 "$HERE/gen_persian.py" "$OUT" --fold "$FOLD" --rot "$ROT" $GEN || { echo "[FAIL] gen_persian"; exit 1; }
 fails=0
 for dxf in "$OUT"/persian_*.dxf; do
   base="${dxf%.dxf}"; name="$(basename "$base")"
@@ -46,7 +47,7 @@ for dxf in "$OUT"/persian_*.dxf; do
     echo "decl design o = $base.oas"
     echo "decl memory m = nothing"
     echo "exec init m:nothing"
-    for l in 1 2 3 4 5 6 7 8; do echo "exec oasout x:L${l}_D0 $res/dxf_L$l.oas 100 0"; done
+    for l in 1 2 3 4 5 6 7 8 9; do echo "exec oasout x:L${l}_D0 $res/dxf_L$l.oas 100 0"; done
     for p in $PAIRS; do
       a="${p%%:*}"; b="${p##*:}"
       for s in x o; do
