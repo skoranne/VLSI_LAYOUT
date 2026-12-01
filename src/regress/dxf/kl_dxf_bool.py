@@ -1,7 +1,7 @@
 # File   : kl_dxf_bool.py
 # Author : Sandeep Koranne (C) 2026. All rights reserved.
 # Purpose: KLayout ground truth for MAGPARSER on DXF designs (run_dxf_engine.sh):
-#   klayout -b -r kl_dxf_bool.py -rd a=A.oas -rd al=L -rd b=B.oas -rd bl=L -rd res=R.oas -rd tol=2
+#   klayout -b -r kl_dxf_bool.py -rd a=A.oas -rd al=L -rd b=B.oas -rd bl=L -rd res=R.oas -rd tol=2 [-rd ad=D -rd bd=D]
 # A.oas / B.oas are db_dxf2oas outputs (datatype = depth): region = D0 - (D1 - (D2 - ...)).
 # R.oas holds MAGPARSER's results on layers 10 A, 11 B, 12 OR, 13 AND, 14 A NOT B, 15 XOR.
 # A/B must match exactly (integer loops, no rounding); Booleans within `tol` dbu (both tools
@@ -18,11 +18,13 @@ def region(ly, li):
     return r.merged()
 
 
-def fold(path, l):
+def fold(path, l, dsel=None):
     ly = pya.Layout(); ly.read(path)
     dep = {}
     for li in ly.layer_indexes():
         info = ly.get_info(li)
+        if dsel is not None and info.datatype != int(dsel):
+            continue
         if info.layer == int(l):
             dep[info.datatype] = region(ly, li)
     acc = pya.Region()
@@ -31,8 +33,10 @@ def fold(path, l):
     return acc
 
 
-A = fold(a, al)
-B = fold(b, bl) if b else pya.Region()
+# ad / bd: use exactly that datatype (ordinary layouts: other datatypes are other layers, not
+# nesting depths)
+A = fold(a, al, globals().get('ad'))
+B = fold(b, bl, globals().get('bd')) if b else pya.Region()
 lr = pya.Layout(); lr.read(res)
 got = {}
 for li in lr.layer_indexes():

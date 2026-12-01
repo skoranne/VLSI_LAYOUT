@@ -23,6 +23,15 @@
 !               trapezoid (leaf), lo / hi children (X: below / above, Y: left / right), visit
 !               stamp (17 B). RictDropDag frees the DAG and packs the live trapezoids once the
 !               map is built (the windings and the output need only the map).
+! Band parallelism (RictBooleanPolygons, MAGPARSER_RICT_BANDS, default 8 per thread; 1 = one map):
+! the y-range is cut at integer rows into bands of equal event counts; each band builds its own
+! map over the fragments meeting its open slab, propagates windings and emits raw rows clipped to
+! the slab, concurrently (OpenMP); the rows of all bands are canonicalised once. The result does
+! not depend on the band count. 24.5M segments (SDT16S R015 li1/met1): 476 s / >40 GB serial ->
+! 43 s / 16 GB peak with 160 bands on 20 cores. The incremental insertion itself (pointer chasing
+! through a growing DAG, data-dependent splits) does not map to OpenMP target offload; the GPU
+! is better used by running TRAP and RICT concurrently or for batch point location (planned).
+!
 ! Insertion locates all trapezoids met by the segment by a stack walk of the DAG (no neighbour
 ! pointers are needed): an X node is passed on to one or both sides depending on the segment's
 ! endpoints, a Y node to the side the segment lies on.
@@ -54,14 +63,22 @@ module RictModule
      integer(int8), allocatable :: nk(:)
      integer(int32), allocatable :: nref(:), nlo(:), nhi(:)   ! nref: X point id / Y segment / leaf trap
      integer(int32), allocatable :: nstamp(:)    ! last insertion that visited the node
+     ! insertion workspace (per map, so bands can be built concurrently)
+     integer(int32), allocatable :: wstk(:), whit(:), wlid(:), wrid(:)
      ! statistics
      integer(int64) :: visits = 0, maxdepth = 0, anomalies = 0
      integer(int64) :: atype(8) = 0
   end type RictMap
 
+  !> raw output rows of one op (integer rows bounded by fragments of F)
+  type :: RictRaw
+     integer(int64) :: n = 0
+     integer(int64), allocatable :: ry1(:), ry2(:), rl(:), rr(:)
+  end type RictRaw
+
   type, public :: RictStats
      integer(int64) :: segments = 0, traps_live = 0, traps_created = 0, nodes = 0, visits = 0
-     integer(int64) :: anomalies = 0, bytes = 0
+     integer(int64) :: anomalies = 0, bytes = 0, bands = 1
      real(real64) :: t_build = 0, t_wind = 0, t_out = 0
   end type RictStats
 
@@ -233,25 +250,40 @@ contains
 
   !> Build the trapezoidal map of the non-horizontal fragments of F, inserted in a seeded
   !> random order (the map does not depend on the order; the DAG does).
-  subroutine RictBuild(F, M, rs, seed)
+  subroutine RictBuild(F, M, rs, seed, ids)
     type(FragSet), intent(in) :: F
     type(RictMap), intent(inout) :: M
     type(RictStats), intent(inout) :: rs
     integer(int64), intent(in), optional :: seed
-    integer(int64) :: i, j, n, rng, cap
+    integer(int64), intent(in), optional :: ids(:)     !< build over these fragments only (bands)
+    integer(int64) :: i, j, n, rng, cap, k2, nsrc
     integer(int32), allocatable :: perm(:)
     integer(int32) :: t, k
     real(real64) :: t0
     t0 = omp_get_wtime()
     call RictFree(M)
     n = 0
-    do i = 1, F%n
-       if (F%y1(i) /= F%y2(i)) n = n + 1
-    end do
+    if (present(ids)) then
+       do j = 1, size(ids, kind=int64)
+          i = ids(j)
+          if (F%y1(i) /= F%y2(i)) n = n + 1
+       end do
+    else
+       do i = 1, F%n
+          if (F%y1(i) /= F%y2(i)) n = n + 1
+       end do
+    end if
     allocate(M%sx1(max(n, 1_int64)), M%sy1(max(n, 1_int64)), M%sx2(max(n, 1_int64)), M%sy2(max(n, 1_int64)), &
              M%sw(max(n, 1_int64)), M%sgid(max(n, 1_int64)))
     j = 0
-    do i = 1, F%n
+    nsrc = F%n
+    if (present(ids)) nsrc = size(ids, kind=int64)
+    do k2 = 1, nsrc
+       if (present(ids)) then
+          i = ids(k2)
+       else
+          i = k2
+       end if
        if (F%y1(i) == F%y2(i)) cycle
        j = j + 1
        M%sx1(j) = F%x1(i); M%sy1(j) = F%y1(i); M%sx2(j) = F%x2(i); M%sy2(j) = F%y2(i)
@@ -349,17 +381,16 @@ contains
   subroutine insert_segment(M, s, stamp)
     type(RictMap), intent(inout) :: M
     integer(int32), intent(in) :: s, stamp
-    integer(int32), allocatable, save :: stk(:), hit(:), lid(:), rid(:)
     integer(int32) :: sp, nh, nd, t, i, j, cl, cr, a, b, ys, xq, d0, tmp, la, lb
     integer(int64) :: px, py, qx, qy, wx, wy
     integer(int32) :: o, pid, qid, wid
-    if (.not. allocated(stk)) allocate(stk(1024), hit(1024), lid(1024), rid(1024))
+    if (.not. allocated(M%wstk)) allocate(M%wstk(1024), M%whit(1024), M%wlid(1024), M%wrid(1024))
     px = M%sx1(s); py = M%sy1(s); qx = M%sx2(s); qy = M%sy2(s)
     pid = 2*s - 1; qid = 2*s
     ! ---- 1. all trapezoids met by s: stack walk of the DAG
-    sp = 1; stk(1) = 1; nh = 0
+    sp = 1; M%wstk(1) = 1; nh = 0
     do while (sp > 0)
-       nd = stk(sp); sp = sp - 1
+       nd = M%wstk(sp); sp = sp - 1
        ! the history is a DAG: a node reachable along several paths is expanded once per
        ! insertion (without this the walk revisits shared subtrees, ~sqrt(n) visits/segment)
        if (M%nstamp(nd) == stamp) cycle
@@ -371,27 +402,27 @@ contains
           if (M%tstamp(t) /= stamp) then
              M%tstamp(t) = stamp
              nh = nh + 1
-             if (nh > size(hit)) call grow32s(hit, int(nh, int64))
-             hit(nh) = t
+             if (nh > size(M%whit)) call grow32s(M%whit, int(nh, int64))
+             M%whit(nh) = t
           end if
        case (NK_X)
-          if (sp + 2 > size(stk)) call grow32s(stk, int(sp + 2, int64))
+          if (sp + 2 > size(M%wstk)) call grow32s(M%wstk, int(sp + 2, int64))
           wx = pxi(M, M%nref(nd)); wy = pyi(M, M%nref(nd))
           if (.not. plt(wx, wy, qx, qy)) then                        ! q <= r: below only
-             sp = sp + 1; stk(sp) = M%nlo(nd)
+             sp = sp + 1; M%wstk(sp) = M%nlo(nd)
           else if (.not. plt(px, py, wx, wy)) then                   ! p >= r: above only
-             sp = sp + 1; stk(sp) = M%nhi(nd)
+             sp = sp + 1; M%wstk(sp) = M%nhi(nd)
           else
-             sp = sp + 1; stk(sp) = M%nlo(nd)
-             sp = sp + 1; stk(sp) = M%nhi(nd)
+             sp = sp + 1; M%wstk(sp) = M%nlo(nd)
+             sp = sp + 1; M%wstk(sp) = M%nhi(nd)
           end if
        case (NK_Y)
-          if (sp + 1 > size(stk)) call grow32s(stk, int(sp + 1, int64))
+          if (sp + 1 > size(M%wstk)) call grow32s(M%wstk, int(sp + 1, int64))
           sp = sp + 1
           if (seg_side(M, s, M%nref(nd)) < 0) then
-             stk(sp) = M%nlo(nd)
+             M%wstk(sp) = M%nlo(nd)
           else
-             stk(sp) = M%nhi(nd)
+             M%wstk(sp) = M%nhi(nd)
           end if
        end select
     end do
@@ -400,29 +431,29 @@ contains
     end if
     ! ---- 2. order along s (by bottom point; the trapezoids met form a chain)
     do i = 2, nh                                                ! insertion sort: k is small
-       tmp = hit(i); j = i - 1
+       tmp = M%whit(i); j = i - 1
        do while (j >= 1)
-          if (.not. plt(pxi(M, M%tb(tmp)), pyi(M, M%tb(tmp)), pxi(M, M%tb(hit(j))), pyi(M, M%tb(hit(j))))) exit
-          hit(j + 1) = hit(j); j = j - 1
+          if (.not. plt(pxi(M, M%tb(tmp)), pyi(M, M%tb(tmp)), pxi(M, M%tb(M%whit(j))), pyi(M, M%tb(M%whit(j))))) exit
+          M%whit(j + 1) = M%whit(j); j = j - 1
        end do
-       hit(j + 1) = tmp
+       M%whit(j + 1) = tmp
     end do
-    if (nh > size(lid)) then
-       call grow32s(lid, int(nh, int64)); call grow32s(rid, int(nh, int64))
+    if (nh > size(M%wlid)) then
+       call grow32s(M%wlid, int(nh, int64)); call grow32s(M%wrid, int(nh, int64))
     end if
-    d0 = hit(1)
-    if (plt(px, py, pxi(M, M%tb(d0)), pyi(M, M%tb(d0))) .or. .not. plt(qx, qy, pxi(M, M%tt(hit(nh))), pyi(M, M%tt(hit(nh)))) .and. &
-        .not. peq(qx, qy, pxi(M, M%tt(hit(nh))), pyi(M, M%tt(hit(nh))))) then
+    d0 = M%whit(1)
+    if (plt(px, py, pxi(M, M%tb(d0)), pyi(M, M%tb(d0))) .or. .not. plt(qx, qy, pxi(M, M%tt(M%whit(nh))), pyi(M, M%tt(M%whit(nh)))) .and. &
+        .not. peq(qx, qy, pxi(M, M%tt(M%whit(nh))), pyi(M, M%tt(M%whit(nh))))) then
        M%anomalies = M%anomalies + 1; M%atype(2) = M%atype(2) + 1
     end if
     do j = 2, nh
-       if (.not. peq(pxi(M, M%tb(hit(j))), pyi(M, M%tb(hit(j))), pxi(M, M%tt(hit(j - 1))), pyi(M, M%tt(hit(j - 1))))) then
+       if (.not. peq(pxi(M, M%tb(M%whit(j))), pyi(M, M%tb(M%whit(j))), pxi(M, M%tt(M%whit(j - 1))), pyi(M, M%tt(M%whit(j - 1))))) then
           M%anomalies = M%anomalies + 1; M%atype(7) = M%atype(7) + 1
           if (M%atype(7) <= 2) then
              write(*, '(a,i0,a,4(1x,i0),a,i0)') 'RICT chain gap: segment ', s, ' p,q', px, py, qx, qy, ' hits ', nh
              do i = 1, nh
-                write(*, '(a,i0,4(1x,i0),a,2(1x,i0))') '   trap ', hit(i), pxi(M, M%tb(hit(i))), pyi(M, M%tb(hit(i))), &
-                     pxi(M, M%tt(hit(i))), pyi(M, M%tt(hit(i))), ' l/r', M%tl(hit(i)), M%tr(hit(i))
+                write(*, '(a,i0,4(1x,i0),a,2(1x,i0))') '   trap ', M%whit(i), pxi(M, M%tb(M%whit(i))), pyi(M, M%tb(M%whit(i))), &
+                     pxi(M, M%tt(M%whit(i))), pyi(M, M%tt(M%whit(i))), ' l/r', M%tl(M%whit(i)), M%tr(M%whit(i))
              end do
           end if
        end if
@@ -430,9 +461,9 @@ contains
     ! ---- 3. left / right pieces, merged across walls that s cuts off
     cl = new_trap(M, pid, qid, M%tl(d0), s)
     cr = new_trap(M, pid, qid, s, M%tr(d0))
-    lid(1) = cl; rid(1) = cr
+    M%wlid(1) = cl; M%wrid(1) = cr
     do j = 2, nh
-       t = hit(j)
+       t = M%whit(j)
        wid = M%tb(t)                                           ! wall point between j-1 and j
        wx = pxi(M, wid); wy = pyi(M, wid)
        o = orient2d(px, py, qx, qy, wx, wy)
@@ -445,20 +476,20 @@ contains
        else
           M%anomalies = M%anomalies + 1; M%atype(3) = M%atype(3) + 1
        end if
-       lid(j) = cl; rid(j) = cr
+       M%wlid(j) = cl; M%wrid(j) = cr
     end do
     ! ---- 4. the bottom / top remainders and the DAG
     a = 0; b = 0
     if (.not. peq(px, py, pxi(M, M%tb(d0)), pyi(M, M%tb(d0)))) a = new_trap(M, M%tb(d0), pid, M%tl(d0), M%tr(d0))
-    t = hit(nh)
+    t = M%whit(nh)
     if (.not. peq(qx, qy, pxi(M, M%tt(t)), pyi(M, M%tt(t)))) b = new_trap(M, qid, M%tt(t), M%tl(t), M%tr(t))
     do j = 1, nh
-       t = hit(j)
+       t = M%whit(j)
        nd = M%tnode(t)
        M%talive(t) = .false.
        ys = new_node(M)
        M%nk(ys) = NK_Y; M%nref(ys) = s
-       la = leaf_of(M, lid(j)); lb = leaf_of(M, rid(j))     ! (may grow the node arrays)
+       la = leaf_of(M, M%wlid(j)); lb = leaf_of(M, M%wrid(j))     ! (may grow the node arrays)
        M%nlo(ys) = la; M%nhi(ys) = lb
        if (nh == 1 .and. b /= 0) then                         ! X(q) above the Y node
           xq = new_node(M)
@@ -564,17 +595,20 @@ contains
 
   ! ======================================================================= windings, output
 
-  !> Windings of all live trapezoids (W right of s = W left + w(s)), then for every op the
-  !> selected trapezoids, canonicalised exactly like the sweep's output.
-  subroutine RictSelectMulti(F, M, nops, ops, res, rs, st)
-    type(FragSet), intent(in) :: F
+  !> Windings and raw output restricted to the slab ylo < y < yhi (rows). The map may be built
+  !> over just the fragments meeting the slab (a band): inside the slab it then has every
+  !> fragment, so the windings there are exact (W right of s = W left + w(s), propagated only
+  !> through y-overlaps inside the slab from the unbounded trapezoids, W = 0). For every op the
+  !> selected horizontal runs (bounded by result-boundary fragments) are appended to raw(op) as
+  !> integer rows clipped to the slab; TrapCanonicalize later joins them across band rows.
+  subroutine RictRawMulti(M, ylo, yhi, nops, ops, raw, rs)
     type(RictMap), intent(inout) :: M
+    integer(int64), intent(in) :: ylo, yhi
     integer, intent(in) :: nops
     integer(int32), intent(in) :: ops(:)
-    type(TrapList), intent(inout) :: res(:)
+    type(RictRaw), intent(inout) :: raw(:)
     type(RictStats), intent(inout) :: rs
-    type(TrapMergeStats), intent(inout) :: st
-    integer(int64), allocatable :: W(:), ry1(:), ry2(:), rl(:), rr(:), WL(:)
+    integer(int64), allocatable :: W(:), WL(:)
     integer(int64), allocatable :: sy0(:), sy1v(:)
     integer(int32), allocatable :: stt(:), slb(:)
     integer(int32) :: nst, cap2, v
@@ -615,7 +649,7 @@ contains
     ! trapezoids (sheared ties) are never selected.
     do i = 1, cnt(0)                                            ! unbounded on the left: W = 0
        t = lst(off(0) + i)
-       if (pyi(M, M%tt(t)) <= pyi(M, M%tb(t))) cycle
+       if (min(pyi(M, M%tt(t)), yhi) <= max(pyi(M, M%tb(t)), ylo)) cycle
        known(t) = .true.; nq = nq + 1; q(nq) = t
     end do
     head = 0
@@ -638,7 +672,7 @@ contains
        do k = lo, off(s) + cnt(s)
           u = lst(k)
           if (pyi(M, M%tb(u)) >= pyi(M, M%tt(t))) exit
-          if (pyi(M, M%tt(u)) <= pyi(M, M%tb(u)) .or. pyi(M, M%tt(u)) <= pyi(M, M%tb(t))) cycle
+          if (min(pyi(M, M%tt(u)), pyi(M, M%tt(t)), yhi) <= max(pyi(M, M%tb(u)), pyi(M, M%tb(t)), ylo)) cycle
           if (.not. known(u)) then
              known(u) = .true.; W(u) = W(t) + M%sw(s)
              nq = nq + 1; q(nq) = u
@@ -648,18 +682,16 @@ contains
        end do
     end do
     do t = 1, M%nt
-       if (M%talive(t) .and. pyi(M, M%tt(t)) > pyi(M, M%tb(t)) .and. .not. known(t)) then
+       if (M%talive(t) .and. min(pyi(M, M%tt(t)), yhi) > max(pyi(M, M%tb(t)), ylo) .and. .not. known(t)) then
           rs%anomalies = rs%anomalies + 1; M%atype(5) = M%atype(5) + 1
        end if
     end do
     rs%t_wind = rs%t_wind + (omp_get_wtime() - t0)
     t0 = omp_get_wtime()
-    cap2 = max(2*M%nt, 16)
-    allocate(ry1(cap2), ry2(cap2), rl(cap2), rr(cap2), bnd(0:M%ns))
+    allocate(bnd(0:M%ns))
     allocate(stt(1024), sy0(1024), sy1v(1024), slb(1024))
     do k = 1, nops
        op = ops(k)
-       res(k)%op = ops(k)
        ! a fragment bounds the result iff the selection differs on its two sides (the windings
        ! on either side of a fragment are constant along it: fragments do not cross)
        bnd(0) = .true.
@@ -668,15 +700,21 @@ contains
        end do
        ! raw trapezoids: horizontal runs of selected trapezoids from a bounding fragment on the
        ! left to the next bounding fragment on the right, split where the runs' spans differ
-       nraw = 0
+       nraw = raw(k)%n
+       if (.not. allocated(raw(k)%ry1)) then
+          cap2 = max(M%nt, 16)
+          allocate(raw(k)%ry1(cap2), raw(k)%ry2(cap2), raw(k)%rl(cap2), raw(k)%rr(cap2))
+       end if
        do t = 1, M%nt
-          if (.not. M%talive(t) .or. pyi(M, M%tt(t)) <= pyi(M, M%tb(t))) cycle
+          if (.not. M%talive(t)) cycle
+          if (min(pyi(M, M%tt(t)), yhi) <= max(pyi(M, M%tb(t)), ylo)) cycle
           if (.not. TrapInside(op, W(t))) cycle
           if (.not. bnd(M%tl(t))) cycle
           if (M%tl(t) == 0) then
              rs%anomalies = rs%anomalies + 1; M%atype(6) = M%atype(6) + 1; cycle
           end if
-          nst = 1; stt(1) = t; sy0(1) = pyi(M, M%tb(t)); sy1v(1) = pyi(M, M%tt(t)); slb(1) = M%tl(t)
+          nst = 1; stt(1) = t; sy0(1) = max(pyi(M, M%tb(t)), ylo); sy1v(1) = min(pyi(M, M%tt(t)), yhi)
+          slb(1) = M%tl(t)
           do while (nst > 0)
              v = stt(nst); ya = sy0(nst); yb = sy1v(nst); u = slb(nst); nst = nst - 1
              s = M%tr(v)
@@ -685,11 +723,12 @@ contains
              end if
              if (bnd(s)) then
                 nraw = nraw + 1
-                if (nraw > size(ry1)) then
-                   call grow_i64(ry1, nraw); call grow_i64(ry2, nraw); call grow_i64(rl, nraw); call grow_i64(rr, nraw)
+                if (nraw > size(raw(k)%ry1)) then
+                   call grow_i64(raw(k)%ry1, nraw); call grow_i64(raw(k)%ry2, nraw)
+                   call grow_i64(raw(k)%rl, nraw); call grow_i64(raw(k)%rr, nraw)
                 end if
-                ry1(nraw) = ya; ry2(nraw) = yb
-                rl(nraw) = M%sgid(u); rr(nraw) = M%sgid(s)
+                raw(k)%ry1(nraw) = ya; raw(k)%ry2(nraw) = yb
+                raw(k)%rl(nraw) = M%sgid(u); raw(k)%rr(nraw) = M%sgid(s)
                 cycle
              end if
              ! first trapezoid right of s with top.y > ya (binary search: long segments
@@ -716,12 +755,11 @@ contains
              end do
           end do
        end do
-       if (allocated(res(k)%t)) deallocate(res(k)%t)
-       call TrapCanonicalize(F, ry1, ry2, rl, rr, nraw, res(k)%t, res(k)%n, st)
-       res(k)%traps_raw = nraw
+       raw(k)%n = nraw
     end do
     rs%t_out = rs%t_out + (omp_get_wtime() - t0)
     if (any(M%atype(4:6) /= 0)) write(*, '(a,8(1x,i0))') 'RICT select anomaly types:', M%atype
+    deallocate(W, WL, known, q, lst, cnt, off, bnd, stt, sy0, sy1v, slb)
   contains
     subroutine sort_by_bot(v)
       integer(int32), intent(inout) :: v(:)
@@ -767,7 +805,44 @@ contains
          width = 2*width
       end do
     end subroutine msort
+  end subroutine RictRawMulti
+
+  !> Windings of all live trapezoids, then for every op the selected trapezoids canonicalised
+  !> exactly like the sweep's output (one map over all of F).
+  subroutine RictSelectMulti(F, M, nops, ops, res, rs, st)
+    type(FragSet), intent(in) :: F
+    type(RictMap), intent(inout) :: M
+    integer, intent(in) :: nops
+    integer(int32), intent(in) :: ops(:)
+    type(TrapList), intent(inout) :: res(:)
+    type(RictStats), intent(inout) :: rs
+    type(TrapMergeStats), intent(inout) :: st
+    type(RictRaw), allocatable :: raw(:)
+    integer :: k
+    real(real64) :: t0
+    allocate(raw(nops))
+    call RictRawMulti(M, -INF, INF, nops, ops, raw, rs)
+    t0 = omp_get_wtime()
+    do k = 1, nops
+       res(k)%op = ops(k)
+       if (allocated(res(k)%t)) deallocate(res(k)%t)
+       call canon(F, raw(k), res(k), st)
+    end do
+    rs%t_out = rs%t_out + (omp_get_wtime() - t0)
   end subroutine RictSelectMulti
+
+  subroutine canon(F, r, res, st)
+    type(FragSet), intent(in) :: F
+    type(RictRaw), intent(inout) :: r
+    type(TrapList), intent(inout) :: res
+    type(TrapMergeStats), intent(inout) :: st
+    if (.not. allocated(r%ry1)) then
+       allocate(r%ry1(1), r%ry2(1), r%rl(1), r%rr(1)); r%n = 0
+    end if
+    call TrapCanonicalize(F, r%ry1, r%ry2, r%rl, r%rr, r%n, res%t, res%n, st)
+    res%traps_raw = r%n
+  end subroutine canon
+
 
   !> Same contract as TrapBooleanPolygons, through the RICT S-mode kernel: build edges of A and
   !> B, one joint snap rounding, one trapezoidal map, all ops selected from it.
@@ -783,7 +858,7 @@ contains
     integer(int64), intent(in), optional :: seed
     type(FragSet) :: EA, EB, E, F
     type(RictMap) :: M
-    integer :: k, st2
+    integer :: k, st2, nb
     real(real64) :: t0
     t0 = omp_get_wtime()
     st%polygons = npA + npB
@@ -806,30 +881,207 @@ contains
     st%t_edges = omp_get_wtime() - t0
     call TrapSnapRound(E, F, st)
     call free_set(E)
-    call RictBuild(F, M, rs, seed)
-    call RictDropDag(M)
-    block
-      integer(int64) :: nb(4)
-      if (RictValidate(M, nb) /= 0) then
-         write(*, '(a,4(1x,i0))') 'RICT validate violations:', nb
-         rs%anomalies = rs%anomalies + sum(nb)
-      end if
-    end block
-    call RictSelectMulti(F, M, nops, ops, res, rs, st)
+    nb = rict_bands()
+    if (nb <= 1) then
+       call RictBuild(F, M, rs, seed)
+       call RictDropDag(M)
+       block
+         integer(int64) :: nbv(4)
+         if (RictValidate(M, nbv) /= 0) then
+            write(*, '(a,4(1x,i0))') 'RICT validate violations:', nbv
+            rs%anomalies = rs%anomalies + sum(nbv)
+         end if
+       end block
+       call RictSelectMulti(F, M, nops, ops, res, rs, st)
+       call RictFree(M)
+       rs%bands = 1
+    else
+       call rict_banded(F, nb, nops, ops, res, rs, st, seed)
+    end if
     do k = 1, nops
        st%traps = st%traps + res(k)%n
     end do
     st%anomalies = st%anomalies + rs%anomalies
-    call RictFree(M)
     call free_set(F)
     st%t_total = omp_get_wtime() - t0
   end subroutine RictBooleanPolygons
+
+  !> Bands for RictBooleanPolygons: MAGPARSER_RICT_BANDS (default 8 per thread; 1 = one map).
+  integer function rict_bands()
+    character(len=32) :: v
+    integer :: ln, ist
+    rict_bands = 8*omp_get_max_threads()
+    call get_environment_variable('MAGPARSER_RICT_BANDS', v, ln, ist)
+    if (ist == 0 .and. ln > 0) then
+       read(v, *, iostat=ist) rict_bands
+       if (ist /= 0) rict_bands = 8*omp_get_max_threads()
+    end if
+  end function rict_bands
+
+  !> Band-parallel RICT: the y-range is cut at integer rows into nb bands with equal numbers of
+  !> fragment endpoints. Each band builds its own map over the fragments meeting its open slab
+  !> (complete there, so its windings are exact), drops the DAG, and emits raw rows clipped to
+  !> the slab; the bands run concurrently (OpenMP dynamic schedule). Raw rows of all bands are
+  !> concatenated per op and canonicalised once (TrapCanonicalize joins rows across band rows by
+  !> their lines), so the result is identical for every band count and to the sweep's.
+  !> Memory: only the maps of the bands in flight are alive (about nthreads * n/nb segments).
+  subroutine rict_banded(F, nbw, nops, ops, res, rs, st, seed)
+    type(FragSet), intent(in) :: F
+    integer, intent(in) :: nbw, nops
+    integer(int32), intent(in) :: ops(:)
+    type(TrapList), intent(inout) :: res(:)
+    type(RictStats), intent(inout) :: rs
+    type(TrapMergeStats), intent(inout) :: st
+    integer(int64), intent(in), optional :: seed
+    integer(int64), parameter :: NBIN = 65536
+    integer(int64) :: ymin, ymax, span, i, j, acc, tot, nnh, b, b0, b1, nb, sd, m
+    integer(int64), allocatable :: hist(:), ybnd(:), bcnt(:), boff(:), bids(:), bpos(:)
+    type(RictRaw), allocatable :: raw(:, :), cat(:)
+    type(RictStats), allocatable :: rsb(:)
+    integer :: k
+    real(real64) :: t0, t1
+    t0 = omp_get_wtime()
+    nnh = 0; ymin = huge(ymin); ymax = -huge(ymax)
+    do i = 1, F%n
+       if (F%y1(i) == F%y2(i)) cycle
+       nnh = nnh + 1
+       ymin = min(ymin, F%y1(i)); ymax = max(ymax, F%y2(i))
+    end do
+    do k = 1, nops
+       res(k)%op = ops(k); res(k)%n = 0
+       if (allocated(res(k)%t)) deallocate(res(k)%t)
+    end do
+    if (nnh == 0) then
+       do k = 1, nops
+          allocate(res(k)%t(0))
+       end do
+       return
+    end if
+    span = ymax - ymin
+    allocate(hist(0:NBIN - 1)); hist = 0
+    do i = 1, F%n
+       if (F%y1(i) == F%y2(i)) cycle
+       j = ((F%y1(i) - ymin)*NBIN) / (span + 1); hist(j) = hist(j) + 1
+       j = ((F%y2(i) - ymin)*NBIN) / (span + 1); hist(j) = hist(j) + 1
+    end do
+    allocate(ybnd(0:nbw))
+    nb = 0; ybnd(0) = ymin; acc = 0; tot = 2*nnh
+    do j = 0, NBIN - 1
+       acc = acc + hist(j)
+       if (acc*nbw >= (nb + 1)*tot .and. nb + 1 < nbw) then
+          i = ymin + ((j + 1)*(span + 1) + NBIN - 1) / NBIN
+          if (i > ybnd(nb) .and. i < ymax) then
+             nb = nb + 1; ybnd(nb) = i
+          end if
+       end if
+    end do
+    nb = nb + 1; ybnd(nb) = ymax
+    ! non-horizontal fragments meeting the open slab (ybnd(b), ybnd(b+1)) of each band
+    allocate(bcnt(0:nb - 1), boff(0:nb))
+    bcnt = 0
+    do i = 1, F%n
+       if (F%y1(i) == F%y2(i)) cycle
+       b0 = band_of_row(F%y1(i)); b1 = band_of_row(F%y2(i) - 1)
+       bcnt(b0:b1) = bcnt(b0:b1) + 1
+    end do
+    boff(0) = 0
+    do b = 0, nb - 1
+       boff(b + 1) = boff(b) + bcnt(b)
+    end do
+    allocate(bids(max(boff(nb), 1_int64)), bpos(0:nb - 1))
+    bpos = boff(0:nb - 1)
+    do i = 1, F%n
+       if (F%y1(i) == F%y2(i)) cycle
+       b0 = band_of_row(F%y1(i)); b1 = band_of_row(F%y2(i) - 1)
+       do b = b0, b1
+          bpos(b) = bpos(b) + 1; bids(bpos(b)) = i
+       end do
+    end do
+    allocate(raw(nops, 0:nb - 1), rsb(0:nb - 1))
+    sd = 0
+    if (present(seed)) sd = seed
+    t1 = omp_get_wtime()
+    !$omp parallel do schedule(dynamic, 1)
+    do b = 0, nb - 1
+       if (bcnt(b) == 0) cycle
+       call rict_band_job(F, bids(boff(b) + 1:boff(b + 1)), ybnd(b), ybnd(b + 1), nops, ops, raw(:, b), rsb(b), &
+            ieor(sd, (b + 1)*7919_int64))
+    end do
+    !$omp end parallel do
+    rs%t_build = rs%t_build + (omp_get_wtime() - t1)
+    do b = 0, nb - 1
+       rs%segments = rs%segments + rsb(b)%segments
+       rs%traps_live = rs%traps_live + rsb(b)%traps_live
+       rs%traps_created = rs%traps_created + rsb(b)%traps_created
+       rs%nodes = rs%nodes + rsb(b)%nodes
+       rs%visits = rs%visits + rsb(b)%visits
+       rs%anomalies = rs%anomalies + rsb(b)%anomalies
+       rs%bytes = rs%bytes + rsb(b)%bytes
+    end do
+    rs%bands = nb
+    ! concatenate per op (band order) and canonicalise
+    t1 = omp_get_wtime()
+    allocate(cat(nops))
+    do k = 1, nops
+       m = 0
+       do b = 0, nb - 1
+          m = m + raw(k, b)%n
+       end do
+       allocate(cat(k)%ry1(max(m, 1_int64)), cat(k)%ry2(max(m, 1_int64)), cat(k)%rl(max(m, 1_int64)), &
+                cat(k)%rr(max(m, 1_int64)))
+       m = 0
+       do b = 0, nb - 1
+          j = raw(k, b)%n
+          if (j > 0) then
+             cat(k)%ry1(m + 1:m + j) = raw(k, b)%ry1(1:j); cat(k)%ry2(m + 1:m + j) = raw(k, b)%ry2(1:j)
+             cat(k)%rl(m + 1:m + j) = raw(k, b)%rl(1:j); cat(k)%rr(m + 1:m + j) = raw(k, b)%rr(1:j)
+             deallocate(raw(k, b)%ry1, raw(k, b)%ry2, raw(k, b)%rl, raw(k, b)%rr)
+          end if
+          m = m + j
+       end do
+       cat(k)%n = m
+       call canon(F, cat(k), res(k), st)
+       deallocate(cat(k)%ry1, cat(k)%ry2, cat(k)%rl, cat(k)%rr)
+    end do
+    rs%t_out = rs%t_out + (omp_get_wtime() - t1)
+  contains
+    integer(int64) function band_of_row(y)              ! band whose slab contains row y .. y+1
+      integer(int64), intent(in) :: y
+      integer(int64) :: lo, hi, mid
+      lo = 0; hi = nb - 1
+      do while (lo < hi)
+         mid = (lo + hi + 1) / 2
+         if (ybnd(mid) <= y) then
+            lo = mid
+         else
+            hi = mid - 1
+         end if
+      end do
+      band_of_row = lo
+    end function band_of_row
+  end subroutine rict_banded
+
+  !> One band: its own map (a fresh local per call, so concurrent bands share nothing).
+  recursive subroutine rict_band_job(F, ids, ylo, yhi, nops, ops, raw, rs, seed)
+    type(FragSet), intent(in) :: F
+    integer(int64), intent(in) :: ids(:), ylo, yhi, seed
+    integer, intent(in) :: nops
+    integer(int32), intent(in) :: ops(:)
+    type(RictRaw), intent(inout) :: raw(:)
+    type(RictStats), intent(inout) :: rs
+    type(RictMap) :: Mb
+    call RictBuild(F, Mb, rs, seed, ids)
+    call RictDropDag(Mb)
+    call RictRawMulti(Mb, ylo, yhi, nops, ops, raw, rs)
+    call RictFree(Mb)
+  end subroutine rict_band_job
 
   function RictStatsLine(rs) result(line)
     type(RictStats), intent(in) :: rs
     character(len=:), allocatable :: line
     character(len=512) :: b
-    write(b, '(a,i0,a,i0,a,i0,a,i0,a,f0.1,a,f0.1,a,i0,a,f0.3,a,f0.3,a,f0.3)') 'RICT segments=', rs%segments, &
+    write(b, '(a,i0,a,i0,a,i0,a,i0,a,i0,a,f0.1,a,f0.1,a,i0,a,f0.3,a,f0.3,a,f0.3)') 'RICT bands=', rs%bands, &
+         ' segments=', rs%segments, &
          ' traps_live=', rs%traps_live, ' traps_created=', rs%traps_created, ' nodes=', rs%nodes, &
          ' visits/seg=', real(rs%visits, real64)/max(1_int64, rs%segments), &
          ' bytes/seg=', real(rs%bytes, real64)/max(1_int64, rs%segments), ' anomalies=', rs%anomalies, &
