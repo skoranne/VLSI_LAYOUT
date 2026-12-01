@@ -1,0 +1,795 @@
+// File   : dxf_reader.cpp
+// Author : Sandeep Koranne (C) 2026. All rights reserved.
+// Purpose: Rudimentary ASCII DXF reader; see dxf_reader.hpp for scope and the region rule.
+#include "dxf_reader.hpp"
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <fstream>
+#include <functional>
+#include <sstream>
+#include <unordered_map>
+
+namespace dxf {
+namespace {
+
+constexpr double PI = 3.14159265358979323846;
+using GV = std::vector<std::pair<int, std::string>>;
+
+struct Ent {
+    std::string type;
+    GV g;
+    std::vector<Ent> sub;          // POLYLINE vertices
+};
+struct Block { Vec base; std::vector<Ent> ents; };
+
+std::string trim(const std::string& s) {
+    size_t a = 0, b = s.size();
+    while (a < b && (s[a] == ' ' || s[a] == '\t' || s[a] == '\r' || s[a] == '\n')) ++a;
+    while (b > a && (s[b - 1] == ' ' || s[b - 1] == '\t' || s[b - 1] == '\r' || s[b - 1] == '\n')) --b;
+    return s.substr(a, b - a);
+}
+double num(const std::string& s) { return std::strtod(s.c_str(), nullptr); }
+int inum(const std::string& s) { return (int)std::strtol(s.c_str(), nullptr, 10); }
+
+// first value of a group code in an entity (or default)
+double gd(const GV& g, int code, double def) {
+    for (auto& p : g) if (p.first == code) return num(p.second);
+    return def;
+}
+std::string gs(const GV& g, int code, const std::string& def) {
+    for (auto& p : g) if (p.first == code) return p.second;
+    return def;
+}
+
+double unit_from_insunits(int u) {
+    switch (u) {
+        case 1: return 25400.0;            // inch
+        case 2: return 304800.0;           // foot
+        case 4: return 1000.0;             // mm
+        case 5: return 10000.0;            // cm
+        case 6: return 1e6;                // m
+        case 8: return 0.0254;             // microinch
+        case 9: return 25.4;               // mil
+        case 11: return 1e-4;              // angstrom
+        case 12: return 1e-3;              // nm
+        case 13: return 1.0;               // micron
+        case 14: return 1e5;               // dm
+        default: return 0.0;               // unitless / unsupported
+    }
+}
+
+Affine rot_deg(double deg) {
+    double r = deg * PI / 180.0, c = std::cos(r), s = std::sin(r);
+    Affine A; A.a = c; A.b = -s; A.c = s; A.d = c; return A;
+}
+Affine translate(double x, double y) { Affine A; A.tx = x; A.ty = y; return A; }
+Affine scale(double sx, double sy) { Affine A; A.a = sx; A.d = sy; return A; }
+
+}  // namespace
+
+Vec Nurbs::eval(double t) const {
+    // de Boor in homogeneous coordinates
+    const int p = degree, n = (int)cp.size();
+    t = std::min(std::max(t, tmin()), tmax());
+    int k = p;
+    while (k < n - 1 && !(t < knots[k + 1])) ++k;
+    std::vector<double> X(p + 1), Y(p + 1), W(p + 1);
+    for (int j = 0; j <= p; ++j) {
+        int i = k - p + j;
+        double wi = w.empty() ? 1.0 : w[i];
+        X[j] = cp[i].x * wi; Y[j] = cp[i].y * wi; W[j] = wi;
+    }
+    for (int r = 1; r <= p; ++r)
+        for (int j = p; j >= r; --j) {
+            int i = k - p + j;
+            double den = knots[i + p - r + 1] - knots[i];
+            double a = den > 0 ? (t - knots[i]) / den : 0.0;
+            X[j] = (1 - a) * X[j - 1] + a * X[j];
+            Y[j] = (1 - a) * Y[j - 1] + a * Y[j];
+            W[j] = (1 - a) * W[j - 1] + a * W[j];
+        }
+    return {X[p] / W[p], Y[p] / W[p]};
+}
+
+namespace {
+
+struct Builder {
+    const Options& o;
+    Drawing& D;
+    std::map<std::string, Block> blocks;
+    struct Chain { std::string layer; std::vector<Piece> p; };
+    std::vector<Chain> open;
+    struct Wide { std::string layer; std::vector<Piece> p; double width; bool closed; };
+    std::vector<Wide> wide;
+
+    Builder(const Options& o_, Drawing& D_) : o(o_), D(D_) {}
+
+    void warn(const std::string& s) {
+        if (D.st.warnings.size() < 200) D.st.warnings.push_back(s);
+    }
+
+    static Piece line(Vec a, Vec b) { Piece p; p.kind = Piece::LINE; p.p0 = a; p.p1 = b; return p; }
+    static Piece conic(Vec c, Vec u, Vec v, double t0, double t1) {
+        Piece p; p.kind = Piece::CONIC; p.c = c; p.u = u; p.v = v; p.t0 = t0; p.t1 = t1;
+        p.p0 = {c.x + u.x * std::cos(t0) + v.x * std::sin(t0), c.y + u.y * std::cos(t0) + v.y * std::sin(t0)};
+        p.p1 = {c.x + u.x * std::cos(t1) + v.x * std::sin(t1), c.y + u.y * std::cos(t1) + v.y * std::sin(t1)};
+        return p;
+    }
+    // arc from a to b with DXF bulge (tan of a quarter of the included angle, + = CCW)
+    static Piece bulge_arc(Vec a, Vec b, double bulge) {
+        double th = 4.0 * std::atan(bulge);
+        double dx = b.x - a.x, dy = b.y - a.y, d = std::hypot(dx, dy);
+        double h = (d / 2) / std::tan(th / 2);
+        Vec m{(a.x + b.x) / 2, (a.y + b.y) / 2};
+        Vec c{m.x - dy / d * h, m.y + dx / d * h};
+        double R = std::hypot(a.x - c.x, a.y - c.y);
+        double a0 = std::atan2(a.y - c.y, a.x - c.x);
+        Piece p = conic(c, {R, 0}, {0, R}, a0, a0 + th);
+        p.p0 = a; p.p1 = b;
+        return p;
+    }
+
+    Piece xform(const Piece& q, const Affine& M) {
+        Piece p = q;
+        p.p0 = M.apply(q.p0); p.p1 = M.apply(q.p1);
+        if (q.kind == Piece::CONIC) { p.c = M.apply(q.c); p.u = M.lin(q.u); p.v = M.lin(q.v); }
+        if (q.kind == Piece::SPLINE) {
+            Nurbs n = D.splines[(size_t)q.spline];
+            for (auto& c : n.cp) c = M.apply(c);
+            D.splines.push_back(n);
+            p.spline = (int)D.splines.size() - 1;
+        }
+        return p;
+    }
+
+    void emit(const std::string& layer, std::vector<Piece> ps, bool closed, const Affine& M) {
+        if (ps.empty()) return;
+        for (auto& p : ps) p = xform(p, M);
+        if (closed) {
+            Loop L; L.layer = layer; L.pieces = std::move(ps);
+            D.loops.push_back(std::move(L));
+        } else {
+            open.push_back({layer, std::move(ps)});
+        }
+    }
+
+    // polyline vertices with bulges -> pieces
+    std::vector<Piece> poly_pieces(const std::vector<Vec>& v, const std::vector<double>& b, bool closed) {
+        std::vector<Piece> ps;
+        size_t n = v.size();
+        size_t m = closed ? n : (n ? n - 1 : 0);
+        for (size_t i = 0; i < m; ++i) {
+            Vec a = v[i], c = v[(i + 1) % n];
+            if (a.x == c.x && a.y == c.y) continue;
+            if (std::fabs(b[i]) > 1e-12) ps.push_back(bulge_arc(a, c, b[i]));
+            else ps.push_back(line(a, c));
+        }
+        return ps;
+    }
+
+    int add_spline(int deg, std::vector<double> knots, std::vector<Vec> cp, std::vector<double> w) {
+        Nurbs n; n.degree = deg; n.knots = std::move(knots); n.cp = std::move(cp); n.w = std::move(w);
+        bool allone = true;
+        for (double x : n.w) if (std::fabs(x - 1.0) > 1e-15) allone = false;
+        if (allone) n.w.clear();
+        D.splines.push_back(std::move(n));
+        return (int)D.splines.size() - 1;
+    }
+
+    // NURBS pieces (with a closing line if needed) or a fit-point polyline
+    std::vector<Piece> spline_pieces(int deg, const std::vector<double>& knots, const std::vector<Vec>& cp,
+                                     const std::vector<double>& w, const std::vector<Vec>& fit,
+                                     bool closed, const char* what) {
+        std::vector<Piece> ps;
+        if (cp.empty()) {
+            if (fit.size() >= 2) {
+                warn(std::string(what) + ": fit-point-only spline approximated by its fit polyline");
+                for (size_t i = 0; i + 1 < fit.size(); ++i) ps.push_back(line(fit[i], fit[i + 1]));
+                if (closed) ps.push_back(line(fit.back(), fit.front()));
+            }
+            return ps;
+        }
+        if (deg < 1 || knots.size() != cp.size() + (size_t)deg + 1 || (!w.empty() && w.size() != cp.size())) {
+            warn(std::string(what) + ": inconsistent spline (degree/knots/weights), control polygon used");
+            for (size_t i = 0; i + 1 < cp.size(); ++i) ps.push_back(line(cp[i], cp[i + 1]));
+            if (closed) ps.push_back(line(cp.back(), cp.front()));
+            return ps;
+        }
+        Piece p; p.kind = Piece::SPLINE;
+        p.spline = add_spline(deg, knots, cp, w);
+        const Nurbs& n = D.splines[(size_t)p.spline];
+        p.p0 = n.eval(n.tmin()); p.p1 = n.eval(n.tmax());
+        ps.push_back(p);
+        if (closed && std::hypot(p.p1.x - p.p0.x, p.p1.y - p.p0.y) > 0)
+            ps.push_back(line(p.p1, p.p0));
+        return ps;
+    }
+
+    // ---- HATCH boundary paths: sequential group-code reader
+    struct Seq {
+        const GV& g; size_t i = 0;
+        explicit Seq(const GV& g_) : g(g_) {}
+        bool next(int code, std::string& v) {          // skip forward to the next `code`
+            while (i < g.size()) {
+                if (g[i].first == code) { v = g[i].second; ++i; return true; }
+                ++i;
+            }
+            return false;
+        }
+        double d(int code) { std::string v; return next(code, v) ? num(v) : 0.0; }
+        int n(int code) { std::string v; return next(code, v) ? inum(v) : 0; }
+        bool peek(int code) const { return i < g.size() && g[i].first == code; }
+    };
+
+    void hatch(const Ent& e, const std::string& layer, const Affine& M) {
+        Seq s(e.g);
+        int nloops = s.n(91);
+        for (int L = 0; L < nloops; ++L) {
+            int flags = s.n(92);
+            std::vector<Piece> ps;
+            if (flags & 2) {
+                int hasb = s.n(72); s.n(73); int nv = s.n(93);
+                std::vector<Vec> v; std::vector<double> b;
+                for (int k = 0; k < nv; ++k) {
+                    Vec p; p.x = s.d(10); p.y = s.d(20);
+                    double bb = 0;
+                    if (hasb && s.peek(42)) bb = s.d(42);
+                    v.push_back(p); b.push_back(bb);
+                }
+                ps = poly_pieces(v, b, true);
+            } else {
+                int ne = s.n(93);
+                for (int k = 0; k < ne; ++k) {
+                    int t = s.n(72);
+                    if (t == 1) {
+                        Vec a{s.d(10), s.d(20)}; Vec c{s.d(11), s.d(21)};
+                        ps.push_back(line(a, c));
+                    } else if (t == 2 || t == 3) {
+                        Vec c{s.d(10), s.d(20)};
+                        Vec u{0, 0}; double ratio = 1, r = 0;
+                        if (t == 3) { u = {s.d(11), s.d(21)}; ratio = s.d(40); }
+                        else { r = s.d(40); u = {r, 0}; }
+                        double a0 = s.d(50) * PI / 180, a1 = s.d(51) * PI / 180;
+                        int ccw = s.n(73);
+                        Vec v{-u.y * ratio, u.x * ratio};
+                        if (!ccw) { a0 = -a0; a1 = -a1; while (a1 >= a0) a1 -= 2 * PI; }
+                        else { while (a1 <= a0) a1 += 2 * PI; }
+                        ps.push_back(conic(c, u, v, a0, a1));
+                    } else if (t == 4) {
+                        int deg = s.n(94); int rat = s.n(73); s.n(74);
+                        int nk = s.n(95), nc = s.n(96);
+                        std::vector<double> kn, w; std::vector<Vec> cp, fit;
+                        for (int j = 0; j < nk; ++j) kn.push_back(s.d(40));
+                        for (int j = 0; j < nc; ++j) {
+                            Vec p{s.d(10), s.d(20)}; cp.push_back(p);
+                            if (rat) w.push_back(s.peek(42) ? s.d(42) : 1.0);
+                        }
+                        auto sp = spline_pieces(deg, kn, cp, w, fit, false, "HATCH spline edge");
+                        ps.insert(ps.end(), sp.begin(), sp.end());
+                    } else {
+                        warn("HATCH: unknown edge type " + std::to_string(t));
+                    }
+                }
+                if (!ps.empty()) {
+                    Vec a = ps.back().p1, b = ps.front().p0;
+                    if (std::hypot(a.x - b.x, a.y - b.y) > 1e-9 * (1 + std::fabs(a.x) + std::fabs(a.y)))
+                        ps.push_back(line(a, b));
+                }
+            }
+            emit(layer, ps, true, M);
+        }
+    }
+
+    void entity(const Ent& e, const Affine& M0, const std::string& parent_layer, int depth) {
+        std::string layer = gs(e.g, 8, "0");
+        if (layer == "0" && !parent_layer.empty()) layer = parent_layer;
+        D.st.entities[e.type]++;
+        // extrusion: OCS of (0,0,-1) mirrors x (arbitrary-axis rule); others are unsupported
+        double nx = gd(e.g, 210, 0), ny = gd(e.g, 220, 0), nz = gd(e.g, 230, 1);
+        bool flip = false;
+        if (std::fabs(nx) > 1e-12 || std::fabs(ny) > 1e-12) {
+            warn(e.type + ": non-planar extrusion direction, skipped");
+            D.st.skipped[e.type]++; return;
+        }
+        if (nz < 0) flip = true;
+        Affine Mocs = M0;
+        if (flip) Mocs = M0 * scale(-1, 1);
+        const std::string& t = e.type;
+        if (t == "LINE") {
+            emit(layer, {line({gd(e.g, 10, 0), gd(e.g, 20, 0)}, {gd(e.g, 11, 0), gd(e.g, 21, 0)})}, false, M0);
+        } else if (t == "CIRCLE") {
+            double r = gd(e.g, 40, 0);
+            if (r <= 0) return;
+            emit(layer, {conic({gd(e.g, 10, 0), gd(e.g, 20, 0)}, {r, 0}, {0, r}, 0, 2 * PI)}, true, Mocs);
+        } else if (t == "ARC") {
+            double r = gd(e.g, 40, 0);
+            double a0 = gd(e.g, 50, 0) * PI / 180, a1 = gd(e.g, 51, 0) * PI / 180;
+            while (a1 <= a0) a1 += 2 * PI;
+            emit(layer, {conic({gd(e.g, 10, 0), gd(e.g, 20, 0)}, {r, 0}, {0, r}, a0, a1)}, false, Mocs);
+        } else if (t == "ELLIPSE") {
+            Vec c{gd(e.g, 10, 0), gd(e.g, 20, 0)}, u{gd(e.g, 11, 0), gd(e.g, 21, 0)};
+            double ratio = gd(e.g, 40, 1), t0 = gd(e.g, 41, 0), t1 = gd(e.g, 42, 2 * PI);
+            Vec v = flip ? Vec{u.y * ratio, -u.x * ratio} : Vec{-u.y * ratio, u.x * ratio};   // N x M
+            while (t1 <= t0) t1 += 2 * PI;
+            bool full = std::fabs(t1 - t0 - 2 * PI) < 1e-9;
+            emit(layer, {conic(c, u, v, t0, t1)}, full, M0);
+        } else if (t == "LWPOLYLINE") {
+            int flags = (int)gd(e.g, 70, 0);
+            double cw = gd(e.g, 43, 0);
+            std::vector<Vec> v; std::vector<double> b; double wmax = 0;
+            for (auto& p : e.g) {
+                if (p.first == 10) { v.push_back({num(p.second), 0}); b.push_back(0); }
+                else if (p.first == 20 && !v.empty()) v.back().y = num(p.second);
+                else if (p.first == 42 && !b.empty()) b.back() = num(p.second);
+                else if ((p.first == 40 || p.first == 41) && !v.empty()) wmax = std::max(wmax, num(p.second));
+            }
+            bool closed = flags & 1;
+            if (closed && v.size() > 1 && v.front().x == v.back().x && v.front().y == v.back().y) {
+                v.pop_back(); b.pop_back();
+            }
+            auto ps = poly_pieces(v, b, closed);
+            double w = cw > 0 ? cw : wmax;
+            if (w > 0) {
+                if (cw <= 0) warn("LWPOLYLINE: variable width approximated by its maximum");
+                for (auto& p : ps) p = xform(p, Mocs);
+                wide.push_back({layer, std::move(ps), w * std::sqrt(std::fabs(Mocs.det())), closed});
+            } else {
+                emit(layer, std::move(ps), closed, Mocs);
+            }
+        } else if (t == "POLYLINE") {
+            int flags = (int)gd(e.g, 70, 0);
+            if (flags & (16 | 64)) { D.st.skipped["POLYLINE(mesh)"]++; return; }
+            std::vector<Vec> v; std::vector<double> b;
+            for (auto& x : e.sub) {
+                int vf = (int)gd(x.g, 70, 0);
+                if (vf & 16) continue;                 // spline frame control point
+                v.push_back({gd(x.g, 10, 0), gd(x.g, 20, 0)});
+                b.push_back(gd(x.g, 42, 0));
+            }
+            bool closed = flags & 1;
+            if (closed && v.size() > 1 && v.front().x == v.back().x && v.front().y == v.back().y) {
+                v.pop_back(); b.pop_back();
+            }
+            emit(layer, poly_pieces(v, b, closed), closed, (flags & 8) ? M0 : Mocs);
+        } else if (t == "SOLID" || t == "TRACE") {
+            Vec p1{gd(e.g, 10, 0), gd(e.g, 20, 0)}, p2{gd(e.g, 11, 0), gd(e.g, 21, 0)};
+            Vec p3{gd(e.g, 12, 0), gd(e.g, 22, 0)}, p4{gd(e.g, 13, p3.x), gd(e.g, 23, p3.y)};
+            std::vector<Vec> v{p1, p2, p4, p3};
+            if (p4.x == p3.x && p4.y == p3.y) v.pop_back();
+            emit(layer, poly_pieces(v, std::vector<double>(v.size(), 0), true), true, Mocs);
+        } else if (t == "SPLINE") {
+            int flags = (int)gd(e.g, 70, 0), deg = (int)gd(e.g, 71, 3);
+            std::vector<double> kn, w; std::vector<Vec> cp, fit;
+            for (auto& p : e.g) {
+                if (p.first == 40) kn.push_back(num(p.second));
+                else if (p.first == 41) w.push_back(num(p.second));
+                else if (p.first == 10) cp.push_back({num(p.second), 0});
+                else if (p.first == 20 && !cp.empty()) cp.back().y = num(p.second);
+                else if (p.first == 11) fit.push_back({num(p.second), 0});
+                else if (p.first == 21 && !fit.empty()) fit.back().y = num(p.second);
+            }
+            bool closed = flags & 3;
+            auto ps = spline_pieces(deg, kn, cp, w, fit, closed, "SPLINE");
+            if (!closed && !ps.empty()) {                // clamped curve that ends where it starts
+                Vec a = ps.front().p0, z = ps.back().p1;
+                if (a.x == z.x && a.y == z.y) closed = true;
+            }
+            emit(layer, std::move(ps), closed, M0);
+        } else if (t == "HATCH") {
+            hatch(e, layer, Mocs);
+        } else if (t == "INSERT") {
+            std::string name = gs(e.g, 2, "");
+            auto it = blocks.find(name);
+            if (it == blocks.end()) { warn("INSERT of unknown block " + name); return; }
+            if (depth >= o.max_insert_depth) { warn("INSERT nesting too deep: " + name); return; }
+            double sx = gd(e.g, 41, 1), sy = gd(e.g, 42, 1), rot = gd(e.g, 50, 0);
+            int nc = std::max(1, (int)gd(e.g, 70, 1)), nr = std::max(1, (int)gd(e.g, 71, 1));
+            double cs = gd(e.g, 44, 0), rs = gd(e.g, 45, 0);
+            Vec ins{gd(e.g, 10, 0), gd(e.g, 20, 0)};
+            Affine R = rot_deg(rot);
+            for (int j = 0; j < nr; ++j)
+                for (int i = 0; i < nc; ++i) {
+                    Vec off = R.lin({i * cs, j * rs});
+                    Affine Mi = Mocs * translate(ins.x + off.x, ins.y + off.y) * R * scale(sx, sy) *
+                                translate(-it->second.base.x, -it->second.base.y);
+                    for (auto& x : it->second.ents) entity(x, Mi, layer, depth + 1);
+                }
+        } else {
+            D.st.skipped[t]++;
+        }
+    }
+};
+
+// ---- flattening
+int64_t q(double v) { return (int64_t)std::llround(v); }
+
+void flat_piece(const Drawing& D, const Piece& p, double scale, double tol, std::vector<Vec>& out) {
+    out.push_back({p.p0.x * scale, p.p0.y * scale});
+    if (p.kind == Piece::LINE) return;
+    if (p.kind == Piece::CONIC) {
+        double uu = p.u.x * p.u.x + p.u.y * p.u.y, vv = p.v.x * p.v.x + p.v.y * p.v.y;
+        double uv = p.u.x * p.v.x + p.u.y * p.v.y;
+        double tr = uu + vv, det = uu * vv - uv * uv;
+        double R = std::sqrt(std::max(0.0, tr / 2 + std::sqrt(std::max(0.0, tr * tr / 4 - det)))) * scale;
+        double dt = (tol >= R) ? PI / 2 : 2 * std::acos(1 - tol / R);
+        double span = std::fabs(p.t1 - p.t0);
+        int n = std::max(1, (int)std::ceil(span / dt - 1e-12));
+        if (span > 2 * PI - 1e-9) n = std::max(n, 4);
+        n = std::min(n, 1 << 22);
+        for (int k = 1; k < n; ++k) {
+            double t = p.t0 + (p.t1 - p.t0) * k / n;
+            out.push_back({(p.c.x + p.u.x * std::cos(t) + p.v.x * std::sin(t)) * scale,
+                           (p.c.y + p.u.y * std::cos(t) + p.v.y * std::sin(t)) * scale});
+        }
+        return;
+    }
+    const Nurbs& N = D.splines[(size_t)p.spline];
+    auto at = [&](double t) { Vec v = N.eval(t); return Vec{v.x * scale, v.y * scale}; };
+    std::vector<std::pair<double, Vec>> pts;
+    std::function<void(double, Vec, double, Vec, int)> rec = [&](double a, Vec A, double b, Vec B, int depth) {
+        double m = (a + b) / 2;
+        Vec Mv = at(m);
+        double dev = 0;
+        double dx = B.x - A.x, dy = B.y - A.y, L = std::hypot(dx, dy);
+        for (double f : {0.25, 0.5, 0.75}) {
+            Vec P = (f == 0.5) ? Mv : at(a + (b - a) * f);
+            double d = L > 0 ? std::fabs((P.x - A.x) * dy - (P.y - A.y) * dx) / L : std::hypot(P.x - A.x, P.y - A.y);
+            dev = std::max(dev, d);
+        }
+        if ((dev <= tol && depth >= 1) || depth >= 24) { pts.push_back({b, B}); return; }
+        rec(a, A, m, Mv, depth + 1);
+        rec(m, Mv, b, B, depth + 1);
+    };
+    // knot spans, each split into degree+1 initial pieces
+    std::vector<double> brk;
+    for (size_t i = (size_t)N.degree; i <= N.cp.size(); ++i)
+        if (brk.empty() || N.knots[i] > brk.back()) brk.push_back(N.knots[i]);
+    std::vector<double> ts;
+    for (size_t i = 0; i + 1 < brk.size(); ++i)
+        for (int k = 0; k <= N.degree; ++k) ts.push_back(brk[i] + (brk[i + 1] - brk[i]) * k / (N.degree + 1));
+    ts.push_back(brk.back());
+    Vec A = at(ts[0]);
+    for (size_t i = 0; i + 1 < ts.size(); ++i) {
+        Vec B = at(ts[i + 1]);
+        rec(ts[i], A, ts[i + 1], B, 0);
+        A = B;
+    }
+    pts.pop_back();                                      // the end point is the next piece's start
+    if (p.rev) {
+        // pts hold interior points in forward order (excluding tmin and tmax); reverse them
+        std::reverse(pts.begin(), pts.end());
+    }
+    for (auto& x : pts) out.push_back(x.second);
+}
+
+double area2_of(const std::vector<int64_t>& xs, const std::vector<int64_t>& ys) {
+    __int128 a = 0;
+    size_t n = xs.size();
+    for (size_t i = 0; i < n; ++i) {
+        size_t j = (i + 1) % n;
+        a += (__int128)xs[i] * ys[j] - (__int128)xs[j] * ys[i];
+    }
+    return (double)a;
+}
+
+// point-in-polygon: 1 inside, 0 outside, -1 on the boundary (exact integer arithmetic)
+int pip(int64_t px, int64_t py, const std::vector<int64_t>& xs, const std::vector<int64_t>& ys) {
+    bool in = false;
+    size_t n = xs.size();
+    for (size_t i = 0, j = n - 1; i < n; j = i++) {
+        int64_t xi = xs[i], yi = ys[i], xj = xs[j], yj = ys[j];
+        __int128 cr = (__int128)(xj - xi) * (py - yi) - (__int128)(yj - yi) * (px - xi);
+        if (cr == 0 && std::min(xi, xj) <= px && px <= std::max(xi, xj) && std::min(yi, yj) <= py &&
+            py <= std::max(yi, yj))
+            return -1;
+        if ((yi > py) != (yj > py)) {
+            // x of edge at py compared with px, exactly: px < xi + (py-yi)(xj-xi)/(yj-yi)
+            __int128 lhs = (__int128)(px - xi) * (yj - yi), rhs = (__int128)(py - yi) * (xj - xi);
+            bool left = (yj - yi) > 0 ? lhs < rhs : lhs > rhs;
+            if (left) in = !in;
+        }
+    }
+    return in ? 1 : 0;
+}
+
+}  // namespace
+
+bool read(const std::string& path, const Options& o, Drawing& D, std::string& err) {
+    std::ifstream f(path, std::ios::binary);
+    if (!f) { err = "cannot open " + path; return false; }
+    {
+        char head[22] = {0};
+        f.read(head, 21);
+        if (std::strncmp(head, "AutoCAD Binary DXF", 18) == 0) { err = "binary DXF is not supported"; return false; }
+        f.clear(); f.seekg(0);
+    }
+    GV all;
+    std::string a, b;
+    while (std::getline(f, a)) {
+        if (!std::getline(f, b)) break;
+        all.push_back({inum(trim(a)), trim(b)});
+    }
+    Builder B(o, D);
+    // ---- sections
+    int insunits = 0;
+    std::vector<Ent> ents;
+    size_t i = 0;
+    auto read_entities = [&](size_t& k, std::vector<Ent>& out, const char* stop) {
+        // k points at a (0, TYPE) record; read until (0, stop)
+        while (k < all.size()) {
+            if (all[k].first != 0) { ++k; continue; }
+            if (all[k].second == stop || all[k].second == "ENDSEC") return;
+            Ent e; e.type = all[k].second; ++k;
+            while (k < all.size() && all[k].first != 0) e.g.push_back(all[k++]);
+            if (e.type == "POLYLINE") {
+                while (k < all.size() && all[k].first == 0 && all[k].second == "VERTEX") {
+                    Ent v; v.type = "VERTEX"; ++k;
+                    while (k < all.size() && all[k].first != 0) v.g.push_back(all[k++]);
+                    e.sub.push_back(std::move(v));
+                }
+                if (k < all.size() && all[k].first == 0 && all[k].second == "SEQEND") {
+                    ++k;
+                    while (k < all.size() && all[k].first != 0) ++k;
+                }
+            }
+            out.push_back(std::move(e));
+        }
+    };
+    while (i < all.size()) {
+        if (!(all[i].first == 0 && all[i].second == "SECTION")) { ++i; continue; }
+        ++i;
+        std::string name = (i < all.size() && all[i].first == 2) ? all[i].second : "";
+        ++i;
+        if (name == "HEADER") {
+            for (; i < all.size() && !(all[i].first == 0 && all[i].second == "ENDSEC"); ++i)
+                if (all[i].first == 9 && all[i].second == "$INSUNITS" && i + 1 < all.size()) insunits = inum(all[i + 1].second);
+        } else if (name == "BLOCKS") {
+            while (i < all.size() && !(all[i].first == 0 && all[i].second == "ENDSEC")) {
+                if (all[i].first == 0 && all[i].second == "BLOCK") {
+                    GV hdr; ++i;
+                    while (i < all.size() && all[i].first != 0) hdr.push_back(all[i++]);
+                    Block blk; blk.base = {gd(hdr, 10, 0), gd(hdr, 20, 0)};
+                    std::string bname = gs(hdr, 2, gs(hdr, 3, ""));
+                    read_entities(i, blk.ents, "ENDBLK");
+                    if (i < all.size() && all[i].second == "ENDBLK") {
+                        ++i;
+                        while (i < all.size() && all[i].first != 0) ++i;
+                    }
+                    B.blocks[bname] = std::move(blk);
+                } else {
+                    ++i;
+                }
+            }
+        } else if (name == "ENTITIES") {
+            read_entities(i, ents, "ENDSEC");
+        } else {
+            while (i < all.size() && !(all[i].first == 0 && all[i].second == "ENDSEC")) ++i;
+        }
+    }
+    D.unit_um = o.unit_um > 0 ? o.unit_um : unit_from_insunits(insunits);
+    if (D.unit_um <= 0) D.unit_um = 1.0;
+    D.scale = D.unit_um / o.dbu_um;
+    Affine I;
+    for (auto& e : ents) B.entity(e, I, "", 0);
+
+    // ---- stitch open pieces into loops, per layer, on the dbu grid
+    {
+        auto key = [&](Vec p) { return std::make_pair(q(p.x * D.scale), q(p.y * D.scale)); };
+        std::map<std::pair<int64_t, int64_t>, std::vector<std::pair<int, int>>> at;   // -> (chain, end 0/1)
+        auto& C = B.open;
+        for (int c = 0; c < (int)C.size(); ++c) {
+            at[key(C[c].p.front().p0)].push_back({c, 0});
+            at[key(C[c].p.back().p1)].push_back({c, 1});
+        }
+        std::vector<char> used(C.size(), 0);
+        auto take = [&](std::pair<int64_t, int64_t> k, const std::string& layer, int& c, int& end) {
+            auto it = at.find(k);
+            if (it == at.end()) return false;
+            for (auto& ce : it->second)
+                if (!used[(size_t)ce.first] && C[(size_t)ce.first].layer == layer) { c = ce.first; end = ce.second; return true; }
+            return false;
+        };
+        for (int s = 0; s < (int)C.size(); ++s) {
+            if (used[(size_t)s]) continue;
+            used[(size_t)s] = 1;
+            std::vector<Piece> path = C[(size_t)s].p;
+            const std::string& layer = C[(size_t)s].layer;
+            int c, end;
+            // extend forward, then backward
+            while (key(path.back().p1) != key(path.front().p0) && take(key(path.back().p1), layer, c, end)) {
+                used[(size_t)c] = 1;
+                std::vector<Piece> add = C[(size_t)c].p;
+                if (end == 1) { std::reverse(add.begin(), add.end()); for (auto& p : add) p.reverse(); }
+                path.insert(path.end(), add.begin(), add.end());
+            }
+            while (key(path.back().p1) != key(path.front().p0) && take(key(path.front().p0), layer, c, end)) {
+                used[(size_t)c] = 1;
+                std::vector<Piece> add = C[(size_t)c].p;
+                if (end == 0) { std::reverse(add.begin(), add.end()); for (auto& p : add) p.reverse(); }
+                path.insert(path.begin(), add.begin(), add.end());
+            }
+            if (key(path.back().p1) == key(path.front().p0)) {
+                Loop L; L.layer = layer; L.pieces = std::move(path);
+                D.loops.push_back(std::move(L));
+            } else {
+                D.st.open_chains_dropped++;
+            }
+        }
+        if (D.st.open_chains_dropped) B.warn(std::to_string(D.st.open_chains_dropped) + " open chain(s) could not be closed and were dropped");
+    }
+
+    // ---- flatten
+    double tol = std::max(o.tol_dbu, 1e-3);
+    auto finish = [&](Loop& L, const std::vector<Vec>& pts) {
+        for (auto& p : pts) {
+            int64_t x = q(p.x), y = q(p.y);
+            if (!L.xs.empty() && L.xs.back() == x && L.ys.back() == y) continue;
+            L.xs.push_back(x); L.ys.push_back(y);
+        }
+        while (L.xs.size() > 1 && L.xs.front() == L.xs.back() && L.ys.front() == L.ys.back()) { L.xs.pop_back(); L.ys.pop_back(); }
+        L.area2 = L.xs.size() >= 3 ? area2_of(L.xs, L.ys) : 0;
+    };
+    for (auto& L : D.loops) {
+        std::vector<Vec> pts;
+        for (auto& p : L.pieces) flat_piece(D, p, D.scale, tol, pts);
+        finish(L, pts);
+    }
+    // wide polylines: one rectangle per flattened segment, always filled. DXF ends are butt
+    // ends; interior joints are extended by w/2 on both sides so that the union fills the
+    // corner (exactly the mitre for right angles, a close fill otherwise)
+    for (auto& W : B.wide) {
+        std::vector<Vec> pts;
+        for (auto& p : W.p) flat_piece(D, p, D.scale, tol, pts);
+        if (!W.p.empty() && !W.closed) pts.push_back({W.p.back().p1.x * D.scale, W.p.back().p1.y * D.scale});
+        if (W.closed && !pts.empty()) pts.push_back(pts.front());
+        double h = W.width * D.scale / 2;
+        for (size_t k = 0; k + 1 < pts.size(); ++k) {
+            Vec a = pts[k], c = pts[k + 1];
+            double dx = c.x - a.x, dy = c.y - a.y, L = std::hypot(dx, dy);
+            if (L == 0) continue;
+            double ux = dx / L * h, uy = dy / L * h;
+            double ea = (k == 0 && !W.closed) ? 0.0 : 1.0;            // butt at the path ends
+            double ec = (k + 2 == pts.size() && !W.closed) ? 0.0 : 1.0;
+            Loop Q; Q.layer = W.layer; Q.solid_add = true;
+            std::vector<Vec> qv{{a.x - ea * ux + uy, a.y - ea * uy - ux}, {c.x + ec * ux + uy, c.y + ec * uy - ux},
+                                {c.x + ec * ux - uy, c.y + ec * uy + ux}, {a.x - ea * ux - uy, a.y - ea * uy + ux}};
+            finish(Q, qv);
+            D.loops.push_back(std::move(Q));
+        }
+    }
+    // drop degenerate loops
+    {
+        std::vector<Loop> keep;
+        int bad = 0;
+        for (auto& L : D.loops) {
+            if (L.xs.size() >= 3 && L.area2 != 0) keep.push_back(std::move(L));
+            else ++bad;
+        }
+        if (bad) B.warn(std::to_string(bad) + " degenerate loop(s) (fewer than 3 points or zero area) dropped");
+        D.loops.swap(keep);
+    }
+    // ---- nesting depth per layer, then orientation
+    {
+        std::map<std::string, std::vector<int>> by;
+        for (int k = 0; k < (int)D.loops.size(); ++k) if (!D.loops[(size_t)k].solid_add) by[D.loops[(size_t)k].layer].push_back(k);
+        for (auto& kv : by) {
+            auto& ids = kv.second;
+            struct BB { int64_t x0, y0, x1, y1; };
+            std::vector<BB> bb(ids.size());
+            for (size_t a2 = 0; a2 < ids.size(); ++a2) {
+                auto& L = D.loops[(size_t)ids[a2]];
+                BB r{L.xs[0], L.ys[0], L.xs[0], L.ys[0]};
+                for (size_t m = 1; m < L.xs.size(); ++m) {
+                    r.x0 = std::min(r.x0, L.xs[m]); r.x1 = std::max(r.x1, L.xs[m]);
+                    r.y0 = std::min(r.y0, L.ys[m]); r.y1 = std::max(r.y1, L.ys[m]);
+                }
+                bb[a2] = r;
+            }
+            // candidates sorted by x0 so the inner loop can stop early
+            std::vector<size_t> ord(ids.size());
+            for (size_t k = 0; k < ord.size(); ++k) ord[k] = k;
+            std::sort(ord.begin(), ord.end(), [&](size_t u, size_t v) { return bb[u].x0 < bb[v].x0; });
+            for (size_t a2 = 0; a2 < ids.size(); ++a2) {
+                auto& L = D.loops[(size_t)ids[a2]];
+                int depth = 0;
+                for (size_t oi = 0; oi < ord.size(); ++oi) {
+                    size_t b2 = ord[oi];
+                    if (bb[b2].x0 > bb[a2].x0) break;
+                    if (b2 == a2) continue;
+                    if (bb[b2].x1 < bb[a2].x1 || bb[b2].y0 > bb[a2].y0 || bb[b2].y1 < bb[a2].y1) continue;
+                    auto& O = D.loops[(size_t)ids[b2]];
+                    int r = -1;
+                    for (size_t m = 0; m < L.xs.size() && r == -1; ++m) r = pip(L.xs[m], L.ys[m], O.xs, O.ys);
+                    if (r == 1) ++depth;
+                }
+                L.depth = depth;
+            }
+        }
+        for (auto& L : D.loops) {
+            bool want_ccw = (L.depth % 2) == 0;
+            if ((L.area2 > 0) != want_ccw) {
+                std::reverse(L.xs.begin(), L.xs.end());
+                std::reverse(L.ys.begin(), L.ys.end());
+                L.area2 = -L.area2;
+                L.reversed = true;
+            }
+        }
+    }
+    std::map<std::string, int> names;
+    for (auto& L : D.loops) names[L.layer]++;
+    for (auto& kv : names) D.layers.push_back(kv.first);
+    D.st.loops = (int)D.loops.size();
+    return true;
+}
+
+bool write_curvi(const Drawing& D, const std::string& path, std::string& err) {
+    FILE* f = std::fopen(path.c_str(), "w");
+    if (!f) { err = "cannot write " + path; return false; }
+    const double s = D.scale;
+    std::fprintf(f, "CURVI v1\n");
+    auto rec = [&](int deg, const std::vector<double>& kn, const std::vector<Vec>& cp, const std::vector<double>& w) {
+        std::fprintf(f, "N %d %zu\nK", deg, cp.size());
+        for (double k : kn) std::fprintf(f, " %.17g", k);
+        std::fprintf(f, "\n");
+        for (size_t i = 0; i < cp.size(); ++i)
+            std::fprintf(f, "C %.17g %.17g %.17g\n", cp[i].x * s, cp[i].y * s, w.empty() ? 1.0 : w[i]);
+    };
+    auto pieces_of = [&](const Piece& p, std::vector<std::function<void()>>& out) {
+        if (p.kind == Piece::LINE) {
+            Vec a = p.p0, b = p.p1;
+            out.push_back([=, &rec]() { rec(1, {0, 0, 1, 1}, {a, b}, {}); });
+        } else if (p.kind == Piece::CONIC) {
+            double span = p.t1 - p.t0;
+            int n = std::max(1, (int)std::ceil(std::fabs(span) / (PI / 2) - 1e-12));
+            for (int k = 0; k < n; ++k) {
+                double a = p.t0 + span * k / n, b = p.t0 + span * (k + 1) / n, m = (a + b) / 2, h = (b - a) / 2;
+                auto E = [&](double t) { return Vec{p.c.x + p.u.x * std::cos(t) + p.v.x * std::sin(t),
+                                                    p.c.y + p.u.y * std::cos(t) + p.v.y * std::sin(t)}; };
+                Vec P0 = k == 0 ? p.p0 : E(a), P2 = k == n - 1 ? p.p1 : E(b);
+                Vec P1{p.c.x + (p.u.x * std::cos(m) + p.v.x * std::sin(m)) / std::cos(h),
+                       p.c.y + (p.u.y * std::cos(m) + p.v.y * std::sin(m)) / std::cos(h)};
+                double w1 = std::cos(h);
+                out.push_back([=, &rec]() { rec(2, {0, 0, 0, 1, 1, 1}, {P0, P1, P2}, {1.0, w1, 1.0}); });
+            }
+        } else {
+            Nurbs N = D.splines[(size_t)p.spline];
+            if (p.rev) {
+                std::reverse(N.cp.begin(), N.cp.end());
+                std::reverse(N.w.begin(), N.w.end());
+                double lo = N.knots.front(), hi = N.knots.back();
+                std::vector<double> k2(N.knots.rbegin(), N.knots.rend());
+                for (auto& x : k2) x = lo + hi - x;
+                N.knots = k2;
+            }
+            out.push_back([=, &rec]() { rec(N.degree, N.knots, N.cp, N.w); });
+        }
+    };
+    for (auto& L : D.layers) {
+        std::fprintf(f, "LAYER %s\n", L.c_str());
+        for (auto& lp : D.loops) {
+            if (lp.layer != L) continue;
+            std::vector<std::function<void()>> recs;
+            if (lp.solid_add || lp.pieces.empty()) {
+                // straight outline: degree-1 records of the flattened loop
+                for (size_t k = 0; k < lp.xs.size(); ++k) {
+                    size_t j = (k + 1) % lp.xs.size();
+                    Vec a{lp.xs[k] / s, lp.ys[k] / s}, b{lp.xs[j] / s, lp.ys[j] / s};
+                    recs.push_back([=, &rec]() { rec(1, {0, 0, 1, 1}, {a, b}, {}); });
+                }
+            } else {
+                std::vector<Piece> ps = lp.pieces;
+                if (lp.reversed) { std::reverse(ps.begin(), ps.end()); for (auto& p : ps) p.reverse(); }
+                for (auto& p : ps) pieces_of(p, recs);
+            }
+            std::fprintf(f, "LOOP %zu %d\n", recs.size(), lp.depth);
+            for (auto& r : recs) r();
+        }
+    }
+    std::fclose(f);
+    return true;
+}
+
+}  // namespace dxf

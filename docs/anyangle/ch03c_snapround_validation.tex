@@ -1,0 +1,184 @@
+% Snap-rounding validation against Hershberger (DCG 2008; SoCG 2025 "cautionary tale").
+% Executable evidence: src/regress/anyangle/snapround/ (run_snapround.sh).
+\chapter{Snap Rounding: Definition, Validation and Caveats}
+\label{ch:snapround}
+
+The any-angle engine rounds the arrangement of polygon edges with \emph{snap rounding}
+(\texttt{TrapSnapRound}, \texttt{src/trap\_merge.f90}). This chapter checks the implementation
+against the definition used in two papers by J.~Hershberger:
+\begin{itemize}
+  \item ``Improved Output-Sensitive Snap Rounding'', \emph{Discrete Comput.\ Geom.} 39 (2008) 298--318;
+  \item ``Snap Rounding: A Cautionary Tale'', SoCG 2025, LIPIcs 57.
+\end{itemize}
+The second paper describes how a small change to the rounding rule (``relaxed'' snap rounding)
+broke the polygon Boolean operations of a commercial verification tool.
+
+\textbf{Verdict.} The engine implements \emph{ordinary} snap rounding exactly as defined in
+these papers. The code mapping in Section~\ref{sec:sr-map} shows this, and so do
+10\,023 test cases: on every one, the fragments the engine produces are identical to
+those of an independent brute-force reference written in exact rational arithmetic. On every
+case the rounded arrangement also has the Guibas--Marimont properties that the Boolean sweep
+relies on.
+
+\section{The definition}
+\begin{itemize}
+  \item \textbf{Pixels.} A pixel is the unit square centred on an integer point. It is closed on
+    its left and bottom sides and open on its right and top sides, so of its four corners only
+    the lower-left one belongs to it. The pixel that contains a point $r$ has centre
+    $\lfloor r + \tfrac12 \rfloor$, applied to each coordinate.
+  \item \textbf{Hot pixels.} Every pixel that contains a vertex of the arrangement, i.e.\ an
+    ursegment endpoint or an intersection point, is \emph{hot}.
+  \item \textbf{Rounding.} Every ursegment is replaced by the polygonal path through the
+    centres of the hot pixels it intersects, taken in the order it meets them.
+  \item \textbf{Annihilation.} Rounded pieces that coincide are one piece: their windings add,
+    and a piece whose winding becomes zero disappears.
+\end{itemize}
+The guarantees, due to Guibas and Marimont, are:
+\begin{itemize}
+  \item every rounded segment stays within $L_\infty$ distance $\tfrac12$ of its ursegment
+    (Lemma~1 of the cautionary tale);
+  \item the rounded arrangement is topologically equivalent to the input up to the collapse of
+    features (Lemma~2).
+\end{itemize}
+
+\section{Code mapping}
+\label{sec:sr-map}
+The ursegments are the oriented polygon edges built by \texttt{TrapBuildEdges}. Horizontal
+edges are included with winding~0, so that their crossings create hot pixels as well.
+
+\begin{table}[ht]
+\centering\small
+\begin{tabular}{p{0.38\textwidth}p{0.55\textwidth}}
+\toprule
+Rule & Implementation \\
+\midrule
+Half-open pixels; only the lower-left corner counts &
+\texttt{pixel\_hits\_segment} (\texttt{exact\_predicates.f90:163}). The segment is clipped to
+the \emph{closed} square in doubled coordinates. A single touching point counts only if
+$x < p_x+\tfrac12$ and $y < p_y+\tfrac12$ (line~206). A piece of positive length can never lie
+on an excluded side: in doubled coordinates those sides lie on odd lines, while the endpoints
+are even. \\
+$\lfloor r+\tfrac12\rfloor$ for crossings &
+Lines 887--914: \texttt{i128\_divmod} gives an exact floor, which is also correct for negative
+numerators. The coordinate is then rounded up when $2r \ge \mathit{den}$. \\
+Every vertex makes a hot pixel &
+All endpoints, which are integers, plus every \texttt{K\_SEG\_PROPER} crossing. The other
+contact kinds, \texttt{TOUCH} and \texttt{OVERLAP}, meet only at integer endpoints, which are
+already hot. \\
+Path through the hot centres, in order &
+Hits are tested exactly (line~1005); the segment's own endpoint pixels are excluded and added
+as the ends of the chain. Edges point upward, so along an edge the order is $(y, x)$, with
+runs of equal $y$ reversed when $dx<0$ (line~1056). \\
+Annihilation &
+\texttt{merge\_identical} (line~1149) sums the windings and drops fragments whose winding has
+become zero (line~1198). \\
+\bottomrule
+\end{tabular}
+\caption{Hershberger's definition and where \texttt{TrapSnapRound} implements it.}
+\end{table}
+
+Three implementation details need a short argument:
+\begin{itemize}
+  \item \textbf{Crossing ownership.} Each crossing is found exactly once, in the grid cell that
+    contains its exact position, and every edge is registered in every cell within two units
+    of it. A hot pixel can therefore never be missed by the hit test.
+  \item \textbf{Seam rows.} Seam rows (\texttt{seam}, band mode) add hot pixels where edges
+    cross the rows $y=kG$. Extra hot pixels keep both guarantees: Lemma~1 holds for any set of
+    hot pixels that contains the endpoints, and the Guibas--Marimont deformation argument only
+    needs every vertex of the arrangement to lie in a hot pixel. Seams are an
+    \emph{instance} of snap rounding, not an approximation of it.
+  \item \textbf{No overflow.} With $|c| \le 2^{30}-1$ (\texttt{K\_SAFE\_COORD}), every
+    determinant fits in 64 bits, and the crossing numerators fit in the 128-bit
+    \texttt{i128}.
+\end{itemize}
+
+\section{Executable validation}
+The test kit is in \texttt{src/regress/anyangle/snapround}:
+\begin{itemize}
+  \item \texttt{sr\_ref.py} is an independent reference in Python \texttt{Fraction}s. It tests
+    the half-open pixel differently from the engine: every coordinate constraint becomes a
+    parameter interval with open or closed ends, and the intersection is tested for emptiness.
+    It compares the engine's fragments (the \texttt{TRAPFIG.exe} \texttt{F} records) with its
+    own as exact multisets.
+  \item \texttt{sr\_check.py} adds the following property checks on every case:
+    \begin{description}
+      \item[P1] Each fragment lies within $\tfrac12$ (in $L_\infty$) of an ursegment.
+      \item[P2] Fragments meet only at common endpoints: no crossings and no partial overlaps.
+      \item[P3] Every fragment endpoint is a hot-pixel centre.
+      \item[P4] No hot-pixel centre lies inside a fragment. This is Lemma~3 of the cautionary
+        tale: an ursegment passes through a hot centre if and only if it touches that pixel.
+      \item[P5] Along every integer vertical and horizontal line, the ursegments stay in the
+        same order (not strictly: they may collapse onto each other).
+      \item[P6] Translating the input by an integer vector translates the fragments exactly.
+    \end{description}
+\end{itemize}
+The cases are:
+\begin{itemize}
+  \item the configurations from both papers:
+    \begin{itemize}
+      \item the cautionary Fig.~6 diamond-and-square at $0^\circ$, $90^\circ$ and $180^\circ$;
+      \item the Fig.~9 AND pinch;
+      \item a star with $O(n^2)$ crossings inside one pixel (DCG Fig.~5);
+      \item bundles crossing a fan (DCG Fig.~12, cautionary Fig.~4);
+      \item a cruciform column (DCG Fig.~11);
+    \end{itemize}
+  \item lines through each of the four corners of a hot pixel;
+  \item tangencies to pixel sides;
+  \item crossings exactly at $k+\tfrac12$, including negative ones;
+  \item T-junctions and collinear overlaps;
+  \item coordinates at $\pm(2^{30}-1)$, with denominators near $2^{62}$;
+  \item 10000 random cases: dense $0..8$ grids, $\pm50$, $\pm10^6$, $\pm(2^{30}-1)$, and
+    pairs filtered to contain half-integer ties.
+\end{itemize}
+
+\begin{table}[ht]
+\centering\small
+\begin{tabular}{lr}
+\toprule
+cases & 10\,023 \\
+ursegments & 156\,359 \\
+hot pixels & 343\,466 \\
+fragments & 533\,731 \\
+mismatches against the reference & 0 \\
+property violations (P1--P6) & 0 \\
+\bottomrule
+\end{tabular}
+\caption{\texttt{run\_snapround.sh} (\texttt{--quick}: the deterministic cases plus 300 random
+ones run in the \texttt{regress.py} quick tier; all 10000 run in the full tier).}
+\end{table}
+
+While the kit was being built, the reference itself had a tie-breaking error. When a segment
+passes exactly through the lower-left corner of one hot pixel and then enters the
+neighbouring pixel, the two parameter intervals start at the same value. The pixel that is hit
+at a single closed point must be ordered first. The engine already did this correctly, and
+the reference was fixed. This is exactly the corner rule that makes rounding asymmetric (below).
+
+\section{Caveats from the papers}
+\begin{description}
+  \item[Asymmetry.] The half-open pixel makes snap rounding asymmetric (cautionary Fig.~6). In
+    the diamond-and-square case, the diamond edge $x+y=4$ passes through the lower-left corner
+    of the pixel at $(2,3)$ and bends through its centre. The other three diamond edges pass
+    through excluded corners and stay straight. The engine reproduces this at every rotation.
+    Consequences:
+    \begin{itemize}
+      \item Snap rounding commutes with \emph{integer translations} (P6). This is why
+        \texttt{ARRAY} offsets are integers and why a rounded or decomposed cell can be reused
+        at every placement (the basis of RICT translate-and-refine).
+      \item It does \emph{not} commute with $90^\circ$ rotations. A design built from rotated
+        cells can therefore differ from rounding the flat design by up to one pixel.
+    \end{itemize}
+  \item[Relaxed snap rounding.] The cautionary tale's failure came from \emph{not} snapping
+    segments that pass through the lower-left corner of a pixel that is hot only because of
+    endpoints. The engine has no such exception, and P4 checks for exactly that missed
+    incidence. The engine's sweep also consumes the final rounded fragments as an exact
+    arrangement; it does not depend on incidence notifications issued during rounding.
+  \item[Drift.] Each Boolean operation rounds again, so a chain of $k$ dependent operations can
+    drift by up to $k/2$ pixels. Chained rotated identities are therefore checked with
+    \texttt{ASSERT\_THIN k} rather than \texttt{ASSERT\_ZERO}. Packer's bounded-drift iterated
+    snap rounding is not implemented.
+  \item[Complexity.] The engine finds hot pixels with a uniform grid. The cost is proportional
+    to the number of segment--pixel incidences, which is quadratic for the bundle-and-fan
+    configurations that Hershberger's output-sensitive algorithms are designed for. Like the
+    production tool in the cautionary tale, we accept this, because such arrangements do not
+    occur in layouts.
+\end{description}

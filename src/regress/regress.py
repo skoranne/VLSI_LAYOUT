@@ -61,6 +61,8 @@ def cases():
     c.append(("sdt_oasis", "quick", "ctr", {"ctr": SRC / "db/regressions/SDT_oasis.ctr", "max_layers": 64}))
     c.append(("db_xor_quick", "quick", "cmd", {"cmd": ["bash", str(SRC / "db/regressions/xor_regression.sh"), "--quick"]}))
     c.append(("oasis_extent", "quick", "oasis", {"files": OASIS_CORPUS[:4]}))
+    c.append(("snapround_quick", "quick", "cmd", {"cmd": ["bash", str(SRC / "regress/anyangle/snapround/run_snapround.sh"), "--quick"]}))
+    c.append(("dxf_mems", "quick", "cmd", {"cmd": ["bash", str(SRC / "regress/dxf/run_dxf_regression.sh")]}))
     # full tier
     c.append(("mw4x4_hier_oasis", "full", "ctr", {"ctr": SRC / "db/regressions/MW4x4_HIER_oasis.ctr", "max_layers": 64}))
     c.append(("sdt_mag", "full", "ctr", {"ctr": SRC / "SDT.ctr", "max_layers": 64}))
@@ -69,6 +71,7 @@ def cases():
     c.append(("test_interaction_mw", "full", "exe", {"exe": "test_interaction.exe", "args": [MW_BIN, "1", "0", "0", "0"]}))
     c.append(("oasis_extent_big", "full", "oasis", {"files": OASIS_CORPUS[4:]}))
     c.append(("db_xor_full", "full", "cmd", {"cmd": ["bash", str(SRC / "db/regressions/xor_regression.sh")]}))
+    c.append(("snapround_full", "full", "cmd", {"cmd": ["bash", str(SRC / "regress/anyangle/snapround/run_snapround.sh")]}))
     # large tier (timing)
     c.append(("fpu8x8", "large", "ctr", {"ctr": SRC / "FPU8x8.ctr"}))
     for p in sorted((ROOT / "Regressions").glob("boolean_perf_*.ctr")):
