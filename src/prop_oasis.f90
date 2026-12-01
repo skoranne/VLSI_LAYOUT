@@ -12,6 +12,7 @@ module PropOasisModule
   use DesignModule
   use PropertyTableModule
   use FASCLModule, only: LayerEnsureProperties
+  use AnyAngleOpsModule, only: AnyAngleLayerPolys
   use CommonModule, only: GetPrecision
   implicit none
   private
@@ -29,6 +30,16 @@ module PropOasisModule
   end type OasisWriter
 
   interface
+     function fpo_write_polygons( h, layer, datatype, npoly, poff, xs, ys, errbuf, errlen ) &
+          bind(C, name='fpo_write_polygons') result(st)
+       import :: c_ptr, c_int64_t, c_int32_t, c_char
+       type(c_ptr), value :: h
+       integer(c_int64_t), value :: layer, datatype, npoly
+       integer(c_int64_t), intent(in) :: poff(*), xs(*), ys(*)
+       character(kind=c_char), intent(inout) :: errbuf(*)
+       integer(c_int32_t), value :: errlen
+       integer(c_int32_t) :: st
+     end function fpo_write_polygons
      function fpo_create( path, cell, grid, flags ) bind(C, name='fpo_create') result(h)
        import :: c_ptr, c_char, c_int64_t, c_int32_t
        character(kind=c_char), intent(in) :: path(*), cell(*)
@@ -168,7 +179,23 @@ contains
     msg = ''
     status = 0
     if( LayerIsAnyAngle( L ) ) then
-       status = 1; msg = 'oasout: any-angle layer '//lname//' is not supported yet'; return
+       !> exact hole-free lattice polygons (OASIS g-delta point lists); properties are not carried
+       block
+         integer(int64) :: npa
+         integer(int64), allocatable :: poff(:), px(:), py(:)
+         call AnyAngleLayerPolys( L, npa, poff, px, py )
+         errbuf = ''
+         status = fpo_write_polygons( w%h, int(layer_no, c_int64_t), int(datatype, c_int64_t), &
+              int(npa, c_int64_t), poff, px, py, errbuf, int( len(errbuf), c_int32_t ) )
+         if( status /= 0 ) then
+            msg = 'OASIS writer: ' // c_trim( errbuf ); return
+         end if
+         clname = cstr(lname)
+         status = fpo_finish_rect_layer( w%h, clname, int(layer_no, c_int64_t), int(datatype, c_int64_t) )
+         write(*,'(A,A,A,I0,A,I0,A,I0,A)') 'INFO: OASIS layer ', trim(lname), ' -> ', layer_no, '/', &
+              datatype, ' : ', npa, ' any-angle polygons'
+       end block
+       return
     end if
     has_props = .false.
     if( allocated( L%props ) ) then
