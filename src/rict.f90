@@ -51,6 +51,7 @@ module RictModule
      integer(int8), allocatable :: nk(:)
      integer(int64), allocatable :: npx(:), npy(:)
      integer(int32), allocatable :: nref(:), nlo(:), nhi(:)
+     integer(int32), allocatable :: nstamp(:)    ! last insertion that visited the node
      ! statistics
      integer(int64) :: visits = 0, maxdepth = 0, anomalies = 0
      integer(int64) :: atype(8) = 0
@@ -144,10 +145,11 @@ contains
     n = int(M%nn, int64) + 1
     if (n > size(M%nk, kind=int64)) then
        call grow_i8(M%nk, n); call grow_i64(M%npx, n); call grow_i64(M%npy, n)
-       call grow_i32(M%nref, n); call grow_i32(M%nlo, n); call grow_i32(M%nhi, n)
+       call grow_i32(M%nref, n); call grow_i32(M%nlo, n); call grow_i32(M%nhi, n); call grow_i32(M%nstamp, n)
     end if
     M%nn = M%nn + 1; k = M%nn
     M%nk(k) = NK_LEAF; M%npx(k) = 0; M%npy(k) = 0; M%nref(k) = 0; M%nlo(k) = 0; M%nhi(k) = 0
+    M%nstamp(k) = 0
   end function new_node
 
   !> Leaf node for trapezoid t (created once per trapezoid).
@@ -252,7 +254,7 @@ contains
     cap = 4*n + 16
     allocate(M%tbx(cap), M%tby(cap), M%ttx(cap), M%tty(cap), M%tl(cap), M%tr(cap), M%tnode(cap), &
              M%tstamp(cap), M%talive(cap))
-    allocate(M%nk(3*cap), M%npx(3*cap), M%npy(3*cap), M%nref(3*cap), M%nlo(3*cap), M%nhi(3*cap))
+    allocate(M%nk(3*cap), M%npx(3*cap), M%npy(3*cap), M%nref(3*cap), M%nlo(3*cap), M%nhi(3*cap), M%nstamp(3*cap))
     t = new_trap(M, -INF, -INF, INF, INF, 0_int32, 0_int32)
     k = leaf_of(M, t)                                       ! root = node 1
     allocate(perm(max(n, 1_int64)))
@@ -276,7 +278,7 @@ contains
     rs%visits = M%visits
     rs%anomalies = rs%anomalies + M%anomalies
     if (M%anomalies /= 0) write(*, '(a,8(1x,i0))') 'RICT build anomaly types:', M%atype
-    rs%bytes = int(M%nt, int64)*(4*8 + 4*4 + 1) + int(M%nn, int64)*(1 + 2*8 + 3*4) + n*6*8
+    rs%bytes = int(M%nt, int64)*(4*8 + 4*4 + 1) + int(M%nn, int64)*(1 + 2*8 + 4*4) + n*6*8
     rs%t_build = rs%t_build + (omp_get_wtime() - t0)
   end subroutine RictBuild
 
@@ -298,6 +300,10 @@ contains
     sp = 1; stk(1) = 1; nh = 0
     do while (sp > 0)
        nd = stk(sp); sp = sp - 1
+       ! the history is a DAG: a node reachable along several paths is expanded once per
+       ! insertion (without this the walk revisits shared subtrees, ~sqrt(n) visits/segment)
+       if (M%nstamp(nd) == stamp) cycle
+       M%nstamp(nd) = stamp
        M%visits = M%visits + 1
        select case (M%nk(nd))
        case (NK_LEAF)
