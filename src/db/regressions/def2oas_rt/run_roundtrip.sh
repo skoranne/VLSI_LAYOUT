@@ -10,6 +10,9 @@
 #   B  data/bubblesort.def.gz (small routed SKY130 design: 1094 components, 1130 nets): the same
 #      checks; with --klayout, KLayout's LEF/DEF reader reads the DEF and def2.def, and both
 #      XOR to 0 against oas1.oas
+#   O  data/negorg: a macro with LEF ORIGIN -1 -2 placed in all 8 orientations: round trip, the
+#      macro's lower-left corner on the DEF point (KLayout), and an XOR against KLayout's LEF/DEF
+#      reader (kl_def2gds.py adds the ORIGIN that reader leaves out)
 #   X  db_netxcheck (property cross-check of the data lake) on bubblesort's oas1.oas: the
 #      DEF2OASIS file property; its known errors (DEF I/O pins on met1 over the cell rails:
 #      11 shorts, VDD/VSS open, 34 clock-buffer power pins the DEF leaves unconnected); a mutant
@@ -82,6 +85,24 @@ if [ $KL = 1 ] && [ -x "$K" ]; then
   w=$WORK/bubblesort
   kl_xor_def "bubblesort KLayout XOR: DEF (KLayout LEF/DEF reader) vs oas1 = 0" "$HERE/data/bubblesort.def.gz" "$MINI" "$w/oas1.oas" mkBubblesort "$w/xor_def.log"
   kl_xor_def "bubblesort KLayout XOR: def2.def (KLayout LEF/DEF reader) vs oas1 = 0" "$w/def2.def" "$w/lef2" "$w/oas1.oas" mkBubblesort "$w/xor_def2.log"
+fi
+
+# ---- O: LEF ORIGIN != 0 (negorg: ORIGIN -1 -2, placed in all 8 orientations) ----
+w=$WORK/negorg; mkdir -p "$w/lef2"; O=$HERE/data/negorg
+"$DB/db_def2oasis" "$O/negtop.def" "$w/oas1.oas" --lef "$MINI/sky130_fd_sc_hd__nom.tlef" --lef "$O/negorg.lef" \
+    --cells "$O/negorg.gds" --map "$MAP" > "$w/d2o_1.log" 2>&1 \
+  && "$DB/db_oasis2def" "$w/oas1.oas" "$w/def2.def" --lef-dir "$w/lef2" > "$w/o2d.log" 2>&1 \
+  && python3 "$HERE/defdiff.py" "$O/negtop.def" "$w/def2.def" > "$w/def2.diff" \
+  && pass "negorg round trip EQUAL" || fail "negorg round trip ($w)"
+if [ -x "$K" ]; then
+  "$K" -b -r "$HERE/kl_origin_check.py" -rd layout="$w/oas1.oas" -rd def="$O/negtop.def" > "$w/origin.log" 2>&1
+  /usr/bin/grep -q "ORIGIN CHECK: PASS" "$w/origin.log" && pass "negorg: macro lower-left on the DEF point in all 8 orientations" \
+      || fail "negorg placement ($w/origin.log)"
+  "$K" -b -r "$HERE/kl_def2gds.py" -rd def="$O/negtop.def" -rd lefs="$MINI/sky130_fd_sc_hd__nom.tlef,$O/negorg.lef" \
+      -rd map="$MAP" -rd gds="$O/negorg.gds" -rd out="$w/kl.gds" > "$w/kl.read" 2>&1
+  "$K" -b -r "$HERE/kl_xor.py" -rd a="$w/kl.gds" -rd b="$w/oas1.oas" -rd top_a=negtop -rd top_b=negtop > "$w/xor.log" 2>&1
+  /usr/bin/grep -q "XOR RESULT: PASS" "$w/xor.log" && pass "negorg KLayout XOR (reference with the LEF ORIGIN correction) = 0" \
+      || fail "negorg XOR ($w/xor.log)"
 fi
 
 # ---- X: db_netxcheck ----
