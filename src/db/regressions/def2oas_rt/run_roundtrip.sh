@@ -10,12 +10,19 @@
 #   B  data/bubblesort.def.gz (small routed SKY130 design: 1094 components, 1130 nets): the same
 #      checks; with --klayout, KLayout's LEF/DEF reader reads the DEF and def2.def, and both
 #      XOR to 0 against oas1.oas
+#   X  db_netxcheck (property cross-check of the data lake) on bubblesort's oas1.oas: the
+#      DEF2OASIS file property; its known errors (DEF I/O pins on met1 over the cell rails:
+#      11 shorts, VDD/VSS open, 34 clock-buffer power pins the DEF leaves unconnected); a mutant
+#      (make_netx_mutant.py: one via removed from CLK, a CLK wire copied into EN_get) adds
+#      SHORT CLK <-> EN_get on met2 and OPEN CLK with its GAP at the removed via; SDT_16 is clean.
+#      With MAGPARSER=path/MAGPARSER.exe also CONNECT (automatic cross-check), exec netxcheck and
+#      exec defcheck ... self.
 #   1  SDT_16.def -> oas1.oas (connectivity check: every routed net is one component)
 #   2  oas1.oas -> def2.def + LEFs; defdiff vs the original DEF and LEFs: EQUAL
 #   3  def2.def + rebuilt LEFs -> oas2.oas: byte-identical to oas1.oas (geometry and properties)
 #   4  (--klayout, ~11 min each, run in parallel) KLayout XOR, labels included, vs the flow's
 #      SDT_16.klayout.gds: of oas1.oas, and of def2.def read by KLayout's own LEF/DEF reader
-# Overrides: SDT16_DIR, SKY130_HD_IIC (the PDK files the flow used), KLAYOUT_HOME.
+# Overrides: SDT16_DIR, SKY130_HD_IIC (the PDK files the flow used), KLAYOUT_HOME, MAGPARSER.
 set -u
 HERE=$(cd "$(dirname "$0")" && pwd)
 DB=$(cd "$HERE/../.." && pwd)
@@ -77,11 +84,57 @@ if [ $KL = 1 ] && [ -x "$K" ]; then
   kl_xor_def "bubblesort KLayout XOR: def2.def (KLayout LEF/DEF reader) vs oas1 = 0" "$w/def2.def" "$w/lef2" "$w/oas1.oas" mkBubblesort "$w/xor_def2.log"
 fi
 
+# ---- X: db_netxcheck ----
+nxcheck() {   # name oas expected-result-fields...
+  local n=$1 oas=$2; shift 2
+  "$DB/db_netxcheck" "$oas" "$WORK/$n.netx.oas" --csv "$WORK/$n.netx.csv" --lines 0 > "$WORK/$n.netx.log" 2>&1
+  local rc=$? r
+  r=$(/usr/bin/grep "^NETXCHECK RESULT:" "$WORK/$n.netx.log")
+  [ $rc -le 1 ] || { fail "$n netxcheck failed ($WORK/$n.netx.log)"; return; }
+  for f in "$@"; do
+    case " $r " in *" $f "*) ;; *) fail "$n netxcheck: expected $f in: $r"; return;; esac
+  done
+  pass "$n netxcheck: $*"
+}
+nxrow() {     # name csv-row-prefix description
+  /usr/bin/grep -q -- "$2" "$WORK/$1.netx.csv" && pass "$1 netxcheck reports $3" || fail "$1 netxcheck: missing $3 ($WORK/$1.netx.csv)"
+}
+B1=$WORK/bubblesort/oas1.oas
+if [ -f "$B1" ]; then
+  "$DB/db_netxcheck" "$B1" > "$WORK/netx_info.log" 2>&1
+  /usr/bin/grep -q "^DEF2OASIS schema 2, written by db_def2oasis" "$WORK/netx_info.log" \
+      && pass "bubblesort oas1 carries the DEF2OASIS file property (schema 2)" || fail "DEF2OASIS file property ($WORK/netx_info.log)"
+  nxcheck bubblesort "$B1" shorts=11 opens=2 pin_conflicts=0 unconnected_pins=34
+  nxrow bubblesort ",SHORT,_0799_,VSS,met1,met1,pin shape,cell _3114_ (sky130_fd_sc_hd__dfxtp_1),0.0000,38.1800,0.5950,38.3200," \
+      "pin _0799_ over the VGND rail of _3114_ at (0, 38.18)-(0.595, 38.32)"
+  nxrow bubblesort ",SHORT,put_1\[18\],internal node of _3116_ (sky130_fd_sc_hd__dfxtp_1),met1,met1,pin shape,.*,0.5700,47.0200,0.5950,47.1600,CELL_INTERNAL_NODE" \
+      "pin put_1[18] on cell-internal metal of _3116_"
+  python3 "$HERE/make_netx_mutant.py" "$HERE/data/bubblesort.def.gz" "$WORK/netx_mut.def" \
+    && "$DB/db_def2oasis" "$WORK/netx_mut.def" "$WORK/netx_mut.oas" $(for l in "${LEFN[@]}"; do printf -- "--lef %s/%s " "$MINI" "$l"; done) \
+         --cells "$MINI/sky130_fd_sc_hd.gds" --map "$MAP" > "$WORK/netx_mut.d2o.log" 2>&1 \
+    || fail "mutant DEF -> OASIS ($WORK/netx_mut.d2o.log)"
+  nxcheck mutant "$WORK/netx_mut.oas" shorts=12 opens=4 pin_conflicts=0
+  nxrow mutant ",SHORT,CLK,EN_get,met2,met2,wire,wire,1.5400,82.7200,1.6800,84.9000,DIRECT" "SHORT CLK <-> EN_get on met2"
+  nxrow mutant ",GAP,CLK,,met1,met2,.*,1.6100,84.8300,1.6100,84.8300," "OPEN CLK with its GAP at the removed via (1.61, 84.83)"
+  nxrow mutant ",OPEN,EN_get," "OPEN EN_get (the copied wire)"
+  if [ -n "${MAGPARSER:-}" ] && [ -x "$MAGPARSER" ]; then
+    m=$WORK/netx_mp; mkdir -p "$m"; cp "$B1" "$m/bs.oas"; cp "$WORK/netx_mut.oas" "$m/mu.oas"
+    printf '%s\n' "program netx" "var temp_folder $m" "decl design bs = bs.oas" "CONNECT STACK SKY130 bs" \
+        "exec netxcheck bs bs_exec.oas" "exec defcheck bs:met1 self bsd" "decl design mu = mu.oas" "CONNECT STACK SKY130 mu" > "$m/netx.ctr"
+    (cd "$m" && ulimit -s unlimited && OMP_STACKSIZE=1G "$MAGPARSER" netx.ctr 64 > netx.log 2>&1) || fail "MAGPARSER netx.ctr ($m/netx.log)"
+    [ "$(/usr/bin/grep -c "NETXCHECK RESULT: shorts=11 .* opens=2 " "$m/netx.log")" = 3 ] && [ -s "$m/bs_netxcheck.oas" ] && [ -s "$m/bs_exec.oas" ] && [ -s "$m/bsd_netxcheck.oas" ] \
+        && pass "MAGPARSER: CONNECT, exec netxcheck and exec defcheck self cross-check bubblesort" || fail "MAGPARSER netxcheck on bubblesort ($m/netx.log)"
+    /usr/bin/grep -q "DEFCHECK RESULT: opens=2 shorts=1 misses=0" "$m/netx.log" && /usr/bin/grep -q "NETXCHECK RESULT: shorts=12 .* opens=4 " "$m/netx.log" && [ -s "$m/mu_netxcheck.oas" ] \
+        && pass "MAGPARSER: CONNECT on the mutant finds its open and short" || fail "MAGPARSER netxcheck on the mutant ($m/netx.log)"
+  fi
+fi
+
 P=$ROOTP
 for f in "${LEFN[@]}" sky130_fd_sc_hd.gds; do [ -f "$P/$f" ] || { echo "SKIP: SDT_16 (missing $P/$f)"; SDT16_DIR=/nonexistent; }; done
 if [ -f "$SDT16_DIR/def/SDT_16.def" ]; then
   roundtrip SDT_16 "$SDT16_DIR/def/SDT_16.def" --check-connectivity
   /usr/bin/grep -q " 0 not connected" "$WORK/SDT_16/d2o_1.log" && pass "SDT_16 every routed net connected" || fail "SDT_16 connectivity ($WORK/SDT_16/d2o_1.log)"
+  nxcheck SDT_16 "$WORK/SDT_16/oas1.oas" shorts=0 opens=0 pin_conflicts=0 unconnected_pins=0
   if [ $KL = 1 ]; then
     R=$SDT16_DIR/klayout_gds/SDT_16.klayout.gds; w=$WORK/SDT_16
     "$K" -b -r "$HERE/kl_def2gds.py" -rd def="$w/def2.def" -rd lefs="$(for l in "${LEFN[@]}"; do printf "%s/lef2/%s," "$w" "$l"; done)" \

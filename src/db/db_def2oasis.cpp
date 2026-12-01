@@ -376,6 +376,8 @@ int main(int argc, char** argv) {
     opt.unit = (double)cx.units; opt.strict = strict; opt.cblock_bytes = (size_t)(cblock_mb * (1 << 20));
     if (!w.open(pos[1], opt)) { fprintf(stderr, "ERROR %s\n", w.error().c_str()); return 2; }
     w.add_top_cell(cx.def.design);
+    wfprop(w, dos::P_GLOBAL, {U(dos::kSchemaVersion), S(dos::kWriterName), S(dos::kWriterVersion), S(cx.def.design),
+                              U((uint64_t)cx.units), U(cx.def.nets.size()), U(cx.def.comps.size()), U(cx.def.pins.size())});
     wfprop(w, dos::P_SCHEMA, {U(dos::kSchemaVersion), S("DEF2OASIS")});
     wfprop(w, "LEFDEF_LAYERMAP", {S(cx.map.text)});
     for (size_t f = 0; f < cx.lef.files.size(); ++f) {

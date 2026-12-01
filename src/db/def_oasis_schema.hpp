@@ -18,10 +18,16 @@
 
 namespace dos {
 
-constexpr int kSchemaVersion = 1;
+// Schema version. 1: first release. 2: adds the global file property DEF2OASIS (written first),
+// which tools (MAGPARSER CONNECT / defcheck / netxcheck, MAGVIEWER) use to recognise the file.
+constexpr int kSchemaVersion = 2;
+constexpr const char* kWriterName = "db_def2oasis";
+constexpr const char* kWriterVersion = "2.0";
 
 // ---- property names -------------------------------------------------------------------------
-// file:      LEFDEF_SCHEMA [version, "DEF2OASIS"]
+// file:      DEF2OASIS     [schema version, writer, writer version, design, DEF units/um,
+//                           #nets (regular + special), #components, #pins]     the global property, first
+//            LEFDEF_SCHEMA [version, "DEF2OASIS"]
 //            LEF_FILE      [file#, path]
 //            LEF_ITEM      [file#, item#, text]                     every top-level LEF statement/block
 // top cell:  DEF_ITEM      [item#, "STMT", text] | [item#, "SECTION", sec, header]
@@ -61,6 +67,7 @@ inline std::vector<std::string> split_long(const std::string& s) {
     return r;
 }
 
+constexpr const char* P_GLOBAL = "DEF2OASIS";
 constexpr const char* P_SCHEMA = "LEFDEF_SCHEMA";
 constexpr const char* P_LEF_FILE = "LEF_FILE";
 constexpr const char* P_LEF_ITEM = "LEF_ITEM";

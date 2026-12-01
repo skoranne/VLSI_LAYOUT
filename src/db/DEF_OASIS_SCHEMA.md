@@ -1,4 +1,4 @@
-# LEF/DEF in OASIS: the data-lake schema (version 1)
+# LEF/DEF in OASIS: the data-lake schema (version 2)
 
 `db_def2oasis` writes a DEF design, its LEFs and the library GDS into one OASIS file.
 `db_oasis2def` reads that file back into the DEF and the LEFs. Nothing is lost:
@@ -63,6 +63,13 @@ The map text is stored as the `LEFDEF_LAYERMAP` file property, so the reader nee
 
 ## File properties
 
+- `DEF2OASIS [schema, writer, writer version, design, DEF units/um, #nets, #components, #pins]`:
+  the global property, written first. It marks the file as a data lake written by this translator
+  and carries the schema version (`dos::kSchemaVersion`, now 2) and the writer's name and version
+  (`db_def2oasis`, `2.0`). Readers look for it among the file properties only: `ldb_oas_info_fileprop`
+  (`oasis_tables.cpp`, which also follows CBLOCKs) or `nx::file_info`, so this is fast at any file size.
+  `db_oasis2def` warns when the schema is newer than its own. Schema 1 files have no `DEF2OASIS`
+  and are recognised by `LEFDEF_SCHEMA`.
 - `LEFDEF_SCHEMA [1, "DEF2OASIS"]`
 - `LEFDEF_LAYERMAP [map text]`
 - `LEF_FILE [file#, path]`
@@ -134,6 +141,59 @@ Extra values follow the flags, in this order:
 
 OASIS writers may rotate or reverse a polygon. The reader restores the DEF vertex order from those
 two vertices.
+
+## Property cross-check (`db_netxcheck`, MAGPARSER, MAGVIEWER)
+
+`net_xcheck.{hpp,cpp}` checks the geometry of a data lake against its own net properties.
+
+1. **Geometric nets, without properties.** The whole design is flattened: routing, vias, pins and
+   the library cells' own metal. On every conductor (the LEF ROUTING and CUT layers, mapped
+   through `LEFDEF_LAYERMAP`), shapes that overlap or touch are joined, and so are cuts that
+   overlap the metal below or above.
+2. **Labels.** Shapes are labelled from `DEF_NET`, `DEF_PIN` (through `DEF_PINREC`), and the LEF
+   pins of every component through the `DEF_NETREC` connections. The `<macro>$LEF` shapes act as
+   probes on the cell metal under them.
+   - The cell metal under all shapes of one instance pin is one terminal.
+   - Cell metal that no LEF pin reaches inside its cell is that cell's *internal node*.
+   - A LEF pin the DEF connects to nothing gets a label of its own.
+3. **Errors**, each at an exact location:
+
+| kind (datatype on layer 1000) | meaning | marker |
+|---|---|---|
+| SHORT (0) | two nets meet: directly, through unlabelled metal, or on a cell's internal node | the overlap of the two shapes where they meet |
+| OPEN (1) | a net is in more than one geometric net | the bounding box of each piece |
+| GAP (2) | the closest points between a piece and the rest of its net ("missing via?" across layers) | the segment between them |
+| PIN_CONFLICT (3) | one cell shape under LEF pins of two nets | the overlap |
+| SHORT_SHAPE (4) | the two whole shapes of a SHORT | each shape |
+| UNCONNECTED_PIN (5) | metal of a pin the DEF leaves unconnected touches a net | the overlap |
+
+The error OASIS has top cell = DESIGN, layer names `NETX_*`, and one property per marker:
+`NETX_ERROR [kind, net a, net b, layer a, layer b, what a, what b, x1, y1, x2, y2, detail, id]`.
+The detail is DIRECT / THROUGH_UNLABELED / CELL_INTERNAL_NODE / UNCONNECTED_PIN, plus TOUCH or
+CORNER. The file property is `NETXCHECK [1, source, design, shorts, opens, pin conflicts,
+unconnected pins]`. It overlays the original file in KLayout, or in `MAGVIEWER file.oas --errors errors.oas`.
+
+```
+db_netxcheck in.oas [errors.oas] [--csv report.csv] [--max-per-pair N] [--max N] [--lines N]
+                                         # exit 0 clean, 1 errors, 2 failure
+```
+
+In MAGPARSER:
+
+- `CONNECT` on layers of a DEF2OASIS file cross-checks itself once per file. It runs DefCheck
+  with the file's net properties as the DEF, then the shape-level check, writing `<db>_netxcheck.oas`.
+- `var netxcheck 0|1|strict` controls this; strict stops on errors.
+- `exec netxcheck <db> [errors.oas|-] [csv=f] [strict]` runs the shape-level check alone.
+- `exec defcheck <db:layer> self|file.oas ...` takes a data lake in place of the DEF.
+
+Results:
+
+- SDT_16 is clean (0 shorts, 0 opens) in about 15 s.
+- `bubblesort.def.gz` gives:
+  - 11 shorts, where DEF I/O pins on met1 at the die edge lie over cell rails or cell-internal metal.
+    A KLayout overlap check agrees.
+  - VDD/VSS open, because the DEF has no power routing.
+  - 34 clock-buffer power pins that the DEF leaves unconnected.
 
 ## Long strings
 

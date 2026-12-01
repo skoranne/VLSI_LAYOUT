@@ -615,6 +615,32 @@ MAGVIEWER_VIEW=0,0,6293.26,9422.08 MAGVIEWER_SCREENSHOT=nvdla_die.ppm \
 \end{lstlisting}
 
 % ----------------------------------------------------------------------------
+\section{Error Overlay}
+\label{sec:mv-errors}
+
+\texttt{MAGVIEWER.exe design.oas --errors errors.oas} draws the markers written by
+\texttt{db\_netxcheck} or MAGPARSER's \texttt{exec netxcheck} on top of the layout.
+These are shorts, opens, gaps, pin conflicts and unconnected pins of a LEF/DEF
+data lake, on layer 1000, each with a \texttt{NETX\_ERROR} property naming both
+nets.
+\begin{itemize}
+  \item \texttt{LoadErrorMarkers} reads them through \texttt{fnx\_markers\_open} /
+        \texttt{fnx\_marker} and scales them from the error file's units to the
+        layout's.
+  \item \texttt{RenderErrorMarkers} draws them after the chip frame, in one colour
+        per kind and at least 7 pixels wide, so a contact a few nanometres across
+        stays visible at full-chip zoom.
+  \item \texttt{ErrorAt} picks the smallest marker under the cursor for the hover
+        line.
+  \item \texttt{n} / \texttt{Shift+n} zoom to the next / previous error
+        (\texttt{GoToError}), and \texttt{e} toggles the markers.
+  \item The MCP tool \texttt{goto\_error} (command kind 11) does the same for the
+        assistant.
+\end{itemize}
+A file written by \texttt{db\_def2oasis} (global property \texttt{DEF2OASIS})
+opens on its design cell rather than on an unused LEF abstract cell. The data-lake
+chapter describes the checker and shows the overlay.
+
 \section{Limitations and Outlook}
 \label{sec:mv-future}
 

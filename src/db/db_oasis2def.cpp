@@ -73,11 +73,16 @@ int main(int argc, char** argv) {
     std::map<uint64_t, std::map<uint64_t, std::string>> lef_items;
     bool schema = false;
     for (auto& p : f->file_properties) {
-        if (p.name == dos::P_SCHEMA) schema = true;
+        if (p.name == dos::P_GLOBAL && !p.values.empty()) {
+            schema = true;
+            const uint64_t v = U(p.values[0]);
+            if (v > (uint64_t)dos::kSchemaVersion)
+                fprintf(stderr, "WARNING %s has schema version %" PRIu64 ", newer than this reader (%d)\n", pos[0].c_str(), v, dos::kSchemaVersion);
+        } else if (p.name == dos::P_SCHEMA) schema = true;
         else if (p.name == dos::P_LEF_FILE && p.values.size() >= 2) lef_names[U(p.values[0])] = p.values[1];
         else if (p.name == dos::P_LEF_ITEM && p.values.size() >= 3) lef_items[U(p.values[0])][U(p.values[1])] = p.values[2];
     }
-    if (!schema) fprintf(stderr, "WARNING %s has no %s property (not written by db_def2oasis?)\n", pos[0].c_str(), dos::P_SCHEMA);
+    if (!schema) fprintf(stderr, "WARNING %s has no %s property (not written by db_def2oasis?)\n", pos[0].c_str(), dos::P_GLOBAL);
     Lef lef;
     std::string e;
     for (auto& kv : lef_items) {

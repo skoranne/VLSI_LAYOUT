@@ -117,6 +117,28 @@ cd src
 ./MAGPARSER.exe MW4x4_OASIS_SELFTEST.ctr 64
 ```
 
+### DEF2OASIS data lakes: net cross-check (`CONNECT`, `exec netxcheck`, `exec defcheck ... self`)
+
+An OASIS file written by `db_def2oasis` carries the global file property `DEF2OASIS` (schema
+version, writer, design). When `CONNECT` runs on layers of such a file, MAGPARSER cross-checks the
+extracted nets against the file's own net properties, once per file:
+
+1. DefCheck, with the file in place of the DEF.
+2. The shape-level check (`db/net_xcheck.cpp`). Every SHORT is reported where the two shapes
+   overlap, with both net names. Every OPEN is reported piece by piece, with the gap between
+   pieces. The markers go to `<db>_netxcheck.oas`.
+
+```ctr
+decl design bs = mkBubblesort.oas
+var netxcheck 1                          # 0 off, 1 report (default), strict: stop on errors
+CONNECT STACK SKY130 bs                  # prints DEFCHECK and NETXCHECK results
+exec netxcheck bs bs_errors.oas csv=bs_errors.csv [strict]
+exec defcheck bs:met1 self bsd           # the db's own file as the DEF (also bsd_netxcheck.oas)
+```
+
+View the errors on the layout with `MAGVIEWER.exe mkBubblesort.oas --errors bs_errors.oas`.
+The CLI equivalent is `db_netxcheck mkBubblesort.oas bs_errors.oas --csv bs_errors.csv`.
+
 ## MAGVIEWER
 
 `MAGVIEWER` (`MAGVIEWER.exe`) is an OpenGL/GLFW layout viewer for VLSI designs backed by a compressed spatial index (16-bit quantized R-Tree + BoxCodec/Zstd chunks + per-layer LRU cache).
@@ -133,8 +155,16 @@ cd src
 ## Command-Line Usage
 
 ```bash
-MAGVIEWER.exe <layout_file> [max_layers] [--hier | -H] [--info | --headless]
+MAGVIEWER.exe <layout_file> [max_layers] [--hier | -H] [--cell NAME] [--errors ERRORS.oas] [--info | --headless]
 ```
+
+- `--errors ERRORS.oas`: overlay the markers of `db_netxcheck` / `exec netxcheck`.
+  - Colours: SHORT red, OPEN orange outline, GAP yellow, PIN_CONFLICT magenta, UNCONNECTED_PIN cyan.
+  - Each marker is drawn at least 7 pixels wide.
+  - The hover line shows the error under the cursor, with both net names.
+  - `n` / `Shift+n` go to the next / previous error, and `e` hides or shows the markers.
+  - The MCP tool `goto_error` does the same for the assistant.
+- A DEF2OASIS file opens on its design cell (not on an unused LEF abstract); use `--cell` to choose another.
 
 - `<layout_file>`: Path to the input layout file.
 - `[max_layers]`: Maximum number of layers to load (default: `256`).
@@ -161,6 +191,8 @@ The default `1600 x 900` window is divided into three regions:
 | `T` | Increase R-Tree LOD depth (`target_depth + 1`, starts at `2`) |
 | `S` | Decrease R-Tree LOD depth (`target_depth - 1`, minimum `0`) |
 | `/` | Print world `(X, Y)` coordinates under the mouse cursor to stdout (main viewport only) |
+| `N` / `Shift + N` | Next / previous error (`--errors`), zoomed to and printed |
+| `E` | Error markers on / off |
 | `Esc` | Quit `MAGVIEWER` |
 
 ## Mouse Controls

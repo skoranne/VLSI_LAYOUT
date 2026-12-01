@@ -126,14 +126,14 @@ contains
   subroutine ExpandEnvVars(s)
     character(len=*), intent(inout) :: s
     character(len=4096) :: out, vname, defval, vval
-    integer :: i, n, j, k, vlen, st
+    integer :: i, n, j, k, vlen, st, no
     logical :: has_default
-    out = ''; i = 1; n = len_trim(s)
+    out = ''; no = 0; i = 1; n = len_trim(s)
     do while (i <= n)
       if (s(i:i) == '$') then
         if (i < n .and. s(i+1:i+1) == '{') then
           j = index(s(i+2:n), '}')
-          if (j == 0) then; out = trim(out)//s(i:i); i = i+1; cycle; end if
+          if (j == 0) then; call app(s(i:i)); i = i+1; cycle; end if
           j = i+1+j  ! position of '}'
           vname = s(i+2:j-1)
           has_default = .false.; defval = ''
@@ -145,11 +145,11 @@ contains
           end if
           call get_environment_variable(trim(vname), vval, vlen, st)
           if (st == 0 .and. vlen >= 0) then
-            out = trim(out)//vval(1:vlen)
+            call app(vval(1:vlen))
           else if (has_default) then
-            out = trim(out)//trim(defval)
+            call app(trim(defval))
           else
-            out = trim(out)//s(i:j)
+            call app(s(i:j))
           end if
           i = j+1
         else
@@ -162,22 +162,29 @@ contains
               exit
             end if
           end do
-          if (j == i+1) then; out = trim(out)//'$'; i=i+1; cycle; end if
+          if (j == i+1) then; call app('$'); i=i+1; cycle; end if
           vname = s(i+1:j-1)
           call get_environment_variable(trim(vname), vval, vlen, st)
           if (st == 0 .and. vlen >= 0) then
-            out = trim(out)//vval(1:vlen)
+            call app(vval(1:vlen))
           else
-            out = trim(out)//s(i:j-1)
+            call app(s(i:j-1))
           end if
           i = j
         end if
       else
-        out = trim(out)//s(i:i)
+        call app(s(i:i))
         i = i+1
       end if
     end do
-    s = trim(out)
+    s = out(1:no)
+  contains
+    !> append keeping blanks (trim(out)//x would drop the blank between arguments)
+    subroutine app(x)
+      character(len=*), intent(in) :: x
+      if( no + len(x) > len(out) ) return
+      out(no+1:no+len(x)) = x; no = no + len(x)
+    end subroutine app
   end subroutine ExpandEnvVars
 
   subroutine ensure_layer_capacity(d, idx)
@@ -760,6 +767,23 @@ contains
              else
                 write(*,*) 'WARNING: VAR not parsed correctly on line: ', line_number
              end if
+          else if( trim(rest(1:pos-1)) == 'netxcheck' ) then
+             !> var netxcheck 0|1|strict: cross-check CONNECT on a DEF2OASIS file against its net
+             !> properties (default 1; strict stops on shorts / opens)
+             rest = adjustl(rest)
+             pos = index( rest, ' ' )
+             rest = trim( adjustl( rest(pos+1:)))
+             if( trim(rest) == 'strict' ) then
+                netxcheck_mode = 2
+             else
+                read(rest, *, iostat=ios) i
+                if( ios == 0 ) then
+                   netxcheck_mode = merge( 1, 0, i /= 0 )
+                else
+                   write(*,*) 'WARNING: VAR not parsed correctly on line: ', line_number
+                end if
+             end if
+             write(*,*) 'INFO: VAR changing netxcheck = ', netxcheck_mode
           else if( trim(rest(1:pos-1)) == 'abort_on_xor' ) then
              rest = adjustl(rest)
              pos = index( rest, ' ' )
@@ -1026,7 +1050,8 @@ contains
           end if
           if( trim(rest(1:pos-1)) == 'oasout' .or. trim(rest(1:pos-1)) == 'propdump' .or. &
                trim(rest(1:pos-1)) == 'propinfo' .or. trim(rest(1:pos-1)) == 'netinfo' .or. &
-               trim(rest(1:pos-1)) == 'defcheck' .or. trim(rest(1:pos-1)) == 'tech' ) then
+               trim(rest(1:pos-1)) == 'defcheck' .or. trim(rest(1:pos-1)) == 'tech' .or. &
+               trim(rest(1:pos-1)) == 'netxcheck' ) then
              if( trim(rest(1:pos-1)) == 'oasout' .and. index(rest, '[') > 0 .and. index(rest, ']') == 0 ) then
                 noas_blk = 0
                 allocate( oas_blk(0) )
@@ -2100,6 +2125,20 @@ contains
        write(*,'(A,I0,A,A)') 'ERROR: line ', line_no, ': ', msg
        error stop "CONNECT statement failed"
     end if
+    !> layers of a DEF2OASIS file: cross-check the nets against the file's net properties
+    k = index( specs(1)%s, ':' )
+    if( k > 1 ) then
+       call hash_get( ht, specs(1)%s(1:k-1), idb, found )
+       if( found ) then
+          if( allocated( dbs(idb)%fileName ) ) then
+             call NetXCheckAfterConnect( rec, Ls, specs(1)%s(1:k-1), trim(dbs(idb)%fileName), status, msg )
+             if( status /= 0 ) then
+                write(*,'(A,I0,A,A)') 'ERROR: line ', line_no, ': ', msg
+                error stop "CONNECT netxcheck strict failed"
+             end if
+          end if
+       end if
+    end if
     call StopMarkTime("CONNECT")
   end subroutine RunConnectStatement
 
@@ -2228,9 +2267,64 @@ contains
              call ApplyTechAliases( dbs(idb), trim(tok(2)) )
           end if
        end if
+    case( 'netxcheck' )
+       !> exec netxcheck <db> [errors.oas|-] [csv=report.csv] [strict]
+       !> shape-level cross-check of the db's DEF2OASIS file against its net properties
+       !> (db/net_xcheck.cpp); errors.oas (default <db>_netxcheck.oas; '-' none) for MAGVIEWER --errors
+       call hash_get( ht, trim(tok(1)), idb, found )
+       if( .not. found ) then
+          status = 1; msg = 'exec netxcheck: unknown db "'//trim(tok(1))//'"'
+       else if( .not. allocated( dbs(idb)%fileName ) ) then
+          status = 1; msg = 'exec netxcheck: db "'//trim(tok(1))//'" was not read from a file'
+       end if
+       if( status == 0 ) then
+          block
+            character(len=512) :: design, writer, outp, csvp
+            integer :: schema, kc
+            integer(int64) :: xs(16)
+            logical :: strict
+            if( .not. Def2OasisInfo( trim(dbs(idb)%fileName), design, schema, writer ) ) then
+               status = 1
+               msg = 'exec netxcheck: '//trim(dbs(idb)%fileName)//' is not a DEF2OASIS file (written by db_def2oasis)'
+            else
+               outp = trim(tok(1))//'_netxcheck.oas'; csvp = ''; strict = .false.
+               do kc = 2, ntok
+                  if( trim(tok(kc)) == 'strict' ) then
+                     strict = .true.
+                  else if( index( tok(kc), 'csv=' ) == 1 ) then
+                     csvp = tok(kc)(5:)
+                  else if( trim(tok(kc)) == '-' ) then
+                     outp = ''
+                  else
+                     outp = tok(kc)
+                  end if
+               end do
+               write(*,'(A,A,A,I0,A,A,A,A)') 'NETXCHECK ', trim(dbs(idb)%fileName), ' (schema ', schema, ', ', &
+                    trim(writer), ', design ', trim(design)//')'
+               call NetXCheckFile( trim(dbs(idb)%fileName), trim(outp), trim(csvp), xs, status, msg )
+               if( status == 0 .and. strict .and. xs(9) + xs(11) + xs(13) > 0 ) then
+                  status = 1
+                  msg = 'netxcheck strict: shorts / opens / pin conflicts (see '//trim(outp)//')'
+               end if
+            end if
+          end block
+       end if
     case( 'defcheck' )
-       !> exec defcheck <db:layer> <file.def[.gz]> [report_prefix|-] [strict] [lef=a.lef[,b.lef]]
-       call ResolveLayerSpec( trim(tok(1)), ht, dbs, L, status, msg )
+       !> exec defcheck <db:layer> <file.def[.gz]|file.oas|self> [report_prefix|-] [strict] [lef=a.lef[,b.lef]]
+       !> file.oas / self (the db's own file): a DEF2OASIS data lake, whose net properties take the
+       !> place of the DEF; the shape-level check (exec netxcheck) then runs too
+       if( trim(tok(2)) == 'self' ) then
+          k = index( tok(1), ':' )
+          found = .false.
+          if( k > 1 ) call hash_get( ht, tok(1)(1:k-1), idb, found )
+          if( found ) found = allocated( dbs(idb)%fileName )
+          if( found ) then
+             tok(2) = trim(dbs(idb)%fileName)
+          else
+             status = 1; msg = 'defcheck self: the db of '//trim(tok(1))//' was not read from a file'
+          end if
+       end if
+       if( status == 0 ) call ResolveLayerSpec( trim(tok(1)), ht, dbs, L, status, msg )
        if( status == 0 ) then
           if( .not. associated(L) ) then
              status = 1; msg = 'defcheck needs a layer of a CONNECT'
@@ -2287,6 +2381,23 @@ contains
                   msg = 'defcheck strict: the layout does not match the DEF (opens/shorts/misses above)'
                end if
             end if
+            !> a DEF2OASIS file as the DEF: the shape-level check as well
+            block
+              character(len=512) :: design, writer, outp
+              integer :: schema, st2
+              integer(int64) :: xs(16)
+              character(len=:), allocatable :: m2
+              if( Def2OasisInfo( trim(tok(2)), design, schema, writer ) ) then
+                 outp = trim(prefix)//'_netxcheck.oas'
+                 if( len_trim(prefix) == 0 ) outp = 'defcheck_netxcheck.oas'
+                 call NetXCheckFile( trim(tok(2)), trim(outp), '', xs, st2, m2 )
+                 if( st2 /= 0 ) write(*,'(A,A)') 'WARNING: ', m2
+                 if( st2 == 0 .and. strict .and. status == 0 .and. xs(9) + xs(11) + xs(13) > 0 ) then
+                    status = 1
+                    msg = 'defcheck strict: the layout does not match its net properties (see '//trim(outp)//')'
+                 end if
+              end if
+            end block
           end block
        end if
     case( 'netinfo' )
@@ -2800,7 +2911,7 @@ contains
              end if
           case ('measure', 'oasout', 'propdump', 'propinfo', 'netinfo', 'defcheck')
              call dag_record_refs_in_str( rest, line_no, last_use, db_refs )
-          case ('hierextent', 'hierinfo')
+          case ('hierextent', 'hierinfo', 'netxcheck')
              t1 = ''
              read(rest, *, iostat=ios) t1
              if( len_trim(t1) > 0 ) call hash_put( whole_db, trim(t1), 1, ins )
