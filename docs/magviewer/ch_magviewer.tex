@@ -1,0 +1,637 @@
+% ============================================================================
+% ch_magviewer.tex -- MAGVIEWER: design and implementation (macOS / AMD Radeon)
+%
+% Drop-in chapter: \input{docs/magviewer/ch_magviewer} from a report/book class
+% document (e.g. ANYANGLE_ENGINE_GUIDE.tex). It has no preamble of its own.
+% Packages it needs (all already loaded by ANYANGLE_ENGINE_GUIDE.tex):
+%   booktabs, listings, xcolor, tikz (arrows.meta, positioning, fit), hyperref
+% Everything it defines is prefixed "mv" (tikz styles, labels ch:mv / sec:mv-* /
+% fig:mv-* / tab:mv-* / lst:mv-*) so it does not clash with the host book.
+% A stand-alone wrapper for checking the build: docs/magviewer/magviewer_standalone.tex
+% ============================================================================
+
+\tikzset{
+  mvbox/.style={rectangle, rounded corners=2pt, draw=blue!55!black, fill=blue!6, thick,
+                minimum height=0.8cm, align=center, font=\small\sffamily},
+  mvdata/.style={rectangle, draw=teal!60!black, fill=teal!7, thick,
+                 minimum height=0.75cm, align=center, font=\small\sffamily},
+  mvgpu/.style={rectangle, rounded corners=2pt, draw=red!55!black, fill=red!6, thick,
+                minimum height=0.8cm, align=center, font=\small\sffamily},
+  mvflow/.style={-{Stealth[length=2.2mm]}, thick, color=blue!55!black},
+  mvdflow/.style={-{Stealth[length=2.0mm]}, thick, dashed, color=black!55}
+}
+
+\chapter{MAGVIEWER: An Interactive Layout Viewer on macOS and AMD Radeon}
+\label{ch:mv}
+\begingroup\sloppy   % long \texttt identifiers: stretch lines instead of overfull boxes
+
+\texttt{MAGVIEWER.exe} is the interactive viewer of the MAGPARSER system. It
+opens Magic (\texttt{.mag}), GDSII, OASIS, KLBIN and SNAP layouts, from cell
+libraries of a few thousand shapes up to flat full-chip OASIS files with
+billions of boxes. Like the rest of MAGPARSER, almost all of it is written in
+Fortran~2018 (\texttt{src/magviewer.f90}, about 2{,}100 lines). Two small native
+layers sit underneath: a C renderer that owns every OpenGL call
+(\texttt{src/viewer\_gl.c}) and a C++ user interface built on Dear ImGui
+(\texttt{src/viewer\_ui.cpp}).
+
+This chapter covers the viewer's structure, the data path from file to pixels,
+the cell view of hierarchical files, and the port to the OpenGL~3.3 core
+profile that macOS requires. That port was developed and measured on a 2019
+MacBook Pro with an AMD Radeon Pro~5500M. Section~\ref{sec:mv-radeon} gives
+the platform details and Section~\ref{sec:mv-perf} the measured performance.
+
+% ----------------------------------------------------------------------------
+\section{Design Goals}
+\label{sec:mv-goals}
+
+\begin{enumerate}
+  \item \textbf{Memory bounded by the screen, not by the design.} A viewer that
+        expands every shape into a vertex buffer cannot open a full-chip file
+        on a laptop. MAGVIEWER keeps geometry compressed and creates vertices
+        only for what is visible at the current zoom. Shapes smaller than half
+        a pixel are skipped, whole sub-trees at a time.
+  \item \textbf{One code path for every format.} Every reader feeds the same
+        per-layer \emph{compressed spatial index}. The renderer sees only
+        axis-aligned boxes, packed as eight 32-bit integers each.
+  \item \textbf{Exact coordinates at any zoom.} Database units (DBU) are
+        integers, and a 1\,nm grid over a 37\,mm die needs more than the
+        24-bit mantissa of a \texttt{float}. Coordinates therefore stay
+        integers all the way into the vertex shader
+        (Section~\ref{sec:mv-precision}).
+  \item \textbf{Portable rendering.} Linux servers range from desktop GPUs to
+        indirect GLX over \texttt{ssh -X}, while macOS offers \emph{only} the
+        3.3+ core profile. The renderer is therefore an interface with two
+        back ends, chosen at run time.
+  \item \textbf{Scriptable.} Benchmarks, screenshots, injected key strokes, a
+        language-model assistant and an MCP server all drive the same command
+        queue, so every view can be reproduced without a person at the
+        keyboard.
+\end{enumerate}
+
+% ----------------------------------------------------------------------------
+\section{Architecture}
+\label{sec:mv-arch}
+
+Figure~\ref{fig:mv-arch} shows the layers. Reading, indexing, level-of-detail
+selection, camera and event handling are all Fortran. The C and C++ layers do
+only what Fortran cannot do conveniently: GLFW callbacks, OpenGL, the ImGui
+widgets, and the HTTP clients and servers.
+
+\begin{figure}[htbp]
+\centering
+\begin{tikzpicture}[node distance=0.55cm and 0.5cm, scale=0.86, transform shape]
+  \node[mvdata, minimum width=3.4cm] (file) {GDSII / OASIS / .mag\\KLBIN / SNAP};
+  \node[mvbox, right=of file, minimum width=4.4cm] (ldb) {\texttt{layoutdb} (C++, \texttt{src/db})\\mmap reader, CBLOCK inflate,\\repetitions, placements};
+  \node[mvbox, right=of ldb, minimum width=4.2cm] (load) {\texttt{LayoutDBLoaderModule}\\streaming per-layer\\compaction (32M-box parts)};
+  \node[mvdata, below=0.9cm of load, minimum width=4.2cm] (csi) {\texttt{CompressedSpatialIndex}\\per layer: 16-bit R-tree,\\compressed leaf chunks, LRU};
+  \node[mvdata, left=of csi, minimum width=4.4cm] (side) {\texttt{TiledLayout} (flat OASIS)\\sidecar \texttt{file.oas.mvi},\\density pyramid, tile cache};
+  \node[mvdata, left=of side, minimum width=3.4cm] (pl) {\texttt{LayoutPlacements}\\cell view: bboxes,\\orientation, names};
+  \node[mvbox, below=0.9cm of side, minimum width=13.0cm] (loop) {Frame loop (\texttt{magviewer.f90}): camera $\to$ view box $\to$
+        OpenMP per-layer query $\to$ 8-int box arrays $\to$ draw passes};
+  \node[mvgpu, below=0.7cm of loop, xshift=-3.3cm, minimum width=6.2cm] (gfx) {\texttt{viewer\_gfx\_*} API (\texttt{viewer\_gl.c})\\core: GL 3.3, instanced, integer origin\\legacy: fixed function (Linux only)};
+  \node[mvbox, below=0.7cm of loop, xshift=3.6cm, minimum width=5.6cm] (ui) {\texttt{viewer\_ui.cpp} (Dear ImGui)\\menus, layer panel, prompt bar,\\LLM tool calls, MCP server :8791};
+  \node[mvgpu, below=0.6cm of gfx, minimum width=6.2cm] (gpu) {AMD Radeon Pro 5500M\\OpenGL 4.1 ATI-7.1.6 (core profile)};
+  \draw[mvflow] (file) -- (ldb);
+  \draw[mvflow] (ldb) -- (load);
+  \draw[mvflow] (load) -- (csi);
+  \draw[mvdflow] (ldb.south) |- ++(0,-0.45) -| (side.north);
+  \draw[mvdflow] (ldb.south) ++(-0.8,0) |- ++(0,-0.3) -| (pl.north);
+  \draw[mvflow] (csi.south) -- ++(0,-0.45) -| ([xshift=3.6cm]loop.north);
+  \draw[mvflow] (side) -- (loop.north -| side);
+  \draw[mvflow] (pl.south) -- (pl.south |- loop.north);
+  \draw[mvflow] (loop.south -| gfx) -- (gfx);
+  \draw[mvflow, <->] (loop.south -| ui) -- node[right, font=\scriptsize\sffamily]{commands / state} (ui);
+  \draw[mvflow] (gfx) -- (gpu);
+\end{tikzpicture}
+\caption{MAGVIEWER layers. Solid arrows are the per-frame path, dashed arrows
+are taken only for flat OASIS (sidecar) or hierarchical files (placements).}
+\label{fig:mv-arch}
+\end{figure}
+
+\subsection{Source files}
+
+\begin{center}
+\small
+\begin{tabular}{@{}p{0.30\textwidth}p{0.64\textwidth}@{}}
+\toprule
+File & Role \\
+\midrule
+\texttt{magviewer.f90} & Module \texttt{DrawUsingOpenGL} and the program: command line,
+   camera, frame loop, layer panel, minimap, status bar, overlays,
+   cell-view markers, benchmarks and screenshots. \\
+\texttt{compressed\_spatial\_\-index.f90} & Per-layer index: 16-bit quantized
+   structure-of-arrays R-tree over compressed leaf chunks with a bounded LRU
+   chunk cache; \texttt{query\_boxes\_to\_quads} produces the vertex arrays. \\
+\texttt{layoutdb\_loader.f90} & Streams shapes from the C++ \texttt{layoutdb}
+   library into compact layers; collects placements for the cell view
+   (\texttt{LayoutPlacements}, uniform-grid CSR). \\
+\texttt{viewer\_tiles.f90} & Flat OASIS through a sidecar index: density
+   pyramid when zoomed out, CBLOCKs decoded on demand when zoomed in. \\
+\texttt{viewer\_gl.c} & GLFW window and input queue, the \texttt{viewer\_gfx\_*}
+   renderer with core (GL~3.3) and legacy back ends, text, screenshots. \\
+\texttt{viewer\_ui.cpp} & Dear ImGui menu bar, layer panel and prompt bar;
+   Ollama/OpenAI-compatible assistant with tool calling; MCP Streamable-HTTP
+   server. \\
+\texttt{viewer\_font.f90} & 8$\times$13 bitmap font (95 glyphs) shared by both
+   back ends. \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+% ----------------------------------------------------------------------------
+\section{From File to Box Arrays}
+\label{sec:mv-data}
+
+\subsection{Loading}
+The C++ \texttt{layoutdb} library (\texttt{src/db}) memory-maps the input and calls back into
+\texttt{LayoutDBLoaderModule} with shapes per layer/datatype. A 1{,}024-entry
+open-addressed hash table maps \texttt{(layer, datatype)} to a layer slot, and
+a one-entry last-hit cache short-circuits the hash for the long runs of shapes
+on the same layer that OASIS files usually contain. The loader compacts each
+layer \emph{while it streams}, in parts of 32M boxes (a 512\,MB buffer), so a
+layer is never held as uncompressed \texttt{Box} records. The second command
+line argument, \texttt{max\_layers}, bounds the number of slots (designs such
+as SKY130 full chips need 64).
+
+\subsection{Compressed spatial index}
+Each layer becomes a \texttt{CompressedSpatialIndex}. Boxes are ordered by the
+Morton key of their centre and cut into leaves; leaves are grouped into chunks
+compressed with the box codec. Inner nodes store their MBR quantized to 16
+bits per coordinate relative to the layer MBR, in structure-of-arrays form, so
+a node test is four 16-bit compares. Decoded chunks live in a per-layer LRU
+cache, so a pan touches only the chunks along the new strip. On the
+NV\_NVDLA\_top design used below, 5.77M boxes occupy 102.8\,MB uncompressed
+and 20.8\,MB in the index (4.95$\times$).
+
+\subsection{Level of detail}
+The camera stores \texttt{zoom} in DBU per pixel. Each frame computes
+\texttt{min\_span}~$=\lfloor 0.5\cdot\mathtt{zoom}\rfloor$ and the query skips
+\begin{itemize}
+  \item every box whose width \emph{and} height are below \texttt{min\_span}
+        (it would cover less than half a pixel), and
+  \item every R-tree sub-tree whose quantized MBR is below the quantized
+        \texttt{min\_span} in both directions, without decoding its chunks.
+\end{itemize}
+The result is written as eight integers per box
+(\texttt{x1,y1, x2,y1, x2,y2, x1,y2}). This format is shared by the index,
+the sidecar tiles and both renderer back ends. Layers are queried in parallel
+with an OpenMP \texttt{schedule(dynamic,1)} loop; each layer owns its vertex
+array and chunk cache, so the loop needs no locks. A cap of 500{,}000 boxes per
+layer per frame (\texttt{K\_MAX\_OPENGL\_CAPACITY}) bounds the worst frame.
+
+\subsection{Flat OASIS: sidecar and density pyramid}
+For flat OASIS, nothing is loaded up front. On first open the viewer builds a
+sidecar index next to the file (\texttt{file.oas.mvi}, about 3\,s per billion
+boxes) with a per-layer density pyramid. Each frame estimates the number of
+boxes in view from the pyramid:
+\begin{itemize}
+  \item above the frame budget (\texttt{MAGVIEWER\_FRAME\_BOXES}, default 3M)
+        it composites the pyramid level whose tiles are about one pixel into
+        one RGB image, uploaded as a texture. This costs the same for $10^6$
+        or $10^{13}$ shapes and still shows layers whose shapes are far below
+        a pixel;
+  \item otherwise it decodes the CBLOCKs that meet the view in parallel and
+        keeps them in an LRU tile cache (\texttt{MAGVIEWER\_CACHE\_GB},
+        default 4\,GB).
+\end{itemize}
+
+% ----------------------------------------------------------------------------
+\section{Cell View of Hierarchical Files}
+\label{sec:mv-cell}
+
+A hierarchical OASIS or GDSII file opens in \emph{cell view} unless
+\texttt{--flatten} is given. The viewer shows the top cell's own shapes and
+draws each placement as an outline on a synthetic layer \texttt{INSTANCES}
+(\emph{placements (outlines)} in the layer panel). Layers that occur only
+inside placed cells are listed as \emph{(in cells)}. \texttt{--cell NAME} views
+another cell.
+
+Placements are kept in \texttt{LayoutPlacements}: transformed bounding boxes,
+origin, orientation, cell index and instance name (OASIS
+\texttt{S\_GDS\_PROPERTY} 61, which \texttt{db\_def2oas} fills with the DEF
+component name), bucketed in a uniform grid stored as CSR. The grid drives
+two features:
+\begin{itemize}
+  \item \textbf{Orientation markers.} A right triangle in the placed cell's
+        coordinates, long leg on $+x$ and short leg on $+y$, transformed with
+        the placement, so R0--R270 and the mirrored variants can be read off
+        the screen. A marker is drawn only when it is at least 4 pixels, and
+        at most 200{,}000 per frame.
+  \item \textbf{Hover.} The placement under the cursor is outlined with a
+        2-pixel line, and the status line shows instance, cell, origin and
+        orientation (\texttt{i} prints it).
+\end{itemize}
+
+\subsection{The chip bounding box}
+\label{sec:mv-chipbox}
+The initial view fits the layout's bounding box: the union of every layer's
+MBR, including the \texttt{INSTANCES} layer, plus a 2\% margin. In a cell
+view, placements can enlarge this box far beyond the visible geometry: cells
+whose shapes are too small to draw still count towards it. MAGVIEWER
+therefore draws the unpadded bounding box as a 2-pixel white frame
+(\texttt{RenderChipBox}). It is the last pass of the main view, after the
+layers, the placement outlines and markers, and also on top of the density
+image in sidecar mode.
+
+\paragraph{Case study: NV\_NVDLA\_top.}
+The NVDLA top level (2{,}591{,}244 placements, 3{,}181{,}614 top-cell shapes,
+SKY130) opened with all geometry in the lower quarter of the window. The
+window was fit to a bounding box of $(0,0)$--$(6293.26, 37332.24)\,\mu$m,
+although the DEF \texttt{DIEAREA} is $(0,0)$--$(6293.26, 9422.08)\,\mu$m. An
+independent reader (gdstk) reported the same bounding box, so the file, not
+the viewer, was the source. The DEF places 1{,}725{,}044 filler cells
+(\texttt{sky130\_fd\_sc\_hd\_\_fill\_\{1,2,4,8\}}) on 13{,}710 row positions,
+although the die has only 3{,}434 \texttt{ROW}s, up to $y=37{,}329\,\mu$m.
+The fillers are 4\,$\mu$m wide, below the level-of-detail threshold at
+47\,$\mu$m/pixel, so they were invisible yet set the fit. With the white frame
+the empty three quarters of the bounding box show at a glance, and the minimap
+(which always shows the whole box) agrees with the main view.
+
+% ----------------------------------------------------------------------------
+\section{Frame Loop and Camera}
+\label{sec:mv-loop}
+
+The camera keeps a pan offset and a zoom (DBU per pixel). From these it
+derives the world rectangle \texttt{left/right/bottom/top}, which becomes both
+the orthographic projection and the query box. One iteration of the loop:
+
+\begin{enumerate}
+  \item read the canvas size, i.e.\ the window minus the ImGui menu bar and
+        prompt bar (\texttt{viewer\_canvas\_size}); on a change, update the
+        camera's window size;
+  \item if the view changed (\texttt{dirty}), invalidate the per-layer
+        vertex arrays, then re-query the visible layers in parallel;
+  \item publish the layer state to the UI, start the ImGui frame, clear;
+  \item draw passes: main view (layers, outlines, placement markers, chip
+        frame), minimap, layer panel, overlays (status bar, HUD, key map),
+        then the ImGui widgets;
+  \item execute queued commands from menus, the assistant and MCP clients
+        (set view, fit, zoom, layers, screenshot, \ldots);
+  \item swap buffers; poll events when there was input or a benchmark is
+        running, otherwise block in \texttt{glfwWaitEventsTimeout(0.05)}, so an
+        idle viewer uses almost no CPU or GPU.
+\end{enumerate}
+
+GLFW callbacks are C functions that push key, character, scroll and mouse
+events into a 4{,}096-entry ring buffer, which Fortran drains once per frame
+(\texttt{viewer\_input\_next}). This avoids Fortran procedure-pointer
+callbacks, makes edge-triggered keys reliable, and lets menus and scripts
+inject the same events (\texttt{viewer\_push\_key},
+\texttt{MAGVIEWER\_KEYS}). When ImGui owns the keyboard or the mouse (typing
+in the prompt, an open menu) the callbacks drop the events. Cursor positions
+are converted to canvas coordinates by subtracting the menu-bar height.
+
+% ----------------------------------------------------------------------------
+\section{The Renderer Interface}
+\label{sec:mv-gfx}
+
+\texttt{magviewer.f90} makes no OpenGL calls. It calls a small C interface
+(\texttt{bind(C)} in Fortran), listed in Table~\ref{tab:mv-gfx}. All
+coordinates are world DBU unless the caller has set a pixel projection
+(overlays and text).
+
+\begin{table}[htbp]
+\centering
+\small
+\begin{tabular}{@{}ll@{}}
+\toprule
+Call & Purpose \\
+\midrule
+\texttt{viewer\_create\_window(w,h,title)} & window, context, choice of back end \\
+\texttt{viewer\_gfx\_init()} & blending on, depth off, shaders and VAOs \\
+\texttt{viewer\_gfx\_set\_viewport(x,y,w,h)} & canvas-relative viewport \\
+\texttt{viewer\_gfx\_set\_ortho(l,r,b,t)} & projection (and integer origin, core) \\
+\texttt{viewer\_gfx\_set\_color(r,g,b,a)} & current colour \\
+\texttt{viewer\_gfx\_draw\_boxes(slot,gen,v,n,outline)} & $n$ boxes of 8 ints, filled or edges \\
+\texttt{viewer\_gfx\_fill\_rect}, \texttt{\_draw\_triangles} & panels, markers \\
+\texttt{viewer\_gfx\_draw\_line\_loop(xy,n,width)} & hover outline, chip frame \\
+\texttt{viewer\_draw\_text}, \texttt{viewer\_draw\_rgb} & bitmap text, density images \\
+\texttt{viewer\_screenshot\_ppm}, \texttt{viewer\_read\_pixels} & PPM / RGB read-back \\
+\bottomrule
+\end{tabular}
+\caption{The \texttt{viewer\_gfx\_*} renderer interface.}
+\label{tab:mv-gfx}
+\end{table}
+
+\texttt{MAGVIEWER\_GL=auto|core|legacy} selects the back end. \emph{auto}
+tries the core profile and, on Linux only, falls back to the fixed-function
+path (\texttt{glBegin}, client vertex arrays, \texttt{glBitmap},
+\texttt{glDrawPixels}) when no 3.3 context can be created. That fallback is
+for X servers such as indirect GLX over \texttt{ssh -X}. On Linux the 3.3
+entry points are loaded through \texttt{glfwGetProcAddress}, so no GL headers
+or loader library are needed. \texttt{MAGVIEWER\_EGL=1} creates the context
+through EGL.
+
+% ----------------------------------------------------------------------------
+\section{macOS on AMD Radeon: the Core-Profile Back End}
+\label{sec:mv-radeon}
+
+\subsection{Platform}
+
+\begin{center}
+\small
+\begin{tabular}{@{}ll@{}}
+\toprule
+Machine & MacBook Pro 16-inch 2019 (\texttt{MacBookPro16,1}) \\
+CPU & 8-core Intel Core i9, 64\,GB RAM \\
+GPUs & Intel UHD Graphics 630 (integrated) and \\
+     & AMD Radeon Pro 5500M, 8\,GB GDDR6 (discrete) \\
+Display & 3072$\times$1920 Retina \\
+OS & macOS 26.5.1 \\
+GL renderer & \texttt{AMD Radeon Pro 5500M OpenGL Engine}, \\
+            & \texttt{OpenGL 4.1 ATI-7.1.6} (core profile) \\
+Compilers & Intel \texttt{ifort} 2022.2.1 (Fortran), Apple clang (C/C++) \\
+Libraries & GLFW 3.4 (Julia \texttt{GLFW\_jll} artifact), Dear ImGui 1.91.9, \\
+          & nlohmann/json 3.11.3, libcurl, zstd, snappy \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+macOS has deprecated OpenGL since 10.14 and froze it at version~4.1. It
+provides two kinds of context: a legacy 2.1 context and a 3.2+ \emph{core,
+forward-compatible} context. There is no compatibility profile, so a program
+cannot mix \texttt{glBegin}/\texttt{glVertex}, the matrix stack,
+\texttt{glBitmap} or \texttt{glDrawPixels} with modern features, and wide
+lines (\texttt{glLineWidth}~$>1$) are unsupported. The original MAGVIEWER was
+written against the fixed-function pipeline. On macOS it therefore always uses
+the core back end, and \texttt{MAGVIEWER\_GL=legacy} prints a notice and is
+ignored.
+
+\subsection{Context creation and GPU selection}
+The window asks for a 3.3 core, forward-compatible context
+(\texttt{GLFW\_CONTEXT\_VERSION\_MAJOR/MINOR = 3/3},
+\texttt{GLFW\_OPENGL\_CORE\_PROFILE}, \texttt{GLFW\_OPENGL\_FORWARD\_COMPAT}),
+and the driver returns its 4.1 context. On a dual-GPU MacBook Pro the choice
+of GPU follows GLFW's \texttt{GLFW\_COCOA\_GRAPHICS\_SWITCHING} hint. MAGVIEWER
+leaves it at the default (false), so the context does not opt into automatic
+graphics switching and macOS runs it on the discrete Radeon. The renderer
+string printed at start-up confirms this
+(\texttt{INFO: renderer core: AMD Radeon Pro 5500M} \texttt{OpenGL Engine}). The core
+back end was first brought up on the integrated UHD~630 and runs unchanged on
+both GPUs.
+
+\paragraph{No Retina framebuffer.} The viewer measures everything in window
+pixels: layout of the panels, mouse picking, the 8$\times$13 font, minimap and
+screenshots. The window is therefore created with
+\texttt{GLFW\_COCOA\_RETINA\_FRAMEBUFFER = false}, so the framebuffer is the
+size of the window, not twice that, and the compositor scales it to the
+Retina panel. This keeps one coordinate system across Linux and macOS, and it
+quarters the fragment and read-back work on the 5500M.
+
+\subsection{Instanced boxes straight from the layer arrays}
+The fixed-function path drew boxes as \texttt{GL\_QUADS} from the 8-int
+arrays. Quads do not exist in the core profile, and expanding every box into
+two triangles on the CPU would double the bandwidth. The core back end instead
+draws \emph{one instance per box}. Two integer vertex attributes, each with
+divisor~1, read the corners $(x_1,y_1)$ (ints 0--1) and $(x_2,y_2)$ (ints
+4--5) of the 32-byte record with a stride of 8 ints. The vertex shader picks
+the corner from \texttt{gl\_VertexID}: four vertices as a triangle strip for
+fills, or as a line loop for outlines (Listing~\ref{lst:mv-boxvs}). The layer
+arrays produced by the index are thus uploaded \emph{as they are}, with no
+repacking.
+
+\begin{lstlisting}[language=C, basicstyle=\ttfamily\footnotesize, frame=single,
+  breaklines=true, columns=fullflexible,
+  caption={Box vertex shader (\texttt{viewer\_gl.c}): one instance per box, the
+  corner selected by \texttt{gl\_VertexID}, an integer origin subtracted before
+  the conversion to float.}, label={lst:mv-boxvs}]
+#version 330 core
+layout(location=0) in ivec2 aP1;      // x1,y1  (ints 0-1 of the record)
+layout(location=1) in ivec2 aP2;      // x2,y2  (ints 4-5 of the record)
+uniform ivec2 uOrigin; uniform vec2 uScale; uniform vec2 uOffset; uniform int uMode;
+void main() {
+  int v = gl_VertexID; bool hx, hy;
+  if (uMode == 0) { hx = (v & 1) != 0; hy = (v & 2) != 0; }      // strip: fill
+  else            { hx = (v == 1 || v == 2); hy = (v >= 2); }    // loop: edges
+  ivec2 p = ivec2(hx ? aP2.x : aP1.x, hy ? aP2.y : aP1.y) - uOrigin;
+  gl_Position = vec4(vec2(p) * uScale + uOffset, 0.0, 1.0);
+}
+\end{lstlisting}
+
+\begin{lstlisting}[language=C, basicstyle=\ttfamily\footnotesize, frame=single,
+  breaklines=true, columns=fullflexible,
+  caption={Attribute set-up and draw call for one layer.}, label={lst:mv-instanced}]
+glVertexAttribIPointer(0, 2, GL_INT, 8 * sizeof(int), (void*)0);
+glVertexAttribIPointer(1, 2, GL_INT, 8 * sizeof(int), (void*)(4 * sizeof(int)));
+glVertexAttribDivisor(0, 1);  glVertexAttribDivisor(1, 1);    /* once, in the VAO */
+glDrawArraysInstanced(outline ? GL_LINE_LOOP : GL_TRIANGLE_STRIP, 0, 4, nbox);
+\end{lstlisting}
+
+\paragraph{Persistent per-layer buffers.}
+\texttt{viewer\_gfx\_draw\_boxes} takes a \texttt{slot} (the layer number) and a
+generation counter (\texttt{vbo\_gen}, incremented whenever the layer's array
+is refilled). Each slot owns a GPU buffer. The array is uploaded with
+\texttt{GL\_STATIC\_DRAW} only when the generation or the box count differ
+from the last call for that slot. Redrawing an unchanged view, e.g.\ when the
+cursor moves and the status line changes, therefore sends no geometry: the
+frame becomes a few uniform updates and one instanced draw per visible layer,
+executed from the Radeon's 8\,GB of VRAM. Fills and edge outlines of a layer
+share the same buffer and differ only in \texttt{uMode} and the primitive.
+
+\subsection{Exact coordinates: the integer origin}
+\label{sec:mv-precision}
+A \texttt{float} has a 24-bit significand, which is exact up to
+$2^{24}=16{,}777{,}216$. The NVDLA layout above reaches $y=37{,}332{,}240$\,DBU.
+Converted to float before the projection, its coordinates would be rounded to
+multiples of 4\,DBU, and zoomed in, edges would visibly jitter and
+neighbouring boxes would overlap or gap. The core back end avoids this in
+three steps:
+\begin{enumerate}
+  \item \texttt{viewer\_gfx\_set\_ortho} rounds the view centre to integers
+        (\texttt{org\_x}, \texttt{org\_y}) and computes the float scale and
+        offset relative to that origin, in \texttt{double} on the CPU;
+  \item the shader subtracts \texttt{uOrigin} in \emph{integer} arithmetic,
+        exactly;
+  \item only the small origin-relative value is converted to float. Whenever
+        anything is on screen, its distance to the origin is at most a few
+        window widths in DBU, so the conversion is exact for every zoom where
+        individual DBU can be told apart.
+\end{enumerate}
+Lines, triangles and text use the same origin, but subtract it in
+\texttt{double} on the CPU before uploading floats. In the legacy back end
+\texttt{glOrtho} receives doubles, and precision depends on the driver.
+
+\subsection{Everything else in the core profile}
+\begin{itemize}
+  \item \textbf{Thick lines.} The core profile has 1-pixel lines only. For
+        widths above 1.5 pixels (hover outline, chip frame)
+        \texttt{core\_thick\_loop} turns every edge into a quad, half the
+        width on each side, extended by half the width at both ends so the
+        corners are filled. Widths are converted from pixels to world units
+        with the current viewport size.
+  \item \textbf{Text.} The 95 glyphs of the 8$\times$13 font are expanded once
+        into a $760\times13$ \texttt{GL\_R8} texture. A string becomes two
+        textured triangles per character, and the fragment shader discards
+        texels below 0.5. This replaces \texttt{glBitmap}.
+  \item \textbf{Images.} Density images (sidecar mode) are uploaded to an
+        \texttt{GL\_RGB8} texture with nearest filtering and drawn as one quad
+        in a temporary viewport. This replaces \texttt{glDrawPixels} and
+        \texttt{glWindowPos}.
+  \item \textbf{Two programs.} One program draws boxes (integer attributes,
+        integer origin). A generic program draws everything else (float
+        positions with an optional texture: glyph mask or RGB image). Each
+        small immediate primitive streams through one
+        \texttt{GL\_STREAM\_DRAW} buffer.
+  \item \textbf{Canvas offsets.} ImGui draws the menu bar and the prompt bar
+        into the same framebuffer. \texttt{viewer\_gfx\_set\_viewport} adds
+        the prompt-bar height to every viewport, so the Fortran code keeps
+        drawing as if its canvas started at $y=0$.
+  \item \textbf{Read-back.} Screenshots \texttt{glReadPixels} the back buffer
+        before the swap and write a binary PPM, flipping the rows. The MCP
+        and assistant \texttt{screenshot} tool uses the same path.
+\end{itemize}
+
+\subsection{Building and linking on the Mac}
+\texttt{make -f Makefile.mac MAGVIEWER.exe} compiles \texttt{viewer\_gl.c}
+against \texttt{<OpenGL/gl3.h>} (with \texttt{GL\_SILENCE\_DEPRECATION}) and
+links \texttt{-framework OpenGL -framework Cocoa -framework IOKit
+-framework CoreVideo}. GLFW is located through \texttt{GLFW\_PREFIX}, which
+defaults to a Homebrew installation. Without Homebrew GLFW, point it at the
+Julia \texttt{GLFW\_jll} artifact; the path is embedded as an rpath:
+\begin{lstlisting}[language=bash, basicstyle=\ttfamily\footnotesize, frame=single, breaklines=true]
+make -f Makefile.mac MAGVIEWER.exe \
+     GLFW_PREFIX=$HOME/.julia/artifacts/<hash-of-GLFW_jll>
+\end{lstlisting}
+One linking issue is specific to this machine. The Intel Python environment
+that provides snappy and zstd also ships an old \texttt{libc++}. Loaded next
+to the system one, it crashes inside ImGui and the JSON code, and with
+\texttt{DYLD\_LIBRARY\_PATH} pointing at it the binary does not start at all
+(\texttt{Symbol not found: \ldots basic\_stringbuf\ldots str}). MAGVIEWER is
+therefore linked without \texttt{-L} to that environment: snappy statically,
+zlib and libc++ from the SDK (\texttt{.tbd} stubs), zstd and GLFW by rpath.
+It runs with no \texttt{DYLD\_LIBRARY\_PATH} other than the zstd directory.
+
+% ----------------------------------------------------------------------------
+\section{Performance on the Radeon Pro 5500M}
+\label{sec:mv-perf}
+
+All numbers come from the built-in benchmark (\texttt{MAGVIEWER\_BENCH}) at
+the default 1600$\times$900 window, with \texttt{MAGVIEWER\_UI=0}. \emph{Query}
+is the time to rebuild the box arrays (CPU, OpenMP over layers). \emph{Draw}
+is the CPU time of the draw passes and GL submission, including buffer uploads. \texttt{redraw} repeats an unchanged view 20 times.
+
+\begin{table}[htbp]
+\centering
+\small
+\begin{tabular}{@{}lrrrr@{}}
+\toprule
+Scenario & boxes drawn & query ms & draw ms & frame ms \\
+\midrule
+\multicolumn{5}{@{}l}{\emph{Caravel user\_project\_wrapper (SKY130), \texttt{--flatten}: 85.9M boxes, 45 layers}} \\
+first frame (fit, cold caches, upload) & 4{,}587{,}636 & 740 & 446 & -- \\
+redraw, same view (avg / p95 of 20)   & 4{,}587{,}636 & 0.1 & 46.2 / 42.5 & 83.6 / 42.6 \\
+redraw, steady state (last)            & 4{,}587{,}636 & 0.1 & 22.8 & 23.0 \\
+\midrule
+\multicolumn{5}{@{}l}{\emph{NV\_NVDLA\_top cell view: 5.77M boxes incl.\ 2.59M placements, 31 layers}} \\
+first frame (fit)                      & 7{,}295 & 115 & 164 & -- \\
+redraw of the die area                 & 39{,}718 & 0.3 & 50--55 & 50--56 \\
+zoomed in, pan (typical step)          & 0--14k & 0.1--0.6 & 1.3--4 & 2--5 \\
+\bottomrule
+\end{tabular}
+\caption{MAGVIEWER on the AMD Radeon Pro 5500M (OpenGL 4.1 ATI-7.1.6),
+MacBook Pro 16-inch 2019, macOS 26.5.1.}
+\label{tab:mv-perf}
+\end{table}
+
+Observations:
+\begin{itemize}
+  \item \textbf{Geometry stays on the GPU.} With 4.59M boxes on screen, a
+        redraw costs about 23\,ms once the per-layer buffers are resident,
+        about 200M instanced boxes per second, i.e.\ about 800M vertices per
+        second. The first frame is dominated by the cold index query (740\,ms)
+        and by uploading 147\,MB of box records.
+  \item \textbf{The query is the expensive part of a view change.} A redraw
+        of an unchanged view needs no query (0.1--0.5\,ms). Zoomed in, a pan
+        decodes only the chunks along the new strip and stays below 1\,ms.
+  \item \textbf{The cell view is limited by the CPU, not the GPU.} Redrawing
+        40k boxes of the NVDLA die area takes about 50\,ms, twice as long as
+        4.6M flat boxes. The likely cause, which the benchmark does not break
+        down further, is the placement-marker pass: it walks the placement
+        grid on the CPU in every frame (2.59M placements, most of them
+        fillers too small to mark). Caching the marker list per view, like
+        the box arrays, is the obvious next step.
+\end{itemize}
+
+% ----------------------------------------------------------------------------
+\section{User Interface, Assistant and MCP}
+\label{sec:mv-ui}
+
+Dear ImGui draws a menu bar (File, View, Layers, Cell, Assistant, Help) and a
+prompt bar into the same GL~3.3 context, through its OpenGL3 back end (the
+OpenGL2 back end is used with the Linux legacy renderer). Every frame,
+\texttt{magviewer.f90} publishes its state: layers with names, colours and
+visibility, the view, the design extent, and the hovered placement. Menu
+items, the assistant and MCP clients put commands into a queue, which the
+Fortran loop executes between frames (Section~\ref{sec:mv-loop}). Rendering
+and layout state are therefore only ever changed on the main thread.
+
+\begin{itemize}
+  \item \textbf{Assistant.} The prompt bar talks to Ollama
+        (\texttt{/api/chat}) or any OpenAI-compatible server
+        (\texttt{/v1/chat/completions}), configured in
+        \texttt{\textasciitilde/.magviewer/llm.json}. The model gets tools
+        \texttt{get\_context}, \texttt{list\_layers}, \texttt{set\_view},
+        \texttt{fit\_view}, \texttt{zoom}, \texttt{center\_view},
+        \texttt{set\_layers}, \texttt{placement\_at} and \texttt{screenshot},
+        so a request such as ``show only metal 1 and zoom to the bottom-left
+        macro'' acts on the view.
+  \item \textbf{MCP server.} MAGVIEWER serves the same tools, plus
+        \texttt{notify\_user} and \texttt{wait\_for\_user\_message}, over MCP
+        Streamable HTTP on \texttt{127.0.0.1:8791} (bearer token in
+        \texttt{\textasciitilde/.magviewer/mcp\_token}). A coding agent such
+        as Claude Code can therefore inspect and drive a running viewer.
+\end{itemize}
+
+% ----------------------------------------------------------------------------
+\section{Reproducibility Hooks}
+\label{sec:mv-env}
+
+\begin{center}
+\small
+\begin{tabular}{@{}p{0.36\textwidth}p{0.58\textwidth}@{}}
+\toprule
+Variable / option & Effect \\
+\midrule
+\texttt{MAGVIEWER\_SIZE=WxH} & window size (default 1600$\times$900) \\
+\texttt{MAGVIEWER\_VIEW=x1,y1,x2,y2} & start view in $\mu$m \\
+\texttt{MAGVIEWER\_SCREENSHOT=f.ppm} & write the first complete frame and exit \\
+\texttt{MAGVIEWER\_BENCH=1|redraw} & scripted zoom/pan path, or 20 redraws \\
+\texttt{MAGVIEWER\_KEYS='g 3 ?'} & inject key presses after the first frame \\
+\texttt{MAGVIEWER\_GL=auto|core|legacy} & renderer (legacy: Linux only) \\
+\texttt{MAGVIEWER\_UI=0} & no ImGui menus / prompt bar \\
+\texttt{MAGVIEWER\_MCP=0}, \texttt{\_MCP\_PORT} & MCP server off / port \\
+\texttt{MAGVIEWER\_FRAME\_BOXES}, \texttt{\_CACHE\_GB} & sidecar geometry budget, tile cache \\
+\texttt{--flatten}, \texttt{--cell NAME} & expand the hierarchy / view another cell \\
+\texttt{--info}, \texttt{--headless} & load and query without a window \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+For example, the NVDLA die area can be opened directly, without the empty
+filler region, and saved as an image:
+\begin{lstlisting}[language=bash, basicstyle=\ttfamily\footnotesize, frame=single, breaklines=true]
+MAGVIEWER_VIEW=0,0,6293.26,9422.08 MAGVIEWER_SCREENSHOT=nvdla_die.ppm \
+  ./MAGVIEWER.exe NV_NVDLA_top.oas 64
+\end{lstlisting}
+
+% ----------------------------------------------------------------------------
+\section{Limitations and Outlook}
+\label{sec:mv-future}
+
+\begin{itemize}
+  \item OpenGL on macOS is deprecated and frozen at 4.1. Because all GL calls
+        are confined to \texttt{viewer\_gl.c} behind \texttt{viewer\_gfx\_*},
+        a Metal back end needs a third implementation of about a dozen
+        functions and no change to the Fortran code. The instanced 8-int box
+        format, the integer origin and the per-slot buffers map directly onto
+        Metal.
+  \item Placement markers and the hover search should be cached per view
+        (Section~\ref{sec:mv-perf}).
+  \item In cell view, the fit could optionally use the DEF die area or the
+        cell's own geometry instead of the full placement bounding box. The
+        white chip frame already makes the difference visible.
+  \item The viewer draws boxes. Any-angle polygons are shown through their
+        box decomposition; a trapezoid instancing path would reuse the same
+        integer-origin shader.
+\end{itemize}
+\endgroup
