@@ -202,15 +202,15 @@ nets and about 678k wire and via elements.
 designs from \texttt{/scratch1/skoranne/DESIGNS}, including CPUs, ALUs, FPUs, SAR
 ADC blocks, Caravel user-project wrappers with macros, and the Bluespec examples.
 \begin{itemize}
-  \item All 61 that finished passed steps~1--3: model rewrite EQUAL, DEF2 EQUAL,
-        LEFs EQUAL and OAS2 IDENTICAL.
-  \item 60 of them XOR to zero against the reference.
+  \item All 62 passed steps~1--3: model rewrite EQUAL, DEF2 EQUAL, LEFs EQUAL and
+        OAS2 IDENTICAL.
+  \item 61 of them XOR to zero against the reference, with matching labels. The
+        largest, \texttt{rv32i\_cpu}, XORs to zero both against KLayout's reading
+        of its DEF and against the flow's own GDS.
   \item The exception is \texttt{iic-audiodac-v1/user\_project\_wrapper}. The layer
-        areas are equal, but the XOR differs in a small region inside the
-        \texttt{audiodac\_drv} macro (LEF \texttt{ORIGIN -1.46 -9.80}). This is
+        areas are equal, but the XOR differs on 11 layers in a small region inside
+        the \texttt{audiodac\_drv} macro (LEF \texttt{ORIGIN -1.46 -9.80}). This is
         still being investigated.
-  \item The largest design, \texttt{rv32i\_cpu}, was still in its 24\,GB XOR when
-        this chapter was written.
 \end{itemize}
 
 \paragraph{In the repository.} Two cases need nothing outside it:
