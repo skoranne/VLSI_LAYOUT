@@ -1,0 +1,17 @@
+VERSION 5.8 ;
+DIVIDERCHAR "/" ;
+BUSBITCHARS "[]" ;
+DESIGN negtop ;
+UNITS DISTANCE MICRONS 1000 ;
+DIEAREA ( 0 0 ) ( 200000 50000 ) ;
+COMPONENTS 8 ;
+    - u0 negorg + FIXED ( 10000 20000 ) N ;
+    - u1 negorg + FIXED ( 30000 20000 ) S ;
+    - u2 negorg + FIXED ( 50000 20000 ) E ;
+    - u3 negorg + FIXED ( 70000 20000 ) W ;
+    - u4 negorg + FIXED ( 90000 20000 ) FN ;
+    - u5 negorg + FIXED ( 110000 20000 ) FS ;
+    - u6 negorg + FIXED ( 130000 20000 ) FE ;
+    - u7 negorg + FIXED ( 150000 20000 ) FW ;
+END COMPONENTS
+END DESIGN

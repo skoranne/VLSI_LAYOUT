@@ -1,0 +1,12 @@
+VERSION 5.8 ;
+MACRO negorg
+  CLASS BLOCK ;
+  FOREIGN negorg ;
+  ORIGIN -1.000 -2.000 ;
+  SIZE 10.000 BY 5.000 ;
+  OBS
+    LAYER met1 ;
+      RECT 1.000 2.000 11.000 7.000 ;
+  END
+END negorg
+END LIBRARY

@@ -204,19 +204,52 @@ ADC blocks, Caravel user-project wrappers with macros, and the Bluespec examples
 \begin{itemize}
   \item All 62 passed steps~1--3: model rewrite EQUAL, DEF2 EQUAL, LEFs EQUAL and
         OAS2 IDENTICAL.
-  \item 61 of them XOR to zero against the reference, with matching labels. The
-        largest, \texttt{rv32i\_cpu}, XORs to zero both against KLayout's reading
-        of its DEF and against the flow's own GDS.
-  \item The exception is \texttt{iic-audiodac-v1/user\_project\_wrapper}. The layer
-        areas are equal, but the XOR differs on 11 layers in a small region inside
-        the \texttt{audiodac\_drv} macro (LEF \texttt{ORIGIN -1.46 -9.80}). This is
-        still being investigated.
+  \item All 62 XOR to zero against the reference, with matching labels. The
+        largest, \texttt{rv32i\_cpu}, also XORs to zero against the flow's own GDS.
+  \item One design first failed: \texttt{iic-audiodac-v1/user\_project\_wrapper}.
+        The layer areas were equal, but 11 layers differed inside the
+        \texttt{audiodac\_drv} macro. That macro has a negative LEF origin,
+        \texttt{ORIGIN -1.46 -9.80}. The cause was the reference, not the translator
+        (Section~\ref{sec:dl-origin}).
 \end{itemize}
 
 \paragraph{In the repository.} Two cases need nothing outside it:
 \texttt{coverage.def} (every LEF/DEF 5.8 construct) and \texttt{bubblesort.def.gz}
 (1{,}094 components, 1{,}130 nets). For these, \texttt{data/sky130\_mini} holds the
 SKY130 hd library cut down to the cells they use.
+
+\subsection{The LEF \texttt{ORIGIN} and KLayout's LEF/DEF reader}
+\label{sec:dl-origin}
+
+A LEF macro's \texttt{ORIGIN x y} says where the cell's origin lies relative to
+the macro's lower-left corner. By the LEF manual, a DEF component puts that
+lower-left corner, at $-\mathrm{ORIGIN}$ in cell coordinates, on the placement
+point. For placement point $P$ and orientation $o$, the cell origin is therefore
+\[
+  P - \mathrm{LL}\bigl(o([-\mathrm{ORIGIN},\,-\mathrm{ORIGIN}+\mathrm{SIZE}])\bigr)
+  \;=\; P - \mathrm{LL}\bigl(o([0,\mathrm{SIZE}])\bigr) + o(\mathrm{ORIGIN}),
+\]
+where $o(\cdot)$ on a vector is the rotation or mirror alone.
+\texttt{db\_def2oasis} follows this formula. KLayout 0.30.3 does not: its DEF
+reader leaves out the $o(\mathrm{ORIGIN})$ term, whether the macro comes from the
+library GDS (LibreLane's stream-out) or from \texttt{macro\_layout\_files}.
+
+For \texttt{audiodac\_drv} at $(1730, 2950)\,\mu$m:
+\begin{itemize}
+  \item KLayout puts the cell origin at $(1730, 2950)$;
+  \item \texttt{db\_def2oasis} puts it at $(1728.54, 2940.20)$;
+  \item the project's signoff GDS has the cell at $(1728.54, 2940.20)$, the same as
+        \texttt{db\_def2oasis}. Against that GDS, every layer of the macro XORs to zero.
+\end{itemize}
+
+\texttt{kl\_def2gds.py} now adds $o(\mathrm{ORIGIN})$ to each such placement before
+it reads the library. With that correction the audiodac wrapper XORs to zero on
+every layer.
+
+\texttt{data/negorg} pins the behaviour down. It holds a macro with
+\texttt{ORIGIN -1 -2}, placed in all eight orientations. In \texttt{db\_def2oasis}'s
+OASIS, the macro box's lower-left corner lies on the DEF point every time, and the
+corrected KLayout reference XORs to zero against it.
 
 % ----------------------------------------------------------------------------
 \section{Cross-Checking Geometry Against the File's Net Properties}
@@ -466,8 +499,10 @@ It then checks:
   \item the mutant's short, open and gap;
   \item that SDT\_16 is clean.
 \end{itemize}
-With \texttt{MAGPARSER=}, it also runs \texttt{CONNECT}, \texttt{exec netxcheck}
-and \texttt{exec defcheck \ldots\ self}. All 25 checks pass.
+It also checks the negative-\texttt{ORIGIN} macro in all eight orientations
+(Section~\ref{sec:dl-origin}). With \texttt{MAGPARSER=}, it also runs
+\texttt{CONNECT}, \texttt{exec netxcheck} and \texttt{exec defcheck \ldots\ self}.
+All checks pass: 27 without \texttt{MAGPARSER=}, 29 with it.
 
 % ----------------------------------------------------------------------------
 \section{Limitations}
@@ -481,7 +516,9 @@ and \texttt{exec defcheck \ldots\ self}. All 25 checks pass.
         of its fractured pieces.
   \item Opens report every piece. For unrouted power nets (bubblesort) that is
         hundreds of markers, which \texttt{e} hides in the viewer.
-  \item The \texttt{audiodac\_drv} XOR difference in the corpus is open.
+  \item The KLayout reference relies on the \texttt{ORIGIN} correction of
+        Section~\ref{sec:dl-origin}. The correction was checked for all eight
+        orientations, on a synthetic macro.
 \end{itemize}
 
 \endgroup

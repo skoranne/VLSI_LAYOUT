@@ -103,6 +103,11 @@ The map text is stored as the `LEFDEF_LAYERMAP` file property, so the reader nee
   - `DEF_COMP [comp#, name, item...]`, where `@PLACE STATUS` marks where the placement clause stood.
   - Orientation comes from the transform. The DEF lower-left is the transform origin plus the
     rotated LEF SIZE/ORIGIN box.
+    So a macro with a non-zero LEF `ORIGIN` sits with its lower-left corner (-ORIGIN in cell
+    coordinates) on the DEF point, as the LEF manual and the signoff GDS have it.
+  - KLayout 0.30.3's DEF reader leaves `ORIGIN` out (it puts the cell origin on the DEF point).
+    `regressions/def2oas_rt/kl_def2gds.py` corrects for that when it builds the KLayout reference.
+    `data/negorg` tests all 8 orientations.
 - **Pin shapes:** `DEF_PIN [pin#, port#, shape#, copy#, kind (0 LAYER, 1 POLYGON, 2 VIA), layer|via, mods, (POLYGON: x0 y0 x1 y1)]`.
   - Copy 0 is read back. Local coordinates are the inverse of the port placement.
   - A pin VIA is a placement of `VIA_<name>`.
