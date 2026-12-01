@@ -74,6 +74,7 @@ trap_pnum.o: trapezoid.o wide_int.o compact_layer.o
 trapbool_main.o: trap_merge.o trapezoid.o trap_pnum.o
 repl_trap.o: trap_merge.o trapezoid.o wide_int.o
 trapcensus_main.o: repl_trap.o trap_merge.o trapezoid.o wide_int.o
+trapfig_main.o: trap_merge.o trapezoid.o
 trapmerge_main.o: trap_merge.o trapezoid.o
 test_wide_int.o: wide_int.o
 test_predicates.o: wide_int.o exact_predicates.o

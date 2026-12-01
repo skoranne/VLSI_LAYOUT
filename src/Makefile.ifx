@@ -239,3 +239,7 @@ TRAPBOOL.exe: trapbool_main.o $(LIBRARY) db/liblayoutdb.a
 
 TRAPCENSUS.exe: trapcensus_main.o repl_trap.o $(LIBRARY) db/liblayoutdb.a
 	$(FORTRAN_COMPILER) $(FCFLAGS) trapcensus_main.o repl_trap.o $(LIBRARY) -o $@ $(LDFLAGS) $(LDLIBS)
+
+# TRAPFIG.exe: stage dumps of the any-angle Boolean pipeline for docs/anyangle/figs/make_figs.py
+TRAPFIG.exe: trapfig_main.o $(LIBRARY) db/liblayoutdb.a
+	$(FORTRAN_COMPILER) $(FCFLAGS) trapfig_main.o $(LIBRARY) -o $@ $(LDFLAGS) $(LDLIBS)

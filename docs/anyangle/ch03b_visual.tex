@@ -1,0 +1,206 @@
+% Visual walkthrough of the any-angle Boolean pipeline. Every figure is drawn from the engine's
+% own intermediate data: src/TRAPFIG.exe dumps the edges, the snap-rounded fragments and the
+% result trapezoids of TrapMergeModule, and docs/anyangle/figs/make_figs.py plots them
+% (regenerate with: cd src && make -f Makefile.nvf TRAPFIG.exe && python3 ../docs/anyangle/figs/make_figs.py).
+\chapter{Visual Walkthrough: Booleans on Rotated Geometry}
+\label{ch:visual}
+
+This chapter follows one small example through the whole pipeline of Chapter~\ref{ch:merge_bool}:
+\begin{itemize}
+  \item operand $A$ is an L-shaped wire rotated by $15^\circ$;
+  \item operand $B$ is two crossing bars rotated by $30^\circ$ and $120^\circ$, so $B$ overlaps itself.
+\end{itemize}
+
+Each step below names the engine stage that does it and shows what that stage really produces. The pictures are plots of data dumped by \texttt{TRAPFIG.exe}: the same \texttt{TrapBuildEdges}, \texttt{TrapSnapRound} and \texttt{TrapBooleanPolygons} calls that \texttt{TRAPBOOL}, \texttt{TRAPCENSUS} and the CTR \texttt{var anyangle 1} path use. Coordinates are in database units (dbu). The grid lines are the integer lattice.
+
+\section{Step 1: Rotated Polygons and Oriented Edges}
+
+A rotated design is read once (\texttt{ldb\_polys\_load}). The rotation is applied in double precision and each vertex is rounded to the nearest integer, so every input vertex is a lattice point (Figure~\ref{fig:aa_input}a).
+
+\texttt{TrapBuildEdges} turns each polygon into oriented edges:
+\begin{itemize}
+  \item it first normalizes the polygon orientation, so the region lies to the left of a counter-clockwise boundary;
+  \item a non-horizontal edge is stored bottom-up ($y_1 < y_2$) with a winding contribution $w = +1$ or $-1$ (Figure~\ref{fig:aa_input}b);
+  \item horizontal edges carry $w = 0$ and only matter for event rows.
+\end{itemize}
+
+The contributions of $A$ and $B$ are packed into one 64-bit word, $w = w_A + 2^{32} w_B$. One sweep therefore tracks both operands at once, and $B$'s self-overlap (winding 2 where the bars cross) needs no special case.
+
+\begin{figure}[htbp]
+\centering
+\includegraphics[width=\textwidth]{docs/anyangle/figs/fig_aa_input.pdf}
+\caption{(a) The two operands: integer vertices after one rotation and one rounding. (b) The 14 oriented edges with the winding contribution of their own operand (blue: $w_A$, orange: $w_B$). Summing the contributions of the edges crossed by a ray gives the winding pair $(W_A, W_B)$ of any point.}
+\label{fig:aa_input}
+\end{figure}
+
+\section{Step 2: Joint Hobby Snap Rounding}
+
+The crossing of two lattice segments is a rational point (\texttt{×} in Figure~\ref{fig:aa_snap}a). The engine never stores it.
+
+\texttt{TrapSnapRound} works in four stages:
+\begin{enumerate}
+  \item it finds every proper crossing exactly, in a uniform cell grid where each pair is tested in exactly one cell;
+  \item it rounds each crossing half-up to the nearest integer point;
+  \item it declares the unit square around that point (and around every input vertex) a \emph{hot pixel};
+  \item it splits every edge that meets a hot pixel and reroutes the piece through the pixel centre (Figure~\ref{fig:aa_snap}b).
+\end{enumerate}
+
+The result is a set of \emph{fragments}: integer segments that meet only at their endpoints. Each fragment carries the packed winding of the edge it came from. Every fragment stays within the $L_\infty$ half-pixel tube of its original edge. That is the accuracy bound the CGAL and \texttt{gold\_check.py} regressions assert (Chapter~\ref{ch:verification}).
+
+$A$ and $B$ are rounded \emph{together}, once. This is why every Boolean of the pair sees exactly the same fragments, and why the area identities in Step~4 hold exactly.
+
+In the example:
+\begin{itemize}
+  \item the 14 edges have 12 proper crossings, which round to 11 distinct crossing pixels;
+  \item there are 24 hot pixels in all, counting the vertex pixels;
+  \item snap rounding produces 35 fragments.
+\end{itemize}
+
+\begin{figure}[htbp]
+\centering
+\includegraphics[width=\textwidth]{docs/anyangle/figs/fig_aa_snap.pdf}
+\caption{Zoom on the crossing cluster where the L-wire meets both bars. (a) Input edges and their exact crossings; red squares are the hot pixels. Two crossings near $(22, 15)$ round to the same pixel. (b) The fragments (solid) and the original edges (dotted grey). Every bend is at a pixel centre, so all fragment endpoints are integers.}
+\label{fig:aa_snap}
+\end{figure}
+
+\section{Step 3: The Predicate Sweep}
+
+Fragments do not cross, so the left-to-right order of the fragments cut by a horizontal line changes only at an \emph{event row}: a row where some fragment starts or ends (the dotted lines in Figure~\ref{fig:aa_sweep}).
+
+\texttt{TrapSweepUnion} and \texttt{TrapSweepMulti} sweep upward through the event rows. They keep the active fragments in a treap ordered by exact $x$, augmented with subtree winding sums. At an event row only the $x$-clusters that contain events are re-examined.
+
+Along a scan row, the prefix sum of the packed windings gives $(W_A, W_B)$ in every gap between active fragments. A Boolean operation is then just a predicate on that pair:
+\[
+\begin{array}{lll}
+\textsc{or}: W_A \ne 0 \lor W_B \ne 0 &
+\textsc{and}: W_A \ne 0 \land W_B \ne 0 &
+\textsc{not}: W_A \ne 0 \land W_B = 0 \\
+\textsc{xor}: (W_A \ne 0) \oplus (W_B \ne 0) &
+\textsc{bnota}: W_B \ne 0 \land W_A = 0. &
+\end{array}
+\]
+The coloured bars under the scan row in Figure~\ref{fig:aa_sweep} are the inside intervals of each predicate.
+
+The multi-op sweep evaluates all requested predicates in \emph{one} treap walk:
+\begin{itemize}
+  \item the order and the winding sums are shared by all predicates;
+  \item only the boundary flags and the open-trapezoid records are kept per predicate.
+\end{itemize}
+On heavy census bands of the rotated MW4x4 array this is about $3.5\times$ faster than one sweep per operation, with identical output.
+
+\begin{figure}[htbp]
+\centering
+\includegraphics[width=0.92\textwidth]{docs/anyangle/figs/fig_aa_sweep.pdf}
+\caption{The sweep at scan row $y = 14.5$, which has 8 active fragments. Each crossing point is labelled with its fragment's winding contribution. Below: the prefix sums $(W_A, W_B)$ in each gap and the inside intervals of the five predicates. The interval where $W = (0,1)$ belongs to \textsc{xor} and \textsc{bnota} but not to \textsc{and}. Where $(1,1)$ the point is inside both operands.}
+\label{fig:aa_sweep}
+\end{figure}
+
+\section{Step 4: Canonical Trapezoids}
+
+An inside interval of a scan row is bounded by two fragments. Its \emph{trapezoid} stays open while the two bounding \emph{lines} stay the same, and is emitted when either changes.
+
+The output is therefore \emph{canonical}: it depends only on the region, not on band or thread counts. Neighbouring trapezoids that share both lines are merged, and a cut is made only where a boundary line really changes. The engine checks this property in the band-invariance regression (\texttt{q\_bandinv}).
+
+Figure~\ref{fig:aa_results} shows the trapezoids of all five operations of the example; each trapezoid has its own colour and number.
+
+Twice the area of every result is an exact integer, and the Boolean identities hold exactly:
+\[
+\underbrace{1699}_{\textsc{or}} = \underbrace{297}_{\textsc{and}} + \underbrace{737}_{\textsc{not}} + \underbrace{665}_{\textsc{bnota}},
+\qquad
+\underbrace{1402}_{\textsc{xor}} = 737 + 665.
+\]
+The identities hold because all five operations see the same fragments and differ only in the predicate. The census of Chapter~\ref{ch:verification} relies on exactly this, at $10^{11}$ trapezoids.
+
+\begin{figure}[htbp]
+\centering
+\includegraphics[width=\textwidth]{docs/anyangle/figs/fig_aa_results.pdf}
+\caption{Result trapezoids of the five Booleans; the dashed outlines are the inputs. Titles give the trapezoid count and the exact $2A$. Each trapezoid is a horizontal slab between two integer rows whose sides lie on fragment lines, so the slanted sides follow the $15^\circ$ and $30^\circ$ geometry exactly.}
+\label{fig:aa_results}
+\end{figure}
+
+\section{Anatomy of One Result Trapezoid}
+
+Each trapezoid is stored as ten \texttt{int32} values (Section~\ref{sec:trapezoid}):
+\begin{itemize}
+  \item the rows $y_1 < y_2$;
+  \item for each side, a lattice line given by an anchor $(a_x, y_1 - k)$ and a primitive direction $(dx, dy)$.
+\end{itemize}
+
+The corners are rationals, never rounded. For example, the trapezoid in Figure~\ref{fig:aa_anatomy} has the corner $(87/16, 20)$. An individual trapezoid's $2A$ is generally not an integer ($11033/48$ here). Only the total over a region bounded by lattice segments is: for a polygon with integer vertices, $2A$ is an integer by the shoelace formula.
+
+Clipping the trapezoid at a row $y_c$ (for a band or a seam) re-anchors $(a_x, k)$. The line itself is unchanged, so repeated cuts never drift.
+
+\begin{figure}[htbp]
+\centering
+\includegraphics[width=\textwidth]{docs/anyangle/figs/fig_aa_anatomy.pdf}
+\caption{A result trapezoid of the example with its record. The squares are the side anchors $(a_x, y_1 - k)$, the highest lattice point of each line at or below $y_1$. The circles are the further lattice points of the steep right side, which has direction $(-1, 3)$.}
+\label{fig:aa_anatomy}
+\end{figure}
+
+\section{Seam Rows: Bands That Can Be Computed Apart}
+
+Snap rounding is a global operation: a crossing far away can add a hot pixel to an edge. Rows are therefore not independent by default.
+
+With seam rows every $G$ dbu (\texttt{MAGPARSER\_TRAP\_SEAM\_GRID}, plan D3), every edge also gets a hot pixel where it crosses a row $y = kG$. All fragments then end on those rows, and the rows between two seams can be rounded, swept and reduced without any other band:
+\begin{itemize}
+  \item out of core: \texttt{TrapBooleanBand};
+  \item on a cluster: the BandProgram of the scale plan.
+\end{itemize}
+The banded result is identical, trapezoid for trapezoid, to the one-pass seam result.
+
+The seams cost a slightly different rounding near the seam rows. In Figure~\ref{fig:aa_seam}, with $G = 8$, the \textsc{xor} has $2A = 1415$ instead of $1402$. The difference stays inside the half-pixel tube and is fixed for a given $G$.
+
+\begin{figure}[htbp]
+\centering
+\includegraphics[width=\textwidth]{docs/anyangle/figs/fig_aa_seam.pdf}
+\caption{\textsc{xor} trapezoids (a) in one pass, and (b) with seam rows every $G = 8$ dbu (red dashed). Every trapezoid in (b) lies between two seam rows, so each band can be computed by a different thread, process or host, and the results add up.}
+\label{fig:aa_seam}
+\end{figure}
+
+\section{Any Angle, Same Algorithm}
+
+The algorithm has no angle-specific case.
+
+Figure~\ref{fig:aa_angles} runs the same pair of shapes with $A$ and $B$ at these rotation angles:
+\begin{itemize}
+  \item $0^\circ/0^\circ$, where the result is boxes;
+  \item $15^\circ/30^\circ$, $30^\circ/75^\circ$, $37^\circ/53^\circ$ (non-standard angles), $45^\circ/45^\circ$ and $60^\circ/105^\circ$.
+\end{itemize}
+
+At every angle the identities $\textsc{or} = \textsc{and} + \textsc{not} + \textsc{bnota}$ and $\textsc{xor} = \textsc{not} + \textsc{bnota}$ hold exactly (\texttt{make\_figs.py} checks them). The exact areas are:
+
+\begin{center}
+\begin{tabular}{lrrrrrr}
+\toprule
+angles $A/B$ & $0/0$ & $15/30$ & $30/75$ & $37/53$ & $45/45$ & $60/105$ \\
+\midrule
+$2A$(\textsc{and}) & 304 & 297 & 363 & 416 & 448 & 330 \\
+$2A$(\textsc{xor}) & 1432 & 1402 & 1237 & 1147 & 1176 & 1297 \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\begin{figure}[htbp]
+\centering
+\includegraphics[width=\textwidth]{docs/anyangle/figs/fig_aa_angles.pdf}
+\caption{\textsc{and} (top) and \textsc{xor} (bottom) trapezoids of the example at six angle pairs. The areas differ between angles only because each rotation rounds the vertices to the lattice once.}
+\label{fig:aa_angles}
+\end{figure}
+
+\section{Real Rotated Layout}
+
+Figure~\ref{fig:aa_real} applies the same pipeline to an 8\,µm $\times$ 7\,µm window of the SKY130 design \texttt{SDT16S} rotated by $15^\circ$ and by $30^\circ$. The two layers are 65/20 (diffusion, $A$) and 66/20 (polysilicon, $B$).
+
+Polygons whose bounding box meets the window are loaded unmerged, exactly as the full-design run reads them. A single joint snap rounding and one multi-op sweep produce all five results:
+\begin{itemize}
+  \item at $15^\circ$: 216 \textsc{and} trapezoids and 906 \textsc{xor} trapezoids;
+  \item at $30^\circ$: 159 \textsc{and} trapezoids and 677 \textsc{xor} trapezoids.
+\end{itemize}
+The counts include trapezoids of polygons that extend past the window. Both angles satisfy the exact area identities.
+
+\begin{figure}[htbp]
+\centering
+\includegraphics[width=\textwidth]{docs/anyangle/figs/fig_aa_real.pdf}
+\caption{SDT16S rotated by $15^\circ$ (top) and $30^\circ$ (bottom): the inputs, then the \textsc{and} and \textsc{xor} trapezoids. Each coloured cell is one canonical trapezoid. Wide shapes split only where a boundary line changes, at a corner or a crossing.}
+\label{fig:aa_real}
+\end{figure}
