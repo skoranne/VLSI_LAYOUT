@@ -309,6 +309,8 @@ contains
     type(TrapMergeStats) :: st
     integer(int32) :: ops(1)
     real(real64) :: t0, tp, tb, ts
+    integer(int64) :: seam_g, band_rows
+    logical :: band_check
     t0 = omp_get_wtime()
     status = 0
     call layer_polys(A, npA, poA, xA, yA)
@@ -321,7 +323,38 @@ contains
     tp = omp_get_wtime()
     ops(1) = op
     st = TrapMergeStats()
-    call TrapBooleanPolygons(npA, poA, xA, yA, npB, poB, xB, yB, 1, ops, res, st, status)
+    call aa_seam_cfg(seam_g, band_rows, band_check)
+    if (seam_g > 0 .and. band_rows > 0) then
+       call TrapBooleanBanded(npA, poA, xA, yA, npB, poB, xB, yB, 1, ops, res, st, status, seam_g, band_rows)
+       if (band_check .and. status == 0) then
+          !> one-pass seam reference: the banded result must be identical trapezoid by trapezoid
+          block
+            type(TrapList) :: ref(1)
+            type(TrapMergeStats) :: st1
+            integer :: st_ref
+            integer(int64) :: hs1, hs2, hx1, hx2, i
+            st1 = TrapMergeStats()
+            call TrapBooleanPolygons(npA, poA, xA, yA, npB, poB, xB, yB, 1, ops, ref, st1, st_ref, seam=seam_g)
+            hs1 = 0; hs2 = 0; hx1 = 0; hx2 = 0
+            do i = 1, res(1)%n
+               hs1 = hs1 + trap_hash(res(1)%t(i)); hx1 = ieor(hx1, trap_hash(res(1)%t(i)))
+            end do
+            do i = 1, ref(1)%n
+               hs2 = hs2 + trap_hash(ref(1)%t(i)); hx2 = ieor(hx2, trap_hash(ref(1)%t(i)))
+            end do
+            if (res(1)%n == ref(1)%n .and. hs1 == hs2 .and. hx1 == hx2) then
+               write(*, '(A,I0,A,I0,A,I0)') 'BANDCHECK PASS op=', op, ' traps=', res(1)%n, ' bands=', st%bands
+            else
+               write(*, '(A,I0,A,I0,A,I0,A,I0)') 'BANDCHECK FAIL op=', op, ' banded traps=', res(1)%n, &
+                    ' one-pass traps=', ref(1)%n, ' bands=', st%bands
+            end if
+          end block
+       end if
+    else if (seam_g > 0) then
+       call TrapBooleanPolygons(npA, poA, xA, yA, npB, poB, xB, yB, 1, ops, res, st, status, seam=seam_g)
+    else
+       call TrapBooleanPolygons(npA, poA, xA, yA, npB, poB, xB, yB, 1, ops, res, st, status)
+    end if
     tb = omp_get_wtime()
     deallocate(poA, xA, yA, poB, xB, yB)
     if (status /= 0 .or. st%anomalies /= 0) then
@@ -356,6 +389,27 @@ contains
     call TrapReleaseArenas()
     r = malloc_trim(0_c_size_t)
   end subroutine aa_release_heap
+
+  !> Band-local snap rounding controls (plan D3):
+  !>   MAGPARSER_TRAP_SEAM_GRID=G  seam rows every G dbu (0/unset: classic one-pass rounding)
+  !>   MAGPARSER_TRAP_BAND_ROWS=m  compute in bands of m*G rows (needs G)
+  !>   MAGPARSER_TRAP_BAND_CHECK=1 also compute the one-pass seam result and compare (BANDCHECK)
+  subroutine aa_seam_cfg(g, m, chk)
+    integer(int64), intent(out) :: g, m
+    logical, intent(out) :: chk
+    character(len=32) :: v
+    integer :: ln, ist
+    g = 0; m = 0; chk = .false.
+    call get_environment_variable('MAGPARSER_TRAP_SEAM_GRID', v, ln, ist)
+    if (ist == 0 .and. ln > 0) read(v, *, iostat=ist) g
+    if (ist /= 0) g = 0
+    call get_environment_variable('MAGPARSER_TRAP_BAND_ROWS', v, ln, ist)
+    if (ist == 0 .and. ln > 0) read(v, *, iostat=ist) m
+    if (ist /= 0) m = 0
+    call get_environment_variable('MAGPARSER_TRAP_BAND_CHECK', v, ln, ist)
+    chk = (ist == 0 .and. ln > 0 .and. v(1:1) /= '0')
+    g = max(0_int64, g); m = max(0_int64, m)
+  end subroutine aa_seam_cfg
 
   logical function aa_profile()
     character(len=8) :: v

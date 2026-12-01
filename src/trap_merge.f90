@@ -120,7 +120,7 @@ module TrapMergeModule
   type(Sweep), allocatable, save :: g_sw(:)
 
   public :: TrapMergePolygons, TrapBuildEdges, TrapSnapRound, TrapSweepUnion
-  public :: TrapBooleanPolygons, TrapReleaseArenas
+  public :: TrapBooleanPolygons, TrapReleaseArenas, TrapBooleanBanded, TrapStitchSeams
   public :: TrapMergeStatsLine, TrapConcatEdges, TrapInside, wpack, wunpack, free_set
 
 
@@ -165,7 +165,7 @@ contains
   !> area(OR) + area(AND) = area(A') + area(B'), XOR = OR - AND, NOT = A' - AND, ...
   !> res(k) receives ops(k). st collects the shared stages; per-op sweep data is in res(k).
   subroutine TrapBooleanPolygons(npA, poffA, pxA, pyA, npB, poffB, pxB, pyB, nops, ops, res, &
-                                 st, status, nbands)
+                                 st, status, nbands, seam)
     integer(int64), intent(in) :: npA, poffA(:), pxA(:), pyA(:)
     integer(int64), intent(in) :: npB, poffB(:), pxB(:), pyB(:)
     integer, intent(in) :: nops
@@ -174,6 +174,7 @@ contains
     type(TrapMergeStats), intent(inout) :: st
     integer, intent(out) :: status
     integer, intent(in), optional :: nbands
+    integer(int64), intent(in), optional :: seam
     type(FragSet) :: EA, EB, E, F
     type(TrapMergeStats) :: sk
     real(real64) :: t0, t1
@@ -199,7 +200,11 @@ contains
     call free_set(EA); call free_set(EB)
     t1 = omp_get_wtime(); st%t_edges = t1 - t0
     st%edges = E%n
-    call TrapSnapRound(E, F, st)
+    if (present(seam)) then
+       call TrapSnapRound(E, F, st, seam=seam)
+    else
+       call TrapSnapRound(E, F, st)
+    end if
     call free_set(E)
     do k = 1, nops
        sk = TrapMergeStats()
@@ -214,6 +219,192 @@ contains
     call free_set(F)
     st%t_total = omp_get_wtime() - t0
   end subroutine TrapBooleanPolygons
+
+  !> Band-local snap rounding (plan D3): the same Booleans as TrapBooleanPolygons with seam
+  !> rows every `seam` dbu, computed band by band over horizontal bands of band_rows*seam rows.
+  !> Each band rounds only the edges meeting it (plus a 1-row halo) with TrapSnapRound in band
+  !> mode, sweeps them, and the bands' trapezoids are joined across the seam rows
+  !> (TrapStitchSeams). The result equals the one-pass seam result
+  !> (TrapBooleanPolygons(..., seam=seam)) for every band height: the property the out-of-core
+  !> and cluster band executors rely on.
+  subroutine TrapBooleanBanded(npA, poffA, pxA, pyA, npB, poffB, pxB, pyB, nops, ops, res, &
+                               st, status, seam, band_rows)
+    integer(int64), intent(in) :: npA, poffA(:), pxA(:), pyA(:)
+    integer(int64), intent(in) :: npB, poffB(:), pxB(:), pyB(:)
+    integer, intent(in) :: nops
+    integer(int32), intent(in) :: ops(:)
+    type(TrapList), intent(inout) :: res(:)
+    type(TrapMergeStats), intent(inout) :: st
+    integer, intent(out) :: status
+    integer(int64), intent(in) :: seam, band_rows
+    type(FragSet) :: EA, EB, E, Eb, Fb
+    type(TrapMergeStats) :: sk
+    type(Trapezoid), allocatable :: tb(:), grow(:)
+    integer(int64), allocatable :: nacc(:)
+    real(real64) :: t0
+    integer(int64) :: ymin, ymax, H, lo, hi, i, m, nb_band
+    integer :: k, st2
+    t0 = omp_get_wtime()
+    st%polygons = npA + npB
+    call TrapBuildEdges(npA, poffA, pxA, pyA, EA, status)
+    call TrapBuildEdges(npB, poffB, pxB, pyB, EB, st2)
+    status = max(status, st2)
+    do k = 1, nops
+       res(k)%op = ops(k); res(k)%n = 0
+       if (allocated(res(k)%t)) deallocate(res(k)%t)
+    end do
+    if (status /= 0 .or. seam <= 0) then
+       if (status == 0) status = 4
+       do k = 1, nops
+          allocate(res(k)%t(0))
+       end do
+       return
+    end if
+    call TrapConcatEdges(EA, EB, E)
+    call free_set(EA); call free_set(EB)
+    st%edges = E%n
+    do k = 1, nops
+       allocate(res(k)%t(1024))
+    end do
+    allocate(nacc(nops)); nacc = 0
+    if (E%n > 0) then
+       ymin = minval(E%y1(1:E%n)); ymax = maxval(E%y2(1:E%n))
+       H = max(1_int64, band_rows) * seam
+       lo = ymin - modulo(ymin, seam)                 ! floor to a seam row
+       nb_band = 0
+       do while (lo < ymax)
+          hi = lo + H
+          m = 0                                       ! edges meeting rows lo-1 .. hi+1
+          do i = 1, E%n
+             if (E%y2(i) >= lo - 1 .and. E%y1(i) <= hi + 1) m = m + 1
+          end do
+          if (m > 0) then
+             call alloc_set(Eb, m)
+             m = 0
+             do i = 1, E%n
+                if (E%y2(i) >= lo - 1 .and. E%y1(i) <= hi + 1) then
+                   m = m + 1
+                   Eb%x1(m) = E%x1(i); Eb%y1(m) = E%y1(i); Eb%x2(m) = E%x2(i); Eb%y2(m) = E%y2(i)
+                   Eb%w(m) = E%w(i)
+                end if
+             end do
+             sk = TrapMergeStats()
+             call TrapSnapRound(Eb, Fb, sk, seam=seam, rlo=lo, rhi=hi)
+             call free_set(Eb)
+             st%hot_pixels = st%hot_pixels + sk%hot_pixels
+             st%crossings = st%crossings + sk%crossings
+             st%anomalies = st%anomalies + sk%anomalies
+             do k = 1, nops
+                sk = TrapMergeStats()
+                call TrapSweepUnion(Fb, 0, tb, m, sk, ops(k))
+                st%anomalies = st%anomalies + sk%anomalies
+                if (m > 0) then
+                   if (nacc(k) + m > size(res(k)%t, kind=int64)) then
+                      allocate(grow(max(2*size(res(k)%t, kind=int64), nacc(k) + m)))
+                      grow(1:nacc(k)) = res(k)%t(1:nacc(k))
+                      call move_alloc(grow, res(k)%t)
+                   end if
+                   res(k)%t(nacc(k) + 1:nacc(k) + m) = tb(1:m)
+                   nacc(k) = nacc(k) + m
+                end if
+             end do
+             call free_set(Fb)
+          end if
+          nb_band = nb_band + 1
+          lo = hi
+       end do
+       st%bands = nb_band
+    end if
+    call free_set(E)
+    do k = 1, nops
+       call TrapStitchSeams(res(k)%t, nacc(k), seam)
+       res(k)%n = nacc(k)
+       st%traps = st%traps + nacc(k)
+    end do
+    st%t_total = omp_get_wtime() - t0
+  end subroutine TrapBooleanBanded
+
+  !> Join trapezoids that continue each other across a seam row (y = k*seam): same left and
+  !> right lattice lines and a%y2 == b%y1 on a seam row. Compacts t(1:n) in place.
+  !> Inside a band the sweep's stitch already made vertical runs maximal, so afterwards the
+  !> banded result has the representation of the one-pass result.
+  subroutine TrapStitchSeams(t, n, seam)
+    type(Trapezoid), intent(inout) :: t(:)
+    integer(int64), intent(inout) :: n
+    integer(int64), intent(in) :: seam
+    integer(int64), allocatable :: ke(:), ks(:), nxt(:)
+    integer(int32), allocatable :: ie(:), is(:)
+    logical, allocatable :: hasprev(:), alive(:)
+    integer(int64) :: i, ne, ns, a, b, j, m, cur
+    if (n < 2 .or. seam <= 0) return
+    allocate(ke(n), ks(n), ie(n), is(n), nxt(n), hasprev(n), alive(n))
+    ne = 0; ns = 0
+    do i = 1, n
+       if (modulo(int(t(i)%y2, int64), seam) == 0) then
+          ne = ne + 1; ke(ne) = seam_key(t(i), int(t(i)%y2, int64)); ie(ne) = int(i, int32)
+       end if
+       if (modulo(int(t(i)%y1, int64), seam) == 0) then
+          ns = ns + 1; ks(ns) = seam_key(t(i), int(t(i)%y1, int64)); is(ns) = int(i, int32)
+       end if
+    end do
+    if (ne > 1) call CompactSortPairs(ke, ie, ne)
+    if (ns > 1) call CompactSortPairs(ks, is, ns)
+    nxt = 0; hasprev = .false.
+    j = 1
+    do i = 1, ne
+       do while (j <= ns)
+          if (ks(j) >= ke(i)) exit
+          j = j + 1
+       end do
+       m = j
+       do while (m <= ns)
+          if (ks(m) /= ke(i)) exit
+          a = ie(i); b = is(m)
+          if (t(b)%y1 == t(a)%y2 .and. .not. hasprev(b)) then
+             if (same_line(t(a)%l, t(a)%y1, t(b)%l, t(b)%y1) .and. &
+                 same_line(t(a)%r, t(a)%y1, t(b)%r, t(b)%y1)) then
+                nxt(a) = b; hasprev(b) = .true.
+                exit
+             end if
+          end if
+          m = m + 1
+       end do
+    end do
+    alive = .true.
+    do i = 1, n
+       if (hasprev(i) .or. nxt(i) == 0) cycle
+       cur = i
+       do while (nxt(cur) /= 0)
+          cur = nxt(cur); alive(cur) = .false.
+       end do
+       t(i)%y2 = t(cur)%y2
+    end do
+    m = 0
+    do i = 1, n
+       if (.not. alive(i)) cycle
+       m = m + 1
+       if (m /= i) t(m) = t(i)
+    end do
+    n = m
+  contains
+    integer(int64) function seam_key(z, y) result(h)
+      type(Trapezoid), intent(in) :: z
+      integer(int64), intent(in) :: y
+      h = shiftr(mix64(mix64(mix64(mix64(line_c(z%l, int(z%y1, int64)) + z%l%dx) + z%l%dy) &
+                 + line_c(z%r, int(z%y1, int64)) + z%r%dx) + z%r%dy + y), 1)
+    end function seam_key
+    integer(int64) function line_c(sd, y1)
+      type(TrapSide), intent(in) :: sd
+      integer(int64), intent(in) :: y1
+      line_c = int(sd%ax, int64) * sd%dy - (y1 - sd%k) * sd%dx
+    end function line_c
+    logical function same_line(s1, y1a, s2, y1b)
+      type(TrapSide), intent(in) :: s1, s2
+      integer(int32), intent(in) :: y1a, y1b
+      same_line = s1%dx == s2%dx .and. s1%dy == s2%dy .and. &
+                  line_c(s1, int(y1a, int64)) == line_c(s2, int(y1b, int64))
+    end function same_line
+  end subroutine TrapStitchSeams
 
   !> Free the per-thread sweep arenas (kept between the bands of one operation; between
   !> operations they only pin the high-water mark of the largest band ever swept).
@@ -479,10 +670,20 @@ contains
     ustart(nu + 1) = n + 1
   end subroutine run_starts
 
-  subroutine TrapSnapRound(E, F, st)
+  !> Hobby snap rounding of the edge set E into fragments F.
+  !> seam (optional, > 0): every crossing of an edge with a row y = k*seam is a hot pixel too,
+  !>   so each edge is split at every seam row (plan D3, band-local snap rounding).
+  !> rlo, rhi (optional, with seam): band mode. Only hot pixels in pixel rows rlo..rhi are kept
+  !>   and only fragments between kept chain points are emitted; E must contain every edge that
+  !>   meets rows rlo-1..rhi+1. With rlo, rhi on seam rows the fragments equal the global
+  !>   (seam) result restricted to rlo <= y <= rhi, so bands can be rounded independently.
+  subroutine TrapSnapRound(E, F, st, seam, rlo, rhi)
     type(FragSet), intent(in) :: E
     type(FragSet), intent(inout) :: F
     type(TrapMergeStats), intent(inout) :: st
+    integer(int64), intent(in), optional :: seam, rlo, rhi
+    integer(int64) :: sg, wlo, whi, ks, ksn, ksd, kq, kr, npt_e
+    logical :: windowed
     type(CellGrid) :: g
     integer(int64) :: xmin, xmax, ymin, ymax, i, j, nr, nu, nhu, nhot0, nhot, ncross, ninexact
     integer(int64) :: u, p, q, ea, eb, h, cnt, tot, npairs, maxc, wbox, hbox, target
@@ -500,6 +701,13 @@ contains
 
     t0 = omp_get_wtime()
     nt = omp_get_max_threads()
+    sg = 0
+    if (present(seam)) sg = max(0_int64, seam)
+    windowed = present(rlo) .and. present(rhi)
+    wlo = -huge(wlo) / 4; whi = huge(whi) / 4          ! no overflow in wlo-1, whi+1
+    if (windowed) then
+       wlo = rlo; whi = rhi
+    end if
     if (E%n == 0) then
        call alloc_set(F, 0_int64); return
     end if
@@ -591,6 +799,35 @@ contains
     !$omp end do
     !$omp end parallel
     st%crossings = ncross; st%crossings_inexact = ninexact; st%pair_tests = npairs
+    ! ---- seam pixels: edge crossings with the rows y = k*sg (strictly inside the edge), the
+    ! exact point (x1 + (x2-x1)(y-y1)/(y2-y1), y) rounded half up like the crossings above
+    if (sg > 0) then
+       !$omp parallel default(shared) private(tid, i, ks, ksn, ksd, kq, kr, hx)
+       tid = omp_get_thread_num()
+       !$omp do schedule(dynamic, 4096)
+       do i = 1, E%n
+          if (E%y2(i) - E%y1(i) < 2) cycle
+          ks = (E%y1(i) + 1) / sg                       ! first k with k*sg > y1 (floor for y1 >= 0)
+          if (E%y1(i) + 1 < 0 .and. mod(E%y1(i) + 1, sg) /= 0) ks = ks - 1
+          if (ks * sg <= E%y1(i)) ks = ks + 1
+          do while (ks * sg < E%y2(i))
+             if (ks * sg >= wlo - 1 .and. ks * sg <= whi + 1) then
+                ksd = E%y2(i) - E%y1(i)
+                ksn = E%x1(i) * ksd + (E%x2(i) - E%x1(i)) * (ks * sg - E%y1(i))
+                kq = ksn / ksd; kr = ksn - kq * ksd
+                if (kr < 0) then
+                   kq = kq - 1; kr = kr + ksd
+                end if
+                hx = kq
+                if (kr >= ksd - kr) hx = hx + 1
+                call buf_push(tb(tid), (ks * sg + KB)*K31 + (hx + KB))
+             end if
+             ks = ks + 1
+          end do
+       end do
+       !$omp end do
+       !$omp end parallel
+    end if
     st%t_cross = omp_get_wtime() - t0; t0 = omp_get_wtime()
 
     ! ---- hot pixels: all vertices + rounded crossings, unique
@@ -621,6 +858,9 @@ contains
     do i = 1, nhot0
        if (i > 1) then
           if (hk(i) == hk(i - 1)) cycle
+       end if
+       if (windowed) then                                ! band mode: rows rlo..rhi only
+          if (hk(i) / K31 - KB < wlo .or. hk(i) / K31 - KB > whi) cycle
        end if
        nhot = nhot + 1
        hk(nhot) = hk(i)
@@ -701,15 +941,20 @@ contains
     end do
     hoff(1) = 0; foff(1) = 0
     do i = 1, E%n
-       foff(i + 1) = foff(i) + hoff(i + 1) + 1
+       ! chain = [start vertex] + hits + [end vertex]; in band mode a vertex outside rows
+       ! rlo..rhi is not a chain point (the seam pixel on the band edge takes its place)
+       npt_e = hoff(i + 1) + merge(1, 0, E%y1(i) >= wlo .and. E%y1(i) <= whi) &
+                           + merge(1, 0, E%y2(i) >= wlo .and. E%y2(i) <= whi)
+       foff(i + 1) = foff(i) + max(npt_e - 1, 0_int64)
        hoff(i + 1) = hoff(i) + hoff(i + 1)
     end do
     block
       type(FragSet) :: G
       integer(int64) :: nf, a, b, m, c, r, npt
       integer(int64), allocatable :: ptx(:), pty(:)
+      logical :: vin
       call alloc_set(G, foff(E%n + 1))
-      !$omp parallel default(shared) private(i, a, b, m, c, r, npt, ptx, pty, h, j, nf)
+      !$omp parallel default(shared) private(i, a, b, m, c, r, npt, ptx, pty, h, j, nf, vin)
       allocate(ptx(16), pty(16))
       !$omp do schedule(dynamic, 4096)
       do i = 1, E%n
@@ -718,8 +963,10 @@ contains
          if (npt > size(ptx, kind=int64)) then
             deallocate(ptx, pty); allocate(ptx(2*npt), pty(2*npt))
          end if
-         ptx(1) = E%x1(i); pty(1) = E%y1(i)
-         m = 1
+         m = 0
+         if (E%y1(i) >= wlo .and. E%y1(i) <= whi) then
+            m = 1; ptx(1) = E%x1(i); pty(1) = E%y1(i)
+         end if
          ! hot pixels sorted by (y, x) ascending; along the edge y is non-decreasing and x is
          ! monotone in the direction of dx, so reverse runs of equal y when dx < 0
          c = a
@@ -740,7 +987,10 @@ contains
             end if
             c = r + 1
          end do
-         m = m + 1; ptx(m) = E%x2(i); pty(m) = E%y2(i)
+         if (E%y2(i) >= wlo .and. E%y2(i) <= whi) then
+            m = m + 1; ptx(m) = E%x2(i); pty(m) = E%y2(i)
+         end if
+         vin = .true.
          do j = 1, m - 1
             nf = foff(i) + j
             if (pty(j) == pty(j + 1)) then

@@ -1,0 +1,13 @@
+program bandinv
+var temp_folder @WORK@/
+var temporary_layers 2
+var anyangle 1
+var trs_rules none
+decl hierdesign d = @DESIGN@
+decl memory m = nothing
+exec run m:u = d:@A@ + d:@B@
+exec run m:n = d:@A@ NOT m:u
+exec run m:a = d:@A@ * d:@B@
+exec run m:x = m:u ^ m:a
+exec run m:y = m:x NOT d:@B@
+end

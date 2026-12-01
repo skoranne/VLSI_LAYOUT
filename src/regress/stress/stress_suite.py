@@ -41,6 +41,7 @@ def cases():
         # ---- quick (minutes): run before every acceptance test
         case('q_cgal_gold_clips', 'quick', '', '', script=[os.path.join(HERE, 'cgal_gold', 'run_cgal_gold.sh'),
                                                              '--xcheck', '12']),
+        case('q_bandinv', 'quick', '', '', script=[os.path.join(HERE, 'bandinv', 'run_bandinv.sh')]),
         case('q_sdt_r000_box4', 'quick', L4, 'quick', design=SDT),
         case('q_sdt16s_r090_aa', 'quick', L2, 'quick', design=SDT16S % 90, anyangle=True),
         case('q_sdt16s_r015_aa', 'quick', L2, 'quick', design=SDT16S % 15, anyangle=True, thin='auto'),

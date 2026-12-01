@@ -186,7 +186,25 @@ program trapbool_main
        ' threads=', omp_get_max_threads(), ' unit=', unit, ' A=', lay(1), '/', dt(1), ' B=', lay(2), '/', dt(2)
   allocate(res(nops))
   st = TrapMergeStats()
-  call TrapBooleanPolygons(npA, poffA, pxA, pyA, npB, poffB, pxB, pyB, nops, ops, res, st, status, nbands)
+  block
+    character(len=32) :: ev
+    integer :: evl, evs
+    integer(int64) :: sg, br
+    sg = 0; br = 0
+    call get_environment_variable('MAGPARSER_TRAP_SEAM_GRID', ev, evl, evs)
+    if (evs == 0 .and. evl > 0) read(ev, *, iostat=evs) sg
+    call get_environment_variable('MAGPARSER_TRAP_BAND_ROWS', ev, evl, evs)
+    if (evs == 0 .and. evl > 0) read(ev, *, iostat=evs) br
+    if (sg > 0 .and. br > 0) then
+       write(*, '(a,i0,a,i0)') 'TRAPBOOL banded seam=', sg, ' band_rows=', br
+       call TrapBooleanBanded(npA, poffA, pxA, pyA, npB, poffB, pxB, pyB, nops, ops, res, st, status, sg, br)
+    else if (sg > 0) then
+       write(*, '(a,i0)') 'TRAPBOOL seam=', sg
+       call TrapBooleanPolygons(npA, poffA, pxA, pyA, npB, poffB, pxB, pyB, nops, ops, res, st, status, nbands, seam=sg)
+    else
+       call TrapBooleanPolygons(npA, poffA, pxA, pyA, npB, poffB, pxB, pyB, nops, ops, res, st, status, nbands)
+    end if
+  end block
   if (status /= 0) then
      write(*, '(a,i0)') 'TRAPBOOL status=', status; stop 1
   end if

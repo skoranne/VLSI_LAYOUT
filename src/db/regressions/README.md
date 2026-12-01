@@ -117,3 +117,19 @@ Writes a wrapper OASIS (cell placed at integer offsets `round(R*(ORIGIN+i*STEP))
 repetition), checks the extent against int32 and (with `var anyangle 1`) the 2^30 trapezoid range,
 then loads it like `decl hierdesign d = LIB.oas wrapper.oas`. MW4x4 16x16 at 15 deg: extent
 (-59726138,-48258;186285272,272656037), identical to KLayout's bbox of the wrapper.
+
+### Band-local snap rounding (plan D3, `src/regress/stress/bandinv/`)
+Hobby snap rounding is global, so cutting a layout into bands would normally change the result.
+With seam rows every G dbu (`MAGPARSER_TRAP_SEAM_GRID=G`), each edge's crossing with y = kG is
+an extra hot pixel (rounded half up like ordinary crossings). That splits every chain at the
+seams, so a band of whole G rows can be rounded on its own: `TrapSnapRound(..., seam, rlo, rhi)`
+takes the edges meeting rows rlo-1..rhi+1 and keeps only the hot pixels and chain points inside
+the band. `TrapBooleanBanded` (`MAGPARSER_TRAP_BAND_ROWS=m`, bands of m*G rows) sweeps each band,
+then `TrapStitchSeams` joins trapezoids across the seams. The banded result is identical,
+trapezoid for trapezoid, to the one-pass seam result for every m. This is the property the
+out-of-core and cluster band executors rely on.
+- `MAGPARSER_TRAP_BAND_CHECK=1` computes both and prints `BANDCHECK PASS|FAIL` for each op.
+- `TRAPBOOL.exe` uses the same environment variables.
+- `run_bandinv.sh [MAGPARSER.exe] [workdir]`: SDT16S at 15°/30°/45° with G = 1024..65536 and m = 1..50. It is in stress tier quick (`q_bandinv`).
+- Seam results also pass the gold checks: all 212 clips with G=8, m=3 stay within the H <= 1/2 tube in both `gold_check.py` and CGAL.
+- Without the variables, nothing changes: the classic one-pass rounding is used.
