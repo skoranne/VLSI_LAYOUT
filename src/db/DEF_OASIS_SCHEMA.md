@@ -1,0 +1,174 @@
+# LEF/DEF in OASIS: the data-lake schema (version 1)
+
+`db_def2oasis` writes a DEF design, its LEFs and the library GDS into one OASIS file.
+`db_oasis2def` reads that file back into the DEF and the LEFs. Nothing is lost:
+
+- **DEF.** DEF → OASIS → DEF is semantically equal (`regressions/def2oas_rt/defdiff.py`).
+- **LEF.** The LEFs come back token-for-token.
+- **OASIS.** Converting the rebuilt DEF and LEFs again gives a byte-identical OASIS.
+- **KLayout.** Ordinary tools see the expected geometry. The layers follow the KLayout LEF/DEF
+  `.map` used by the flow, vias are `VIA_<name>` cells, and component names use property 61.
+  On SDT_16 a KLayout XOR against the flow's `*.klayout.gds` is 0 on every layer, and the labels match.
+
+Property names, flag bits and value layouts are defined once, in `def_oasis_schema.hpp` (namespace `dos`).
+The LEF/DEF model and the parsers and writers are in `lefdef_model.{hpp,cpp}`.
+
+## Principle: geometry is authoritative, text fills the rest
+
+Whatever has geometry is stored as geometry. The reader takes these values from the OASIS records,
+not from text:
+
+- component location and orientation;
+- every wire point and extension;
+- via positions and orientations;
+- RECT patches;
+- special-net POLYGON/RECT/VIA forms;
+- placed pin shapes.
+
+A record whose geometry is only a *view* of token data carries `DEF_DERIVED` and is ignored on read.
+Examples are the DIEAREA box, pin labels, extra map targets of a shape, and the fallback geometry
+of a segment kept as text.
+
+Statements without geometry are kept as canonical token text, in their original order. These
+include ROW, TRACKS, VIAS, REGIONS, GROUPS, SCANCHAINS, BLOCKAGES, FILLS, NONDEFAULTRULES,
+PROPERTYDEFINITIONS, BEGINEXT, net and component `+` clauses, and every LEF statement. Unknown
+clauses are kept verbatim, so nothing is dropped.
+
+## Layers
+
+The KLayout `.map` (`--map`, for example `regressions/def2oas_rt/data/sky130A.map`) assigns the
+layers. Without a map a built-in SKY130 default is used.
+
+| Data | Purpose in the map |
+|------|--------------------|
+| Regular wires | NET |
+| Special wires | SPNET |
+| Vias | VIA |
+| Pins | PIN (every target) |
+| Labels | LABEL, at the centre of the last pin shape per layer, with the name unescaped |
+| LEF abstracts | LEFPIN, LEFOBS |
+| Die area | DIEAREA |
+
+The map text is stored as the `LEFDEF_LAYERMAP` file property, so the reader needs no map.
+
+## Cells
+
+| Cell | Content | Properties |
+|------|---------|-----------|
+| library cells (`--cells`) | full copy of the GDS cell (boxes, polygons, paths, texts, AREFs) | none |
+| missing masters | empty cell (LEF abstract still available) | none |
+| `VIA_<name>` | via geometry (DEF VIAS, LEF VIA, or VIARULE-generated incl. PATTERN) | `DEF_VIA [name, "DEF"/"LEF", text]` |
+| `<macro>$LEF` | LEF PIN/OBS shapes on LEFPIN/OBS layers; pin-name texts on LEFLABEL | `LEF_MACRO [name, file#, item#]`; shapes `LEF_SHAPE [pin \| "OBS", layer]` |
+| top (= DESIGN) | see below | `DEF_ITEM`, `DEF_NETREC`, `DEF_PINREC`, `DEF_COMPREC` |
+
+## File properties
+
+- `LEFDEF_SCHEMA [1, "DEF2OASIS"]`
+- `LEFDEF_LAYERMAP [map text]`
+- `LEF_FILE [file#, path]`
+- `LEF_ITEM [file#, item#, text]`: each top-level LEF statement or block, verbatim. These include
+  UNITS, LAYER, VIA, VIARULE, SITE, NONDEFAULTRULE, MACRO, PROPERTYDEFINITIONS and EXTENSIONS.
+  `db_oasis2def --lef-dir` writes the files back.
+
+## Top-cell properties
+
+- `DEF_ITEM`: the DEF in statement order.
+  - `[i, "STMT", text]`
+  - `[i, "SECTION", sec, header]` with `[i, "REC", sec, rec#, text]`: a generic section, records as text.
+  - `[i, "MSECTION", sec, header]`: COMPONENTS, PINS, NETS or SPECIALNETS. Its records are
+    rebuilt from the data below, assigned in order by the header counts.
+- `DEF_NETREC [net#, name, special, nconns, conn..., item...]`. Each item is one of:
+  - a clause text;
+  - `@R`: the position of a routing clause;
+  - `@SEG k text`: a segment that cannot be geometry, such as SUBNET or VPIN wiring, kept as text.
+- `DEF_PINREC [pin#, name, item...]`. Each item is one of:
+  - a clause text;
+  - `@PORT`;
+  - `@S`: a placed shape, whose geometry is in the shapes;
+  - `@ST text`: a shape of an unplaced pin;
+  - `@P STATUS x y ORIENT`.
+- `DEF_COMPREC [comp#, name, macro, item...]`: a component with no location.
+
+## Element properties
+
+- **Component placements:**
+  - `S_GDS_PROPERTY [61, name]`;
+  - `DEF_COMP [comp#, name, item...]`, where `@PLACE STATUS` marks where the placement clause stood.
+  - Orientation comes from the transform. The DEF lower-left is the transform origin plus the
+    rotated LEF SIZE/ORIGIN box.
+- **Pin shapes:** `DEF_PIN [pin#, port#, shape#, copy#, kind (0 LAYER, 1 POLYGON, 2 VIA), layer|via, mods, (POLYGON: x0 y0 x1 y1)]`.
+  - Copy 0 is read back. Local coordinates are the inverse of the port placement.
+  - A pin VIA is a placement of `VIA_<name>`.
+- **Net records:** every PATH, via PLACEMENT, RECT box or geometry-form polygon of a wire carries
+  `DEF_NET [net name, net#, seg#, elo, ehi, flags, extra...]`.
+  - `seg#` is the wire segment, either the first one or one introduced by `NEW`.
+  - `elo..ehi` is the element range the record covers.
+  - A PATH has 2 points: one DEF segment, centre line, half-width. The path extensions are the
+    DEF extensions: half-width for regular nets (or LEF WIREEXTENSION), 0 for special nets, or the explicit `( x y ext )` value.
+  - The first record of a segment also carries
+    `DEF_WSEG [net#, seg#, clause#, status, shield net, NEW, layer, width, SHAPE, STYLE, TAPER|TAPERRULE, MASK, geo, via, orient]`.
+    geo is 0 for the routing-point form, 1 for `+ POLYGON`, 2 for `+ RECT` and 3 for `+ VIA`.
+  - Records are sorted by `(seg#, elo)`, so the DEF connectivity order survives record
+    reordering by other tools.
+
+Flags (`dos::F_*`):
+
+| bit | name | meaning |
+|-----|------|---------|
+| 1 | LEAD | record also introduces the point element before it |
+| 2 | LEAD_VIRTUAL | that element is `VIRTUAL ( x y )` |
+| 4 / 8 | LEAD_EXT / END_EXT | explicit extension at start / end (value = the path's extension) |
+| 16 / 32 | LEAD_MASK / MASK | `MASK n` (extra value) |
+| 64 | ORIENT | via written with an orientation |
+| 128..1024 | LEAD_STARX/Y, STARX/Y | point written with `*` |
+| 2048 | GEO | special geometry form |
+| 4096 | DO | via array `DO nx BY ny STEP dx dy` (extra values) |
+
+Extra values follow the flags, in this order:
+
+1. lead mask;
+2. mask;
+3. DO `nx ny dx dy`;
+4. RECT anchor `x y` (RECT patches);
+5. POLYGON first two vertices (geometry-form polygons).
+
+OASIS writers may rotate or reverse a polygon. The reader restores the DEF vertex order from those
+two vertices.
+
+## Long strings
+
+KLayout's OASIS reader asserts that every string inside a CBLOCK is shorter than 32 KiB. A big LEF
+MACRO block can exceed that, so the writer splits every string value longer than 8000 bytes
+(`dos::kMaxStr`). The pieces are a first chunk followed by continuation values `"@C <rest>"`.
+Readers join them back with `dos::join_continuations`. The text of a long LEF or DEF item is
+therefore spread over several values.
+
+## Tools
+
+```
+db_def2oasis in.def[.gz] out.oas --lef tech.lef [--lef cells.lef ...] [--cells lib.gds ...] [--map m.map]
+             [--no-abstracts] [--check-connectivity] [--cblock-mb N] [--no-strict]
+             [--rewrite-def out.def] [--rewrite-lef DIR]
+db_oasis2def in.oas out.def [--lef-dir DIR] [--top CELL]
+```
+
+- `--check-connectivity` runs a union-find per net. It joins wires, via metals, DEF pin shapes and
+  the LEF pin shapes of the connected instances, and reports every routed net that is not one
+  component.
+- `--rewrite-def` and `--rewrite-lef` write the model straight back, as a parser check.
+
+Regression: `regressions/def2oas_rt/run_roundtrip.sh [--klayout] [workdir]`. It covers:
+
+- `data/coverage.def`, which uses every LEF/DEF 5.8 construct;
+- `data/bubblesort.def.gz`, a small routed SKY130 design (1,094 components, 1,130 nets), with
+  connectivity and, with `--klayout`, a KLayout XOR of the DEF and of the rebuilt DEF against OAS1.
+  These two cases need nothing outside the repository: `data/sky130_mini` is the SKY130 hd library
+  cut down to the cells they use, made by `make_mini_lib.py`. They run in about 15 seconds;
+- SDT_16 (221k components, 51k nets);
+- with `--klayout`, the XOR against the flow GDS of OAS1 and of the rebuilt DEF read by KLayout's own
+  LEF/DEF reader.
+
+`regressions/def2oas_rt/run_corpus.py LIST WORKDIR` runs the same round trip and KLayout XOR over a
+list of DEFs. Each design can have its own LEFs, library and macro GDS, and flow GDS.
+
+Not converted to geometry: SUBNET and VPIN wiring, which is kept as text with a warning.
