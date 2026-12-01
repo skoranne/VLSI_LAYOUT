@@ -38,6 +38,7 @@ module ControlModule
   use TechStackModule
   use PropOasisModule
   use AnyAngleOpsModule
+  use ArrayStmtModule, only: ArrayDeclToHier
   use iso_fortran_env, only: int32, int64, real64
   implicit none
   public :: ParseControlFile, GetLayerFromDBName
@@ -112,7 +113,13 @@ contains
              call LoadLayoutDBFileHier(load_design, MAX_LAYERS)
           end if
        end if
-       if( AnyAngleEnabled() ) call LoadAnyAngleLayers(load_design, fn)
+       if( AnyAngleEnabled() ) then
+          if( nlibs > 0 .and. present(lib_files) ) then
+             call LoadAnyAngleLayers(load_design, fn, lib_files, nlibs)
+          else
+             call LoadAnyAngleLayers(load_design, fn)
+          end if
+       end if
        call PostProcessDesign(load_design, MAX_LAYERS, min(hash_nitems(load_design%ht), MAX_LAYERS), filtered)
     else
        if( filtered ) then
@@ -124,16 +131,19 @@ contains
   end subroutine LoadDesignFileByExtHier
 
   subroutine ExpandEnvVars(s)
+    ! Expand $NAME, ${NAME} and ${NAME:-default} in s. The output length is tracked
+    ! explicitly: appending with trim(out)//c dropped every blank (c == ' '), which merged
+    ! all arguments of oasout/propdump/defcheck/tech into a single token.
     character(len=*), intent(inout) :: s
     character(len=4096) :: out, vname, defval, vval
-    integer :: i, n, j, k, vlen, st
+    integer :: i, n, j, k, vlen, st, no
     logical :: has_default
-    out = ''; i = 1; n = len_trim(s)
+    out = ''; no = 0; i = 1; n = len_trim(s)
     do while (i <= n)
       if (s(i:i) == '$') then
         if (i < n .and. s(i+1:i+1) == '{') then
           j = index(s(i+2:n), '}')
-          if (j == 0) then; out = trim(out)//s(i:i); i = i+1; cycle; end if
+          if (j == 0) then; call put(s(i:i)); i = i+1; cycle; end if
           j = i+1+j  ! position of '}'
           vname = s(i+2:j-1)
           has_default = .false.; defval = ''
@@ -145,11 +155,11 @@ contains
           end if
           call get_environment_variable(trim(vname), vval, vlen, st)
           if (st == 0 .and. vlen >= 0) then
-            out = trim(out)//vval(1:vlen)
+            call put(vval(1:vlen))
           else if (has_default) then
-            out = trim(out)//trim(defval)
+            call put(trim(defval))
           else
-            out = trim(out)//s(i:j)
+            call put(s(i:j))
           end if
           i = j+1
         else
@@ -162,22 +172,30 @@ contains
               exit
             end if
           end do
-          if (j == i+1) then; out = trim(out)//'$'; i=i+1; cycle; end if
+          if (j == i+1) then; call put('$'); i = i+1; cycle; end if
           vname = s(i+1:j-1)
           call get_environment_variable(trim(vname), vval, vlen, st)
           if (st == 0 .and. vlen >= 0) then
-            out = trim(out)//vval(1:vlen)
+            call put(vval(1:vlen))
           else
-            out = trim(out)//s(i:j-1)
+            call put(s(i:j-1))
           end if
           i = j
         end if
       else
-        out = trim(out)//s(i:i)
+        call put(s(i:i))
         i = i+1
       end if
     end do
-    s = trim(out)
+    s = out(1:no)
+  contains
+    subroutine put(t)
+      character(len=*), intent(in) :: t
+      integer :: m
+      m = min(len(t), len(out) - no)
+      if (m > 0) out(no+1:no+m) = t(1:m)
+      no = no + max(m, 0)
+    end subroutine put
   end subroutine ExpandEnvVars
 
   subroutine ensure_layer_capacity(d, idx)
@@ -846,6 +864,11 @@ contains
              else
                 write(*,*) 'WARNING: VAR not parsed correctly on line: ', line_number
              end if             
+          else
+             ! Unknown names used to be ignored silently (e.g. `var debug 1` instead of
+             ! `var debug_verbosity 1`), which hides typos in self-checking control files.
+             write(*,'(A,A,A,I0)') 'WARNING: unknown VAR ', trim(rest(1:pos-1)), &
+                  ' ignored on line: ', line_number
           end if          
           cycle read_loop
        case ('decl')
@@ -854,6 +877,18 @@ contains
           ! Further logic to parse types (int, real, design, etc.)
           pos = index( rest, ' ' )
           !write(*,*) 'KW (design/output/memory) = ', trim(rest(1:pos-1))
+          if( trim(rest(1:pos-1)) == 'arraydesign' ) then
+             !> decl arraydesign d = LIB.oas COLS c ROWS r [ROT deg] ...: write the (rotated) array
+             !> wrapper, then load it exactly like `decl hierdesign d = LIB.oas wrapper.oas`.
+             block
+               character(len=2048) :: aspec, hspec
+               aspec = adjustl(rest(pos+1:))
+               call ExpandEnvVars(aspec)
+               call ArrayDeclToHier(trim(aspec), trim(TEMPORARY_FOLDER), AnyAngleEnabled(), hspec)
+               rest = 'hierdesign '//trim(hspec)
+               pos = index( rest, ' ' )
+             end block
+          end if
           if( trim(rest(1:pos-1)) == 'output' ) then
              rest = adjustl(rest(pos+1:))             
              pos = index( rest, ' ' )
@@ -1296,6 +1331,9 @@ contains
                    else if( aa_any ) then
                       write(*,'(A,A,A,I0)') 'ERROR: operator ', operator_char, &
                            ' is not supported on any-angle layers; result cleared. Line: ', line_number-1
+                      ! A cleared result would make a later ASSERT_ZERO pass vacuously: in a
+                      ! self-checking run (abort_on_assert_zero > 0) this must stop the run.
+                      if( abort_on_assert_zero > 0 ) error stop "ERROR: unsupported any-angle operator in self-checking run"
                       call ClearLayer( lhs_layer )
                       banded_done = .true.
                    end if
@@ -1572,6 +1610,27 @@ contains
                            call CopyLayer( lhs_layer, rhs1_layer )
                            call MergeHealLayer( lhs_layer )
                            banded_done = .true.
+                        else if( aa_any .and. primary_operator == 'ASSERT_THIN' ) then
+                           !> m:az = X ASSERT_THIN nothing k : X may only consist of slivers thinner
+                           !> than 2k dbu (X SHRINK k is empty). Chained Booleans on rotated data are
+                           !> snap-rounded once per level, so an identity of depth k can leave such
+                           !> slivers; exact identities must keep using ASSERT_ZERO.
+                           read(rest, *, iostat=ios) buf1, buf2, ivar1
+                           if( ios /= 0 .or. ivar1 < 1 ) error stop "ASSERT_THIN needs: X ASSERT_THIN nothing k (k >= 1 dbu)"
+                           if( rhs1_layer%n_traps > 0 .or. rhs1_layer%n_used > 0 ) then
+                              call AnyAngleMorph( rhs1_layer, lhs_layer, ivar1, ivar1, ivar1, ivar1, .true., aa_status )
+                              if( aa_status /= 0 .or. lhs_layer%n_traps > 0 .or. lhs_layer%n_used > 0 ) then
+                                 write(*,'(A,I5,A,I0,A,I0,A,I0,A)') '************ ASSERT_THIN fail on layer. Line: ', &
+                                      line_number-1, ' k=', ivar1, ' input traps=', rhs1_layer%n_traps, &
+                                      ' residual traps=', lhs_layer%n_traps, ' **********************'
+                                 if( abort_on_assert_zero > 1 ) error stop "ERROR: ASSERT_ZERO variable > 1"
+                              else
+                                 write(*,'(A,I0,A,I0,A)') 'INFO: ASSERT_THIN pass: ', rhs1_layer%n_traps, &
+                                      ' sliver traps thinner than 2*', ivar1, ' dbu'
+                              end if
+                              call ClearLayer( lhs_layer )
+                           end if
+                           banded_done = .true.
                         else if( aa_any .and. primary_operator == 'ASSERT_ZERO' ) then
                            if( rhs1_layer%n_traps > 0 ) then
                               write(*,'(A,I5,A)') '************ ASSERT_ZERO fail on layer. Line: ', line_number-1, &
@@ -1582,6 +1641,7 @@ contains
                         else if( aa_any ) then
                            write(*,'(A,A,A,I0)') 'ERROR: operator ', primary_operator, &
                                 ' is not supported on any-angle layers; result cleared. Line: ', line_number-1
+                           if( abort_on_assert_zero > 0 ) error stop "ERROR: unsupported any-angle operator in self-checking run"
                            call ClearLayer( lhs_layer )
                            banded_done = .true.
                         end if
@@ -1646,7 +1706,11 @@ contains
                      end if
                      if( .not. banded_done ) then
                      if( associated( rhs1_layer ) ) then
-                        call LayerExpand( rhs1_layer )
+                        ! ASSERT_ZERO only counts boxes and GROW only reads them: building the
+                        ! R-tree of a 100M-box input there was pure overhead (later ops that need
+                        ! a tree rebuild it lazily through EnsureLayerRTree).
+                        call LayerExpand( rhs1_layer, build_tree = .not. ( primary_operator == 'ASSERT_ZERO' &
+                             .or. primary_operator == 'GROW' ) )
                         if( rhs1_layer%n_used == 0 ) call RestoreSnapToLayer( rhs1_layer, rhs1_layer%fileName )
                      end if
                      if( associated( rhs2_layer ) ) then
@@ -1658,6 +1722,8 @@ contains
                         call touch_layers( lhs_layer, rhs1_layer, rhs2_layer )
                      end if
 
+                     !> a box (rectilinear) layer has no snap-rounding slivers: ASSERT_THIN is exact there
+                     if( primary_operator == 'ASSERT_THIN' ) primary_operator = 'ASSERT_ZERO'
                      select case (primary_operator)
                      case('OR2')
                         call CalculateOR( rhs1_layer, rhs2_layer, lhs_layer )
@@ -2370,7 +2436,7 @@ contains
                 nmapped = 0
                 do i = 1, min( hash_nitems( dbs(idb)%ht ), size( dbs(idb)%layers ) )
                    L => dbs(idb)%layers(i)
-                   call LayerExpand( L )
+                   call LayerExpand( L, build_tree=.false. )     !> the writer streams boxes only
                    if( L%n_used == 0 ) cycle
                    lname = trim( dbs(idb)%layerNames(i) )
                    if( len(lname) > 4 ) then

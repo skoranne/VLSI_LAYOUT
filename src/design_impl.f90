@@ -131,8 +131,11 @@ contains
          do k = 1, num_boxes
             boxK = input_layer%layer_boxes(k)
             if( box_interact( input_box, boxK ) ) then
-               tempBox = input_box * boxK
-               if( tempBox%is_valid() ) call push_box( tempBox, output_layer )
+               ! inline intersection: the class(Box) operator(*) / is_valid type-bound calls in
+               ! this per-tile task loop are the ifx RTTI-prologue hazard noted in AGENTS.md
+               tempBox%x1 = max( input_box%x1, boxK%x1 ); tempBox%y1 = max( input_box%y1, boxK%y1 )
+               tempBox%x2 = min( input_box%x2, boxK%x2 ); tempBox%y2 = min( input_box%y2, boxK%y2 )
+               if( tempBox%x1 < tempBox%x2 .and. tempBox%y1 < tempBox%y2 ) call push_box( tempBox, output_layer )
             end if
          end do
       else
@@ -151,8 +154,11 @@ contains
                   do k = currNode%ChildStart, c_end
                      boxK = input_layer%layer_boxes(k)
                      if( box_interact( input_box, boxK ) ) then
-                        tempBox = input_box * boxK
-                        if( tempBox%is_valid() ) call push_box( tempBox, output_layer )
+                        ! inline intersection: the class(Box) operator(*) / is_valid type-bound calls in
+                        ! this per-tile task loop are the ifx RTTI-prologue hazard noted in AGENTS.md
+                        tempBox%x1 = max( input_box%x1, boxK%x1 ); tempBox%y1 = max( input_box%y1, boxK%y1 )
+                        tempBox%x2 = min( input_box%x2, boxK%x2 ); tempBox%y2 = min( input_box%y2, boxK%y2 )
+                        if( tempBox%x1 < tempBox%x2 .and. tempBox%y1 < tempBox%y2 ) call push_box( tempBox, output_layer )
                      end if
                   end do
                else
@@ -347,7 +353,7 @@ contains
       call PreprocessLayer( output_layer )
    end subroutine CreateEXTENT
 
-#if defined(_CUDA) || defined(__NVCOMPILER_LLVM__)
+#if defined(MAGPARSER_OFFLOAD)
    module function CalculateOverlapCount( input_layer_A ) result( interaction_count )
       type(Layer), intent(inout) :: input_layer_A
       integer(kind=int64) :: interaction_count, N, total_nodes
@@ -405,7 +411,7 @@ contains
    end function CalculateOverlapCount
 #endif
 
-#if defined(_CUDA) || defined(__NVCOMPILER_LLVM__)
+#if defined(MAGPARSER_OFFLOAD)
    module function CalculateSingletonCount( input_layer, is_singleton ) result( interaction_count )
       type(Layer), intent(inout) :: input_layer
       integer(kind=int64) :: interaction_count, N, total_nodes
@@ -673,7 +679,7 @@ contains
        type(Layer),      intent(inout) :: output_layer
        integer(kind=K_COORDINATE_KIND), intent(in)   :: ivar(4)
        integer(kind=int64), parameter :: K_COORD_LIM = int(huge(0_K_COORDINATE_KIND), int64)
-       integer(kind=int64) :: i, n, e, nn, w, s, nx1, ny1, nx2, ny2
+       integer(kind=int64) :: i, n, e, nn, w, s, nx1, ny1, nx2, ny2, nclamp
        n = input_layer%n_used
        if( n == 0 ) then
           call ClearLayer( output_layer )
@@ -686,18 +692,24 @@ contains
        output_layer%n_used = n
        e = int(ivar(1), int64); nn = int(ivar(2), int64)
        w = int(ivar(3), int64); s  = int(ivar(4), int64)
-       !$omp parallel do if(n >= 4096) private(i, nx1, ny1, nx2, ny2) schedule(static)
+       nclamp = 0
+       !$omp parallel do if(n >= 4096) private(i, nx1, ny1, nx2, ny2) schedule(static) reduction(+:nclamp)
        do i = 1, n
-          nx1 = max(-K_COORD_LIM, min(K_COORD_LIM, int(input_layer%layer_boxes(i)%x1, int64) - w))
-          nx2 = max(-K_COORD_LIM, min(K_COORD_LIM, int(input_layer%layer_boxes(i)%x2, int64) + e))
-          ny1 = max(-K_COORD_LIM, min(K_COORD_LIM, int(input_layer%layer_boxes(i)%y1, int64) - s))
-          ny2 = max(-K_COORD_LIM, min(K_COORD_LIM, int(input_layer%layer_boxes(i)%y2, int64) + nn))
+          nx1 = int(input_layer%layer_boxes(i)%x1, int64) - w
+          nx2 = int(input_layer%layer_boxes(i)%x2, int64) + e
+          ny1 = int(input_layer%layer_boxes(i)%y1, int64) - s
+          ny2 = int(input_layer%layer_boxes(i)%y2, int64) + nn
+          if( min(nx1,ny1) < -K_COORD_LIM .or. max(nx2,ny2) > K_COORD_LIM ) nclamp = nclamp + 1
+          nx1 = max(-K_COORD_LIM, min(K_COORD_LIM, nx1)); nx2 = max(-K_COORD_LIM, min(K_COORD_LIM, nx2))
+          ny1 = max(-K_COORD_LIM, min(K_COORD_LIM, ny1)); ny2 = max(-K_COORD_LIM, min(K_COORD_LIM, ny2))
           output_layer%layer_boxes(i)%x1 = int(nx1, kind=K_COORDINATE_KIND)
           output_layer%layer_boxes(i)%y1 = int(ny1, kind=K_COORDINATE_KIND)
           output_layer%layer_boxes(i)%x2 = int(nx2, kind=K_COORDINATE_KIND)
           output_layer%layer_boxes(i)%y2 = int(ny2, kind=K_COORDINATE_KIND)
        end do
        !$omp end parallel do
+       if( nclamp > 0 ) write(*,'(A,I0,A)') 'WARNING: GROW clamped ', nclamp, &
+            ' boxes to the int32 coordinate range (result is not an exact Minkowski sum)'
        call BuildTree( output_layer )
        call MergeHealLayer( output_layer )
     end subroutine CalculateGROWLayer

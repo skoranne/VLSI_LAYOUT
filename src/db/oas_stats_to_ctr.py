@@ -127,7 +127,7 @@ def emit_ctr(info, design_path, out_mag):
     w(f"var temp_folder /tmp/mw4x4_oasis_selftest/")
     w(f"var temporary_layers 2")
     w(f"var abort_on_assert_zero 2")
-    w(f"var debug 1")
+    w(f"var debug_verbosity 1")
     w(f"systeminfo")
     w(f"decl hierdesign d = {design_path}")
     w(f"decl memory m = nothing")

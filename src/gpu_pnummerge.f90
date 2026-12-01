@@ -13,6 +13,7 @@ module GPUMergeModule
   use RTreeBuilderGPU, only: prep_boxes, prep_nodes, prep_i64, prep_logical
   use omp_lib
   implicit none
+#include "omp_requires.inc"
 
   public :: PerformMergeGPU, FindSingletonsGPU
 

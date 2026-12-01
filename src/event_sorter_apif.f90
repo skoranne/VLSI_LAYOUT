@@ -10,6 +10,7 @@ module EventTrackerSortModule
   use DeviceRegistryModule, only: DevicePrepare
   use iso_fortran_env, only: int32, int64
   implicit none
+#include "omp_requires.inc"
 
   ! Ensure these match the C++ definitions
   integer, parameter :: K_SMALL_THRESHOLD = 32

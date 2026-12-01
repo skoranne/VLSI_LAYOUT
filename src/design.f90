@@ -684,13 +684,13 @@ contains
     logical, intent(in)        :: use_morton
     call LayerDeviceRelease( input_layer )   !> boxes are reordered in place
     if( use_morton ) then
-#if defined(_CUDA) || defined(__NVCOMPILER_LLVM__)
+#if defined(MAGPARSER_OFFLOAD)
        call SortBoxesDirect( input_layer%layer_boxes, input_layer%n_used )
 #else
        call MortonSort( input_layer%layer_boxes )
 #endif
     else
-#if defined(_CUDA) || defined(__NVCOMPILER_LLVM__)
+#if defined(MAGPARSER_OFFLOAD)
        !> Experimental (MAGPARSER_PRESORT_GPU=1): Thrust Morton sort (~7x faster than the CPU
        !> OMT packing on 1e8 boxes) at the cost of a less overlap-minimising R-tree order.
        if( presort_gpu_enabled() .and. input_layer%n_used >= 65536_int64 ) then

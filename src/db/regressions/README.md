@@ -85,3 +85,27 @@ src/db/MPW_MERGE --verify -o two.oas slot-001/.../caravel_00070f74.oas slot-002/
 klayout -b -r src/db/regressions/mpw_merge_check.rb -rd a=slot-001/.../caravel_00070f74.oas \
         -rd b=two.oas -rd ta=caravel_00070f74 -rd tb=S001_caravel_00070f74
 ```
+
+## RELATIONS.md stress regressions and rotated ARRAY replicas (`src/regress/stress/`)
+Acceptance gate for algorithmic changes: `src/regress/stress/accept.sh [quick|full|rot400|large|all]`.
+- `trs/relations_stress.py gen|run|list`: binds the atoms of every `RELATIONS.md` identity (22,442:
+  Boolean over 2-4 layers + 9E-DIM selectors) to design layers, emits self-checking CTR (memoised
+  sub-terms, `var trs_rules none`, negative controls that must fail) and maps failures back to
+  relation ids (`suite.json`, `results.json`).
+- Exactness rules: 0/90k degrees exact `ASSERT_ZERO`; other angles depth-1 exact, chained forms
+  `X ASSERT_THIN nothing k` (passes iff `X SHRINK k` is empty, k = snap depth in dbu); selector
+  identities only on Manhattan box designs.
+- `stress_suite.py` tiers: `quick` (SMALL_SDT 0 deg 4 layers, SDT16S at 15/30/90, arraydesign
+  replicas), `full` (all relations), `rot400` (373 rotated MW/SDT16S designs, 1/20 shards),
+  `large` (MW4x4 replicated 4x4 and 16x16 at 0/15/30 deg: extent/range gate today).
+- `memwatch.py`: SIGSTOP/SIGCONT on MemAvailable, kill on job RSS cap (shared GB10).
+
+CTR array replication (any angle):
+```
+decl arraydesign d = LIB.oas [CELL name] COLS c ROWS r [STEP sx sy] [GAP g] [ROT deg]
+                     [ORIGIN x y] [MIRROR] [WRITE wrapper.oas] [DRYRUN]
+```
+Writes a wrapper OASIS (cell placed at integer offsets `round(R*(ORIGIN+i*STEP))`, explicit-point
+repetition), checks the extent against int32 and (with `var anyangle 1`) the 2^30 trapezoid range,
+then loads it like `decl hierdesign d = LIB.oas wrapper.oas`. MW4x4 16x16 at 15 deg: extent
+(-59726138,-48258;186285272,272656037), identical to KLayout's bbox of the wrapper.

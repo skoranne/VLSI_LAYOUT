@@ -52,6 +52,19 @@ module AnyAngleOpsModule
        integer(c_size_t), value :: errsz
        type(c_ptr) :: h
      end function ldb_polys_load
+     function ldb_polys_load2(path, nlibs, libs, nsel, layers, dts, win, err, errsz) result(h) &
+          bind(c, name='ldb_polys_load2')
+       import :: c_ptr, c_char, c_int, c_size_t
+       character(kind=c_char), intent(in) :: path(*)
+       integer(c_int), value :: nlibs
+       type(c_ptr), intent(in) :: libs(*)
+       integer(c_int), value :: nsel
+       integer(c_int), intent(in) :: layers(*), dts(*)
+       type(c_ptr), value :: win
+       character(kind=c_char), intent(inout) :: err(*)
+       integer(c_size_t), value :: errsz
+       type(c_ptr) :: h
+     end function ldb_polys_load2
      function ldb_polys_count(h, k, nvert) result(n) bind(c, name='ldb_polys_count')
        import :: c_ptr, c_int, c_int64_t
        type(c_ptr), value :: h
@@ -153,9 +166,17 @@ contains
   ! ------------------------------------------------------------------ loading
 
   !> Re-read the layers of d that have non-Manhattan shapes exactly, as canonical trapezoids.
-  subroutine LoadAnyAngleLayers(d, path)
+  !> lib_files: the library files of `decl hierdesign d = LIB... TOP` (cells of TOP are
+  !> resolved through them; without them a wrapper top file re-reads as empty).
+  subroutine LoadAnyAngleLayers(d, path, lib_files, n_libs)
     type(Design), intent(inout), target :: d
     character(len=*), intent(in) :: path
+    character(len=*), intent(in), optional :: lib_files(:)
+    integer, intent(in), optional :: n_libs
+    character(kind=c_char), allocatable, target :: libbuf(:)
+    type(c_ptr), allocatable :: libp(:)
+    integer :: nl, ll, off
+    integer(int64) :: npoly_total
     integer(c_int), allocatable :: lay(:), dt(:)
     integer, allocatable :: idx(:)
     integer :: i, nsel, ios, p, q
@@ -174,9 +195,14 @@ contains
     nsel = 0
     do i = 1, size(d%layers)
        nm = d%layerNames(i)
-       if (nm(1:1) /= 'L') cycle
+       if (len_trim(nm) == 0) cycle                 ! unused layer slot
        p = index(nm, '_D')
-       if (p == 0) cycle
+       if (nm(1:1) /= 'L' .or. p == 0) then
+          ! Not addressable by (layer, datatype): any slanted shapes on it stay strip-approximated.
+          write(*, '(A,A,A)') 'WARNING: anyangle: layer ', trim(nm), &
+               ' is not named L<n>_D<m>; it keeps the rectilinear strip approximation'
+          cycle
+       end if
        nsel = nsel + 1
        read(nm(2:p - 1), *, iostat=ios) lay(nsel)
        read(nm(p + 2:), *, iostat=ios) dt(nsel)
@@ -190,13 +216,34 @@ contains
     end do
     cpath(len_trim(path) + 1) = c_null_char
     err = c_null_char
-    h = ldb_polys_load(cpath, int(nsel, c_int), lay, dt, err, int(size(err), c_size_t))
+    nl = 0
+    if (present(lib_files) .and. present(n_libs)) nl = n_libs
+    if (nl > 0) then
+       allocate(libbuf(sum([(len_trim(lib_files(q)) + 1, q = 1, nl)])), libp(nl))
+       off = 0
+       do q = 1, nl
+          ll = len_trim(lib_files(q))
+          do p = 1, ll
+             libbuf(off + p) = lib_files(q)(p:p)
+          end do
+          libbuf(off + ll + 1) = c_null_char
+          libp(q) = c_loc(libbuf(off + 1))
+          off = off + ll + 1
+       end do
+       h = ldb_polys_load2(cpath, int(nl, c_int), libp, int(nsel, c_int), lay, dt, c_null_ptr, &
+            err, int(size(err), c_size_t))
+    else
+       h = ldb_polys_load(cpath, int(nsel, c_int), lay, dt, err, int(size(err), c_size_t))
+    end if
     if (.not. c_associated(h)) then
-       write(*, '(A,A)') 'ERROR: anyangle: cannot re-read ', trim(path)
+       write(*, '(A,A,A,I0,A)') 'ERROR: anyangle: cannot re-read ', trim(path), '; all ', nsel, &
+            ' layers keep the rectilinear strip approximation (results are NOT exact)'
        return
     end if
+    npoly_total = 0
     do i = 1, nsel
        npoly = ldb_polys_count(h, int(i - 1, c_int), nvert)
+       npoly_total = npoly_total + npoly
        allocate(poff(npoly + 1), px(max(nvert, 1_int64)), py(max(nvert, 1_int64)))
        call ldb_polys_get(h, int(i - 1, c_int), poff, px, py)
        nslant = 0
@@ -211,6 +258,8 @@ contains
           if (status /= 0 .or. st%anomalies /= 0) then
              write(*, '(A,A,A,I0,A,I0)') 'ERROR: anyangle: merge of ', trim(d%layerNames(idx(i))), &
                   ' failed: status=', status, ' anomalies=', st%anomalies
+             write(*, '(A,A,A,I0,A)') 'WARNING: anyangle: layer ', trim(d%layerNames(idx(i))), &
+                  ' keeps the rectilinear strip approximation of ', nslant, ' slanted polygons (results are NOT exact)'
           else
              call store_traps(d%layers(idx(i)), traps, ntrap)
              call store_raw(d%layers(idx(i)), npoly, poff, px, py)
@@ -222,6 +271,14 @@ contains
        deallocate(poff, px, py)
     end do
     call ldb_polys_free(h)
+    if (npoly_total == 0) then
+       ! The exact re-read found nothing although the design has layers: e.g. a top file whose
+       ! cells live in libraries that were not attached. Continuing would silently keep the
+       ! strip approximation of every rotated shape.
+       write(*, '(A,A,A,I0,A)') 'ERROR: anyangle: exact re-read of ', trim(path), ' returned no polygons for ', &
+            nsel, ' loaded layers'
+       error stop 'anyangle: exact re-read returned no polygons'
+    end if
     write(*, '(A,F0.3,A)') 'INFO: anyangle load done (', omp_get_wtime() - t0, ' s)'
   end subroutine LoadAnyAngleLayers
 

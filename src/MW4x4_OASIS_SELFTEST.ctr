@@ -45,7 +45,7 @@ var temp_folder /tmp/mw4x4_oasis_selftest/
 var temporary_layers 2
 var dag_gc 1
 var abort_on_assert_zero 2
-var debug 1
+var debug_verbosity 1
 systeminfo
 decl hierdesign d = /home/skoranne/MW4x4.oas
 decl memory m = nothing

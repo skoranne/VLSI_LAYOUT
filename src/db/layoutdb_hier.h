@@ -23,6 +23,8 @@ typedef struct {
  * Boxes emitted are axis-aligned bboxes in top-cell coordinates.
  */
 int ldb_iterate_boxes_hier(ldb_file_t* f, const char* top_cell, int depth, ldb_box_cb cb, void* ud);
+/* Drop (layer, datatype) from later hierarchical box iteration (and prune subtrees without live layers). */
+void ldb_hier_reject_layer(ldb_file_t* f, int layer, int datatype);
 
 /* Whole design hierarchical extent (flattened). */
 int ldb_extent_whole_hier(ldb_file_t* f, const char* top_cell, ldb_extent_t* out);

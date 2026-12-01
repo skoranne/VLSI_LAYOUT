@@ -104,7 +104,18 @@ struct LdbFile {
     std::string error;
     size_t mem_bytes_extra = 0;
     std::vector<LdbFile*> external_libs; // non-owning; resolved most-recent-first for missing/stub cells
+    // Hierarchical flatten layer filter (ldb_hier_reject_layer): (layer,datatype) pairs the
+    // consumer drops. Rejected boxes are skipped before the callback, and subtrees with no
+    // live layer are not visited at all (memo keyed by cell name, invalidated by generation).
+    std::vector<uint8_t> hier_reject;            // (layer & 1023) << 8 | (dt & 255), lazily sized
+    uint64_t hier_reject_gen = 0;
+    std::unordered_map<std::string, std::pair<uint64_t, bool>> hier_live_memo;
 };
+
+static inline bool ldb_hier_rejected(const LdbFile* f, int layer, int dt) {
+    if (f->hier_reject.empty() || layer < 0 || layer > 1023 || dt < 0 || dt > 255) return false;
+    return f->hier_reject[((size_t)layer << 8) | (size_t)dt] != 0;
+}
 
 static inline bool ldb_cell_nonempty(const LdbCell& c) {
     return !c.boxes.empty() || !c.boxes_compact.empty() || c.boxes_on_disk ||

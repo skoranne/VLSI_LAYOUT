@@ -20,6 +20,7 @@
 module WideIntModule
   use, intrinsic :: iso_fortran_env, only: int32, int64, real64
   implicit none
+#include "omp_requires.inc"
   private
 
   integer(int64), parameter :: K_R62 = 4611686018427387904_int64      !< 2**62

@@ -186,10 +186,10 @@ for name, ctr_name, wrapper, ninst, mode in CASES:
     w(f"var temporary_layers 2")
     w(f"var dag_gc 1")
     w(f"var abort_on_assert_zero 2")
-    w(f"var debug 1")
+    w(f"var debug_verbosity 1")
     w("systeminfo")
     if wrapper:
-        w(f"decl hierdesign d = {BASE} {db/regressions/nvdla_seq/{wrapper}")
+        w(f"decl hierdesign d = {BASE} db/regressions/nvdla_seq/{wrapper}")
     else:
         w(f"decl hierdesign d = {BASE}")
     w("decl memory m = nothing")

@@ -419,18 +419,21 @@ contains
   pure function calculate_shoelace_area(pts) result(area)
     type(Point), intent(in) :: pts(:)
     integer(int64) :: area
-    integer(int64) :: i, n
+    integer(int64) :: i, n, x0, y0, xa, ya, xb, yb
 
     area = 0_int64
     n = size(pts, kind=int64)
     if (n < 3_int64) return
-
-    do i = 1_int64, n - 1_int64
-       area = area + (int(pts(i)%x, int64) * int(pts(i+1)%y, int64)) - &
-            (int(pts(i+1)%x, int64) * int(pts(i)%y, int64))
+    ! Fan triangulation about pts(1): every partial sum is twice the signed area
+    ! of a sub-polygon inside the bbox, so it is bounded by 2*bbox_area < 2**63 for
+    ! spans < 2**31.  The absolute-coordinate form has terms up to 2**62 each and
+    ! intermediate sums that can overflow even when the final area fits.
+    x0 = int(pts(1)%x, int64); y0 = int(pts(1)%y, int64)
+    do i = 2_int64, n - 1_int64
+       xa = int(pts(i)%x, int64) - x0;   ya = int(pts(i)%y, int64) - y0
+       xb = int(pts(i+1)%x, int64) - x0; yb = int(pts(i+1)%y, int64) - y0
+       area = area + xa*yb - xb*ya
     end do
-    area = area + (int(pts(n)%x, int64) * int(pts(1)%y, int64)) - &
-         (int(pts(1)%x, int64) * int(pts(n)%y, int64))
   end function calculate_shoelace_area
 
   !--------------------------------------------------------------

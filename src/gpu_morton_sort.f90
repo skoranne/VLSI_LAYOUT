@@ -9,6 +9,7 @@ module MortonSortOMT
    use iso_fortran_env, only: int32, int64, real64
    use omp_lib
    implicit none
+#include "omp_requires.inc"
    ! Bit-mask constants for 64-bit Morton Code generation
    integer(kind=int64), parameter :: MASK1 = int(Z'0000FFFF0000FFFF', kind=int64)
    integer(kind=int64), parameter :: MASK2 = int(Z'00FF00FF00FF00FF', kind=int64)

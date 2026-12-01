@@ -10,6 +10,7 @@ module RLEMergeModule
   use DataStructuresModule
   use omp_lib
   implicit none
+#include "omp_requires.inc"
 
   public :: PerformRLEMergeGPU
 

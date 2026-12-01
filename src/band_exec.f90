@@ -44,7 +44,8 @@ module BandExecModule
 
   integer, parameter :: K_BAND_OR = 1, K_BAND_AND = 2, K_BAND_NOT = 3, K_BAND_FRAMENOT = 4, &
        K_BAND_BOOSTNOT = 5, K_BAND_XOR = 6, K_BAND_GROW = 7, K_BAND_SIZE = 8, K_BAND_INTERACT = 9, &
-       K_BAND_SHRINK = 10
+       K_BAND_SHRINK = 10, K_BAND_HEAL = 11
+  integer, save :: heal_once_flag = -1           !> MAGPARSER_BAND_HEAL_ONCE (default 1)
   integer(int64), parameter :: K_HUGE_COORD = int(huge(0_K_COORDINATE_KIND), int64)
   integer(int64), save :: band_override = -1    !> CTR `var band_boxes N` (wins over the env)
 
@@ -411,6 +412,12 @@ contains
        end if
     case (K_BAND_INTERACT)
        call CalculateTopologicalSelect(tA, tB, tC, K_TOPO_INTERACT)
+    case (K_BAND_HEAL)
+       ! in-place heal of one band of a reused input layer (see heal_input_once)
+       call move_alloc(tA%layer_boxes, tC%layer_boxes)
+       tC%n_used = tA%n_used; tC%n_alloc = tA%n_alloc; tC%layerState = tA%layerState
+       tA%n_used = 0; tA%n_alloc = 0
+       call EnsureLayerHealed(tC)
     case (K_BAND_SIZE)
        if (use_b) then
           call CalculateBoostOperation(tA, tB, tC, K_BOOST_CONTROL_SIZE, cval)
@@ -488,7 +495,7 @@ contains
   !> C = op(A [, B]) band by band (see module header): TilePlan, then per band TileExtract,
   !> TileApply, TileClip and compact encoding, then TileCommit. ivar: GROW amounts (E N W S);
   !> cval: SIZE amount. A, B and C may be the same layer object: C is written only at the end.
-  subroutine BandedRun(A, B, C, op, halo, ivar, cval)
+  recursive subroutine BandedRun(A, B, C, op, halo, ivar, cval)
     type(Layer), intent(inout), target :: A
     type(Layer), intent(inout), target, optional :: B
     type(Layer), intent(inout), target :: C
@@ -504,9 +511,17 @@ contains
     real(real64) :: tp, tband
     logical :: same_ab, all_healed
 
-    tp = PhaseBegin('band.total')
     same_ab = .false.
     if (present(B)) same_ab = associated(layer_ptr(A), layer_ptr(B))
+    ! Heal-once: an unhealed compact input (e.g. a layer straight from the OASIS loader) used to
+    ! be re-healed inside every band of every op that reads it (sort + R-tree + certify + tiled
+    ! merge, ~30 s per op on MW4x4 diff/poly). Heal it once, band by band, in place; its
+    ! compact_state then carries HEAL and every later band inherits it (extract_window).
+    if (op /= K_BAND_HEAL .and. op /= K_BAND_GROW .and. heal_once_enabled()) then
+       call heal_input_once(A)
+       if (present(B) .and. .not. same_ab) call heal_input_once(B)
+    end if
+    tp = PhaseBegin('band.total')
     ntot = LayerBoxCount(A)
     if (present(B) .and. .not. same_ab) ntot = ntot + LayerBoxCount(B)
     nb = max(1_int64, (ntot + band_target() - 1) / band_target())
@@ -555,6 +570,30 @@ contains
          ' parts=', nparts_out, ' output_boxes=', LayerBoxCount(C), ' healed=', all_healed .and. np > 0
     call PhaseEnd('band.total', tp, LayerBoxCount(C))
   end subroutine BandedRun
+
+  logical function heal_once_enabled()
+    character(len=8) :: v
+    integer :: l, st
+    if (heal_once_flag < 0) then
+       heal_once_flag = 1
+       call get_environment_variable('MAGPARSER_BAND_HEAL_ONCE', v, length=l, status=st)
+       if (st == 0 .and. l > 0) then
+          if (v(1:1) == '0') heal_once_flag = 0
+       end if
+    end if
+    heal_once_enabled = heal_once_flag == 1
+  end function heal_once_enabled
+
+  recursive subroutine heal_input_once(X)
+    type(Layer), intent(inout), target :: X
+    real(real64) :: tp
+    if (.not. X%is_compact) return
+    if (LayerIsHealed(X)) return
+    if (.not. BandedEligible(X)) return
+    tp = PhaseBegin('band.heal_once')
+    call BandedRun(X, C=X, op=K_BAND_HEAL, halo=0_int64)
+    call PhaseEnd('band.heal_once', tp, LayerBoxCount(X))
+  end subroutine heal_input_once
 
   pure logical function tile_is_empty(opc, na, nbb)
     integer, intent(in) :: opc

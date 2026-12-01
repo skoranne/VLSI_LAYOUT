@@ -259,6 +259,8 @@ contains
     integer(int32), allocatable :: pid(:)
     integer(int64) :: i, j, c, h, q, rr, ip, ya
     real(real64) :: frac
+    integer(int64) :: fi, fn, fd
+    logical :: fex, is_int
     integer :: nt, tid
     type(i128) :: v
     allocate(key(n), pid(n), cstart(P%np + 1))
@@ -282,7 +284,7 @@ contains
     do tid = 0, nt - 1
        call stab_init(TT(tid), 64_int64)
     end do
-    !$omp parallel do schedule(dynamic, 256) private(tid, j, i, h, q, rr, ip, ya, frac, v)
+    !$omp parallel do schedule(dynamic, 256) private(tid, j, i, h, q, rr, ip, ya, frac, v, fi, fn, fd, fex, is_int)
     do c = 1, P%np
        tid = omp_get_thread_num()
        if (TT(tid)%n > 0) then
@@ -308,17 +310,17 @@ contains
              call stab_add(TT(tid), slope_key(t(i)%l), int(t(i)%l%dy, int64), v)
           end if
        end do
-       frac = 0
+       frac = 0; fi = 0; fn = 0; fd = 1; fex = .true.
        if (TT(tid)%n > 0) then
           do j = 1, TT(tid)%cap
              if (.not. TT(tid)%used(j)) cycle
              call i128_divmod(TT(tid)%acc(j), TT(tid)%dy(j), q, rr)
              ip = ip + q
-             frac = frac + real(rr, real64) / real(TT(tid)%dy(j), real64)
+             call frac_acc_add(rr, TT(tid)%dy(j), fi, fn, fd, frac, fex)
           end do
        end if
-       q = nint(frac, int64)
-       if (abs(frac - real(q, real64)) > 1.0e-6_real64) then
+       call frac_acc_final(fi, fn, fd, frac, fex, q, is_int)
+       if (.not. is_int) then
           !$omp atomic
           P%anomalies = P%anomalies + 1
        end if

@@ -1,76 +1,255 @@
-\chapter{Modern Fortran vs.\ C++ for VLSI Geometry Processing}
+\chapter{Modern Fortran vs.\ C++ and CUDA/HIP: A Measured Comparison}
 \label{ch:fortran_vs_cpp}
 
-\section{Why Modern Fortran Is a Unique Choice in EDA}
+\section{The Question and How We Answer It}
 
-Commercial and open-source EDA geometry engines (Calibre, ICV, KLayout, Boost.Polygon, CGAL) are written almost exclusively in C or C++. Choosing \textbf{Modern Fortran (Fortran 2008/2018)} for \texttt{MAGPARSER}'s core geometric algorithms---while delegating irregular graph/hash/I/O codecs to C++17 in \texttt{src/db/}---is a genuinely distinctive architectural decision. After implementing nearly 12,000 lines of exact any-angle geometry, FASCL, and OpenMP/GPU kernels across both Intel \texttt{ifx} and NVIDIA \texttt{nvfortran}, we can evaluate this choice with concrete engineering evidence rather than folklore.
-
-\section{Concrete Advantages of Modern Fortran}
-
+Commercial and open-source EDA geometry engines (Calibre, ICV, KLayout, Boost.Polygon, CGAL) are written almost exclusively in C or C++, and GPU-accelerated geometry work is usually written in CUDA. \texttt{MAGPARSER} instead keeps its geometric core in \textbf{Modern Fortran (Fortran 2008/2018) with OpenMP~5 \texttt{target} offload}, and only the irregular I/O, hierarchy and codec layers in C++17 (\texttt{src/db/}). The deployment target settles one part of the question at the outset: the engine must run on \textbf{AMD Instinct APUs} (MI300A, MI350) as well as NVIDIA Grace--Blackwell. A CUDA-only engine is therefore not an option, and the real choice is between
 \begin{enumerate}
-  \item \textbf{Zero-Aliasing SoA Arrays by Default:} In Fortran, distinct dummy array arguments are guaranteed non-aliasing by the language standard (equivalent to pervasive \texttt{\_\_restrict\_\_} in C++). Structure-of-Arrays (SoA) geometry representations---such as \texttt{FragSet}'s contiguous \texttt{x1(:), y1(:), x2(:), y2(:), w(:)} and \texttt{TrapPolys}'s \texttt{lab(:), vx(:), vy(:), area2(:)}---vectorize aggressively without manual pointer-aliasing pragmas.
-  \item \textbf{\texttt{pure} and \texttt{elemental} Mathematical Discipline:} Declaring exact arithmetic (\texttt{i128\_mul64}, \texttt{i128\_cmp\_prod}, \texttt{side\_at\_row}, \texttt{trap\_overlap\_positive}, \texttt{trap\_contact}) as \texttt{pure} or \texttt{elemental pure} enforces side-effect freedom at compile time. This makes OpenMP parallelization and GPU offloading (\texttt{!\$omp declare target}) safer and easier to reason about than arbitrary C++ lambdas capturing mutable references.
-  \item \textbf{First-Class OpenMP and GPU Target Offload:} Directives such as \texttt{!\$omp target teams distribute parallel do} and \texttt{!\$omp declare target} integrate seamlessly with Fortran array-section mapping (\texttt{map(to: boxes(:n))}), allowing \texttt{WideIntModule} and \texttt{TrapezoidModule} to compile identically for x86\_64 Xeon (\texttt{ifx}), ARM64 Grace CPU, and NVIDIA Blackwell/Hopper GPUs (\texttt{nvfortran -mp=gpu -cuda}).
-  \item \textbf{Clean \texttt{iso\_c\_binding} Interoperability:} Interfacing Fortran directly to C++17 (\texttt{db/liblayoutdb.a}) and CUDA CUB radix sort (\texttt{gpu\_morton.cu}) requires zero marshaling frameworks---only explicit \texttt{bind(c)} interfaces over raw \texttt{c\_int32\_t} / \texttt{c\_int64\_t} / \texttt{c\_ptr} descriptors.
+  \item Fortran + OpenMP \texttt{target} (one source; \texttt{nvfortran}, \texttt{amdflang}, \texttt{ifx}, \texttt{gfortran}), and
+  \item C++ with a single-source CUDA/HIP kernel layer (one source per kernel; \texttt{nvcc} and \texttt{hipcc} through a thin macro shim).
+\end{enumerate}
+Earlier editions of this chapter argued the case from first principles. This edition answers it with measurements: we profiled the full \texttt{MW4x4\_OASIS\_SELFTEST.ctr} run (\texttt{MW4x4.oas}, 34~layers, $\sim$1.1\,G boxes; Boolean, morphology, DE-9IM, edge-topology and OASIS output), found the hotspots, and for the two hottest GPU kernels wrote \emph{both} versions, one in each language, implementing the \emph{same algorithm} so the comparison is of languages and toolchains, not algorithms. Every implementation's output was compared bit for bit.
+
+\paragraph{Test platform and caveats.} NVIDIA DGX Spark--class GB10 (20 Grace cores, Blackwell GPU, 121\,GB LPDDR5x shared by CPU and GPU), \texttt{nvfortran} 26.1, CUDA~13.0. The machine was shared with other long-running jobs (several Julia processes of 13--30\,GB and an LLM server holding the GPU at $\sim$94\% utilisation), so absolute times carry noise of roughly $\pm$20\%. All comparisons were interleaved, with medians of 5--15 repetitions. Full-design runs used 16M-box bands and a 2\,GB device-residency budget so that they fit beside the other jobs. No ROCm toolchain was available: the AMD build (\S\ref{sec:fvc_amd}) is written and source-checked but \textbf{has not yet been compiled or run on AMD hardware}.
+
+\section{Where the Time Goes: the MW4x4 Hotspot Profile}
+\label{sec:fvc_profile}
+
+\texttt{MAGPARSER\_PHASE\_TIMERS=1} splits every operation into phases (\texttt{pre.*} preprocessing, \texttt{band.*} tiling, \texttt{cl.*} compact encoding, \texttt{pnum.*} polygon numbering, \texttt{not.gpu} kernels). The first banded \texttt{OR} of the self-test (\texttt{diff + poly}, 160M input boxes, 95\,s) already shows the pattern that dominates the whole run:
+
+\begin{center}\small
+\begin{tabular}{@{}lrl@{}}
+\toprule
+\textbf{Phase} & \textbf{Wall (s)} & \textbf{Nature} \\
+\midrule
+\texttt{pre.mergeheal} (re-heal of every band of both inputs) & 29.6 & algorithmic: redundant work \\
+\texttt{cl.*} compact encode / merge of the band outputs & $\sim$31 & host memory bandwidth \\
+\texttt{band.extract} & 4.8 & host memory bandwidth \\
+\texttt{not.gpu} (OpenMP \texttt{target} box subtraction) & 4.7 & GPU kernel \\
+\texttt{pnum.edges\_gpu} + \texttt{pnum.unionfind} & 7.3 & GPU kernel + serial host \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\noindent Two observations frame the rest of the chapter:
+\begin{itemize}
+  \item \textbf{The GPU kernels are a small fraction of the run.} Under 15\% of the time of a large Boolean is spent inside device kernels. The rest is preprocessing, encoding and data movement on the host. No choice of kernel language can speed up the run by more than this fraction (Amdahl).
+  \item \textbf{The largest single cost is algorithmic.} Layers read from OASIS are compact but \emph{unhealed}, and every banded operation re-healed each band of each input and then discarded the result, about 30\,s per operation on \texttt{diff}/\texttt{poly}. The loader, likewise, flattened all 34~layers through one Fortran callback per box and only then discarded the 29 the control file never reads (187M boxes).
+\end{itemize}
+
+\section{Language-Independent Fixes First}
+\label{sec:fvc_algo}
+
+Before comparing languages we removed the redundant work, writing each fix in whichever language that code was already in:
+\begin{description}
+  \item[Heal once (Fortran, \texttt{band\_exec.f90}).] An unhealed compact input of a banded operation is healed \emph{once}, band by band and in place (\texttt{K\_BAND\_HEAL}). Its \texttt{compact\_state} then carries \texttt{HEAL}, and every later band inherits it through \texttt{extract\_window}. Region results are unchanged. Box decompositions were already a tiling artefact (\texttt{MergeHealLayer} is itself tiled). \texttt{MAGPARSER\_BAND\_HEAL\_ONCE=0} restores the old behaviour.
+  \item[Layer filter inside the C++ flattener (\texttt{db/layoutdb\_hier.cpp}).] When the Fortran callback first rejects a (layer, datatype), it calls \texttt{ldb\_hier\_reject\_layer}. From then on the C++ iterator skips such boxes before the callback, and it prunes whole sub-hierarchies whose cells (memoised from \texttt{layer\_ext}) hold no live layer. On MW4x4 the number of boxes delivered to Fortran only to be discarded falls from 187\,478\,480 to 29. Load time with the five live layers ($\sim$630M boxes) is nevertheless unchanged within noise (118 vs.\ 119\,s), because it is dominated by compact encoding of the boxes that \emph{are} kept (\texttt{compact.encode} 59--65\,s under load). The next loader target is therefore the encoder, not the flattener.
+  \item[No unused R-trees.] \texttt{ASSERT\_ZERO}, the \texttt{GROW} input and whole-database \texttt{oasout} now expand compact layers without building an R-tree. Single-layer \texttt{oasout} now reaches its streaming rectangle fast path (it used to see \texttt{n\_used = 0} on a compact layer and fall back to heal + PNum + property indexing).
+  \item[De-polymorphised hot loops.] \texttt{FilterLayer} (run inside the tiled task loop of every merge) no longer calls the \texttt{class(Box)} type-bound \texttt{operator(*)} and \texttt{is\_valid}. This is the \texttt{ifx} RTTI hazard of \S\ref{sec:fvc_ifx}.
+\end{description}
+Table~\ref{tab:fvc_e2e} reports the end-to-end effect.
+
+\section{Two Kernels, Two Languages}
+\label{sec:fvc_kernels}
+
+\subsection{K1: connected components for polygon numbering (PNum)}
+PNum assigns polygon ids by taking the connected components of the box-overlap graph. The overlap edges were already computed on the GPU (\texttt{ComputeMergeEdgesGPU}), but they were then copied to the host and fed one at a time into a serial, type-bound \texttt{UnionFind}. On the earlier MW64 study this serial loop alone cost 503\,s. Both new versions use the same algorithm:
+\begin{enumerate}
+  \item \emph{hook}: for every edge whose endpoints have different roots, \texttt{parent(max) = min(parent(max), min)} as an atomic minimum; finds use path halving, also as an atomic minimum, so \texttt{parent} only decreases;
+  \item \emph{jump}: full pointer jumping;
+  \item repeat until no edge spans two roots;
+  \item \emph{relabel}: roots ranked $1..R$ in index order by an exclusive scan.
+\end{enumerate}
+Since \texttt{parent(i)} $\le$ \texttt{i} always holds, each component's root is its minimum index, so the labelling equals the serial \texttt{UnionFind\%fullreduce} \emph{bit for bit}. This matters, because FASCL property columns and \texttt{NET\_ID} are keyed by these ids.
+\begin{itemize}
+  \item Fortran: \texttt{pnum\_cc.f90}, 89 non-comment lines for the device path. The atomic minimum is \texttt{!\$omp atomic update} with \texttt{parent(hi) = min(parent(hi), lo)}, which lowers to a single \texttt{atom.min} on the GPU and \texttt{ldsmin} on Grace.
+  \item CUDA/HIP: \texttt{pnum\_cc\_gpu.cu}, 106 lines, using \texttt{atomicMin} and \texttt{thrust::exclusive\_scan}.
+\end{itemize}
+
+\subsection{K2: box NOT (A $\setminus$ B against B's R-tree)}
+K2 is the existing Fortran \texttt{NotKernelPass}/\texttt{ComputeNOTGPU} (one thread per A box, 32 double-buffered fragments, a 160-deep DFS stack, two passes with a device scan between them), ported line by line to CUDA/HIP in \texttt{box\_not\_gpu.cu}. Output boxes \emph{and} the CPU-fallback set are bit-identical. The source sizes are 202 Fortran lines, against 153 lines of CUDA plus 61 lines of Fortran binding.
+
+\subsection{Results on real MW4x4 inputs}
+\texttt{MAGPARSER\_DUMP\_KERNEL\_INPUTS} captured the kernel inputs of the first three large calls of a real run, and \texttt{bench\_kernels.exe} replays them. All times include host$\leftrightarrow$device transfers.
+
+\begin{table}[htbp]
+\centering\small
+\caption{Fortran OpenMP \texttt{target} vs.\ native CUDA on MW4x4 kernel inputs (GB10; medians; every output identical to the reference).}
+\label{tab:fvc_kernels}
+\begin{tabular}{@{}p{5.2cm}rrr@{}}
+\toprule
+\textbf{Kernel / variant} & \textbf{cc\_1} & \textbf{cc\_2} & \textbf{cc\_3} \\
+\midrule
+K1 input: nodes / edges & 13.07M / 2.70M & 13.07M / 2.71M & 13.02M / 2.71M \\
+serial type-bound \texttt{UnionFind} (old) & 0.34\,s & 0.36\,s & 0.35\,s \\
+Fortran OMP \texttt{target}, first version (65\,536-element scan chunks) & 0.168\,s & 0.190\,s & 0.168\,s \\
+Fortran OMP \texttt{target}, 1\,024-element scan chunks & 0.043\,s & 0.040\,s & 0.042\,s \\
+CUDA, \texttt{cudaMalloc} per call & 0.093\,s & 0.087\,s & 0.070\,s \\
+CUDA, pooled \texttt{cudaMallocAsync} & 0.031\,s & 0.031\,s & 0.028\,s \\
+\midrule
+\textbf{Kernel / variant} & \textbf{not\_1} & \textbf{not\_2} & \textbf{not\_3} \\
+\midrule
+K2 input: $|A|$ / $|B|$ & 11.09M / 3.61M & 11.05M / 3.62M & 11.31M / 3.45M \\
+Fortran OMP \texttt{target} (\texttt{ComputeNOTGPU}) & 0.18\,s & 0.18\,s & 0.20\,s \\
+CUDA, explicit copies & 0.32\,s & 0.36\,s & 0.35\,s \\
+CUDA, zero-copy through ATS (\texttt{BOX\_NOT\_ZEROCOPY=1}) & 1.33\,s & 1.40\,s & 1.49\,s \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\noindent Nsight Systems attributes every gap in Table~\ref{tab:fvc_kernels} to one of three causes, and none of them is code generation:
+\begin{enumerate}
+  \item \textbf{Compute kernels reach parity.} K2's Fortran \texttt{NotKernelPass} takes 26.2\,ms per pass, against 23.1 / 25.6\,ms for the two CUDA passes. In K1 the Fortran pointer-jump kernel (0.88\,ms) is \emph{faster} than the CUDA one (1.5\,ms), and the hook kernels are equal (0.70 vs.\ 0.68\,ms). For regular, integer, pointer-chasing GPU code \texttt{nvfortran} and \texttt{nvcc} produce equivalent SIMT code.
+  \item \textbf{Library primitives.} The first Fortran K1 was $2\times$ slower than CUDA \emph{only} because OpenMP and Fortran provide no device-wide scan. The hand-written two-level scan ran on $\sim$200 GPU threads and took 113\,ms of the 168\,ms per call. Reshaping it to 1\,024-element chunks ($\sim$13\,K threads) made the Fortran version faster than the first CUDA version. The general remedy, already used elsewhere in the engine, is to call Thrust/rocPRIM from Fortran through \texttt{!\$omp target data use\_device\_addr} and a \texttt{bind(C)} wrapper.
+  \item \textbf{Memory management by the runtime.} The OpenMP runtime pools device allocations and stages transfers through pinned buffers. Straightforward CUDA pays a \texttt{cudaMalloc} (about 10\,ms on GB10) and a pageable \texttt{cudaMemcpy} on every call, which is why native K2 is \emph{slower} than Fortran. CUDA closes the gap only when the programmer adds the pooling (\texttt{cudaMallocAsync}), as for K1. For K2 that same pool made it 2--20$\times$ worse, so it was reverted. On GB10, zero-copy access to pageable host memory over ATS is $4\times$ slower again for this pointer-chasing kernel.
 \end{enumerate}
 
-\section{Concrete Disadvantages and Compiler Hazards Encountered}
-
-\subsection{Absence of Generics and Standard Containers}
-Fortran 2018 lacks C++ templates and a standard container library (\texttt{std::vector}, \texttt{std::unordered\_map}, \texttt{std::sort}). As a result:
+\paragraph{Decision.} The rule fixed before measuring was: make native the default only if it is $\ge 1.5\times$ faster end to end on that operation \emph{and} that operation is $\ge 5\%$ of the run.
 \begin{itemize}
-  \item Every dynamic buffer requires handwritten boilerplate (\texttt{I64Buf}, \texttt{TrapBuf}, \texttt{PairBuf}, \texttt{ensure\_i64}, \texttt{ensure\_r64}).
-  \item Every sort (\texttt{sort\_pts\_xy}, \texttt{sort\_r64}, Shell sorts in \texttt{trap\_pred.f90}) and hash/grid structure must be re-implemented per type or bridged to C++/CUB (\texttt{CompactSortPairs}).
+  \item K1 meets neither condition. Native CUDA saves about 12\,ms per call over Fortran, and the parallel algorithm, which both languages share, already accounts for the 7--8$\times$ win over the serial code.
+  \item K2 fails outright: Fortran is faster.
+\end{itemize}
+This verdict holds across sessions, though the K2 ordering does not hold everywhere. In the first replay session, with the GPU more heavily loaded by the co-tenant LLM server, Fortran K2 took 0.28--0.31\,s and CUDA 0.20--0.29\,s, a native lead of 1.05--1.4$\times$. Even that best case is below the 1.5$\times$ bar, on an operation whose kernel is under 5\% of the run.
+
+Both native kernels stay in the tree behind \texttt{MAGPARSER\_KERNEL\_IMPL=native}, as a cross-check and a reference port, and the Fortran OpenMP versions remain the default.
+
+\section{End-to-End Effect on \texttt{MW4x4\_OASIS\_SELFTEST}}
+\label{sec:fvc_e2e}
+
+\paragraph{What could and could not be measured.} The full 116-operation self-test needs $\sim$30\,GB of combined host and GPU memory. During the study the shared GB10 also carried other jobs: a routing job that oscillated between 30 and 52\,GB, three further Julia jobs, and an LLM server that reloads models on demand. The load average was 24--26 on 20 cores. All full runs, and 11 of the 12 attempts at the 32-operation Boolean subset, were stopped by our memory watchdog, which fires at 7\,GB available to protect the other jobs, most often before or during the memory-heavy XOR. We therefore report:
+\begin{enumerate}
+  \item per-operation wall time for the operations that completed in \emph{every} attempt (median of 2--4 attempts);
+  \item \emph{work counts} from the phase timers (calls, boxes processed), which contention does not distort.
+\end{enumerate}
+CPU-bound phases varied by up to $5\times$ between quiet and loaded periods: \texttt{compact.encode} for the same layers took 13\,s in a quiet period and 59--69\,s under load. Wall times should be read as same-period comparisons only.
+
+\begin{table}[htbp]
+\centering\small
+\caption{MW4x4 Boolean block (\texttt{diff}=L65\_D20, 39M boxes; \texttt{poly}=L66\_D20, 121M boxes; 8M-box bands). Baseline is HEAD \texttt{c29ce7c}. ``New'' is this study's build with the default Fortran OpenMP kernels or with \texttt{MAGPARSER\_KERNEL\_IMPL=native} (CUDA K1/K2). Medians over the attempts that reached each operation; ``--'' marks operations that no Fortran-kernel attempt reached before a watchdog stop. The CUDA-kernel run completed all 32 operations of the block (1\,097\,s, 11.2\,GB peak RSS), and every \texttt{ASSERT\_ZERO} that ran passed.}
+\label{tab:fvc_e2e}
+\begin{tabular}{@{}lrrrr@{}}
+\toprule
+\textbf{Operation} & \textbf{Baseline} & \textbf{New, Fortran OMP} & \textbf{New, CUDA} & \textbf{Base/new} \\
+\midrule
+OASIS load (5 live of 34 layers) & 118.3\,s & 119.4--173.6\,s & 92.7\,s & $\approx 1$ (contended) \\
+\texttt{OR} (new: includes one-time heal of both inputs) & 99.1\,s & 161.5--190.5\,s & 151.1\,s & $0.6\times$ \\
+\texttt{AND} & 68.5\,s & 32.1\,s & 27.7\,s & $2.1$--$2.5\times$ \\
+\texttt{NOT} & 74.5\,s & 40.7\,s & 39.7\,s & $1.8$--$1.9\times$ \\
+\texttt{XOR} & 129.3\,s & -- & 76.3\,s & $1.7\times$ \\
+\texttt{OR2} & 96.0\,s & -- & 57.8\,s & $1.7\times$ \\
+\texttt{AND2} & 62.6\,s & -- & 26.4\,s & $2.4\times$ \\
+\texttt{FNOT} (frame NOT) & 71.0\,s & -- & 37.2\,s & $1.9\times$ \\
+\midrule
+\multicolumn{5}{@{}l}{\emph{Work counts for OR+AND+NOT (contention-independent)}} \\
+boxes re-healed (\texttt{pre.mergeheal}) & 469M & 163M (once) & 163M & $2.9\times$ less \\
+PNum invocations (\texttt{pre.pnum}) & 53\,628 & 14\,238 & & $3.8\times$ less \\
+serial union-find edges (\texttt{pnum.unionfind}) & 276M & 0 & 0 & GPU CC \\
+\texttt{or.via\_not} & 44.3\,s & 15.5\,s & & $2.9\times$ \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+Heal-once moves the heal of each unhealed input to its first use. The first operation, \texttt{OR}, pays it (\texttt{band.heal\_once} 102\,s under load). Every later operation on the same layers skips the per-band re-heal, so \texttt{AND} and \texttt{NOT} run about $2\times$ faster. The self-test runs 20 more operations on \texttt{diff} and \texttt{poly} (XOR, OR2, AND2, FNOT, BNOT and 11 identity checks), and the baseline cost of these was 60--130\,s each. The one-time cost (62--91\,s more on \texttt{OR}) is recovered by the third or fourth operation. In the one run that completed the block, every Boolean after the first is 1.7--2.4$\times$ faster than the baseline. The two kernel implementations give the same operation times within noise (AND 32.1 vs.\ 27.7\,s, NOT 40.7 vs.\ 39.7\,s), as Amdahl's law predicts. The kernel-language choice is invisible at this scale: \texttt{not.gpu} is 6.5--10.9\,s of the 240--260\,s for these three operations.
+
+\section{What This Says About the Language Choice}
+\label{sec:fvc_verdict}
+
+\begin{enumerate}
+  \item \textbf{For the GPU geometry kernels, Fortran is not the bottleneck.} Measured on equal algorithms, \texttt{nvfortran}'s OpenMP \texttt{target} code matches \texttt{nvcc} in the compute kernels and beats na\"ive CUDA end to end, because the runtime handles pooling and staging. Native CUDA wins only after hand-tuning (pooled allocation), and then by $\sim$1.4$\times$ on a kernel that is a few percent of the run.
+  \item \textbf{The genuine Fortran deficits are library and language features, not performance}:
+  \begin{itemize}
+    \item no device-wide sort or scan (bridge to Thrust/rocPRIM, $\sim$60 lines);
+    \item no containers or generics;
+    \item OpenMP~5.1 \texttt{atomic compare} is still rejected by \texttt{nvfortran} 26.1 (\texttt{NVFORTRAN-S-0034}); Fortran's \texttt{atomic update} with the \texttt{min}/\texttt{max} intrinsics covers the common case;
+    \item awkward binary I/O.
+  \end{itemize}
+  \item \textbf{The biggest wins in this study were algorithmic}: heal once, filter before flattening, and parallel components. They would have been the same in any language and were each written in the language their surrounding code already used.
+  \item \textbf{For AMD APUs, Fortran + OpenMP is the lower-risk single source.} One Fortran source serves \texttt{nvfortran} and \texttt{amdflang}. The CUDA path needs a HIP port per kernel (cheap with \texttt{gpu\_portable.h}) plus rocThrust/hipCUB. On a unified-HBM APU, \texttt{!\$omp requires unified\_shared\_memory} removes the explicit residency layer entirely (\S\ref{sec:fvc_amd}).
+\end{enumerate}
+\noindent The boundary rule we now follow:
+\begin{itemize}
+  \item \textbf{Fortran + OpenMP \texttt{target}} for regular array/R-tree kernels;
+  \item \textbf{C++17} for parsing, hierarchy, containers and codecs;
+  \item \textbf{a thin CUDA/HIP layer only for vendor primitives} (sort, scan, select), called through \texttt{bind(C)}.
 \end{itemize}
 
-\subsection{The Intel \texttt{ifx} Polymorphism / Allocatable-Component OpenMP Hazard}
-A critical, non-obvious compiler hazard was discovered on Intel Xeon systems using \texttt{ifx 2025.0} (documented in \texttt{AGENTS.md} and resolved in commits \texttt{55b8c2f} and \texttt{7138cb2}):
-\begin{quote}
-  Whenever a Fortran procedure inside an OpenMP parallel hot path uses \texttt{class(...)} polymorphic dummy arguments, type-bound procedures on concrete derived types, or returns/assigns derived types containing \texttt{allocatable} components, \texttt{ifx} emits writes to \emph{global static RTTI/descriptor symbols} (\texttt{movq ..., <var\$...>}) in function prologues. Across 32--64 Xeon cores, these invisible writes cause catastrophic L1 cache-line ping-pong, resulting in an observed \textbf{$\sim 5\times$ slowdown in Boolean/PNum loops} and \textbf{$\sim 616\times$ slowdown in FASCL evaluators}!
-\end{quote}
-Because \texttt{nvfortran} on NVIDIA Grace/Blackwell does \emph{not} exhibit this hazard, regressions can go unnoticed on ARM64 until benchmarked on Xeon. Consequently, \texttt{MAGPARSER} enforces a strict cross-compiler discipline across all \texttt{trap\_*.f90} modules: \textbf{non-polymorphic \texttt{type(...)} procedures only, pure POD/SoA structs, and zero allocatable-component derived types inside OpenMP parallel loops.}
+\section{Portability Audit: What Had to Change for AMD}
+\label{sec:fvc_amd}
 
-\begin{lstlisting}[caption={Forbidden polymorphic/allocatable-UDT pattern (causes \texttt{ifx} L1 RTTI ping-pong) vs.\ approved POD/SoA pattern enforced across \texttt{src/trap\_*.f90}.},label={lst:ifx_hazard}]
-! FORBIDDEN in OpenMP hot paths (Intel ifx emits global static RTTI writes!):
-!   subroutine eval_bad(self, pid)
-!     class(PolyGeom), intent(in) :: self   ! <-- polymorphic class(...)
-!     type(DynBuf) :: tmp                   ! <-- UDT with allocatable component
-!   end subroutine
+The audit found that the engine's GPU paths were \emph{not} yet portable, despite being written in standard OpenMP:
+\begin{itemize}
+  \item \textbf{Vendor-keyed offload gate.} \texttt{gpu\_offload\_enabled}, the \texttt{declare target} of \texttt{DO\_INTERACTION} and the GPU sort / overlap-count paths were guarded by \texttt{\_CUDA}/\texttt{\_\_NVCOMPILER}. Under \texttt{amdflang} every kernel would have compiled but run on the host, silently. They are now guarded by \texttt{MAGPARSER\_OFFLOAD}, which the makefile defines.
+  \item \textbf{CUDA-only C++.} \texttt{gpu\_morton.cu} and \texttt{event\_sorter.cu} use \texttt{thrust::cuda::par\_nosync}, CUDA memory pools and NVTX. New kernels go through \texttt{gpu\_portable.h} (a \texttt{cuda*}$\leftrightarrow$\texttt{hip*} macro shim, about 70 lines). The older files still build as CPU stubs under \texttt{Makefile.amd} until they are ported.
+  \item \textbf{APU memory model.} \texttt{Makefile.amd APU=1} defines \texttt{MAGPARSER\_APU}. \texttt{omp\_requires.inc} then adds \texttt{!\$omp requires unified\_shared\_memory} to every module with target constructs (OpenMP requires it in all of them), and \texttt{DeviceRegistryEnabled} returns \texttt{.false.}, because explicit residency copies would only duplicate layers within the same HBM.
+  \item \textbf{nvCOMP} is NVIDIA-only. AMD builds use zlib for OASIS CBLOCKs.
+\end{itemize}
+The GB10 zero-copy result (Table~\ref{tab:fvc_kernels}, 4$\times$ slower) is \emph{not} a prediction for MI300A. GB10 reaches pageable LPDDR over its coherent chip-to-chip link with GPU page-table walks, whereas MI300A's CPU and GPU share the same HBM stacks. Validating the APU mode on MI300A/MI350 is the first item of future work.
 
-! APPROVED across all trap_*.f90 modules (zero static writes, full Xeon scaling):
-subroutine eval_good(pid, loff, lx, ly, wi1, wr1)
-  integer(int64), intent(in) :: pid, loff(:), lx(:), ly(:)
-  integer(int64), allocatable, intent(inout) :: wi1(:)   ! plain thread-local array
-  real(real64),   allocatable, intent(inout) :: wr1(:)   ! plain thread-local array
-end subroutine eval_good
+\section{Accuracy Audit (Rectilinear and Any-Angle)}
+\label{sec:fvc_accuracy}
+
+The same review covered numerical exactness. Every finding was fixed and covered by \texttt{test\_accuracy.exe} or the existing any-angle tests (all passing):
+\begin{itemize}
+  \item \texttt{calculate\_polygon\_union\_area}: products of int32 coordinates wrapped above $|c| > 46\,340$. They are now formed in int64.
+  \item \texttt{calculate\_shoelace\_area}: the absolute-coordinate shoelace could overflow int64 in its partial sums. It is now a fan about the first vertex, so every partial sum is bounded by twice the bounding-box area.
+  \item \texttt{box\_grow}: int32 wrap-around turned grown boxes inside out. It now works in int64 and saturates. \texttt{CalculateGROWLayer} reports how many boxes it clamped.
+  \item Any-angle morphology corner test: \texttt{trap\_morph.f90} classified convex vs.\ reflex corners with a \texttt{real64} cross product, which loses the sign for edges $\gtrsim 2^{26}$\,dbu. It now uses an exact int64 cross product, which is exact under \texttt{K\_SAFE\_COORD}.
+  \item Exact area: \texttt{trap\_area2} and \texttt{poly\_props} summed per-slope fractional remainders in \texttt{real64} with a $10^{-6}$ tolerance, so a genuine fraction $1/d$ with $d > 10^6$ was reported as an integer. A rational accumulator now keeps the sum exact (lcm $\le 2^{62}$) and falls back to \texttt{real64} only, flagged, beyond that.
+  \item Silent wrong answers:
+  \begin{itemize}
+    \item An operator unsupported on any-angle layers cleared its result and the run continued, so a later \texttt{ASSERT\_ZERO} passed vacuously. Self-checking runs (\texttt{abort\_on\_assert\_zero > 0}) now stop.
+    \item Layers left on the rectilinear strip approximation, whether through naming or a failed re-read or merge, are now named in a WARNING.
+    \item Unknown \texttt{var} names are now reported. The MW4x4 control file itself had \texttt{var debug 1} for \texttt{debug\_verbosity}.
+    \item \texttt{ExpandEnvVars} (CTR environment-variable expansion, added just before this study) appended characters with \texttt{trim(out)//c}, which drops every blank. All arguments of \texttt{oasout}, \texttt{propdump}, \texttt{defcheck} and \texttt{tech} were merged into one token, so every such command failed. It now tracks the output length explicitly. This is a textbook Fortran fixed-length \texttt{character} pitfall that \texttt{std::string} does not have.
+  \end{itemize}
+\end{itemize}
+
+\section{Compiler Hazards (Unchanged Guidance)}
+\label{sec:fvc_ifx}
+
+\subsection{The Intel \texttt{ifx} polymorphism / allocatable-component OpenMP hazard}
+Whenever a procedure inside an OpenMP hot path uses \texttt{class(...)} dummy arguments, type-bound procedures on concrete types, or returns or assigns derived types with \texttt{allocatable} components, \texttt{ifx} emits writes to global RTTI/descriptor symbols in the function prologue. Across 32--64 Xeon cores the resulting cache-line ping-pong cost $\sim 5\times$ in Boolean/PNum loops and $\sim 616\times$ in FASCL evaluators (commits \texttt{55b8c2f}, \texttt{7138cb2}). \texttt{nvfortran} does not show this, so regressions surface only on Xeon. The rule therefore stands: non-polymorphic \texttt{type(...)} procedures, POD/SoA structs, and no allocatable-component temporaries in parallel loops. This round applied it to \texttt{FilterLayer} and removed the type-bound \texttt{UnionFind} from the PNum GPU path.
+
+\begin{lstlisting}[style=fortranstyle,caption={Forbidden vs.\ approved hot-path patterns.},label={lst:ifx_hazard}]
+! FORBIDDEN in OpenMP hot paths (ifx emits global static RTTI writes):
+!   tempBox = input_box * boxK            ! class(Box) type-bound operator(*)
+!   if (tempBox%is_valid()) ...           ! class(Box) type-bound function
+! APPROVED (FilterLayer, 2026-11):
+tempBox%x1 = max(input_box%x1, boxK%x1); tempBox%y1 = max(input_box%y1, boxK%y1)
+tempBox%x2 = min(input_box%x2, boxK%x2); tempBox%y2 = min(input_box%y2, boxK%y2)
+if (tempBox%x1 < tempBox%x2 .and. tempBox%y1 < tempBox%y2) call push_box(tempBox, out)
 \end{lstlisting}
 
-\subsection{\texttt{nvfortran} 26.1 Compiler Quirks and Fortran I/O Traps}
+\subsection{\texttt{nvfortran} 26.1 quirks}
 \begin{itemize}
-  \item \textbf{\texttt{nvfortran} 26.1 OpenMP/Recursion Limits:} \texttt{nvfortran} rejects Fortran 2008 \texttt{block} constructs inside \texttt{!\$omp parallel} regions (\texttt{NVFORTRAN-S-1219}), requiring thread-local workspace arrays to be declared in the enclosing subroutine's \texttt{private(...)} clause (\texttt{trap\_pred.f90}). Similarly, \texttt{associate} blocks inside \texttt{recursive} functions and assumed-shape \texttt{ids(:)} in recursive FASCL evaluators must be avoided in favor of assumed-size \texttt{ids(*)}.
-  \item \textbf{List-Directed I/O \texttt{/} End-of-Record Trap:} In Fortran list-directed \texttt{read(str, *)}, the slash character \texttt{/} terminates input immediately! Parsing CTR operators like \texttt{/=} via \texttt{read(rest, *)} silently truncated the line, requiring a dedicated whitespace tokenizer (\texttt{next\_ws\_tok} in \texttt{anyangle\_ops.f90}).
+  \item \texttt{block} constructs are rejected inside \texttt{!\$omp parallel} regions (\texttt{NVFORTRAN-S-1219}).
+  \item \texttt{associate} inside \texttt{recursive} functions, and assumed-shape arguments passed through recursion, miscompile; use assumed-size.
+  \item There is no \texttt{integer(16)} (hence \texttt{type(i128)}) and no \texttt{shifta}.
+  \item OpenMP~5.1 \texttt{atomic compare} is unsupported.
+  \item In list-directed \texttt{read(str,*)} the character \texttt{/} ends input, which truncated CTR lines containing \texttt{/=}.
 \end{itemize}
 
-\section{Engineering Comparison Matrix and Hybrid Boundary Rule}
-
-Table~\ref{tab:fortran_vs_cpp} summarizes the trade-offs and explains \texttt{MAGPARSER}'s pragmatic \textbf{hybrid boundary rule}: write bulk, regular SoA numerical/geometric sweeps and OpenMP/GPU kernels in pure POD Modern Fortran, while writing irregular pointer/hash graph traversals (\texttt{GroupPoly} in \texttt{db/trap\_out.cpp}) and byte-level binary codecs (\texttt{db/oasis\_writer.cpp}, \texttt{db/prop\_oasis\_writer.cpp}) in C++17.
+\section{Engineering Comparison Matrix}
 
 \begin{table}[htbp]
 \centering
-\caption{Modern Fortran (F2008/F2018) vs.\ C++17 for VLSI any-angle geometry processing.}
+\caption{Modern Fortran + OpenMP vs.\ C++17 vs.\ native CUDA/HIP, as measured in this project.}
 \label{tab:fortran_vs_cpp}
 \small
-\begin{tabular}{@{}p{3.0cm}p{5.5cm}p{5.5cm}@{}}
+\begin{tabular}{@{}p{2.8cm}p{4.0cm}p{3.6cm}p{3.6cm}@{}}
 \toprule
-\textbf{Dimension} & \textbf{Modern Fortran (\texttt{src/trap\_*.f90})} & \textbf{C++17 (\texttt{src/db/*.cpp})} \\
+\textbf{Dimension} & \textbf{Fortran + OpenMP \texttt{target}} & \textbf{C++17 (\texttt{src/db})} & \textbf{CUDA/HIP} \\
 \midrule
-Array aliasing & Non-aliasing by standard; easy SIMD & Requires \texttt{\_\_restrict\_\_} discipline \\
-Containers / generics & Manual typed buffers \& sorts & Rich STL (\texttt{vector}, \texttt{sort}, templates) \\
-Exact 128-bit math & Portable \texttt{type(i128)} (\texttt{wide\_int.f90}) & Native \texttt{\_\_int128} on GCC/Clang/NVCC \\
-OpenMP / GPU offload & Native array-section \texttt{!\$omp target} & CUDA / OpenMP target / SYCL \\
-Polymorphism hazard & Severe \texttt{ifx} RTTI ping-pong $\to$ ban \texttt{class} & Zero-overhead templates / CRTP \\
-Memory pools & Explicit contiguous POD arenas (Ch.~\ref{ch:memory}) & Custom PMR / arena allocators \\
-Binary I/O \& parsing & Clunky (e.g.\ \texttt{/} in list-directed \texttt{read}) & Natural (\texttt{mmap}, bitfields, zlib) \\
+GPU compute kernels & Parity with \texttt{nvcc} (K1 hook/jump, K2 DFS) & n/a & Parity; wins only with hand pooling \\
+Device memory mgmt & Runtime pools + pinned staging (free) & n/a & Manual (\texttt{cudaMallocAsync}, pinning) \\
+Device primitives & None (scan/sort via \texttt{bind(C)} to Thrust/rocPRIM) & Thrust/oneDPL & CUB/rocPRIM \\
+Atomics & \texttt{atomic update} min/max; no 5.1 \texttt{compare} in nvfortran & \texttt{std::atomic} & full set \\
+AMD APU path & Same source (\texttt{amdflang}); USM via \texttt{requires} & CPU only & HIP port per kernel \\
+Containers / generics & Manual typed buffers & Rich STL & n/a \\
+Array aliasing & Non-aliasing by standard & \texttt{\_\_restrict\_\_} discipline & \texttt{\_\_restrict\_\_} \\
+Exact 128-bit math & \texttt{type(i128)} (\texttt{wide\_int.f90}) & \texttt{\_\_int128} & \texttt{\_\_int128} (host/device) \\
+Polymorphism hazard & Severe under \texttt{ifx}: ban \texttt{class} in hot loops & None & None \\
+Binary I/O / parsing & Clumsy & Natural & n/a \\
 \bottomrule
 \end{tabular}
 \end{table}

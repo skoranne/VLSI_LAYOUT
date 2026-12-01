@@ -8,6 +8,9 @@ submodule (DesignModule) DesignBooleanImplModule
   use GeometryModule
   use RTreeBuilder
   use RTreeBuilderGPU
+  use BoxNotNativeModule, only: ComputeNOTNative
+  use KernelDumpModule, only: dump_not_input
+  use PNumCCModule, only: pnum_cc_impl, K_CC_NATIVE
   use PolygonFractureModule
   use ProfilerModule, only: get_cpu_time, RecordTime, PhaseBegin, PhaseEnd
   use omp_lib
@@ -407,9 +410,18 @@ contains
        call LayerDeviceRelease(output_layer)
        call LayerDeviceEnsure(input_layer_A, input_layer_B)
        tp = PhaseBegin('not.gpu')
-       call ComputeNOTGPU(input_layer_B%tree%tree_nodes, numNodesB, input_layer_B%layer_boxes(1:num_boxesB), &
-            num_boxesB, root_idx, input_layer_A%layer_boxes(1:num_boxesA), num_boxesA, &
-            gpu_out, gpu_count, fallback, n_fallback, gpu_status)
+       call dump_not_input(input_layer_B%tree%tree_nodes, numNodesB, input_layer_B%layer_boxes(1:num_boxesB), &
+            num_boxesB, root_idx, input_layer_A%layer_boxes(1:num_boxesA), num_boxesA)
+       if (pnum_cc_impl() == K_CC_NATIVE) then
+          ! MAGPARSER_KERNEL_IMPL=native: CUDA/HIP port of the same kernel (box_not_gpu.cu)
+          call ComputeNOTNative(input_layer_B%tree%tree_nodes, numNodesB, input_layer_B%layer_boxes(1:num_boxesB), &
+               num_boxesB, root_idx, input_layer_A%layer_boxes(1:num_boxesA), num_boxesA, &
+               gpu_out, gpu_count, fallback, n_fallback, gpu_status)
+       else
+          call ComputeNOTGPU(input_layer_B%tree%tree_nodes, numNodesB, input_layer_B%layer_boxes(1:num_boxesB), &
+               num_boxesB, root_idx, input_layer_A%layer_boxes(1:num_boxesA), num_boxesA, &
+               gpu_out, gpu_count, fallback, n_fallback, gpu_status)
+       end if
        call PhaseEnd('not.gpu', tp, num_boxesA)
        call LayerDeviceDone(input_layer_A, input_layer_B)
        if (gpu_status /= 0_int32) then

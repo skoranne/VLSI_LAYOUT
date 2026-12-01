@@ -26,6 +26,7 @@ module TrapezoidModule
   use WideIntModule
   use ExactPredicatesModule, only: K_SAFE_COORD
   implicit none
+#include "omp_requires.inc"
   private
 
   !> One side of a trapezoid: the lattice line through (ax, y1 - k) with direction (dx, dy).
@@ -44,6 +45,7 @@ module TrapezoidModule
   integer, parameter, public :: K_TRAP_OK = 0, K_TRAP_HORIZONTAL = 1, K_TRAP_RANGE = 2, &
                                 K_TRAP_EMPTY = 3
 
+  public :: frac_acc_add, frac_acc_final
   public :: side_vertical, side_from_points, side_reanchor, side_x_num, side_x_floor, side_x_ceil
   public :: side_x_cmp, side_equal
   public :: trap_make, trap_from_box_coords, trap_is_box, trap_mbr, trap_clip_y, trap_valid
@@ -68,6 +70,54 @@ contains
     type(TrapSide) :: s
     s = TrapSide(x, 0_int32, 0_int32, 1_int32)
   end function side_vertical
+
+  !> Exact accumulator for a sum of proper fractions r/d (0 <= r < d, d > 0), kept as
+  !> ipart + num/den with den = lcm of the reduced denominators.  Used for the slope
+  !> remainders of exact areas, where a real64 sum + 1e-6 tolerance misclassifies a
+  !> genuine fraction 1/d with d > 1e6 as an integer.  If the lcm would exceed 2**62
+  !> the accumulator degrades to real64 (exact = .false.), which callers report.
+  pure subroutine frac_acc_add(r, d, ipart, num, den, fsum, exact)
+    integer(int64), intent(in) :: r, d
+    integer(int64), intent(inout) :: ipart, num, den
+    real(real64), intent(inout) :: fsum
+    logical, intent(inout) :: exact
+    integer(int64) :: g, l, a, b
+    integer(int64), parameter :: LIM = 4611686018427387904_int64   ! 2**62
+    fsum = fsum + real(r, real64) / real(d, real64)
+    if (.not. exact .or. r == 0_int64) return
+    g = gcd64(r, d); a = r / g; b = d / g           ! a/b reduced
+    g = gcd64(den, b)
+    if (den / g > LIM / b) then
+       exact = .false.; return
+    end if
+    l = (den / g) * b
+    num = num * (l / den) + a * (l / b)              ! both terms < l <= 2**62
+    den = l
+    if (num >= den) then
+       num = num - den; ipart = ipart + 1_int64
+    end if
+    g = gcd64(num, den)
+    if (g > 1_int64) then
+       num = num / g; den = den / g
+    end if
+  end subroutine frac_acc_add
+
+  !> Round ipart + num/den (or ipart + fsum when inexact) half-up; is_int = exact zero fraction.
+  pure subroutine frac_acc_final(ipart, num, den, fsum, exact, q, is_int)
+    integer(int64), intent(in) :: ipart, num, den
+    real(real64), intent(in) :: fsum
+    logical, intent(in) :: exact
+    integer(int64), intent(out) :: q
+    logical, intent(out) :: is_int
+    if (exact) then
+       q = ipart
+       if (2_int64 * num >= den .and. num > 0_int64) q = q + 1_int64
+       is_int = (num == 0_int64)
+    else
+       q = nint(fsum, int64)
+       is_int = abs(fsum - real(q, real64)) < 1.0e-6_real64
+    end if
+  end subroutine frac_acc_final
 
   elemental pure function gcd64(a, b) result(g)
     !$omp declare target
@@ -510,7 +560,8 @@ contains
     type(SlopeTab), allocatable :: TT(:)     ! one table per chunk (no private derived types:
     type(i128), allocatable :: parts(:)      ! nvfortran 26.1 crashes on allocatable components)
     integer(int64), allocatable :: perm(:), key(:)
-    integer(int64) :: i, h, q, r, j, c, nch, lo, hi
+    integer(int64) :: i, h, q, r, j, c, nch, lo, hi, fi, fn, fd
+    logical :: fex
     real(real64) :: frac
     area2 = i128_from_int64(0_int64)
     call stab_init(G, 1024_int64)
@@ -549,15 +600,14 @@ contains
     end do
     key(1:G%n) = G%key(perm(1:G%n))
     call sort_by_key(key, perm, G%n)
-    frac = 0.0_real64
+    frac = 0.0_real64; fi = 0_int64; fn = 0_int64; fd = 1_int64; fex = .true.
     do j = 1, G%n
        i = perm(j)
        call i128_divmod(G%acc(i), G%dy(i), q, r)
        area2 = i128_add(area2, i128_from_int64(q))
-       frac = frac + real(r, real64) / real(G%dy(i), real64)
+       call frac_acc_add(r, G%dy(i), fi, fn, fd, frac, fex)
     end do
-    q = nint(frac, int64)
-    is_integer = abs(frac - real(q, real64)) < 1.0e-6_real64
+    call frac_acc_final(fi, fn, fd, frac, fex, q, is_integer)
     area2 = i128_add(area2, i128_from_int64(q))
   end subroutine trap_area2
 

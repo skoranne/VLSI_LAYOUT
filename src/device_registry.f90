@@ -35,6 +35,7 @@ module DeviceRegistryModule
   use iso_fortran_env, only: int8, int32, int64, real64
   use omp_lib
   implicit none
+#include "omp_requires.inc"
   private
 #if defined(__GFORTRAN__) && (__GNUC__ < 10)
   !> gfortran < 10: omp_lib has no Fortran interfaces for the OpenMP 4.5 device memory
@@ -156,6 +157,12 @@ contains
 
   !> True if persistent residency is active (device present, offload and residency enabled).
   logical function DeviceRegistryEnabled() result(on)
+#if defined(MAGPARSER_APU)
+    ! Unified shared memory: device kernels read host arrays in place, explicit residency
+    ! copies would only duplicate layers in the same HBM.
+    on = .false.
+    return
+#endif
     if (reg_state < 0) then
        !$omp critical (magparser_device_registry)
        if (reg_state < 0) call registry_init()

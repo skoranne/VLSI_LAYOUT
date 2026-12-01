@@ -115,14 +115,42 @@ static bool cell_extent_flat(LdbFile* f, const std::string& cname,
 // top cell (ldbflat::Affine, rounded once per emitted point). Orthogonal maps are exact; a
 // non-orthogonal map (any-angle placement) turns each box into rectangle strips of the
 // rotated rectangle, an approximation counted in `approx` (exact shapes: polygon iterator).
+// True if the cell or any cell below it holds a (layer,datatype) the consumer still wants.
+static bool hier_subtree_live(LdbFile* f, const std::string& cname, std::set<std::string>& visiting){
+    if(f->hier_reject.empty()) return true;
+    auto it = f->hier_live_memo.find(cname);
+    if(it != f->hier_live_memo.end() && it->second.first == f->hier_reject_gen) return it->second.second;
+    LdbCell* cp = ldb_find_cell_with_libs(f, cname);
+    if(!cp) return false;
+    if(visiting.count(cname)) return true;           // cycle: be conservative
+    bool live = false;
+    for(auto& kv : cp->layer_ext)
+        if(!ldb_hier_rejected(f, kv.first.first, kv.first.second)) { live = true; break; }
+    if(!live && cp->layer_ext.empty() && (!cp->boxes.empty() || !cp->boxes_compact.empty() || cp->boxes_on_disk))
+        live = true;                                  // no per-layer extents recorded: cannot prune
+    if(!live){
+        visiting.insert(cname);
+        for(auto& inst : cp->instances)
+            if(hier_subtree_live(f, inst.ref_name, visiting)) { live = true; break; }
+        visiting.erase(cname);
+    }
+    f->hier_live_memo[cname] = {f->hier_reject_gen, live};
+    return live;
+}
+
 static void hier_iter_cell(LdbFile* f, const std::string& cname, const ldbflat::Affine& cur_tr,
                            int depth, int max_depth, ldb_box_cb cb, void* ud,
                            std::set<std::string>& visiting, int64_t& approx){
     LdbCell* cp = ldb_find_cell_with_libs(f, cname);
     if(!cp) return;
     if(visiting.count(cname)) return; // cycle guard
+    if(!f->hier_reject.empty()){
+        std::set<std::string> v2;
+        if(!hier_subtree_live(f, cname, v2)) return;  // nothing the consumer wants below here
+    }
     visiting.insert(cname);
     auto& cell = *cp;
+    const bool filt = !f->hier_reject.empty();
     // emit local geometry transformed
     {
         std::vector<LdbBoxElem> scratch;
@@ -130,6 +158,7 @@ static void hier_iter_cell(LdbFile* f, const std::string& cname, const ldbflat::
         int64_t m[4], tx, ty;
         if(cur_tr.orthogonal(m, tx, ty)){
             for(auto& b : boxes){
+                if(filt && ldb_hier_rejected(f, b.layer, b.datatype)) continue;
                 int64_t ax = m[0]*b.x1 + m[1]*b.y1, ay = m[2]*b.x1 + m[3]*b.y1;
                 int64_t bx = m[0]*b.x2 + m[1]*b.y2, by = m[2]*b.x2 + m[3]*b.y2;
                 cb(ud, cname.c_str(), b.layer, b.datatype, b.kind,
@@ -139,6 +168,7 @@ static void hier_iter_cell(LdbFile* f, const std::string& cname, const ldbflat::
         } else {
             std::vector<ldbgeom::Rect> strips;
             for(auto& b : boxes){
+                if(filt && ldb_hier_rejected(f, b.layer, b.datatype)) continue;
                 ldbflat::rotated_box_strips(cur_tr, b.x1,b.y1,b.x2,b.y2, strips);
                 ++approx;
                 for(auto& r : strips) cb(ud, cname.c_str(), b.layer, b.datatype, b.kind, r[0],r[1],r[2],r[3]);
@@ -160,6 +190,16 @@ static void hier_iter_cell(LdbFile* f, const std::string& cname, const ldbflat::
         }
     }
     visiting.erase(cname);
+}
+
+// Consumer-side layer filter: boxes of (layer, dt) are no longer emitted by the hierarchical
+// iterators, and cells whose whole subtree holds only rejected layers are skipped.
+extern "C" void ldb_hier_reject_layer(ldb_file_t* fh, int layer, int dt){
+    auto* f=(LdbFile*)fh; if(!f) return;
+    if(layer < 0 || layer > 1023 || dt < 0 || dt > 255) return;
+    if(f->hier_reject.empty()) f->hier_reject.assign(1024u * 256u, 0);
+    uint8_t& r = f->hier_reject[((size_t)layer << 8) | (size_t)dt];
+    if(!r){ r = 1; ++f->hier_reject_gen; }
 }
 
 static void report_approx(const char* who, int64_t approx){

@@ -20,6 +20,7 @@ module ExactPredicatesModule
   use WideIntModule, only: i128, i128_add, i128_sub, i128_cmp, i128_mul64, i128_mul_i64, &
                            i128_from_int64, i128_sign
   implicit none
+#include "omp_requires.inc"
   private
 
   integer(int64), parameter, public :: K_SAFE_COORD = 1073741823_int64   !< 2**30 - 1 (I0)

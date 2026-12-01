@@ -15,10 +15,13 @@ module PNumMergeModule
   use GeometryModule
   use RTreeBuilder
   use RTreeBuilderGPU, only: gpu_offload_enabled, ComputeMergeEdgesGPU
+  use PNumCCModule, only: pnum_cc_label, pnum_cc_impl, K_CC_SERIAL
+  use KernelDumpModule, only: dump_cc_input
   use DataStructuresModule
   use Utilities
   use omp_lib
   implicit none
+#include "omp_requires.inc"
   ! Explicitly define what is exposed to the rest of the program
   public :: EdgeBuffer, init_buffer, push_edge, PerformMerge, FindSingletonsCPU, ComputeInteractionsCPU,&
        PerformMergeWithOverlapDetection
@@ -304,6 +307,9 @@ contains
     integer(kind=int64), allocatable :: gpu_edges(:,:)
     integer(kind=int32) :: gpu_overflow
     real(kind=real64)   :: tp
+    integer :: cc_impl
+    logical :: cc_ok
+    integer(kind=int64) :: cc_iters
 
     num_boxes = size(sorted_boxes, kind=int64)
     call uf%init(num_boxes)
@@ -325,12 +331,21 @@ contains
        if( gpu_overflow == 0_int32 ) then
           tp = PhaseBegin('pnum.unionfind')
           if (abs(overlap_area) > K_SMALL_EPSILON) overlap_perimeter = 0.0_real64
-          do e = 1_int64, gpu_edge_count
-             call uf%insert(gpu_edges(1, e))
-             call uf%insert(gpu_edges(2, e))
-             call uf%merge(gpu_edges(1, e), gpu_edges(2, e))
-          end do
-          call uf%fullreduce()
+          call dump_cc_input(num_boxes, gpu_edge_count, gpu_edges)
+          cc_impl = pnum_cc_impl()
+          cc_ok = .false.
+          if (cc_impl /= K_CC_SERIAL .and. gpu_edge_count > 0) &
+               cc_ok = pnum_cc_label(num_boxes, gpu_edge_count, gpu_edges, uf%arr, &
+                    gpu_offload_enabled(gpu_edge_count) .and. num_boxes >= 1000000_int64, &
+                    cc_impl, cc_iters)
+          if (.not. cc_ok) then
+             do e = 1_int64, gpu_edge_count
+                call uf%insert(gpu_edges(1, e))
+                call uf%insert(gpu_edges(2, e))
+                call uf%merge(gpu_edges(1, e), gpu_edges(2, e))
+             end do
+             call uf%fullreduce()
+          end if
           call PhaseEnd('pnum.unionfind', tp, gpu_edge_count)
           if (allocated(gpu_edges)) deallocate(gpu_edges)
           return
@@ -415,10 +430,32 @@ contains
     call PhaseEnd('pnum.edges_cpu', tp, num_boxes)
 
     tp = PhaseBegin('pnum.unionfind')
+    gpu_edge_count = 0
     do tid = 1, nthreads
-       call process_edges(uf, buffers(tid))
+       gpu_edge_count = gpu_edge_count + buffers(tid)%count
     end do
-    call uf%fullreduce()
+    cc_ok = .false.
+    cc_impl = pnum_cc_impl()
+    ! Host label propagation sweeps all n nodes per iteration: it only beats the serial
+    ! union-find on dense edge sets (MW4x4: 13M nodes / 2.7M edges -> serial 0.32 s, host CC
+    ! 0.58 s; synthetic 30M / 60M -> serial 44-74 s, host CC 18-27 s).
+    if (gpu_edge_count >= max(1000000_int64, num_boxes) .and. cc_impl /= K_CC_SERIAL) then
+       ! CPU-only builds (ifx, gfortran, AMD host fallback): parallel components on the host
+       allocate(gpu_edges(2, gpu_edge_count))
+       e = 0
+       do tid = 1, nthreads
+          if (buffers(tid)%count > 0) gpu_edges(:, e+1:e+buffers(tid)%count) = buffers(tid)%pairs(:, 1:buffers(tid)%count)
+          e = e + buffers(tid)%count
+       end do
+       cc_ok = pnum_cc_label(num_boxes, gpu_edge_count, gpu_edges, uf%arr, .false., cc_impl, cc_iters)
+       deallocate(gpu_edges)
+    end if
+    if (.not. cc_ok) then
+       do tid = 1, nthreads
+          call process_edges(uf, buffers(tid))
+       end do
+       call uf%fullreduce()
+    end if
     call PhaseEnd('pnum.unionfind', tp, num_boxes)
   end subroutine PerformMerge
 

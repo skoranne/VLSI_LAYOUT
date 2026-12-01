@@ -103,6 +103,12 @@ module layoutdb_f_api
        type(c_ptr), value :: ud
      end function ldb_iterate_boxes_hier_c
 
+     subroutine ldb_hier_reject_layer_c(f, layer, datatype) bind(C, name="ldb_hier_reject_layer")
+       import :: c_ptr, c_int
+       type(c_ptr), value :: f
+       integer(c_int), value :: layer, datatype
+     end subroutine ldb_hier_reject_layer_c
+
      function ldb_extent_whole_hier_c(f, top_cell, out_ext) bind(C, name="ldb_extent_whole_hier")
        import :: c_ptr, c_int, c_char, ldb_extent_c
        integer(c_int) :: ldb_extent_whole_hier_c

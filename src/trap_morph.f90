@@ -254,7 +254,7 @@ contains
     integer(int64), intent(in) :: lx(:), ly(:), a, b, dE, dN, dW, dS
     logical, intent(in) :: iso, is_shrink
     integer(int64), intent(out) :: np, nv
-    integer(int64) :: m, j, jp, jm, dx1, dy1, dx2, dy2, ox1, oy1, ox2, oy2
+    integer(int64) :: m, j, jp, jm, dx1, dy1, dx2, dy2, ox1, oy1, ox2, oy2, icross
     real(real64) :: nx1, ny1, l1, nx2, ny2, l2, cross, dot, sgn
     np = 0; nv = 0
     m = b - a + 1
@@ -269,8 +269,12 @@ contains
           np = np + 1; nv = nv + 4
        end if
        dx1 = lx(a + j) - lx(a + jm); dy1 = ly(a + j) - ly(a + jm)
-       cross = real(dx1, real64) * real(dy2, real64) - real(dy1, real64) * real(dx2, real64)
-       if (sgn * cross > 0.0_real64) then
+       ! Exact corner classification: |d| < 2**31 under K_SAFE_COORD, so the int64
+       ! cross product cannot overflow.  The former real64 product lost the sign of
+       ! nearly collinear corners once |dx*dy| exceeded 2**53 (edges > ~2**26 dbu).
+       icross = dx1 * dy2 - dy1 * dx2
+       cross = real(icross, real64)
+       if (merge(-icross, icross, is_shrink) > 0_int64) then
           if (iso) then
              call edge_offset(dx1, dy1, dE, dN, dW, dS, iso, is_shrink, ox1, oy1, nx1, ny1, l1)
              dot = nx1 * nx2 + ny1 * ny2
@@ -299,7 +303,7 @@ contains
     logical, intent(in) :: iso, is_shrink
     integer(int64), intent(inout) :: poC(:), xC(:), yC(:)
     integer(int64) :: m, j, jp, jm, ip, iv, vx, vy, qx, qy
-    integer(int64) :: dx1, dy1, dx2, dy2, ox1, oy1, ox2, oy2
+    integer(int64) :: dx1, dy1, dx2, dy2, ox1, oy1, ox2, oy2, icross
     integer(int64) :: q1x, q1y, q2x, q2y, mx, my, p1x, p1y, p2x, p2y, bx1, bx2, by1, by2
     real(real64) :: nx1, ny1, l1, nx2, ny2, l2, cross, dot, sgn, det, t
     real(real64) :: bx, by, blen, ubx, uby, dcut, tx1, ty1, tx2, ty2, den1, den2, s1, s2
@@ -325,8 +329,12 @@ contains
           iv = iv + 4
        end if
        dx1 = vx - lx(a + jm); dy1 = vy - ly(a + jm)
-       cross = real(dx1, real64) * real(dy2, real64) - real(dy1, real64) * real(dx2, real64)
-       if (sgn * cross > 0.0_real64) then
+       ! Exact corner classification: |d| < 2**31 under K_SAFE_COORD, so the int64
+       ! cross product cannot overflow.  The former real64 product lost the sign of
+       ! nearly collinear corners once |dx*dy| exceeded 2**53 (edges > ~2**26 dbu).
+       icross = dx1 * dy2 - dy1 * dx2
+       cross = real(icross, real64)
+       if (merge(-icross, icross, is_shrink) > 0_int64) then
           if (iso) then
              call edge_offset(dx1, dy1, dE, dN, dW, dS, iso, is_shrink, ox1, oy1, nx1, ny1, l1)
              q1x = vx + ox1; q1y = vy + oy1

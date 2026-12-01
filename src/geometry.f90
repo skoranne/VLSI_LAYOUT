@@ -10,7 +10,7 @@ module GeometryModule
   private
   !integer, parameter, public :: K = int32
 
-  public :: Box, CheckSortOrder, mbr_of_array, CheckBox, quicksort_boxes, box_scale, str_pack, omt_pack, MBRValid, &
+  public :: Box, sat_coord32, CheckSortOrder, mbr_of_array, CheckBox, quicksort_boxes, box_scale, str_pack, omt_pack, MBRValid, &
        box_not_interact, box_interact, box_area, box_perimeter, calculate_union_area, get_sort_permutation, &
        calculate_polygon_union_area, PolygonBooleanAND, heal_boxes3, sort_int_array, box_grow, is_square, &
        calculate_union_area_fast, sort_events, Event, box_area_vectorized, box_grow_directional,&
@@ -171,13 +171,19 @@ contains
   pure elemental subroutine box_grow(this, xgrow, ygrow)
     class(Box), intent(inout) :: this
     integer, intent(in) :: xgrow, ygrow
-    integer(kind=K_COORDINATE_KIND) :: nx1,nx2,ny1,ny2
+    integer(kind=int64) :: nx1,nx2,ny1,ny2
     if( .not. this%is_valid() ) return
-    nx1 = this%x1-xgrow; nx2 = this%x2+xgrow
-    ny1 = this%y1-ygrow; ny2 = this%y2+ygrow
+    ! int64 then saturate: int32 wrap-around would turn a grown box inside out
+    nx1 = int(this%x1,int64)-xgrow; nx2 = int(this%x2,int64)+xgrow
+    ny1 = int(this%y1,int64)-ygrow; ny2 = int(this%y2,int64)+ygrow
     if( nx2 <= nx1 .or. ny2 <= ny1 ) return
-    this%x1=nx1; this%x2=nx2; this%y1=ny1; this%y2=ny2
+    this%x1=sat_coord32(nx1); this%x2=sat_coord32(nx2); this%y1=sat_coord32(ny1); this%y2=sat_coord32(ny2)
   end subroutine box_grow
+  pure elemental function sat_coord32(v) result(c)
+    integer(kind=int64), intent(in) :: v
+    integer(kind=K_COORDINATE_KIND) :: c
+    c = int(max(int(-huge(c),int64), min(int(huge(c),int64), v)), K_COORDINATE_KIND)
+  end function sat_coord32
   pure elemental subroutine ApplyTransform(this, x, y)
     class(Box), intent(inout) :: this
     integer, intent(in) :: x, y
@@ -191,12 +197,12 @@ contains
   pure elemental subroutine box_grow_directional(this, gvar1, gvar2, gvar3, gvar4)
     class(Box), intent(inout) :: this
     integer(kind=K_COORDINATE_KIND),intent(in) :: gvar1, gvar2, gvar3, gvar4
-    integer(kind=K_COORDINATE_KIND) :: nx1,nx2,ny1,ny2
+    integer(kind=int64) :: nx1,nx2,ny1,ny2
     if( .not. this%is_valid() ) return
-    nx1 = this%x1-gvar3; nx2 = this%x2+gvar1
-    ny1 = this%y1-gvar4; ny2 = this%y2+gvar2
+    nx1 = int(this%x1,int64)-gvar3; nx2 = int(this%x2,int64)+gvar1
+    ny1 = int(this%y1,int64)-gvar4; ny2 = int(this%y2,int64)+gvar2
     if( nx2 <= nx1 .or. ny2 <= ny1 ) return
-    this%x1=nx1; this%x2=nx2; this%y1=ny1; this%y2=ny2
+    this%x1=sat_coord32(nx1); this%x2=sat_coord32(nx2); this%y1=sat_coord32(ny1); this%y2=sat_coord32(ny2)
   end subroutine box_grow_directional
 
   ! Type procedure for intersection of two boxes
@@ -1018,7 +1024,7 @@ contains
           covered_y = 0_int64
           do j = 1, num_y - 1
              if (lap(j) > 0) then
-                covered_y = covered_y + int(unique_y(j+1) - unique_y(j),int64)
+                covered_y = covered_y + (int(unique_y(j+1),int64) - int(unique_y(j),int64))
              end if
           end do
 
@@ -1344,7 +1350,8 @@ contains
     integer :: p, s, e, k, num_polygons, num_events, num_y, i, j
     integer :: is_ccw, j1, j2
     integer(kind=int64) :: signed_area
-    integer(kind=K_COORDINATE_KIND) :: dy, current_x, dx, covered_y
+    ! int64 throughout: X*Y products and dx*covered_y overflow int32 beyond |c|>46340
+    integer(kind=int64) :: dy, current_x, dx, covered_y
 
     ! Arrays sized safely to the maximum possible vertices
     type(Event), allocatable :: events(:)
@@ -1371,7 +1378,8 @@ contains
        ! A. Calculate Signed Area to determine CW/CCW
        signed_area = 0
        do k = s, e - 1
-          signed_area = signed_area + X(k) * Y(k+1) - X(k+1) * Y(k)
+          signed_area = signed_area + int(X(k),int64) * int(Y(k+1),int64) &
+               - int(X(k+1),int64) * int(Y(k),int64)
        end do
 
        if (signed_area > 0) then
@@ -1445,7 +1453,7 @@ contains
           covered_y = 0
           do j = 1, num_y - 1
              if (lap(j) > 0) then
-                covered_y = covered_y + (unique_y(j+1) - unique_y(j))
+                covered_y = covered_y + (int(unique_y(j+1),int64) - int(unique_y(j),int64))
              end if
           end do
 

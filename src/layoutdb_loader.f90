@@ -59,6 +59,8 @@ module LayoutDBLoaderModule
 
   type :: ldb_load_ctx
      type(Design), pointer :: design => null()
+     type(c_ptr) :: fh = c_null_ptr      !> file handle: filtered layers are pushed back into the
+                                         !> C++ iterator (ldb_hier_reject_layer) so it stops emitting them
      integer :: max_layers = 0
      integer :: num_unique_layers = 0
      ! Fast single-entry last-hit cache (covers >95% of callbacks in O(1))
@@ -162,6 +164,7 @@ contains
                   end if
                   ctx%n_filtered_layers = ctx%n_filtered_layers + 1
                   ctx%filtered_boxes    = ctx%filtered_boxes + 1_int64
+                  if (c_associated(ctx%fh)) call ldb_hier_reject_layer_c(ctx%fh, layer_num, datatype)
                   ctx%last_layer_num    = layer_num
                   ctx%last_datatype     = datatype
                   ctx%last_layer_idx    = -2
@@ -246,6 +249,13 @@ contains
 
     if (layer_idx <= 0 .or. layer_idx > ctx%max_layers) return
 
+    ! Box coordinates are K_COORDINATE_KIND (int32): narrowing a larger flattened coordinate
+    ! (e.g. a large rotated ARRAY) would wrap silently and corrupt the layer.
+    if (max(abs(x1), abs(y1), abs(x2), abs(y2)) > int(huge(cx1), c_int64_t)) then
+       write(*, '(A,4(1X,I0),A,I0,A,I0)') 'ERROR: flattened box', x1, y1, x2, y2, &
+            ' exceeds the coordinate range on layer ', layer_num, '/', datatype
+       error stop 'layout coordinate exceeds the int32 range of the Box type'
+    end if
     cx1 = int(x1, kind=K_COORDINATE_KIND)
     cy1 = int(y1, kind=K_COORDINATE_KIND)
     cx2 = int(x2, kind=K_COORDINATE_KIND)
@@ -836,6 +846,7 @@ contains
        ctx%use_filter    = .true.
        ctx%filter_ht     => filter_ht
        ctx%filter_prefix = trim(filter_prefix)
+       ctx%fh            = fh
     end if
     nlibs = 0
     if (present(n_libs)) nlibs = n_libs

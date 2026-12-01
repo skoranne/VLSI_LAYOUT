@@ -174,6 +174,9 @@ contains
     if( allocated( L%props ) ) then
        if( L%props%n_cols > 0 ) has_props = .true.
     end if
+    ! A compact (not yet expanded) layer reports n_used = 0, which used to send large
+    ! property-free layers to the slow per-polygon path (heal + PNum + property index).
+    if( L%is_compact .and. .not. has_props ) call LayerExpand( L, build_tree=.false. )
     nb = L%n_used
     box_fast = (.not. has_props) .and. (nb >= 1000000_int64)
     clname = cstr(lname)

@@ -1,0 +1,104 @@
+################################################################################
+# File   : Makefile.amd
+# Purpose: AMD Instinct / APU build of MAGPARSER.exe (MI300A, MI350; ROCm >= 6.2).
+#
+#   make -f Makefile.amd MAGPARSER.exe                       discrete-memory GPU
+#   make -f Makefile.amd APU=1 MAGPARSER.exe                 MI300A-class APU (unified HBM)
+#   make -f Makefile.amd GFX=gfx950 MAGPARSER.exe            MI350
+#
+# Fortran : amdflang (LLVM Flang, ROCm) with OpenMP 5.x target offload. The vendor-neutral
+#           -DMAGPARSER_OFFLOAD enables the same `!$omp target` kernels as on NVIDIA
+#           (interaction.f90, gpu_morton_sort.f90, RLEMerge.f90, pnum_cc.f90, ...).
+# Native  : the small single-source kernels (pnum_cc_gpu.cu, ...) build with hipcc through
+#           gpu_portable.h. gpu_morton.cu / event_sorter.cu still use CUDA-only Thrust policies
+#           and memory pools and are compiled as their C++ CPU stubs here (TODO: port them
+#           to gpu_portable.h; rocThrust provides the same sort/scan).
+# APU=1   : -DMAGPARSER_APU adds `!$omp requires unified_shared_memory` (device_registry.f90)
+#           so layers are not duplicated into the same HBM by explicit map/copies; run with
+#           HSA_XNACK=1.
+# NVCOMP  : always 0 (nvCOMP is NVIDIA-only; OASIS CBLOCKs use zlib).
+#
+# STATUS  : written and checked for syntax on an NVIDIA GB10 without ROCm; it has NOT been
+#           compiled with amdflang/hipcc yet (see docs/anyangle/ch08_fortran_vs_cpp.tex).
+################################################################################
+ROCM_PATH ?= /opt/rocm
+FC        ?= $(ROCM_PATH)/llvm/bin/amdflang
+ifeq ($(FC),f77)
+  FC := $(ROCM_PATH)/llvm/bin/amdflang
+endif
+HIPCC     ?= $(ROCM_PATH)/bin/hipcc
+CXX_HOST  ?= g++
+GFX       ?= gfx942
+APU       ?= 0
+BOOST_DIR ?= /scratch1/skoranne/OSS_EDA_TOOLS/boost/boost
+ZSTD_LIBS ?= -lzstd
+FORTRAN_COMPILER := $(FC)
+
+OFFLOAD   = -fopenmp --offload-arch=$(GFX) -DMAGPARSER_OFFLOAD
+ifeq ($(APU),1)
+  OFFLOAD += -DMAGPARSER_APU
+endif
+ifeq ($(DEBUG),1)
+   FCFLAGS = -g -O0 -cpp $(OFFLOAD)
+else
+   FCFLAGS = -g -O3 -cpp $(OFFLOAD)
+endif
+HIPFLAGS  = -O3 -std=c++17 --offload-arch=$(GFX) -DUSE_GPU -DUSE_HIP
+
+GIT_HASH := $(shell git rev-parse --short HEAD)
+LDFLAGS ?= -L$(ROCM_PATH)/lib -Wl,-rpath,$(ROCM_PATH)/lib
+LDLIBS = db/liblayoutdb.a -lz -lstdc++ -lsnappy $(ZSTD_LIBS) -lpthread -lamdhip64
+LIBRARY = libmagparser.a
+
+include DEPENDENCIES.txt
+
+.PHONY: all clean FORCE
+FORCE:
+all: MAGPARSER.exe
+
+version_mod.f90: ../.git/HEAD ../.git/index
+	@echo "module version_mod" > $@
+	@echo "  implicit none" >> $@
+	@echo "  character(len=*), parameter :: commit_hash = '$(GIT_HASH)'" >> $@
+	@echo "end module version_mod" >> $@
+
+clean:
+	rm -f *.o *.mod *.smod *.a *.exe
+
+%.o: %.f90
+	$(FC) $(FCFLAGS) -c $< -o $@
+%.o: %.F90
+	$(FC) $(FCFLAGS) -c $< -o $@
+
+$(LIBRARY): $(LIB_OBJS)
+	ar rcs $@ $^
+
+db/liblayoutdb.a: FORCE
+	$(MAKE) -C db liblayoutdb.a NVCOMP=0
+
+MAGPARSER.exe: mainmagparser.o $(LIBRARY) db/liblayoutdb.a
+	$(FC) $(FCFLAGS) $^ -o $@ $(LDFLAGS) $(LDLIBS)
+
+bench_kernels.exe: bench_kernels.o $(LIBRARY) db/liblayoutdb.a
+	$(FC) $(FCFLAGS) $^ -o $@ $(LDFLAGS) $(LDLIBS)
+
+rpc_socket.o: rpc_socket.c
+	$(CC) -O2 -Wall -c rpc_socket.c -o $@
+systeminfo_macos.o: systeminfo_macos.c
+	$(CC) -O3 -Wall -c systeminfo_macos.c -o $@
+snappy_api.o: snappy_api.cpp
+	$(CXX_HOST) -O3 -Wall -c snappy_api.cpp -o $@
+boost_polygon_api.o: boost_polygon_api.cpp
+	$(CXX_HOST) -O3 -funroll-loops -I$(BOOST_DIR) -c boost_polygon_api.cpp -o $@
+# CUDA-only sources: C++ CPU stubs (see header)
+event_sorter.o: event_sorter.cu
+	$(CXX_HOST) -x c++ -O3 -c event_sorter.cu -o $@
+gpu_morton.o: gpu_morton.cu
+	$(CXX_HOST) -x c++ -O3 -c gpu_morton.cu -o $@
+nurbs_gpu.o: nurbs_gpu/nurbs_gpu.cu nurbs_gpu/nurbs_types.hpp
+	$(CXX_HOST) -O3 -std=c++17 -Inurbs_gpu -c -x c++ nurbs_gpu/nurbs_gpu.cu -o $@
+# Portable native kernels: HIP
+pnum_cc_gpu.o: pnum_cc_gpu.cu gpu_portable.h
+	$(HIPCC) $(HIPFLAGS) -x hip -c pnum_cc_gpu.cu -o $@
+box_not_gpu.o: box_not_gpu.cu gpu_portable.h
+	$(HIPCC) $(HIPFLAGS) -x hip -c box_not_gpu.cu -o $@

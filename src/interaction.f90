@@ -15,6 +15,7 @@ module RTreeBuilderGPU
   use MortonSortOMT, only: thrust_exclusive_scan_i64
   use DeviceRegistryModule, only: DevicePrepare
   implicit none
+#include "omp_requires.inc"
   private
 
   public :: prep_boxes, prep_nodes, prep_i64, prep_i8, prep_logical
@@ -107,7 +108,7 @@ contains
     integer(kind=int64), intent(in) :: n_work
     integer(kind=int64), intent(in), optional :: threshold
     integer(kind=int64) :: min_work
-#if defined(_CUDA) || defined(__NVCOMPILER) || defined(__NVCOMPILER_LLVM__)
+#if defined(MAGPARSER_OFFLOAD)
     character(len=32) :: offload_env
     integer :: offload_len, offload_stat
 #endif
@@ -117,7 +118,7 @@ contains
     min_work = K_GPU_MIN_BOXES
     if (present(threshold)) min_work = threshold
 
-#if defined(_CUDA) || defined(__NVCOMPILER) || defined(__NVCOMPILER_LLVM__)
+#if defined(MAGPARSER_OFFLOAD)
     if (omp_get_num_devices() <= 0) return
     ! Inside a host parallel region (per-tile workers of the frame functions) offload only
     ! tiles big enough to pay for it, whatever OMP_TARGET_OFFLOAD says: thousands of tiny
@@ -312,7 +313,7 @@ contains
 
   end subroutine PerformMergeGPU_OMP
 #endif
-#if defined(_CUDA) || defined(__NVCOMPILER_LLVM__)    
+#if defined(MAGPARSER_OFFLOAD)
   !$omp declare target
 #endif
   subroutine DO_INTERACTION(I, J)

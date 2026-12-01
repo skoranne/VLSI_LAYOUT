@@ -8,7 +8,7 @@ var temp_folder /tmp/nv_nvdla_8x8_selftest/
 var temporary_layers 2
 var dag_gc 1
 var abort_on_assert_zero 2
-var debug 1
+var debug_verbosity 1
 systeminfo
 decl hierdesign d = ${NV_NVDLA_BASE_OASIS:-/scratch1/skoranne/LARGE_DESIGNS/NV_NVDLA_top_out/NV_NVDLA_top.oas} db/regressions/nvdla_seq/NV_NVDLA_8x8.oas
 decl memory m = nothing

@@ -61,7 +61,7 @@ contains
        if( num_squares*1.0_real64 / (n_used*1.0_real64) > K_SQUARE_DOMINATION_THRESHOLD ) then
           dominated_by_squares = .true.
        end if
-#if defined(_CUDA) || defined(__NVCOMPILER_LLVM__)
+#if defined(MAGPARSER_OFFLOAD)
        t_phase = PhaseBegin('load.sort_gpu')
        call SortBoxesDirect( input_layer%layer_boxes, int( n_used, kind=int64 ) )
        call PhaseEnd('load.sort_gpu', t_phase, n_used)
