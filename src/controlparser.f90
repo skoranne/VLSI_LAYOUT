@@ -621,7 +621,7 @@ contains
     character(len=256) :: oas_blk_line
     integer :: noas_blk, oas_blk_ios
     character(len=1024) :: m4_cmd, expanded_file, echo_line, helper_name
-    integer :: m4_stat, echo_unit, echo_ios, pid_self, pid_unit, helper_unit, helper_ios
+    integer :: m4_stat, echo_unit, echo_ios, pid_self, helper_unit, helper_ios
     character(len=1024) :: trs_rules_file, trs_file
     integer :: trs_status
     interface
@@ -2162,7 +2162,7 @@ contains
     type(hash_type), intent(in) :: ht
     type(Design), intent(inout), target :: dbs(:)
     integer, intent(in) :: line_no
-    type(PropString), allocatable :: specs(:), tmp(:)
+    type(PropString), allocatable :: specs(:)
     type(LayerPtr), allocatable :: Ls(:)
     character(len=:), allocatable :: rest, msg
     integer :: k, n, status, rec, idb
@@ -2339,7 +2339,7 @@ contains
     character(len=*), intent(in), optional :: map_lines(:)
     integer, intent(in), optional :: nmap
     character(len=1024) :: tok(6)
-    integer :: ntok, status, ios, idb, i, k, st2, mi, nmap_entries, nmapped
+    integer :: ntok, status, ios, idb, i, k, st2, nmap_entries, nmapped
     character(len=:), allocatable :: msg, lname, m2
     type(Layer), pointer :: L
     type(OasisWriter) :: w

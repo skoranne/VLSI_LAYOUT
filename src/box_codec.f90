@@ -576,6 +576,8 @@ contains
     integer(int16) :: wire_idx
     logical :: box_is_square
 
+    ! Dummies kept for interface compatibility (silences ifx remark #7712)
+    associate(unused_ => stream_len); end associate
     ! FORCE RESET STATE FOR THIS CHUNK (No reallocation)
     local_codec%num_w = 0
     local_codec%num_h = 0

@@ -25,6 +25,8 @@ contains
     integer                         :: rows, cols
     type(Box)                       :: cell_box
 
+    ! Dummies kept for interface compatibility (silences ifx remark #7712)
+    associate(unused_ => layout_bounds); end associate
     ! 1. Initialize Grid dimensions
     this%rows = n_rows
     this%cols = n_cols
@@ -70,6 +72,8 @@ contains
     character(len=*), parameter :: functionName = "PerformOperation"    
     type(Layer), intent(inout) :: this
     type(GridLayer), intent(inout) :: base_layer
+    ! Dummies kept for interface compatibility (silences ifx remark #7712)
+    associate(unused_ => base_layer); end associate
     call AnalyzeUnit(this%iunit)
   end subroutine populate_gridlayer_from_unit
 

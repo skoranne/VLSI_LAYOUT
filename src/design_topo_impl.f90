@@ -47,7 +47,7 @@ contains
     type(RTreeNode) :: currNode, childNode
     integer(kind=int8), allocatable :: keep_mask(:)
     integer(kind=int32) :: gpu_overflow
-    integer(kind=int64) :: numNodesB, kept_count, widx
+    integer(kind=int64) :: numNodesB, kept_count
 
     call EnsureLayerHealed( input_layer_A )
     call EnsureLayerRTree( input_layer_B )
@@ -512,6 +512,8 @@ contains
     integer(kind=K_COORDINATE_KIND), intent(in) :: ex1,ey1,ex2,ey2
     integer, intent(in) :: edir
     type(Box), intent(out) :: ebox
+    ! Dummies kept for interface compatibility (silences ifx remark #7712)
+    associate(unused_ => edir); end associate
     ! Represent edge as 1-unit-thick box, shrunk by 1 at both ends to avoid corner overlap.
     if( ey1==ey2 ) then ! horizontal
        ebox%x1=ex1+1; ebox%x2=ex2-1; ebox%y1=ey1; ebox%y2=ey1+1
@@ -558,7 +560,6 @@ contains
     type(Box) :: ibox
     integer(kind=K_COORDINATE_KIND) :: ox1,oy1,ox2,oy2
     logical :: any_inside, any_outside, any_boundary
-    logical :: on_b_boundary, same_side
     logical :: lci, lco, q_in, q_b, q_out
     integer(kind=K_COORDINATE_KIND) :: qx, qy
     integer(kind=int64) :: seam_stack(K_DFS_STACK)
@@ -715,7 +716,8 @@ contains
     type(Box), intent(in) :: abox, ibox
     logical, intent(inout) :: coinc_in, coinc_out
     integer(kind=K_COORDINATE_KIND) :: ox1,ox2,oy1,oy2
-    logical :: overlap1d
+    ! Dummies kept for interface compatibility (silences ifx remark #7712)
+    associate(unused_ => abox); end associate
     ! horizontal A edge
     if( ey1==ey2 ) then
        ! compare with ibox bottom edge (y=ibox%y1) and top edge (y=ibox%y2)

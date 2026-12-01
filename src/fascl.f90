@@ -1243,7 +1243,13 @@ contains
        if( c%kind == PV_ERROR ) then
           v = c; return
        end if
-       v = ext_eval_prop( t, lam%nodes(k)%col, lam%nodes(k)%sv, lam%nodes(k)%op == N_PROPF, ord, pool )
+       ! Only N_PROPF nodes carry a field name in %sv; for plain N_PROP it is
+       ! unallocated and must not be referenced (caught by -check all).
+       if( lam%nodes(k)%op == N_PROPF ) then
+          v = ext_eval_prop( t, lam%nodes(k)%col, lam%nodes(k)%sv, .true., ord, pool )
+       else
+          v = ext_eval_prop( t, lam%nodes(k)%col, '', .false., ord, pool )
+       end if
     case( N_CALL )
        v = call_builtin( lam, lam%nodes(k), ids, locals, t, pool )
     case default

@@ -668,7 +668,6 @@ contains
     integer(int64), intent(inout) :: key(:), perm(:)
     integer(int64), intent(in) :: n
     integer(int64), allocatable :: p2(:)
-    integer(int64) :: i
     allocate(p2(n))
     call sort_keys(key(1:n), p2)
     key(1:n) = key(p2); perm(1:n) = perm(p2)

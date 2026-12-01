@@ -48,6 +48,8 @@ contains
     logical :: overlapx, overlapy
     real(kind=real64) :: w, h
 
+    ! Dummies kept for interface compatibility (silences ifx remark #7712)
+    associate(unused_ => capacity); end associate
     !num_boxes = size(sorted_boxes, kind=int64)
     !num_nodes = size(tree_nodes, kind=int64)
 

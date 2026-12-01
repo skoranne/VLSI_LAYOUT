@@ -118,6 +118,9 @@ contains
     integer(int32) :: slot, probes
     integer(K_COORDINATE_KIND) :: cx1, cy1, cx2, cy2, bx1, by1, bx2, by2
 
+    ! C callback signature fixed by layoutdb (silences ifx remark #7712)
+    associate(unused_ => cell); end associate
+    associate(unused_ => element_kind); end associate
     call c_f_pointer(ud, ctx)
     if (.not. associated(ctx)) return
     if (.not. associated(ctx%design)) return

@@ -266,7 +266,7 @@ contains
     integer(int32), intent(out) :: nroots
     real(real64),  intent(out) :: roots(4)
     real(real64) :: d01, d02, d12, a, bv, c, disc, s, t1, t2
-    real(real64) :: lo, hi, mid, flo, fm, prev, cur, r, x, y, dx, dy
+    real(real64) :: lo, hi, mid, flo, fm, prev, cur, r, x, y, dx
     integer(int32) :: p, i, it, k
     logical :: dup
     nroots = 0; roots = 0.0_real64
@@ -612,7 +612,7 @@ contains
     type(BezSpan), allocatable, intent(out) :: spans(:)
     integer(int32), intent(out) :: nspans
     real(real64), allocatable :: U(:), hx(:), hy(:), hw(:), nU(:), nhx(:), nhy(:), nhw(:)
-    integer(int32) :: m, nc, i, j, k, mult, r, s, nuniq, ins
+    integer(int32) :: m, nc, i, j, k, mult, r, s, ins
     real(real64) :: uval, alpha, denom
     logical :: is_rat
 

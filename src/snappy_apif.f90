@@ -221,6 +221,8 @@ contains
     character(kind=c_char), pointer :: char_input(:)
     logical(c_bool) :: success
 
+    ! Dummies kept for interface compatibility (silences ifx remark #7712)
+    associate(unused_ => out_len); end associate
     c_in_len = int(in_len, c_size_t)
     ! Zero-copy type map from int8 to c_char array
     call c_f_pointer(c_loc(input), char_input, [c_in_len])

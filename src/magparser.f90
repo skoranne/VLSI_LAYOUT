@@ -125,7 +125,7 @@ contains
     character(len=:), allocatable :: fileName
     character(len=200) :: section_name
     character(len=200) :: dummy
-    integer :: i, j
+    integer :: i
     integer :: x1, y1, x2, y2
     integer :: line_number
     integer :: layer_count, current_layer_id
@@ -135,8 +135,6 @@ contains
     integer :: ASCALE = 1
     integer :: BSCALE = 1
     integer, parameter :: INIT_ALLOC = 4
-    ! to support compressed files
-    real        :: t1, t2
     !> fileName processing logic for HDF5
     integer :: dot_pos
     ! Deferred-length allocatable strings (Modern Fortran feature)

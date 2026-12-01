@@ -141,6 +141,8 @@ contains
     integer(kind=int64) :: total_area_overlaps, unique_count, box_id
     integer(kind=int64), allocatable :: raw_roots(:)
 
+    ! Dummies kept for interface compatibility (silences ifx remark #7712)
+    associate(unused_ => capacity); end associate
     nthreads = omp_get_max_threads()
     allocate(buffers(nthreads), overlap_areas(nthreads), overlap_perimeters(nthreads), area_buffers(nthreads))
 
@@ -311,6 +313,8 @@ contains
     logical :: cc_ok
     integer(kind=int64) :: cc_iters
 
+    ! Dummies kept for interface compatibility (silences ifx remark #7712)
+    associate(unused_ => capacity); end associate
     num_boxes = size(sorted_boxes, kind=int64)
     call uf%init(num_boxes)
     if( num_boxes <= 1 ) then

@@ -542,7 +542,7 @@ contains
     integer, intent(out)                      :: status
     character(len=:), allocatable, intent(out) :: msg
     type(PropColumn) :: col
-    type(PropString), allocatable :: fnames(:), tmpn(:)
+    type(PropString), allocatable :: fnames(:)
     integer :: nf, k, j, idx
     integer(int64) :: p, np, nstruct, nscalar
     type(PropColumn), allocatable :: grown(:)

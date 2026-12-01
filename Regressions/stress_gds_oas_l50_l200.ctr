@@ -1,0 +1,14 @@
+program stress2
+var temp_folder /tmp/opencode/oas_stress/tmp/
+var abort_on_xor 1
+var abort_on_assert_zero 2
+decl design dg = /tmp/opencode/oas_stress/stress.gds
+decl design doa = /tmp/opencode/oas_stress/stress.oas
+decl memory t1 = nothing
+info
+exec run t1:x = dg:L50_D0 ^ doa:L50_D0
+exec run t1:nothing = t1:x ASSERT_ZERO t1:nothing
+exec run t1:x = dg:L200_D0 ^ doa:L200_D0
+exec run t1:nothing = t1:x ASSERT_ZERO t1:nothing
+flush
+end
