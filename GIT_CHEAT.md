@@ -89,6 +89,73 @@ git rebase master               # replay your commits on top of the new master
 git switch master && git merge --ff-only fix/ctr-parser-gc-grow
 ```
 
+## 5b. Bring several branches and `origin/master` together (multiway merge)
+
+Use this when several local development branches have piled up and `origin/master` has also
+moved (other machines or PRs). The goal is one local `master` that contains all of them.
+
+**Step 1: take stock.** Find out which branches still have work that is not on `master`.
+```sh
+git fetch origin                                   # see the newest origin/master first
+git branch -a                                      # all local and remote branches
+for b in $(git for-each-ref --format='%(refname:short)' refs/heads); do
+  echo "$b: $(git rev-list --count origin/master..$b) commits not in origin/master"
+done
+git worktree list                                  # branches checked out in other folders
+```
+A branch with 0 commits ahead is already merged, so it can be left alone or deleted.
+
+**Step 2: merge `origin/master` into each live branch first.** This resolves conflicts once per
+feature, on the branch where you know the code best. Rebuild and test there, and commit the merge.
+```sh
+git switch stress-rotated-array
+git merge origin/master          # stops at conflicts
+git status                       # lists "both modified" files
+# edit the files and remove the <<<<<<< ======= >>>>>>> blocks
+# (keep both sides when both added different things)
+git add <resolved files>
+# build and run the quick regressions, then:
+git commit                       # records the merge, with a message saying how it was resolved
+```
+Useful commands during a conflict:
+- `git diff --name-only --diff-filter=U` lists the files that are still unresolved.
+- `git checkout --theirs <f>` or `git checkout --ours <f>` takes one side of a whole file.
+- `git merge --abort` returns to the state before the merge.
+
+**Step 3: update `master` and fold the branches in.**
+```sh
+git switch master
+git merge --ff-only origin/master       # local master catches up with GitHub (no merge commit)
+git merge --ff-only stress-rotated-array
+```
+After step 2, a branch already contains `origin/master`. Master can then simply slide forward
+(fast-forward), and no extra merge commit is made.
+
+When there are two or more live branches, fold them in with one of these:
+- One at a time: `git merge feat/a`, then `git merge feat/b`. You get one merge commit each and
+  conflicts are handled per branch. This is the safer choice.
+- An **octopus merge**: `git merge feat/a feat/b feat/c` makes a single commit with several
+  parents. Git refuses an octopus merge if any conflict needs manual resolution. Use it only
+  when the branches touch different files; otherwise merge them one by one.
+
+**Step 4: verify, publish and clean up.**
+```sh
+for b in feat/a feat/b origin/master; do
+  git merge-base --is-ancestor $b master && echo "$b is in master"
+done
+git log --oneline --graph -20           # check the shape of the history
+git rev-list --left-right --count master...origin/master   # "N 0": N commits to push, none missing
+git push origin master                  # publish (only after the build and tests pass)
+git branch -d feat/a feat/b             # -d deletes only branches that are fully merged
+git worktree prune                      # forget worktrees whose folders are gone
+```
+Never resolve conflicts by blindly taking one side for every file. Read each conflict block.
+In this repo the common cases are:
+- build lists (`DEPENDENCIES.txt`, `CORE_SRCS` in `db/Makefile`) where both sides added a file:
+  keep both;
+- two new routines added at the same spot: keep both;
+- the same fix made twice with different wording: keep one.
+
 ## 6. Pull requests (PRs) on GitHub
 
 A PR asks "please merge my branch". It shows the diff, runs checks, and lets you (or others)
