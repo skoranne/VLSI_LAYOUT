@@ -625,7 +625,18 @@ contains
                 rl(nraw) = M%sgid(u); rr(nraw) = M%sgid(s)
                 cycle
              end if
-             do i = off(s) + 1, off(s) + cnt(s)
+             ! first trapezoid right of s with top.y > ya (binary search: long segments
+             ! carry many trapezoids, a linear scan per visit is quadratic)
+             lo = off(s) + 1; hi = off(s) + cnt(s) + 1
+             do while (lo < hi)
+                i = (lo + hi) / 2
+                if (M%tty(lst(i)) > ya) then
+                   hi = i
+                else
+                   lo = i + 1
+                end if
+             end do
+             do i = lo, off(s) + cnt(s)
                 mid = lst(i)
                 if (M%tby(mid) >= yb) exit
                 if (M%tty(mid) <= M%tby(mid) .or. M%tty(mid) <= ya) cycle

@@ -64,6 +64,8 @@ def cases():
     c.append(("snapround_quick", "quick", "cmd", {"cmd": ["bash", str(SRC / "regress/anyangle/snapround/run_snapround.sh"), "--quick"]}))
     c.append(("dxf_mems", "quick", "cmd", {"cmd": ["bash", str(SRC / "regress/dxf/run_dxf_regression.sh")]}))
     c.append(("dxf_engine", "quick", "cmd", {"cmd": ["bash", str(SRC / "regress/dxf/run_dxf_engine.sh")]}))
+    c.append(("persian_quick", "quick", "cmd", {"cmd": ["bash", str(SRC / "regress/curvi/run_persian.sh"), "--quick"]}))
+    c.append(("persian_full", "full", "cmd", {"cmd": ["bash", str(SRC / "regress/curvi/run_persian.sh")]}))
     # full tier
     c.append(("mw4x4_hier_oasis", "full", "ctr", {"ctr": SRC / "db/regressions/MW4x4_HIER_oasis.ctr", "max_layers": 64}))
     c.append(("sdt_mag", "full", "ctr", {"ctr": SRC / "SDT.ctr", "max_layers": 64}))

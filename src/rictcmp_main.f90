@@ -12,7 +12,7 @@
 ! -seeds K runs RICT with K different insertion orders (the map, hence the result, must not
 ! depend on the order). Exit status: number of mismatching (op, seed) pairs (capped at 125).
 program rictcmp_main
-  use, intrinsic :: iso_fortran_env, only: int32, int64, real64
+  use, intrinsic :: iso_fortran_env, only: int32, int64, real64, output_unit
   use, intrinsic :: iso_c_binding
   use omp_lib
   use WideIntModule
@@ -130,6 +130,7 @@ program rictcmp_main
   call ldb_polys_free(hp)
   write(*, '(a,a,4(a,i0),a,i0)') 'RICTCMP file=', trim(fin), ' A=', lay(1), '/', dt(1), ' B=', lay(2), '/', dt(2), &
        ' threads=', omp_get_max_threads()
+  flush(output_unit)
   allocate(rt(nops), rr(nops))
   bad = 0
   tt = 0
@@ -142,6 +143,7 @@ program rictcmp_main
         write(*, '(a,i0)') 'RICTCMP trap status=', status; stop 1
      end if
      write(*, '(a,a,a,f0.3)') 'RICTCMP trap ', trim(TrapMergeStatsLine(st)), ' t=', tt
+     flush(output_unit)
      do k = 1, nops
         call trap_sort(rt(k)%t, rt(k)%n)
      end do
@@ -162,6 +164,7 @@ program rictcmp_main
         write(*, '(a,i0)') 'RICTCMP rict status=', status; stop 1
      end if
      write(*, '(a,i0,a,a,a,f0.3,a,f0.3)') 'RICTCMP seed=', sd, ' ', trim(RictStatsLine(rs)), ' t=', tr, ' t_trap=', tt
+     flush(output_unit)
      if (rs%anomalies /= 0) bad = bad + 1
      do k = 1, nops
         call trap_sort(rr(k)%t, rr(k)%n)

@@ -23,6 +23,7 @@ module AnyAngleOpsModule
   use omp_lib
   use GeometryModule, only: Box
   use DesignModule
+  use hash_mod, only: hash_create, hash_put
   use LayerMeasureModule, only: LayerMeasures
   use WideIntModule
   use TrapezoidModule

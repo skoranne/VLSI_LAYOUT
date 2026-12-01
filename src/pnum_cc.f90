@@ -19,8 +19,9 @@
 !   serial : the original type-bound UnionFind loop (reference)
 module PNumCCModule
   use, intrinsic :: iso_fortran_env, only: int8, int32, int64, real64
-  use, intrinsic :: iso_c_binding, only: c_int, c_int64_t
+  use, intrinsic :: iso_c_binding, only: c_int, c_int64_t, c_loc, c_size_t
   use omp_lib
+  use DeviceRegistryModule, only: DevicePrepare
   implicit none
 #include "omp_requires.inc"
   private
@@ -86,11 +87,11 @@ contains
   !------------------------------------------------------------------ OpenMP target (GPU)
   subroutine cc_omp_target(n, ne, edges, arr, iters)
     integer(int64), intent(in) :: n, ne
-    integer(int64), intent(in) :: edges(:,:)
-    integer(int64), intent(out) :: arr(:)
+    integer(int64), intent(in), target :: edges(:,:)
+    integer(int64), intent(out), target :: arr(:)
     integer(int64), intent(out) :: iters
-    integer(int64), allocatable :: parent(:)
-    integer(int8), allocatable :: touched(:)
+    integer(int64), allocatable, target :: parent(:)
+    integer(int8), allocatable, target :: touched(:)
     integer(int64) :: i, e, ru, rv, hi, lo, p, gp, nchg, c, nch, chunk, s, t
     ! 1024-element chunks: ~n/1024 GPU threads for the two-level scan. With 65536 the scan
     ! ran on ~200 threads and cost 2/3 of the kernel time (nsys, MW4x4 cc_1).
@@ -101,6 +102,13 @@ contains
     ! data region still maps after it was freed ("partially present", check_band_interact).
     allocate(parent(n + nch + 1), touched(n))
     iters = 0
+    ! Drop any registry range that overlaps freshly malloc'd (reused) host memory before
+    ! mapping it, otherwise the map finds a stale, differently sized device buffer
+    ! ("partially present: touched(:)", sdt_oasis GPU).
+    call DevicePrepare(c_loc(parent), int(size(parent, kind=int64)*8_int64, c_size_t))
+    call DevicePrepare(c_loc(touched), int(size(touched, kind=int64), c_size_t))
+    call DevicePrepare(c_loc(edges), int(size(edges, kind=int64)*8_int64, c_size_t))
+    call DevicePrepare(c_loc(arr), int(size(arr, kind=int64)*8_int64, c_size_t))
     !$omp target data map(to: edges(:, 1:ne)) map(alloc: parent, touched) map(from: arr(1:n))
     !$omp target teams distribute parallel do
     do i = 1, n
