@@ -16,10 +16,10 @@ include $(dir $(lastword $(MAKEFILE_LIST)))nvcomp.mk
 CXXFLAGS += $(NVCOMP_CXXFLAGS)
 LDFLAGS += $(NVCOMP_LDLIBS) $(NVCOMP_CUDART) -pthread
 
-CORE_SRCS = layoutdb.cpp layoutdb_hier.cpp anyangle_capi.cpp array_synth.cpp trap_out.cpp gdsii.cpp oasis.cpp oasis_writer.cpp oasis_model_writer.cpp db_stats.cpp nvcomp_support.cpp lefdef_export.cpp oasis_tables.cpp oasis_sidecar.cpp prop_oasis_writer.cpp def_probe.cpp
+CORE_SRCS = layoutdb.cpp layoutdb_hier.cpp anyangle_capi.cpp array_synth.cpp trap_out.cpp gdsii.cpp oasis.cpp oasis_writer.cpp oasis_model_writer.cpp db_stats.cpp nvcomp_support.cpp lefdef_export.cpp oasis_tables.cpp oasis_sidecar.cpp prop_oasis_writer.cpp def_probe.cpp net_xcheck.cpp
 CORE_OBJS = $(CORE_SRCS:.cpp=.o)
 
-TESTS = MPW_MERGE db_extent db_extent_by_cell_layer db_hierarchy db_propnames db_roundtrip db_oasis2lefdef db_hier_extent bin2oas db_oasinfo db_oas_stats db_mvi db_defcheck db_def2oas db_oasis_selftest db_rotcheck
+TESTS = MPW_MERGE db_extent db_extent_by_cell_layer db_hierarchy db_propnames db_roundtrip db_oasis2lefdef db_hier_extent bin2oas db_oasinfo db_oas_stats db_mvi db_defcheck db_def2oas db_oasis_selftest db_rotcheck db_def2oasis db_oasis2def db_netxcheck
 
 all: $(TESTS) liblayoutdb.a liblayoutdb.so
 
@@ -41,6 +41,19 @@ db_defcheck: db_defcheck.cpp def_reader.hpp $(CORE_OBJS)
 	$(CXX) $(CXXFLAGS) $(filter %.cpp %.o %.a,$^) -o $@ $(LDFLAGS)
 
 db_def2oas: db_def2oas.cpp def_reader.hpp oasis_codec.hpp $(CORE_OBJS)
+	$(CXX) $(CXXFLAGS) $(filter %.cpp %.o %.a,$^) -o $@ $(LDFLAGS)
+
+# Lossless LEF/DEF <-> OASIS data lake (regressions/def2oas_rt, DEF_OASIS_SCHEMA.md)
+lefdef_model.o: lefdef_model.cpp lefdef_model.hpp
+	$(CXX) $(CXXFLAGS) -c $< -o $@
+
+db_def2oasis: db_def2oasis.cpp lefdef_model.o lefdef_model.hpp def_oasis_schema.hpp $(CORE_OBJS)
+	$(CXX) $(CXXFLAGS) $(filter %.cpp %.o %.a,$^) -o $@ $(LDFLAGS)
+
+db_netxcheck: db_netxcheck.cpp net_xcheck.hpp $(CORE_OBJS)
+	$(CXX) $(CXXFLAGS) $(filter %.cpp %.o %.a,$^) -o $@ $(LDFLAGS)
+
+db_oasis2def: db_oasis2def.cpp lefdef_model.o lefdef_model.hpp def_oasis_schema.hpp $(CORE_OBJS)
 	$(CXX) $(CXXFLAGS) $(filter %.cpp %.o %.a,$^) -o $@ $(LDFLAGS)
 
 db_oasinfo: db_oasinfo.cpp $(CORE_OBJS)
@@ -94,3 +107,5 @@ clean:
 	rm -f $(CORE_OBJS) oasis_rec.o $(TESTS) liblayoutdb.a liblayoutdb.so *.rt *.oas.out
 
 .PHONY: all clean
+net_xcheck.o: net_xcheck.hpp def_oasis_schema.hpp lefdef_model.hpp
+def_probe.o: net_xcheck.hpp

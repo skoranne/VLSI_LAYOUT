@@ -123,6 +123,10 @@ int    ldb_oas_info_n_cells(const ldb_oas_info_t* info);
 /* bbox = x1,y1,x2,y2; bbox_flags = -1 when the cell has no S_BOUNDING_BOX; offset = -1 when no S_CELL_OFFSET */
 int    ldb_oas_info_cell(const ldb_oas_info_t* info, int i, char* name, int len, int64_t* offset,
                          int* bbox_flags, int64_t* bbox);
+/* file properties (after START, inside leading CBLOCKs too): name and values (numbers in
+   decimal) joined by tabs; returns the value count, -1 for a bad index */
+int    ldb_oas_info_n_fileprops(const ldb_oas_info_t* info);
+int    ldb_oas_info_fileprop(const ldb_oas_info_t* info, int i, char* name, int len, char* values, int vlen);
 
 /* MAGVIEWER sidecar index (oasis_sidecar.cpp) for flat OASIS files: random access by CBLOCK
    ("unit"), per-unit per-layer box counts and bboxes, modal-state snapshots where a unit

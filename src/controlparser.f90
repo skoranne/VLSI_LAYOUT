@@ -131,20 +131,28 @@ contains
     end if
   end subroutine LoadDesignFileByExtHier
 
+  !> Expand ${VAR}, ${VAR:-default} and $VAR in s (in place).
+  !> The output is built with an explicit length cursor: appending through
+  !> trim(out)//c would drop every blank (a blank appended in one step is
+  !> trimmed away by the next), which merged all exec arguments into one token.
   subroutine ExpandEnvVars(s)
     ! Expand $NAME, ${NAME} and ${NAME:-default} in s. The output length is tracked
     ! explicitly: appending with trim(out)//c dropped every blank (c == ' '), which merged
     ! all arguments of oasout/propdump/defcheck/tech into a single token.
     character(len=*), intent(inout) :: s
-    character(len=4096) :: out, vname, defval, vval
-    integer :: i, n, j, k, vlen, st, no
-    logical :: has_default
-    out = ''; no = 0; i = 1; n = len_trim(s)
+    character(len=8192) :: out
+    character(len=4096) :: vname, defval
+    character(len=:), allocatable :: vval
+    integer :: i, n, j, k, o, vlen, st
+    logical :: has_default, overflow
+    out = ''; o = 0; i = 1; n = len_trim(s); overflow = .false.
     do while (i <= n)
       if (s(i:i) == '$') then
         if (i < n .and. s(i+1:i+1) == '{') then
           j = index(s(i+2:n), '}')
-          if (j == 0) then; call put(s(i:i)); i = i+1; cycle; end if
+          if (j == 0) then
+            call put(s(i:i)); i = i+1; cycle
+          end if
           j = i+1+j  ! position of '}'
           vname = s(i+2:j-1)
           has_default = .false.; defval = ''
@@ -154,9 +162,9 @@ contains
             defval = vname(k+2:)
             vname = vname(1:k-1)
           end if
-          call get_environment_variable(trim(vname), vval, vlen, st)
-          if (st == 0 .and. vlen >= 0) then
-            call put(vval(1:vlen))
+          call getenv_alloc(trim(vname), vval, st)
+          if (st == 0) then
+            call put(vval)
           else if (has_default) then
             call put(trim(defval))
           else
@@ -173,11 +181,13 @@ contains
               exit
             end if
           end do
-          if (j == i+1) then; call put('$'); i = i+1; cycle; end if
+          if (j == i+1) then
+            call put('$'); i = i+1; cycle
+          end if
           vname = s(i+1:j-1)
-          call get_environment_variable(trim(vname), vval, vlen, st)
-          if (st == 0 .and. vlen >= 0) then
-            call put(vval(1:vlen))
+          call getenv_alloc(trim(vname), vval, st)
+          if (st == 0) then
+            call put(vval)
           else
             call put(s(i:j-1))
           end if
@@ -188,15 +198,37 @@ contains
         i = i+1
       end if
     end do
-    s = out(1:no)
+    if (o > len(s)) then
+      overflow = .true.
+      o = len(s)
+    end if
+    if (overflow) write(*,'(A,I0,A)') 'WARNING: environment expansion truncated to ', len(s), &
+         ' characters: '//trim(out(1:min(o,120)))
+    s = out(1:o)
   contains
-    subroutine put(t)
-      character(len=*), intent(in) :: t
+    subroutine put(str)
+      character(len=*), intent(in) :: str
       integer :: m
-      m = min(len(t), len(out) - no)
-      if (m > 0) out(no+1:no+m) = t(1:m)
-      no = no + max(m, 0)
+      m = len(str)
+      if (o + m > len(out)) then
+        overflow = .true.
+        m = len(out) - o
+      end if
+      if (m > 0) out(o+1:o+m) = str(1:m)
+      o = o + max(m, 0)
     end subroutine put
+    subroutine getenv_alloc(name, val, stat)
+      character(len=*), intent(in) :: name
+      character(len=:), allocatable, intent(out) :: val
+      integer, intent(out) :: stat
+      call get_environment_variable(name, length=vlen, status=stat)
+      if (stat /= 0) then
+        val = ''
+        return
+      end if
+      allocate(character(len=vlen) :: val)
+      if (vlen > 0) call get_environment_variable(name, val, status=stat)
+    end subroutine getenv_alloc
   end subroutine ExpandEnvVars
 
   subroutine ensure_layer_capacity(d, idx)
@@ -678,9 +710,9 @@ contains
        write(*,'(A)') '--- END TRS OPTIMIZATION ---'
     end if
 
-    if( dag_gc_on ) then
-       call dag_liveness_scan( trim(expanded_file), dag_last_use, dag_db_refs, dag_whole_db, dag_has_flush, dag_has_tech )
-    end if
+    !> Always build the liveness tables: `var dag_gc 1` can switch GC on later in the file
+    !> even when MAGPARSER_DAG_GC=0, and GC with empty tables would clear every layer.
+    call dag_liveness_scan( trim(expanded_file), dag_last_use, dag_db_refs, dag_whole_db, dag_has_flush, dag_has_tech )
 
     ! Open the expanded file for parsing
     open(newunit=unit, file=trim(expanded_file), status='old', action='read', iostat=ios)
@@ -780,6 +812,23 @@ contains
              else
                 write(*,*) 'WARNING: VAR not parsed correctly on line: ', line_number
              end if
+          else if( trim(rest(1:pos-1)) == 'netxcheck' ) then
+             !> var netxcheck 0|1|strict: cross-check CONNECT on a DEF2OASIS file against its net
+             !> properties (default 1; strict stops on shorts / opens)
+             rest = adjustl(rest)
+             pos = index( rest, ' ' )
+             rest = trim( adjustl( rest(pos+1:)))
+             if( trim(rest) == 'strict' ) then
+                netxcheck_mode = 2
+             else
+                read(rest, *, iostat=ios) i
+                if( ios == 0 ) then
+                   netxcheck_mode = merge( 1, 0, i /= 0 )
+                else
+                   write(*,*) 'WARNING: VAR not parsed correctly on line: ', line_number
+                end if
+             end if
+             write(*,*) 'INFO: VAR changing netxcheck = ', netxcheck_mode
           else if( trim(rest(1:pos-1)) == 'abort_on_xor' ) then
              rest = adjustl(rest)
              pos = index( rest, ' ' )
@@ -867,10 +916,9 @@ contains
                 write(*,*) 'WARNING: VAR not parsed correctly on line: ', line_number
              end if             
           else
-             ! Unknown names used to be ignored silently (e.g. `var debug 1` instead of
-             ! `var debug_verbosity 1`), which hides typos in self-checking control files.
-             write(*,'(A,A,A,I0)') 'WARNING: unknown VAR ', trim(rest(1:pos-1)), &
-                  ' ignored on line: ', line_number
+             !> unknown names used to be ignored silently (e.g. `var debug 1` did nothing)
+             write(*,'(A,I0,A,A,A)') 'WARNING: line ', line_number-1, ': unknown var "', &
+                  trim(rest(1:pos-1)), '" ignored'
           end if          
           cycle read_loop
        case ('decl')
@@ -1063,7 +1111,8 @@ contains
           end if
           if( trim(rest(1:pos-1)) == 'oasout' .or. trim(rest(1:pos-1)) == 'propdump' .or. &
                trim(rest(1:pos-1)) == 'propinfo' .or. trim(rest(1:pos-1)) == 'netinfo' .or. &
-               trim(rest(1:pos-1)) == 'defcheck' .or. trim(rest(1:pos-1)) == 'tech' ) then
+               trim(rest(1:pos-1)) == 'defcheck' .or. trim(rest(1:pos-1)) == 'tech' .or. &
+               trim(rest(1:pos-1)) == 'netxcheck' ) then
              if( trim(rest(1:pos-1)) == 'oasout' .and. index(rest, '[') > 0 .and. index(rest, ']') == 0 ) then
                 noas_blk = 0
                 allocate( oas_blk(0) )
@@ -1138,6 +1187,8 @@ contains
                 pos = index(rest, ' ')
                 if (pos == 0) pos = len_trim(rest)+1
                 call MetricCountRef( trim(rest(1:pos-1)), line_number, design_dbs, ht )
+                if( dag_gc_on ) call dag_gc_by_ref( design_dbs, ht, trim(rest(1:pos-1)), &
+                     line_number-1, dag_last_use, dag_whole_db, dag_has_flush, compact_on )
                 rest = adjustl(rest(pos:))
              end do
              cycle read_loop
@@ -1147,6 +1198,8 @@ contains
                 pos = index(rest, ' ')
                 if (pos == 0) pos = len_trim(rest)+1
                 call MetricAreaRef( trim(rest(1:pos-1)), line_number, design_dbs, ht )
+                if( dag_gc_on ) call dag_gc_by_ref( design_dbs, ht, trim(rest(1:pos-1)), &
+                     line_number-1, dag_last_use, dag_whole_db, dag_has_flush, compact_on )
                 rest = adjustl(rest(pos:))
              end do
              cycle read_loop
@@ -1156,6 +1209,8 @@ contains
                 pos = index(rest, ' ')
                 if (pos == 0) pos = len_trim(rest)+1
                 call MetricBBoxRef( trim(rest(1:pos-1)), line_number, design_dbs, ht )
+                if( dag_gc_on ) call dag_gc_by_ref( design_dbs, ht, trim(rest(1:pos-1)), &
+                     line_number-1, dag_last_use, dag_whole_db, dag_has_flush, compact_on )
                 rest = adjustl(rest(pos:))
              end do
              cycle read_loop
@@ -1424,6 +1479,9 @@ contains
                       error stop
                    end if
                 case('%')
+                   !> reserved, never implemented: it used to leave the LHS unchanged silently
+                   write(*,'(A,I0,A)') 'ERROR: line ', line_number-1, ': operator % is not implemented'
+                   error stop "unimplemented operator %"
                 end select
                 end if   !> .not. banded_done
              else
@@ -1433,7 +1491,7 @@ contains
                   character(len=256)  :: buf1, buf2
                   character(len=:), allocatable  :: primary_operator, rhs2_source_name
                   integer(kind=int64) :: ios, ivar1, ivar2, ivar3, ivar4, ivar5 !> add more if needed
-                  integer(kind=real64):: rvar1, rvar2, rvar3, rvar4, rvar5 !> add more if needed
+                  integer(kind=int64):: rvar1, rvar2, rvar3, rvar4, rvar5 !> add more if needed
                   !write(*,*) 'REST HERE: = ', trim(rest), ' ', adjustl(rest)
                   rest = adjustl(rest)
                   rest = trim(rest)
@@ -1677,9 +1735,14 @@ contains
                         if( BandedEligible( rhs1_layer ) ) then
                            call touch_layers( lhs_layer, rhs1_layer, rhs1_layer )
                            if( primary_operator == 'GROW' ) then
+                              rvar = 0.0_real64
                               read(rest, *, iostat=ios) buf1, buf2, rvar(1), rvar(2), rvar(3), rvar(4)
+                              if( ios /= 0 ) then
+                                 read(rest, *, iostat=ios) buf1, buf2, rvar(1)
+                                 rvar(2)=rvar(1); rvar(3)=rvar(1); rvar(4)=rvar(1)
+                              end if
                               do i=1,4
-                                 ivar(i) = int( used_precision*rvar(i), kind = K_COORDINATE_KIND )
+                                 ivar(i) = nint( used_precision*rvar(i), kind = K_COORDINATE_KIND )
                               end do
                               call BandedRun( rhs1_layer, C=lhs_layer, op=K_BAND_GROW, &
                                    halo=int( maxval( abs( ivar(1:4) ) ), int64 ), ivar=ivar(1:4) )
@@ -1692,14 +1755,14 @@ contains
                                  rvar(2)=rvar(1); rvar(3)=rvar(1); rvar(4)=rvar(1)
                               end if
                               do i=1,4
-                                 ivar(i) = int( used_precision*rvar(i), kind = K_COORDINATE_KIND )
+                                 ivar(i) = nint( used_precision*rvar(i), kind = K_COORDINATE_KIND )
                               end do
                               call BandedRun( rhs1_layer, C=lhs_layer, op=K_BAND_SHRINK, &
                                    halo=int( maxval( abs( ivar(1:4) ) ), int64 ) + 1_int64, ivar=ivar(1:4) )
                               banded_done = .true.
                            else if( .not. associated( rhs2_layer ) ) then
                               read(rest, *, iostat=ios) buf1, buf2, rvar(1)
-                              ivar(1) = int( rvar(1)*used_precision, kind=K_COORDINATE_KIND )
+                              ivar(1) = nint( rvar(1)*used_precision, kind=K_COORDINATE_KIND )
                               call BandedRun( rhs1_layer, C=lhs_layer, op=K_BAND_SIZE, &
                                    halo=abs( int( ivar(1), int64 ) ), cval=int( ivar(1), int64 ) )
                               banded_done = .true.
@@ -1732,7 +1795,7 @@ contains
                         !write(*,'(A,I12,A,I12,A,I12)') '|R1| = ', rhs1_layer%n_used, ' |R2| = ', rhs2_layer%n_used, ' |O1| = ', lhs_layer%n_used
                      case('ASSERT_ZERO')
                         !> for now we have to do t1:nothing = ASSERT_ZERO t1:check_and nothing
-                        if( rhs2_source_name /= 'nothing' .and. rhs2_source_name /= 't1:nothing' ) &
+                        if( .not. is_nothing_ref( rhs2_source_name ) ) &
                              error stop "ASSERT_ZERO must use nothing as second layer"
                         if( rhs1_layer%n_used > 0 ) then
                            write(*,'(A,I5,A)') &
@@ -1754,7 +1817,7 @@ contains
                         call CalculateBoostOperation( rhs1_layer, rhs2_layer, lhs_layer, K_BOOST_CONTROL_NOT, 0_int64 )
                      case ('EXTENT')
                         !> d1:poly EXTENT nothing
-                        if( rhs2_source_name /= 'nothing' .and. rhs2_source_name /= 't1:nothing') &
+                        if( .not. is_nothing_ref( rhs2_source_name ) ) &
                              error stop "EXTENT must use nothing as second layer"
                         !write(*,*) 'Found PRIMARY_OPERATOR = EXTENT'
                         call CreateEXTENT( rhs1_layer, lhs_layer )
@@ -1769,6 +1832,11 @@ contains
                         !> The grid/frame path (CalculateXOR/CalculateFrameFunction2) can be
                         !> expensive or unstable on large/unhealed inputs.
                         call CalculateBoostOperation( rhs1_layer, rhs2_layer, lhs_layer, K_BOOST_CONTROL_XOR, 0_int64 )
+                        !> same contract as the `^` operator
+                        if( abort_on_xor > 0 .and. lhs_layer%n_used > 0 ) then
+                           write(*,*) 'ERROR: Aborting RUN since abort_on_xor set > 0, and XOR layer has non-zero shapes.'
+                           error stop
+                        end if
                      case ('INTERACT')
                         call CalculateTopologicalSelect(rhs1_layer, rhs2_layer, lhs_layer, K_TOPO_INTERACT)
                      case ('NOT_INTERACT')
@@ -1840,7 +1908,7 @@ contains
                         call CopyLayer( lhs_layer, rhs1_layer )
                      case ('MERGE')
                         !> d1:poly MERGE nothing
-                        if( rhs2_source_name /= 'nothing' .and. rhs2_source_name /= 't1:nothing') &
+                        if( .not. is_nothing_ref( rhs2_source_name ) ) &
                              error stop "MERGE must use nothing as second layer"
                         call CopyLayer( lhs_layer, rhs1_layer )
                         call MergeHealLayer( lhs_layer )
@@ -1849,17 +1917,23 @@ contains
                         !write(*,*) 'Found PRIMARY_OPERATOR = GRID'
                         call CreateGRID( rhs1_layer, lhs_layer, 10, 10, 10 ) !> the last argument is OVERLAP
                      case ('GROW') !> lhs = rhs GROW nothing EAST NORTH WEST SOUTH (all positive)
-                        if( rhs2_source_name /= 'nothing' .and. rhs2_source_name /= 't1:nothing' ) &
+                        if( .not. is_nothing_ref( rhs2_source_name ) ) &
                              error stop "GROW must use nothing as second layer"
                         !write(*,*) 'RESTJUST before: ', rest
+                        !> GROW accepts E N W S or one value; reset first so a one-value GROW
+                        !> does not reuse rvar(2:4) left over from an earlier line.
+                        rvar = 0.0_real64
                         read(rest, *, iostat=ios) buf1, buf2, rvar(1), rvar(2), rvar(3), rvar(4)
-                        !write(*,'(A,I8,4(A,F8.2))') 'GROW prec ', used_precision, ' ', rvar(1:4)
+                        if( ios /= 0 ) then
+                           read(rest, *, iostat=ios) buf1, buf2, rvar(1)
+                           rvar(2)=rvar(1); rvar(3)=rvar(1); rvar(4)=rvar(1)
+                        end if
                         do i=1,4
-                           ivar(i) = int( used_precision*rvar(i), kind = K_COORDINATE_KIND )
+                           ivar(i) = nint( used_precision*rvar(i), kind = K_COORDINATE_KIND )
                         end do
                         call CalculateGROWLayer( rhs1_layer, lhs_layer, ivar(1:4) )
                      case ('SHRINK') !> SHRINK: morphological erosion/inset. Supports 4-directional args (E N W S) or single value.
-                        if( rhs2_source_name /= 'nothing' .and. rhs2_source_name /= 't1:nothing' ) &
+                        if( .not. is_nothing_ref( rhs2_source_name ) ) &
                              error stop "SHRINK must use nothing as second layer"
                         rvar = 0.0_real64
                         read(rest, *, iostat=ios) buf1, buf2, rvar(1), rvar(2), rvar(3), rvar(4)
@@ -1868,7 +1942,7 @@ contains
                            rvar(2)=rvar(1); rvar(3)=rvar(1); rvar(4)=rvar(1)
                         end if
                         do i=1,4
-                           ivar(i) = int( used_precision*rvar(i), kind = K_COORDINATE_KIND )
+                           ivar(i) = nint( used_precision*rvar(i), kind = K_COORDINATE_KIND )
                         end do
                         if( ivar(1)==ivar(2) .and. ivar(2)==ivar(3) .and. ivar(3)==ivar(4) ) then
                            call CalculateSHRINKLayer( rhs1_layer, ivar(1), lhs_layer )
@@ -1876,11 +1950,11 @@ contains
                            call CalculateSHRINKDirectional( rhs1_layer, lhs_layer, ivar(1:4) )
                         end if
                      case ('SIZE')
-                        if( rhs2_source_name /= 'nothing' .and. rhs2_source_name /= 't1:nothing' ) &
+                        if( .not. is_nothing_ref( rhs2_source_name ) ) &
                              error stop "SIZE must use nothing as second layer"
                         read(rest, *, iostat=ios) buf1, buf2, rvar(1)
                         !write(*,*) 'Found PRIMARY_OPERATOR = SIZE ', rvar(1)
-                        ivar(1) = int( rvar(1)*used_precision, kind=K_COORDINATE_KIND )
+                        ivar(1) = nint( rvar(1)*used_precision, kind=K_COORDINATE_KIND )
                         if( associated(rhs2_layer) ) then
                            call CalculateBoostOperation( rhs1_layer, rhs2_layer, lhs_layer, &
                                 K_BOOST_CONTROL_SIZE, int( ivar(1), kind=int64 ) )
@@ -2010,11 +2084,9 @@ contains
     end do read_loop
 100 continue !end of file
     close(unit, status='delete')
-    if( dag_gc_on ) then
-       call hash_destroy( dag_last_use )
-       call hash_destroy( dag_db_refs )
-       call hash_destroy( dag_whole_db )
-    end if
+    call hash_destroy( dag_last_use )
+    call hash_destroy( dag_db_refs )
+    call hash_destroy( dag_whole_db )
   end subroutine ParseControlFile
 
   !> Mark the layers used by the current op as most recently used (LRU clock).
@@ -2168,6 +2240,20 @@ contains
        write(*,'(A,I0,A,A)') 'ERROR: line ', line_no, ': ', msg
        error stop "CONNECT statement failed"
     end if
+    !> layers of a DEF2OASIS file: cross-check the nets against the file's net properties
+    k = index( specs(1)%s, ':' )
+    if( k > 1 ) then
+       call hash_get( ht, specs(1)%s(1:k-1), idb, found )
+       if( found ) then
+          if( allocated( dbs(idb)%fileName ) ) then
+             call NetXCheckAfterConnect( rec, Ls, specs(1)%s(1:k-1), trim(dbs(idb)%fileName), status, msg )
+             if( status /= 0 ) then
+                write(*,'(A,I0,A,A)') 'ERROR: line ', line_no, ': ', msg
+                error stop "CONNECT netxcheck strict failed"
+             end if
+          end if
+       end if
+    end if
     call StopMarkTime("CONNECT")
   end subroutine RunConnectStatement
 
@@ -2296,9 +2382,64 @@ contains
              call ApplyTechAliases( dbs(idb), trim(tok(2)) )
           end if
        end if
+    case( 'netxcheck' )
+       !> exec netxcheck <db> [errors.oas|-] [csv=report.csv] [strict]
+       !> shape-level cross-check of the db's DEF2OASIS file against its net properties
+       !> (db/net_xcheck.cpp); errors.oas (default <db>_netxcheck.oas; '-' none) for MAGVIEWER --errors
+       call hash_get( ht, trim(tok(1)), idb, found )
+       if( .not. found ) then
+          status = 1; msg = 'exec netxcheck: unknown db "'//trim(tok(1))//'"'
+       else if( .not. allocated( dbs(idb)%fileName ) ) then
+          status = 1; msg = 'exec netxcheck: db "'//trim(tok(1))//'" was not read from a file'
+       end if
+       if( status == 0 ) then
+          block
+            character(len=512) :: design, writer, outp, csvp
+            integer :: schema, kc
+            integer(int64) :: xs(16)
+            logical :: strict
+            if( .not. Def2OasisInfo( trim(dbs(idb)%fileName), design, schema, writer ) ) then
+               status = 1
+               msg = 'exec netxcheck: '//trim(dbs(idb)%fileName)//' is not a DEF2OASIS file (written by db_def2oasis)'
+            else
+               outp = trim(tok(1))//'_netxcheck.oas'; csvp = ''; strict = .false.
+               do kc = 2, ntok
+                  if( trim(tok(kc)) == 'strict' ) then
+                     strict = .true.
+                  else if( index( tok(kc), 'csv=' ) == 1 ) then
+                     csvp = tok(kc)(5:)
+                  else if( trim(tok(kc)) == '-' ) then
+                     outp = ''
+                  else
+                     outp = tok(kc)
+                  end if
+               end do
+               write(*,'(A,A,A,I0,A,A,A,A)') 'NETXCHECK ', trim(dbs(idb)%fileName), ' (schema ', schema, ', ', &
+                    trim(writer), ', design ', trim(design)//')'
+               call NetXCheckFile( trim(dbs(idb)%fileName), trim(outp), trim(csvp), xs, status, msg )
+               if( status == 0 .and. strict .and. xs(9) + xs(11) + xs(13) > 0 ) then
+                  status = 1
+                  msg = 'netxcheck strict: shorts / opens / pin conflicts (see '//trim(outp)//')'
+               end if
+            end if
+          end block
+       end if
     case( 'defcheck' )
-       !> exec defcheck <db:layer> <file.def[.gz]> [report_prefix|-] [strict] [lef=a.lef[,b.lef]]
-       call ResolveLayerSpec( trim(tok(1)), ht, dbs, L, status, msg )
+       !> exec defcheck <db:layer> <file.def[.gz]|file.oas|self> [report_prefix|-] [strict] [lef=a.lef[,b.lef]]
+       !> file.oas / self (the db's own file): a DEF2OASIS data lake, whose net properties take the
+       !> place of the DEF; the shape-level check (exec netxcheck) then runs too
+       if( trim(tok(2)) == 'self' ) then
+          k = index( tok(1), ':' )
+          found = .false.
+          if( k > 1 ) call hash_get( ht, tok(1)(1:k-1), idb, found )
+          if( found ) found = allocated( dbs(idb)%fileName )
+          if( found ) then
+             tok(2) = trim(dbs(idb)%fileName)
+          else
+             status = 1; msg = 'defcheck self: the db of '//trim(tok(1))//' was not read from a file'
+          end if
+       end if
+       if( status == 0 ) call ResolveLayerSpec( trim(tok(1)), ht, dbs, L, status, msg )
        if( status == 0 ) then
           if( .not. associated(L) ) then
              status = 1; msg = 'defcheck needs a layer of a CONNECT'
@@ -2355,6 +2496,23 @@ contains
                   msg = 'defcheck strict: the layout does not match the DEF (opens/shorts/misses above)'
                end if
             end if
+            !> a DEF2OASIS file as the DEF: the shape-level check as well
+            block
+              character(len=512) :: design, writer, outp
+              integer :: schema, st2
+              integer(int64) :: xs(16)
+              character(len=:), allocatable :: m2
+              if( Def2OasisInfo( trim(tok(2)), design, schema, writer ) ) then
+                 outp = trim(prefix)//'_netxcheck.oas'
+                 if( len_trim(prefix) == 0 ) outp = 'defcheck_netxcheck.oas'
+                 call NetXCheckFile( trim(tok(2)), trim(outp), '', xs, st2, m2 )
+                 if( st2 /= 0 ) write(*,'(A,A)') 'WARNING: ', m2
+                 if( st2 == 0 .and. strict .and. status == 0 .and. xs(9) + xs(11) + xs(13) > 0 ) then
+                    status = 1
+                    msg = 'defcheck strict: the layout does not match its net properties (see '//trim(outp)//')'
+                 end if
+              end if
+            end block
           end block
        end if
     case( 'netinfo' )
@@ -2759,6 +2917,16 @@ contains
          ' GB raw=', rw/1.0d9, ' GB boxes=', bx/1.0d9, ' GB counted=', budget_total/1.0d9, ' GB', 0
   end subroutine mem_report
 
+  !> True for the dummy operand of unary ops: `nothing` or `<db>:nothing` (any db name,
+  !> not only t1).
+  logical function is_nothing_ref( name )
+    character(len=*), intent(in) :: name
+    integer :: n
+    n = len_trim(name)
+    is_nothing_ref = ( trim(name) == 'nothing' )
+    if( .not. is_nothing_ref .and. n > 8 ) is_nothing_ref = ( name(n-7:n) == ':nothing' )
+  end function is_nothing_ref
+
   logical function dag_gc_enabled()
     character(len=8) :: ev
     integer :: evlen, evstat
@@ -2916,9 +3084,11 @@ contains
              if( eqp > 0 ) then
                 call dag_record_refs_in_str( rest(eqp+1:), line_no, last_use, db_refs )
              end if
-          case ('measure', 'oasout', 'propdump', 'propinfo', 'netinfo', 'defcheck')
+          case ('measure', 'count', 'area', 'bbox', 'oasout', 'propdump', 'propinfo', 'netinfo', 'defcheck')
+             !> every exec that reads db:layer operands must record a use, or the GC frees the
+             !> layer right after its defining op (exec count then printed count=0)
              call dag_record_refs_in_str( rest, line_no, last_use, db_refs )
-          case ('hierextent', 'hierinfo')
+          case ('hierextent', 'hierinfo', 'netxcheck')
              t1 = ''
              read(rest, *, iostat=ios) t1
              if( len_trim(t1) > 0 ) call hash_put( whole_db, trim(t1), 1, ins )

@@ -1,0 +1,172 @@
+VERSION 5.8 ;
+DIVIDERCHAR "/" ;
+BUSBITCHARS "[]" ;
+DESIGN coverage ;
+TECHNOLOGY sky130A ;
+UNITS DISTANCE MICRONS 1000 ;
+HISTORY coverage DEF for db_def2oasis / db_oasis2def: one of every LEF/DEF 5.8 construct ;
+
+PROPERTYDEFINITIONS
+    COMPONENT cost REAL ;
+    COMPONENT note STRING ;
+    NET weightclass INTEGER RANGE 1 10 ;
+    DESIGN author STRING "regression" ;
+    COMPONENTPIN designRuleWidth REAL ;
+END PROPERTYDEFINITIONS
+
+DIEAREA ( 0 0 ) ( 60000 0 ) ( 60000 40000 ) ( 30000 40000 ) ( 30000 50000 ) ( 0 50000 ) ;
+
+ROW ROW_0 unithd 5520 10880 N DO 100 BY 1 STEP 460 0 ;
+ROW ROW_1 unithd 5520 13600 FS DO 100 BY 1 STEP 460 0 + PROPERTY note "row one" ;
+ROW ROW_2 unithd 5520 16320 N ;
+TRACKS X 230 DO 260 STEP 460 LAYER li1 ;
+TRACKS Y 170 DO 290 STEP 340 MASK 1 SAMEMASK LAYER met1 met2 ;
+GCELLGRID X 0 DO 10 STEP 6900 ;
+GCELLGRID Y 0 DO 8 STEP 6900 ;
+
+VIAS 4 ;
+    - via_gen1 + VIARULE M1M2_PR + CUTSIZE 150 150 + LAYERS met1 via met2 + CUTSPACING 170 170 + ENCLOSURE 85 165 55 85 + ROWCOL 2 3 + ORIGIN 10 -20 + OFFSET 5 0 -5 10 ;
+    - via_pat + VIARULE M2M3_PR + CUTSIZE 200 200 + LAYERS met2 via2 met3 + CUTSPACING 200 200 + ENCLOSURE 40 85 65 65 + ROWCOL 2 4 + PATTERN 1_F_1_9 ;
+    - via_fixed + RECT met1 ( -200 -100 ) ( 200 100 ) + RECT via ( -75 -75 ) ( 75 75 ) + RECT met2 ( -100 -200 ) ( 100 200 ) ;
+    - via_poly + POLYGON met3 ( -300 -300 ) ( 300 -300 ) ( 300 0 ) ( 0 300 ) ( -300 300 ) + RECT via3 ( -100 -100 ) ( 100 100 ) + RECT met4 ( -300 -300 ) ( 300 300 ) ;
+END VIAS
+
+STYLES 1 ;
+    - STYLE 1 ( 30 10 ) ( 10 30 ) ( -10 30 ) ( -30 10 ) ( -30 -10 ) ( -10 -30 ) ( 10 -30 ) ( 30 -10 ) ;
+END STYLES
+
+NONDEFAULTRULES 1 ;
+    - wide2x + HARDSPACING + LAYER met1 WIDTH 280 SPACING 280 + LAYER met2 WIDTH 280 SPACING 280 + VIA M1M2_PR ;
+END NONDEFAULTRULES
+
+REGIONS 2 ;
+    - fence1 ( 5000 10000 ) ( 20000 20000 ) + TYPE FENCE ;
+    - guide1 ( 21000 10000 ) ( 30000 20000 ) ( 31000 21000 ) ( 32000 22000 ) + TYPE GUIDE + PROPERTY note "a guide" ;
+END REGIONS
+
+COMPONENTMASKSHIFT met1 met2 ;
+
+COMPONENTS 12 ;
+    - u_n sky130_fd_sc_hd__inv_1 + PLACED ( 6000 10880 ) N ;
+    - u_w sky130_fd_sc_hd__inv_1 + PLACED ( 9000 10880 ) W ;
+    - u_s sky130_fd_sc_hd__inv_1 + SOURCE TIMING + PLACED ( 12000 10880 ) S ;
+    - u_e sky130_fd_sc_hd__inv_1 + PLACED ( 15000 10880 ) E + WEIGHT 5 ;
+    - u_fn sky130_fd_sc_hd__nand2_1 + FIXED ( 18000 13600 ) FN + REGION fence1 ;
+    - u_fs sky130_fd_sc_hd__nand2_1 + COVER ( 21000 13600 ) FS + HALO SOFT 100 200 300 400 ;
+    - u_fw sky130_fd_sc_hd__nand2_1 + PLACED ( 24000 16320 ) FW + ROUTEHALO 100 met1 met3 ;
+    - u_fe sky130_fd_sc_hd__nand2_1 + PLACED ( 27000 16320 ) FE + PROPERTY cost 1.5 note "two words + plus" ;
+    - u_eeq sky130_fd_sc_hd__buf_2 + EEQMASTER sky130_fd_sc_hd__buf_4 + PLACED ( 30000 10880 ) N + MASKSHIFT 12 ;
+    - u_unpl sky130_fd_sc_hd__buf_2 + UNPLACED ;
+    - u_unpl_loc sky130_fd_sc_hd__buf_2 + UNPLACED ( 33000 10880 ) N ;
+    - u_none sky130_fd_sc_hd__decap_4 ;
+END COMPONENTS
+
+PINS 7 ;
+    - in1 + NET n_in1 + DIRECTION INPUT + USE SIGNAL + LAYER met2 ( -140 -140 ) ( 140 140 ) + PLACED ( 10000 0 ) N ;
+    - out1 + NET n_out1 + DIRECTION OUTPUT + USE SIGNAL
+      + PORT
+        + LAYER met3 ( -300 -300 ) ( 300 300 )
+        + FIXED ( 60000 20000 ) W
+      + PORT
+        + LAYER met3 MASK 2 ( -300 -300 ) ( 300 300 )
+        + LAYER met2 SPACING 200 ( -100 -500 ) ( 100 0 )
+        + FIXED ( 60000 25000 ) FE ;
+    - clk + NET clk + DIRECTION INPUT + USE CLOCK + ANTENNAPINDIFFAREA 0.5 LAYER met2 + ANTENNAMODEL OXIDE1 + ANTENNAPINGATEAREA 0.2 LAYER met2
+      + PORT
+        + POLYGON met2 DESIGNRULEWIDTH 300 ( 0 0 ) ( 600 0 ) ( 600 300 ) ( 300 600 ) ( 0 600 )
+        + VIA M2M3_PR ( 300 300 )
+        + PLACED ( 20000 50000 ) S ;
+    - vdd + NET VPWR + SPECIAL + DIRECTION INOUT + USE POWER + NETEXPR "power1 VPWR" + SUPPLYSENSITIVITY vdd
+      + PORT
+        + LAYER met4 ( -800 -5000 ) ( 800 5000 )
+        + PLACED ( 3000 25000 ) N ;
+    - gnd + NET VGND + SPECIAL + DIRECTION INOUT + USE GROUND + GROUNDSENSITIVITY gnd
+      + PORT
+        + LAYER met4 ( -800 -5000 ) ( 800 5000 )
+        + PLACED ( 57000 25000 ) FS ;
+    - logical_only + NET n_logic + DIRECTION FEEDTHRU ;
+    - unplaced_shape + NET n_logic + DIRECTION INPUT + LAYER met1 ( -100 -100 ) ( 100 100 ) ;
+END PINS
+
+PINPROPERTIES 1 ;
+    - PIN in1 + PROPERTY designRuleWidth 0.28 ;
+END PINPROPERTIES
+
+BLOCKAGES 3 ;
+    - LAYER met1 + PUSHDOWN + SPACING 200 RECT ( 40000 10000 ) ( 41000 11000 ) ;
+    - LAYER met2 + EXCEPTPGNET POLYGON ( 42000 10000 ) ( 43000 10000 ) ( 43000 11000 ) ;
+    - PLACEMENT + PARTIAL 50.0 RECT ( 44000 10000 ) ( 46000 12000 ) ;
+END BLOCKAGES
+
+SLOTS 1 ;
+    - LAYER met5 RECT ( 1000 45000 ) ( 2000 46000 ) RECT ( 3000 45000 ) ( 4000 46000 ) ;
+END SLOTS
+
+FILLS 2 ;
+    - LAYER met1 + MASK 1 + OPC RECT ( 50000 30000 ) ( 50500 30500 ) ;
+    - VIA M1M2_PR + OPC ( 51000 31000 ) ( 52000 31000 ) ;
+END FILLS
+
+SPECIALNETS 3 ;
+    - VPWR ( * VPWR ) ( PIN vdd ) + VOLTAGE 1800
+      + ROUTED met1 480 + SHAPE FOLLOWPIN ( 5520 10880 ) ( 51520 10880 )
+        NEW met1 480 + SHAPE FOLLOWPIN + STYLE 1 ( 5520 16320 ) ( 51520 16320 )
+        NEW met4 1600 + SHAPE STRIPE ( 3000 10000 ) ( 3000 40000 )
+        NEW met4 0 + SHAPE STRIPE ( 3000 10880 ) M3M4_PR DO 3 BY 1 STEP 600 0
+        NEW met2 300 ( 10000 30000 ) ( 12000 30000 ) via_fixed ( 12000 32000 )
+      + ROUTED + SHAPE RING + POLYGON met5 ( 1000 1000 ) ( 5000 1000 ) ( 5000 3000 ) ( 3000 5000 ) ( 1000 5000 )
+      + FIXED + RECT met5 ( 6000 1000 ) ( 9000 2000 )
+      + COVER + VIA via_poly E ( 7000 7000 ) ( 8000 7000 )
+      + SHAPE BLOCKRING + MASK 2 + RECT met3 ( 10000 1000 ) ( 11000 2000 )
+      + USE POWER + WEIGHT 3 + SOURCE USER + ORIGINAL VDDX + PATTERN STEINER + ESTCAP 100 + FIXEDBUMP + PROPERTY weightclass 3 ;
+    - VGND ( * VGND ) ( PIN gnd )
+      + ROUTED met1 480 + SHAPE FOLLOWPIN ( 5520 13600 ) ( 51520 13600 )
+        NEW met4 1600 + SHAPE STRIPE ( 57000 10000 ) ( 57000 40000 )
+      + USE GROUND ;
+    - shieldnet ( u_n A )
+      + SHIELD n_in1 met2 140 ( 9000 2000 ) ( 9000 8000 )
+      + USE SIGNAL ;
+END SPECIALNETS
+
+NETS 8 ;
+    - n_in1 ( PIN in1 ) ( u_n A ) + USE SIGNAL + SHIELDNET shieldnet
+      + ROUTED met2 ( 10000 0 0 ) ( * 5000 ) M1M2_PR
+        NEW met1 ( 10000 5000 ) ( 6500 * 70 ) L1M1_PR_MR
+        NEW li1 TAPER ( 6230 11500 ) ( 6230 12000 )
+      + SOURCE NETLIST ;
+    - n_out1 ( u_n Y ) ( PIN out1 ) ( u_w A + SYNTHESIZED )
+      + ROUTED met1 STYLE 1 ( 6800 12000 ) ( 8000 12000 ) MASK 2 ( 8000 13000 ) RECT ( -100 -70 200 70 )
+        NEW met2 TAPERRULE wide2x ( 8000 13000 ) VIRTUAL ( 9000 13000 ) ( 9000 14000 ) M2M3_PR
+      + FIXED met3 ( 9000 14000 ) ( 59700 14000 ) ( 59700 20000 )
+      + COVER met3 ( 59700 20000 ) ( * 25000 ) MASK 1 M2M3_PR
+      + USE SIGNAL + FREQUENCY 100000000 + ORIGINAL n_out1_orig ;
+    - clk ( PIN clk ) ( u_s A ) ( u_e A ) + NONDEFAULTRULE wide2x + USE CLOCK
+      + ROUTED met2 ( 20000 49700 ) ( 20000 30000 ) ( 12500 30000 ) via_gen1 N
+        NEW met2 ( 12500 30000 ) ( 15200 * ) via_pat FN
+        NEW met1 ( 15200 30000 ) M1M2_PR_MR ( 15200 31000 )
+      + XTALK 3 + PATTERN BALANCED ;
+    - n_logic ( PIN logical_only ) ( PIN unplaced_shape ) + USE SIGNAL ;
+    - MUSTJOIN ( u_fn A ) + ROUTED met1 ( 18200 14000 ) ( 18600 14000 ) ;
+    - n_sub ( u_fs A ) ( u_fw B )
+      + SUBNET s1 ( u_fs A ) ( VPIN vp1 ) NONDEFAULTRULE wide2x
+      + VPIN vp1 LAYER met2 ( -100 -100 ) ( 100 100 ) PLACED ( 22000 15000 ) N
+      + NOSHIELD met2 ( 21500 15000 ) ( 22500 15000 )
+      + USE SIGNAL ;
+    - n_tie ( u_fe A ) + USE TIEOFF + WEIGHT 2 + ESTCAP 5 + PROPERTY weightclass 1 + FIXEDBUMP + SOURCE TEST ;
+    - n_unrouted ( u_eeq A ) ( u_unpl_loc A ) + USE SCAN ;
+END NETS
+
+SCANCHAINS 1 ;
+    - chain1 + START u_n Y + FLOATING u_w ( IN A ) ( OUT Y ) + ORDERED u_s ( IN A ) ( OUT Y ) u_e ( IN A ) ( OUT Y ) + STOP PIN out1 ;
+END SCANCHAINS
+
+GROUPS 1 ;
+    - grp1 u_n u_w u_s* + REGION fence1 + PROPERTY note "group" ;
+END GROUPS
+
+BEGINEXT "tag1"
+  CREATOR "def2oasis regression" ;
+  DATE "2026-11-30" ;
+ENDEXT
+
+END DESIGN

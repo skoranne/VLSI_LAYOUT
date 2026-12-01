@@ -17,6 +17,10 @@
 //   short = an extracted net that carries probes of more than one DEF net
 //   miss  = a probe with no polygon under it
 // and gives every extracted net a label (its DEF net name; "a|b|..." for a short).
+// In place of a DEF, fdef_open takes a DEF2OASIS data lake (db_def2oasis, .oas): the probes then
+// come from its geometry and net properties (nx::def_probes in net_xcheck.cpp): the centre of every
+// wire / RECT box carrying DEF_NET, and of each metal of every via placement carrying DEF_NET.
+#include "net_xcheck.hpp"
 #include <zlib.h>
 #include <algorithm>
 #include <cmath>
@@ -359,6 +363,39 @@ extern "C" {
 // separated by blanks. Returns a handle > 0, or 0 on error (fdef_error).
 int32_t fdef_open(const char* path, const char* layers, const char* lefs, int64_t* nprobe, int64_t* nnet,
                   int64_t* nskip, int32_t* units) {
+    // a DEF2OASIS data lake in place of the DEF: the probes come from its geometry and net properties
+    {
+        nx::Info info; std::string e;
+        const std::string ps(path);
+        const bool oas = ps.size() > 4 && (ps.compare(ps.size() - 4, 4, ".oas") == 0 || ps.compare(ps.size() - 4, 4, ".OAS") == 0);
+        if (oas) {
+            if (!nx::file_info(ps, info, e)) { g_err = e; return 0; }
+            if (!info.def2oasis) { g_err = ps + " is an OASIS file without the DEF2OASIS property (not written by db_def2oasis)"; return 0; }
+            auto d = std::make_unique<DefData>();
+            std::vector<std::string> rl;
+            { std::string all(layers), w; for (size_t i = 0; i <= all.size(); ++i) { if (i == all.size() || all[i] == ' ') { if (!w.empty()) rl.push_back(w); w.clear(); } else w.push_back(all[i]); } }
+            std::vector<nx::Probe> pr;
+            if (!nx::def_probes(ps, rl, pr, d->net_names, d->net_special, d->units, d->skipped_layers, e)) { g_err = e; return 0; }
+            for (auto& q : pr) d->probes.push_back(Probe{q.net, q.layer, q.kind, q.x, q.y});
+            if (d->net_names.empty()) { g_err = "no nets in " + ps; return 0; }
+            auto& P = d->probes;
+            std::sort(P.begin(), P.end(), [](const Probe& a, const Probe& b) {
+                if (a.net != b.net) return a.net < b.net;
+                if (a.layer != b.layer) return a.layer < b.layer;
+                if (a.x != b.x) return a.x < b.x;
+                return a.y < b.y;
+            });
+            P.erase(std::unique(P.begin(), P.end(), [](const Probe& a, const Probe& b) {
+                return a.net == b.net && a.layer == b.layer && a.x == b.x && a.y == b.y; }), P.end());
+            *nprobe = (int64_t)P.size();
+            *nnet = (int64_t)d->net_names.size();
+            int64_t sk = 0; for (auto& kv : d->skipped_layers) sk += kv.second;
+            *nskip = sk;
+            *units = d->units;
+            g_defs.push_back(std::move(d));
+            return (int32_t)g_defs.size();
+        }
+    }
     gzFile f = gzopen(path, "rb");
     if (!f) { g_err = std::string("cannot open DEF ") + path; return 0; }
     gzbuffer(f, 1 << 20);

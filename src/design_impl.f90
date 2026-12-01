@@ -548,7 +548,8 @@ contains
       !$omp parallel do private(leafboxes, number_leaves, i, j, k, tid, tempBox)
       over_all_boxes: do i=1,num_boxesA
          number_leaves = 0
-         leafboxes = 0
+         !> no `leafboxes = 0`: SearchTree fills leafboxes(1:number_leaves) and only that
+         !> range is read; zeroing 64K int64 (512 KiB) per query box dominated the loop
          tid = omp_get_thread_num()+1
          call SearchTree( input_layer_A%tree%tree_nodes, input_layer_A%tree%root_index, &
             input_layer_A%layer_boxes(i), leafboxes, number_leaves )

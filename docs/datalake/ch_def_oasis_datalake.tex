@@ -1,0 +1,524 @@
+% ============================================================================
+% ch_def_oasis_datalake.tex -- LEF/DEF in OASIS: a lossless data lake, and a
+% net cross-check of its geometry against its own properties
+%
+% Drop-in chapter: \input{docs/datalake/ch_def_oasis_datalake} from a report/book
+% class document (ANYANGLE_ENGINE_GUIDE.tex). It has no preamble of its own.
+% Packages it needs (all loaded by ANYANGLE_ENGINE_GUIDE.tex):
+%   booktabs, listings, xcolor, graphicx, tikz (arrows.meta, positioning), hyperref
+% Everything it defines is prefixed "dl" (tikz styles, labels ch:dl / sec:dl-* /
+% fig:dl-* / tab:dl-* / lst:dl-*).
+% Stand-alone build: docs/datalake/datalake_standalone.tex
+% ============================================================================
+
+\tikzset{
+  dlbox/.style={rectangle, rounded corners=2pt, draw=blue!55!black, fill=blue!6, thick,
+                minimum height=0.8cm, align=center, font=\small\sffamily},
+  dldata/.style={rectangle, draw=teal!60!black, fill=teal!7, thick,
+                 minimum height=0.75cm, align=center, font=\small\sffamily},
+  dlerr/.style={rectangle, rounded corners=2pt, draw=red!55!black, fill=red!6, thick,
+                minimum height=0.8cm, align=center, font=\small\sffamily},
+  dlflow/.style={-{Stealth[length=2.2mm]}, thick, color=blue!55!black},
+  dldflow/.style={-{Stealth[length=2.0mm]}, thick, dashed, color=black!55}
+}
+
+\chapter{LEF/DEF in OASIS: A Lossless Data Lake and a Net Cross-Check}
+\label{ch:dl}
+\begingroup\sloppy
+
+A placed and routed block is usually delivered as three kinds of file. The DEF
+holds the design: components, pins, nets and their routing. The LEFs hold the
+technology and the abstract view of every cell. A GDSII file holds the cells'
+real geometry. A layout engine such as MAGPARSER sees only the geometry. A
+connectivity tool sees only the DEF and the LEFs. Nothing ties the two together.
+
+This chapter describes a single OASIS file that holds all three, without loss,
+and a checker that uses it. The file is written by \texttt{db\_def2oasis} and
+read back by \texttt{db\_oasis2def}. Every LEF/DEF statement survives the round
+trip, and the geometry is exactly what KLayout's own LEF/DEF reader produces.
+Because the file carries both the geometry and the design's net properties, the
+geometry can be checked against those properties. This is done by
+\texttt{db\_netxcheck}, by MAGPARSER's \texttt{CONNECT}, and visually in
+MAGVIEWER. Shorts, opens and pin conflicts are reported at the exact shapes
+where they occur, with both net names.
+
+% ----------------------------------------------------------------------------
+\section{Principle: Geometry Is Authoritative, Text Fills the Rest}
+\label{sec:dl-principle}
+
+Whatever has geometry is stored as geometry. The reader takes these values from
+the OASIS records, never from text:
+
+\begin{itemize}
+  \item component location and orientation (a placement of the cell, carrying the
+        instance name as property~61, as KLayout writes it);
+  \item every wire segment, as a 2-point \texttt{PATH} with the DEF width and end
+        extensions, in DEF connectivity order;
+  \item every via, as a placement of a \texttt{VIA\_<name>} cell;
+  \item RECT patches, special-net POLYGON/RECT/VIA forms and placed pin shapes.
+\end{itemize}
+
+Statements without geometry, such as ROW, TRACKS, VIAS, REGIONS, GROUPS,
+SCANCHAINS, the \texttt{+} clauses of nets and components, and every LEF
+statement, are kept as canonical token text in their original order. Clauses
+the model does not know are kept verbatim, so nothing is dropped. A record whose
+geometry is only a view of token data carries \texttt{DEF\_DERIVED} and is
+ignored on read. Examples are the DIEAREA box and the pin labels.
+
+The layers follow the KLayout LEF/DEF \texttt{.map} file of the flow (for SKY130,
+\texttt{sky130A.map}). The map text itself is stored in the file, so a reader
+needs no map.
+
+% ----------------------------------------------------------------------------
+\section{The Schema}
+\label{sec:dl-schema}
+
+Property names, flag bits and value layouts are defined once, in
+\texttt{src/db/def\_oasis\_schema.hpp}. The full description is in
+\texttt{src/db/DEF\_OASIS\_SCHEMA.md}. Table~\ref{tab:dl-schema} summarises it.
+
+\begin{table}[htbp]
+\centering\small
+\begin{tabular}{@{}p{3.1cm}p{11.2cm}@{}}
+\toprule
+Where & Content \\
+\midrule
+File properties &
+\texttt{DEF2OASIS [schema, writer, version, design, units/um, \#nets, \#components, \#pins]}
+(the global property, written first);
+\texttt{LEFDEF\_SCHEMA}, \texttt{LEFDEF\_LAYERMAP} (the map text),
+\texttt{LEF\_FILE}, \texttt{LEF\_ITEM [file\#, item\#, text]} (every LEF statement, verbatim) \\
+Library cells & full copy of the GDS cells (\texttt{--cells}); masters without GDS are empty cells \\
+\texttt{VIA\_<name>} & via geometry (DEF VIAS, LEF VIA, or VIARULE-generated); \texttt{DEF\_VIA} \\
+\texttt{<macro>\$LEF} & LEF PIN/OBS shapes on the map's LEFPIN/OBS layers, each with
+\texttt{LEF\_SHAPE [pin|OBS, layer]} \\
+Top cell (= DESIGN) & \texttt{DEF\_ITEM} (the DEF in statement order), \texttt{DEF\_NETREC} (each net
+with its connections), \texttt{DEF\_PINREC}, \texttt{DEF\_COMPREC} \\
+Element properties & \texttt{DEF\_COMP} on placements; \texttt{DEF\_PIN} on pin shapes;
+\texttt{DEF\_NET [name, net\#, seg\#, elo, ehi, flags, \ldots]} and \texttt{DEF\_WSEG} on every
+wire, via and RECT \\
+\bottomrule
+\end{tabular}
+\caption{The data-lake schema (version 2).}
+\label{tab:dl-schema}
+\end{table}
+
+\subsection{The global file property and the version number}
+\label{sec:dl-global}
+
+Every file written by \texttt{db\_def2oasis} starts with a global property. It
+says what wrote the file, which schema version the file follows, and which
+design it holds:
+
+\begin{lstlisting}[caption={The global file property of a data lake (as
+\texttt{db\_netxcheck} prints it).},label={lst:dl-global}]
+DEF2OASIS schema 2, written by db_def2oasis 2.0, design mkBubblesort,
+          1000 units/um, 1132 nets, 1094 components, 70 pins
+\end{lstlisting}
+
+Readers find it among the file properties alone, without loading the layout.
+\texttt{ldb\_oas\_info\_fileprop} (\texttt{oasis\_tables.cpp}) scans the records
+after START, follows CBLOCKs recursively, and resolves inline PROPNAME and
+PROPSTRING records. The cost is therefore the same for a 100\,kB file and a
+10\,GB file. This lets other parts of the system recognise a data lake:
+\begin{itemize}
+  \item \texttt{db\_oasis2def} warns when a file's schema is newer than its own;
+  \item MAGPARSER cross-checks \texttt{CONNECT} on such a file
+        (Section~\ref{sec:dl-magparser});
+  \item MAGVIEWER opens on the design cell instead of one of the unused LEF
+        abstract cells, which are also top cells.
+\end{itemize}
+Files of schema~1 have no \texttt{DEF2OASIS} property and are recognised by
+\texttt{LEFDEF\_SCHEMA}.
+
+% ----------------------------------------------------------------------------
+\section{Tools and the Round Trip}
+\label{sec:dl-tools}
+
+\begin{lstlisting}[caption={The data-lake tools.},label={lst:dl-tools}]
+db_def2oasis in.def[.gz] out.oas --lef tech.lef [--lef cells.lef ...]
+             [--cells lib.gds ...] [--map sky130A.map] [--check-connectivity]
+             [--no-abstracts] [--cblock-mb N] [--no-strict]
+             [--rewrite-def out.def] [--rewrite-lef DIR]
+db_oasis2def in.oas out.def [--lef-dir DIR] [--top CELL]
+db_netxcheck in.oas [errors.oas] [--csv report.csv] [--max-per-pair N]
+             [--max N] [--lines N]          # exit 0 clean, 1 errors, 2 failure
+\end{lstlisting}
+
+Figure~\ref{fig:dl-flow} shows the verification flow. A design passes when all of
+these hold:
+\begin{enumerate}
+  \item The model, written straight back, is semantically equal to the input
+        DEF. \texttt{defdiff.py} compares canonical statements, not text.
+  \item DEF $\to$ OAS1 $\to$ DEF2 + LEFs gives a DEF equal to the input and LEFs
+        that are token-for-token equal.
+  \item DEF2 + the rebuilt LEFs $\to$ OAS2 is byte-identical to OAS1.
+  \item A KLayout XOR of OAS1 against the flow's GDS (or against KLayout's own
+        LEF/DEF reading of the DEF) is zero on every layer, and the labels match.
+\end{enumerate}
+
+\begin{figure}[htbp]
+\centering
+\begin{tikzpicture}[node distance=0.55cm and 0.9cm]
+  \node[dldata] (def) {DEF + LEFs\\ + cell GDS};
+  \node[dlbox, right=of def] (d2o) {\texttt{db\_def2oasis}};
+  \node[dldata, right=of d2o] (oas1) {OAS1\\(data lake)};
+  \node[dlbox, right=of oas1] (o2d) {\texttt{db\_oasis2def}};
+  \node[dldata, right=of o2d] (def2) {DEF2\\ + LEFs};
+  \node[dlbox, below=of def2] (d2o2) {\texttt{db\_def2oasis}};
+  \node[dldata, left=of d2o2] (oas2) {OAS2};
+  \node[dlbox, below=of oas1, yshift=-1.3cm] (xor) {KLayout XOR\\vs flow GDS};
+  \node[dlerr, below=of d2o, yshift=-1.3cm] (nx) {\texttt{db\_netxcheck}\\ / \texttt{CONNECT}};
+  \draw[dlflow] (def) -- (d2o);
+  \draw[dlflow] (d2o) -- (oas1);
+  \draw[dlflow] (oas1) -- (o2d);
+  \draw[dlflow] (o2d) -- (def2);
+  \draw[dlflow] (def2) -- (d2o2);
+  \draw[dlflow] (d2o2) -- (oas2);
+  \draw[dldflow] (oas2) -- node[below, sloped, font=\scriptsize]{byte-identical} (oas1);
+  \draw[dldflow] (def2) to[bend right=25] node[above, font=\scriptsize]{\texttt{defdiff} EQUAL} (def);
+  \draw[dldflow] (oas1) -- (xor);
+  \draw[dldflow] (oas1) -- (nx);
+\end{tikzpicture}
+\caption{Round trip and checks of a data lake. Dashed arrows are comparisons.}
+\label{fig:dl-flow}
+\end{figure}
+
+\subsection{Results}
+\label{sec:dl-rt-results}
+
+\paragraph{SDT\_16.} This design has 221{,}737 components, 2{,}052 pins, 50{,}865
+nets and about 678k wire and via elements.
+\begin{itemize}
+  \item DEF $\to$ OASIS takes 6\,s and writes 11.7\,MB.
+  \item OASIS $\to$ DEF + LEFs takes 10.5\,s and 3.1\,GB of memory.
+  \item The rebuilt DEF and LEFs are equal to the originals, and OAS2 is
+        byte-identical to OAS1.
+  \item The KLayout XOR against the flow's \texttt{SDT\_16.klayout.gds} is 0 on all
+        32 layers, and the labels match.
+\end{itemize}
+
+\paragraph{Corpus.} The same checks ran over 62 DEFs: SDT\_16 plus 61 SKY130
+designs from \texttt{/scratch1/skoranne/DESIGNS}, including CPUs, ALUs, FPUs, SAR
+ADC blocks, Caravel user-project wrappers with macros, and the Bluespec examples.
+\begin{itemize}
+  \item All 62 passed steps~1--3: model rewrite EQUAL, DEF2 EQUAL, LEFs EQUAL and
+        OAS2 IDENTICAL.
+  \item All 62 XOR to zero against the reference, with matching labels. The
+        largest, \texttt{rv32i\_cpu}, also XORs to zero against the flow's own GDS.
+  \item One design first failed: \texttt{iic-audiodac-v1/user\_project\_wrapper}.
+        The layer areas were equal, but 11 layers differed inside the
+        \texttt{audiodac\_drv} macro. That macro has a negative LEF origin,
+        \texttt{ORIGIN -1.46 -9.80}. The cause was the reference, not the translator
+        (Section~\ref{sec:dl-origin}).
+\end{itemize}
+
+\paragraph{In the repository.} Two cases need nothing outside it:
+\texttt{coverage.def} (every LEF/DEF 5.8 construct) and \texttt{bubblesort.def.gz}
+(1{,}094 components, 1{,}130 nets). For these, \texttt{data/sky130\_mini} holds the
+SKY130 hd library cut down to the cells they use.
+
+\subsection{The LEF \texttt{ORIGIN} and KLayout's LEF/DEF reader}
+\label{sec:dl-origin}
+
+A LEF macro's \texttt{ORIGIN x y} says where the cell's origin lies relative to
+the macro's lower-left corner. By the LEF manual, a DEF component puts that
+lower-left corner, at $-\mathrm{ORIGIN}$ in cell coordinates, on the placement
+point. For placement point $P$ and orientation $o$, the cell origin is therefore
+\[
+  P - \mathrm{LL}\bigl(o([-\mathrm{ORIGIN},\,-\mathrm{ORIGIN}+\mathrm{SIZE}])\bigr)
+  \;=\; P - \mathrm{LL}\bigl(o([0,\mathrm{SIZE}])\bigr) + o(\mathrm{ORIGIN}),
+\]
+where $o(\cdot)$ on a vector is the rotation or mirror alone.
+\texttt{db\_def2oasis} follows this formula. KLayout 0.30.3 does not: its DEF
+reader leaves out the $o(\mathrm{ORIGIN})$ term, whether the macro comes from the
+library GDS (LibreLane's stream-out) or from \texttt{macro\_layout\_files}.
+
+For \texttt{audiodac\_drv} at $(1730, 2950)\,\mu$m:
+\begin{itemize}
+  \item KLayout puts the cell origin at $(1730, 2950)$;
+  \item \texttt{db\_def2oasis} puts it at $(1728.54, 2940.20)$;
+  \item the project's signoff GDS has the cell at $(1728.54, 2940.20)$, the same as
+        \texttt{db\_def2oasis}. Against that GDS, every layer of the macro XORs to zero.
+\end{itemize}
+
+\texttt{kl\_def2gds.py} now adds $o(\mathrm{ORIGIN})$ to each such placement before
+it reads the library. With that correction the audiodac wrapper XORs to zero on
+every layer.
+
+\texttt{data/negorg} pins the behaviour down. It holds a macro with
+\texttt{ORIGIN -1 -2}, placed in all eight orientations. In \texttt{db\_def2oasis}'s
+OASIS, the macro box's lower-left corner lies on the DEF point every time, and the
+corrected KLayout reference XORs to zero against it.
+
+% ----------------------------------------------------------------------------
+\section{Cross-Checking Geometry Against the File's Net Properties}
+\label{sec:dl-netx}
+
+The usual connectivity check of a layout extracts nets from geometry and then
+compares them with a netlist. A data lake already contains both halves, so the
+question becomes direct: \emph{does the geometry in this file connect the way its
+own net properties say?} \texttt{src/db/net\_xcheck.\{hpp,cpp\}} answers it in
+four steps.
+
+\paragraph{1. Geometric nets, without properties.} The design is flattened
+through the placements: routing, vias, pins, and the library cells' own metal.
+The conductors are the LEF ROUTING and CUT layers, mapped to (layer, datatype)
+pairs through the stored map (NET, SPNET, VIA, PIN and FILL purposes). The shapes
+of each conductor are swept in 2\,$\mu$m bands, each holding a list of active
+shapes sorted by $x$. A pair is handled by the band that contains the larger of
+the two lower edges, so each pair is seen once. Two shapes on the same layer join
+when they overlap or touch. A cut joins the metal above and below only on a
+positive overlap. A union-find gives the geometric nets.
+
+\paragraph{2. Labels from the properties.} Shapes take their net from:
+\begin{itemize}
+  \item \texttt{DEF\_NET} on wires, vias and RECTs;
+  \item \texttt{DEF\_PIN}, through \texttt{DEF\_PINREC} (``\texttt{+ NET name}'');
+  \item the LEF pins of each component. The shapes of \texttt{<macro>\$LEF} are
+        transformed with the placement and act as \emph{probes}, and the
+        \texttt{DEF\_NETREC} connections ``\texttt{( inst pin )}'' give their nets.
+\end{itemize}
+A probe labels the cell metal under it. Three refinements make cell metal exact:
+\begin{itemize}
+  \item \emph{Terminals.} Inside one instance, the cell metal under all shapes of
+        one LEF pin is one terminal. A pin drawn as several li1 rectangles,
+        connected only below li1 inside the cell, is not an open.
+  \item \emph{Internal nodes.} Metal of an instance that no LEF pin reaches inside
+        that instance is the cell's internal node and gets a label of its own.
+        Routing, or another cell, touching it is then a short.
+  \item \emph{Unconnected pins.} A LEF pin the DEF connects to nothing also gets a
+        label of its own, per instance and pin. If its metal touches a net, that
+        is reported as UNCONNECTED\_PIN, separately from shorts. The usual cause
+        is a buffer added after the power connections were made.
+\end{itemize}
+
+\paragraph{3. Shorts, located exactly.} A geometric net that carries two labels
+is a short. Inside it, a multi-source breadth-first search starts from the
+labelled shapes and runs over the same pair relation. The edges where two
+different labels meet are the contacts. Each contact is reported at the exact
+overlap of the two shapes. For a touch or a corner contact the overlap is a
+segment or a point, and its marker is grown slightly so that it stays visible.
+Both whole shapes are written too. A contact is described as DIRECT (both shapes
+labelled), THROUGH\_UNLABELED (the nets meet through unlabelled metal),
+CELL\_INTERNAL\_NODE or UNCONNECTED\_PIN, plus TOUCH or CORNER.
+
+\paragraph{4. Opens, piece by piece.} When a net's labelled shapes fall into more
+than one geometric net, every piece is reported with its bounding box. A GAP marker
+connects the closest points between each smaller piece and the rest of the net.
+When the two points are on different layers, the GAP says ``missing via?''.
+
+\begin{table}[htbp]
+\centering\small
+\begin{tabular}{@{}llp{9.0cm}@{}}
+\toprule
+Kind & datatype & Marker \\
+\midrule
+SHORT & 0 & overlap of the two shapes where two nets meet \\
+OPEN & 1 & bounding box of one piece of a net \\
+GAP & 2 & closest points between a piece and the rest of its net \\
+PIN\_CONFLICT & 3 & a cell shape under LEF pins of two different nets \\
+SHORT\_SHAPE & 4 & each whole shape of a SHORT \\
+UNCONNECTED\_PIN & 5 & metal of a pin the DEF leaves unconnected, where it touches a net \\
+\bottomrule
+\end{tabular}
+\caption{Error OASIS: layer 1000, one datatype per kind; each marker carries
+\texttt{NETX\_ERROR [kind, net a, net b, layer a, layer b, what a, what b, x1, y1,
+x2, y2, detail, id]}; file property \texttt{NETXCHECK [1, source, design, shorts,
+opens, pin conflicts, unconnected pins]}.}
+\label{tab:dl-errors}
+\end{table}
+
+The errors go to a separate OASIS file (Table~\ref{tab:dl-errors}). Its top cell
+has the design's name and its layers are named \texttt{NETX\_*}, so it overlays
+the original file in KLayout or MAGVIEWER. A CSV with one row per marker and a
+short text report go alongside. The report lists shorts first, then pin conflicts,
+opens with their gaps, and finally unconnected pins, and it ends with one result
+line:
+
+\begin{lstlisting}[caption={\texttt{db\_netxcheck} on \texttt{bubblesort.def.gz} (shortened).},label={lst:dl-netx}]
+$ db_netxcheck mkBubblesort.oas errors.oas --csv errors.csv
+DEF2OASIS schema 2, written by db_def2oasis 2.0, design mkBubblesort, ...
+NETXCHECK mkBubblesort.oas (design mkBubblesort): 12 conductor layers, 89989
+  shapes (53429 with a net property or under a LEF pin), 10937 LEF pin probes
+  geometric nets 3550; DEF nets 1132 (1132 with geometry); load 0.16s, check 0.60s
+  SHORT #1  _0799_ <-> VSS  at (0.0000 38.1800)-(0.5950 38.3200) um
+            pin shape [met1] / cell _3114_ (sky130_fd_sc_hd__dfxtp_1) [met1]  DIRECT
+  ...
+NETXCHECK RESULT: shorts=11 (net pairs; 43 contacts) opens=2 (306 pieces)
+  pin_conflicts=0 unconnected_pins=34  markers=711 -> errors.oas  0.76s
+\end{lstlisting}
+
+% ----------------------------------------------------------------------------
+\section{In MAGPARSER: \texttt{CONNECT}, \texttt{exec netxcheck}, \texttt{exec defcheck \ldots\ self}}
+\label{sec:dl-magparser}
+
+When a CTR runs \texttt{CONNECT} on layers of a data lake, MAGPARSER cross-checks
+the result once per file. It recognises the file by its \texttt{DEF2OASIS}
+property and runs two checks:
+\begin{enumerate}
+  \item DefCheck (\texttt{fascl\_connect.f90}) compares the nets extracted by
+        \texttt{CONNECT} with the routing probes. Here the probes come from the
+        file's own net properties: \texttt{fdef\_open} in \texttt{def\_probe.cpp}
+        accepts a data lake in place of a DEF.
+  \item The shape-level check above writes \texttt{<db>\_netxcheck.oas}.
+\end{enumerate}
+
+\begin{lstlisting}[caption={CTR commands for a data lake.},label={lst:dl-ctr}]
+decl design bs = mkBubblesort.oas
+var netxcheck 1                     # 0 off, 1 report (default), strict: stop on errors
+CONNECT STACK SKY130 bs             # DEFCHECK + NETXCHECK, writes bs_netxcheck.oas
+exec netxcheck bs bs_errors.oas csv=bs_errors.csv [strict]
+exec defcheck bs:met1 self bsd      # the db's own file as the DEF; also bsd_netxcheck.oas
+\end{lstlisting}
+
+\begin{lstlisting}[caption={MAGPARSER output for \texttt{CONNECT} on the mutant
+of Section~\ref{sec:dl-results}.},label={lst:dl-mp}]
+INFO: mut.oas is a DEF2OASIS data lake (schema 2, db_def2oasis 2.0, design
+      mkBubblesort): cross-checking CONNECT against its net properties
+DEFCHECK CONNECT #2 (SKY130) vs mut.oas:
+DEFCHECK RESULT: opens=2 shorts=1 misses=0  cpu= 8.640 s wall= 0.289 s
+NETXCHECK RESULT: shorts=12 (net pairs; 46 contacts) opens=4 (310 pieces)
+  pin_conflicts=0 unconnected_pins=34  markers=724 -> mu_netxcheck.oas  0.76s
+\end{lstlisting}
+
+The bindings are \texttt{Def2OasisInfo}, \texttt{NetXCheckFile} and
+\texttt{NetXCheckAfterConnect} in \texttt{fascl\_connect.f90}, over the C API
+\texttt{fnx\_info}, \texttt{fnx\_check} and \texttt{fnx\_error}. In strict mode,
+shorts, opens or pin conflicts stop the run.
+
+% ----------------------------------------------------------------------------
+\section{In MAGVIEWER: Errors on the Layout}
+\label{sec:dl-magviewer}
+
+\texttt{MAGVIEWER.exe design.oas --errors errors.oas} draws the markers on top of
+the original layout (Figures~\ref{fig:dl-full} and~\ref{fig:dl-short}).
+\begin{itemize}
+  \item \textbf{Colours.} SHORT is red and filled, OPEN is an orange outline of
+        each piece, GAP is yellow, PIN\_CONFLICT magenta and UNCONNECTED\_PIN cyan.
+  \item \textbf{Size.} Every marker is drawn at least 7 pixels wide, so a corner
+        contact a few nanometres across is visible in a full-chip view.
+  \item \textbf{Hover line.} It shows the error under the cursor with both net
+        names, layers, shapes and coordinates.
+  \item \textbf{Keys.} \texttt{n} / \texttt{Shift+n} zoom to the next / previous
+        error (skipping the whole-shape markers) and print it. \texttt{e} hides
+        or shows the markers.
+  \item \textbf{Assistant.} The MCP and assistant tool \texttt{goto\_error}
+        (by index, step, or point) does the same.
+\end{itemize}
+The markers come through \texttt{fnx\_markers\_open} / \texttt{fnx\_marker} and are
+scaled from the error file's units to the layout's. A data lake opens on its
+design cell; \texttt{--cell} chooses another.
+
+\begin{figure}[htbp]
+\centering
+\includegraphics[width=\textwidth]{docs/datalake/fig_netx_full.png}
+\caption{\texttt{bubblesort.def.gz} with its errors. The orange outlines are the
+pieces of the open VDD/VSS nets: the DEF has no power routing. The red markers
+along the left edge are the shorts between I/O pins and cell rails.}
+\label{fig:dl-full}
+\end{figure}
+
+\begin{figure}[htbp]
+\centering
+\includegraphics[width=\textwidth]{docs/datalake/fig_netx_short.png}
+\caption{After \texttt{n}: the first short. The DEF pin \texttt{RDY\_get} (net
+\texttt{\_0799\_}) on met1 at the die edge overlaps the VGND rail of
+\texttt{\_3114\_}. The white frame marks the current error, and the red line at
+the bottom gives both nets and the exact overlap.}
+\label{fig:dl-short}
+\end{figure}
+
+% ----------------------------------------------------------------------------
+\section{Results of the Cross-Check}
+\label{sec:dl-results}
+
+\begin{table}[htbp]
+\centering\small
+\begin{tabular}{@{}lrrrrrr@{}}
+\toprule
+Design & shapes & nets & shorts & opens & unconn.\ pins & time \\
+\midrule
+SDT\_16 & --- & 50{,}867 & 0 & 0 & 0 & 15\,s \\
+bubblesort & 89{,}989 & 1{,}132 & 11 & 2 & 34 & 0.7\,s \\
+bubblesort mutant & 89{,}987 & 1{,}132 & 12 & 4 & 34 & 0.7\,s \\
+\bottomrule
+\end{tabular}
+\caption{\texttt{db\_netxcheck} results (shorts are net pairs; opens are nets).
+SDT\_16: 182{,}867 geometric nets, load 7.2\,s and check 8.2\,s.}
+\label{tab:dl-results}
+\end{table}
+
+\paragraph{SDT\_16 is clean.} The first version of the check reported 84 opens.
+All of them were pieces of multi-shape li1 pins that the cell connects below li1.
+Joining the cell metal of one instance pin into a terminal removed them, and
+SDT\_16 now reports 0 shorts and 0 opens.
+
+\paragraph{bubblesort has real errors.}
+\begin{itemize}
+  \item \textbf{11 shorts.} Its DEF I/O pins on met1 at the die edge lie over cell
+        rails, as in Figure~\ref{fig:dl-short}, or over cell-internal metal. An
+        independent KLayout check of DEF met1 pin shapes against cell met1 finds
+        the same 11 overlaps. Before internal nodes were labelled, the 2 overlaps
+        that touch only cell-internal metal were missed.
+  \item \textbf{2 opens.} VDD and VSS are open (306 pieces), because the DEF
+        connects them only through the cell rails.
+  \item \textbf{34 unconnected pins.} The power pins of clock buffers the DEF
+        never connects touch the rails, which are labelled VDD or VSS through
+        their neighbours.
+\end{itemize}
+
+\paragraph{The mutant.} \texttt{make\_netx\_mutant.py} makes two edits to the DEF:
+it removes one via from net CLK and copies a CLK met2 wire into net EN\_get. The
+check reports exactly what was done:
+\begin{itemize}
+  \item SHORT CLK $\leftrightarrow$ EN\_get, DIRECT, on met2 from
+        (1.61, 82.79) to (1.61, 84.83)\,$\mu$m;
+  \item OPEN CLK, with its GAP at the removed via (1.61, 84.83)\,$\mu$m and the
+        note ``different layers: missing via?'';
+  \item OPEN EN\_get, for the copied wire.
+\end{itemize}
+
+% ----------------------------------------------------------------------------
+\section{Reproducing}
+\label{sec:dl-repro}
+
+\begin{lstlisting}[caption={Regression and reproduction.},label={lst:dl-repro}]
+make -C src/db db_def2oasis db_oasis2def db_netxcheck
+bash src/db/regressions/def2oas_rt/run_roundtrip.sh [--klayout] [workdir]
+MAGPARSER=src/MAGPARSER.exe bash src/db/regressions/def2oas_rt/run_roundtrip.sh
+python3 src/db/regressions/def2oas_rt/run_corpus.py LIST WORKDIR --jobs 6
+\end{lstlisting}
+
+\texttt{run\_roundtrip.sh} covers coverage, bubblesort and SDT\_16. For each it
+runs the round trip, the connectivity check and (with \texttt{--klayout}) the XOR.
+It then checks:
+\begin{itemize}
+  \item the \texttt{DEF2OASIS} property;
+  \item bubblesort's known errors;
+  \item the mutant's short, open and gap;
+  \item that SDT\_16 is clean.
+\end{itemize}
+It also checks the negative-\texttt{ORIGIN} macro in all eight orientations
+(Section~\ref{sec:dl-origin}). With \texttt{MAGPARSER=}, it also runs
+\texttt{CONNECT}, \texttt{exec netxcheck} and \texttt{exec defcheck \ldots\ self}.
+All checks pass: 27 without \texttt{MAGPARSER=}, 29 with it.
+
+% ----------------------------------------------------------------------------
+\section{Limitations}
+\label{sec:dl-limits}
+
+\begin{itemize}
+  \item SUBNET and VPIN wiring is kept as text, not geometry, so it does not take
+        part in the cross-check.
+  \item Polygons and paths of library cells are fractured into boxes for the check.
+        Markers are exact for boxes; for an any-angle shape they are the overlap
+        of its fractured pieces.
+  \item Opens report every piece. For unrouted power nets (bubblesort) that is
+        hundreds of markers, which \texttt{e} hides in the viewer.
+  \item The KLayout reference relies on the \texttt{ORIGIN} correction of
+        Section~\ref{sec:dl-origin}. The correction was checked for all eight
+        orientations, on a synthetic macro.
+\end{itemize}
+
+\endgroup

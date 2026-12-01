@@ -13,6 +13,7 @@
 #include <chrono>
 #include <cstdio>
 #include <cstring>
+#include <functional>
 #include <string>
 #include <vector>
 #include <fcntl.h>
@@ -46,6 +47,7 @@ struct ldb_oas_info {
     std::vector<CellInfo> cells;
     std::vector<std::pair<uint64_t, std::string>> propnames;   // refnum -> name
     std::vector<std::pair<uint64_t, std::string>> propstrings; // refnum -> string
+    std::vector<std::pair<std::string, std::vector<std::string>>> fileprops;   // file properties: name, values as text
     int verified = -1;                                         // ldb_oas_info_verify result
 };
 
@@ -230,18 +232,62 @@ ldb_oas_info_t* ldb_oas_info_open(const char* path, char* errbuf, size_t errbuf_
         // Name tables first: file properties may name themselves and their values by reference.
         parse_propname_table(I, data, size);
         parse_propstring_table(I, data, size);
-        // file properties right after START (S_TOP_CELL, ...)
+        // file properties right after START (S_TOP_CELL, DEF2OASIS, ...), also when the writer put
+        // them into CBLOCKs: those are inflated one by one until a record other than a property
         PropModal pm;
-        for (;;) {
-            if (s.eof()) break;
-            uint8_t id = s.p[s.off];
-            if (id == 0) { s.off++; continue; }
-            if (id != 28 && id != 29) break;
-            s.off++;
-            if (id == 28) read_property(s, I, pm);
+        uint64_t next_pn = 0, next_ps = 0;
+        auto take = [&]() {
             if (pm.name == "S_TOP_CELL" && I->top.empty() && !pm.vals.empty() && pm.vals[0].type >= 10 && pm.vals[0].type <= 15)
                 I->top = pm.vals[0].s;
-        }
+            std::vector<std::string> vs;
+            for (auto& v : pm.vals) {
+                if (v.type == 8) vs.push_back(std::to_string(v.u));
+                else if (v.type == 9) vs.push_back(std::to_string(v.i));
+                else if (v.type >= 10) vs.push_back(v.s);
+                else vs.push_back("");
+            }
+            I->fileprops.push_back({pm.name, vs});
+        };
+        // returns false at the first record that is not a property (or PAD)
+        std::function<bool(Reader&)> props = [&](Reader& r) -> bool {
+            while (!r.eof()) {
+                uint8_t id = r.p[r.off];
+                if (id == 0) { r.off++; continue; }
+                if (id == 34) {                                  // CBLOCK: inflate, continue inside
+                    r.off++;
+                    uint64_t comp_type = r.uint_(), ulen = r.uint_(), clen = r.uint_();
+                    if (comp_type != 0 || ulen > (256ull << 20)) return false;
+                    r.need(clen);
+                    std::vector<uint8_t> buf((size_t)ulen);
+                    z_stream zs{};
+                    if (inflateInit2(&zs, -15) != Z_OK) return false;
+                    zs.next_in = const_cast<uint8_t*>(r.p + r.off); zs.avail_in = (uInt)clen;
+                    zs.next_out = buf.data(); zs.avail_out = (uInt)ulen;
+                    int rc = inflate(&zs, Z_FINISH);
+                    inflateEnd(&zs);
+                    if (rc != Z_STREAM_END) return false;
+                    r.off += clen;
+                    Reader in(buf.data(), buf.size(), "CBLOCK");
+                    if (!props(in)) return false;
+                    continue;
+                }
+                if (id >= 7 && id <= 10) {                       // PROPNAME / PROPSTRING given inline
+                    r.off++;
+                    std::string nm = r.str();
+                    auto& tab = id <= 8 ? I->propnames : I->propstrings;
+                    uint64_t& next = id <= 8 ? next_pn : next_ps;
+                    uint64_t ref = (id == 8 || id == 10) ? r.uint_() : next++;
+                    tab.push_back({ref, nm});
+                    continue;
+                }
+                if (id != 28 && id != 29) return false;
+                r.off++;
+                if (id == 28) read_property(r, I, pm);
+                take();
+            }
+            return true;
+        };
+        props(s);
         parse_cellname_table(I, data, size);
         parse_layername_table(I, data, size);
         if (I->top.empty() && I->cells.size() == 1) I->top = I->cells[0].name;
@@ -325,3 +371,15 @@ int ldb_oas_info_cell(const ldb_oas_info_t* I, int i, char* name, int len, int64
 }
 
 } // extern "C"
+
+int ldb_oas_info_n_fileprops(const ldb_oas_info_t* I) { return I ? (int)I->fileprops.size() : 0; }
+
+int ldb_oas_info_fileprop(const ldb_oas_info_t* I, int i, char* name, int len, char* values, int vlen) {
+    if (!I || i < 0 || i >= (int)I->fileprops.size()) return -1;
+    const auto& fp = I->fileprops[(size_t)i];
+    if (name && len > 0) snprintf(name, (size_t)len, "%s", fp.first.c_str());
+    std::string v;
+    for (size_t k = 0; k < fp.second.size(); ++k) { if (k) v += '\t'; v += fp.second[k]; }
+    if (values && vlen > 0) snprintf(values, (size_t)vlen, "%s", v.c_str());
+    return (int)fp.second.size();
+}

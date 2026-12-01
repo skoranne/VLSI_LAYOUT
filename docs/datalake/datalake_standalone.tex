@@ -1,0 +1,19 @@
+% Stand-alone build of the data-lake chapter (checks that it compiles on its own).
+%   cd <repo root> && pdflatex -output-directory=docs/datalake docs/datalake/datalake_standalone.tex
+% In a book: \input{docs/datalake/ch_def_oasis_datalake} (see the header of that file for packages).
+\documentclass[11pt,letterpaper,oneside]{report}
+\usepackage[margin=1in]{geometry}
+\usepackage[T1]{fontenc}
+\usepackage[utf8]{inputenc}
+\usepackage{lmodern}
+\usepackage{booktabs}
+\usepackage{listings}
+\usepackage{xcolor}
+\usepackage{graphicx}
+\usepackage{tikz}
+\usetikzlibrary{arrows.meta,positioning,fit}
+\usepackage[hidelinks]{hyperref}
+\lstset{basicstyle=\ttfamily\footnotesize, frame=single, breaklines=true, columns=fullflexible}
+\begin{document}
+\input{docs/datalake/ch_def_oasis_datalake}
+\end{document}

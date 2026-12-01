@@ -25,7 +25,7 @@ contains
   ! =========================================================================
   pure function calculate_union_area_st(boxes) result(area)
     type(Box), intent(in) :: boxes(:)
-    integer(kind=real64)  :: area
+    integer(kind=int64)  :: area
 
     integer :: n, i, ev_idx, num_y
     type(Event), allocatable :: events(:)

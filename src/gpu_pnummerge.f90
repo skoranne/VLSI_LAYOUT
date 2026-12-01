@@ -197,10 +197,12 @@ contains
     integer(kind=int32), intent(out), optional :: overflow_flag
     integer(kind=int32) :: stack_overflow
     integer(kind=int64) :: i, j, currnode, childidx
-    ! Moderate stack perfectly safe for L1/Shared Memory limits
-    integer(kind=int64), parameter :: K_STACK_SIZE = 256
-    integer(kind=int64) :: stack(K_STACK_SIZE)
-    integer(kind=int64) :: stackptr
+    ! Children are tested before they are pushed, so the stack only holds nodes that
+    ! overlap qbox: depth x fanout stays below 160 for trees up to 10 levels. int32 node indices (nodes < 2**31)
+    ! keep the per-thread stack at 640 B instead of the former 2 KB int64(256).
+    integer(kind=int32), parameter :: K_STACK_SIZE = 160
+    integer(kind=int32) :: stack(K_STACK_SIZE)
+    integer(kind=int32) :: stackptr
     type(Box) :: qbox, nodembr, targetbox
     ! Notice: All 'logical' variables have been completely removed.
     allocate(is_singleton(num_boxes))
@@ -212,6 +214,7 @@ contains
        num_singletons = count(is_singleton)
        return
     end if
+    if (num_nodes > int(huge(stackptr), int64)) error stop "FindSingletonsGPU: more than 2**31 R-tree nodes"
 
     call prep_nodes(tree_nodes, num_nodes); call prep_boxes(sorted_boxes, num_boxes)
     call prep_logical(is_singleton, num_boxes)
@@ -222,55 +225,59 @@ contains
     !$omp private(i, j, currnode, childidx, stack, stackptr, qbox, nodembr, targetbox)
     do i = 1, num_boxes
        qbox = sorted_boxes(i)
-       stackptr = 1
-       stack(stackptr) = root_index
+       stackptr = 0
+       nodembr = tree_nodes(root_index)%mbr
+       if (max(nodembr%x1, qbox%x1) <= min(nodembr%x2, qbox%x2)) then
+          if (max(nodembr%y1, qbox%y1) <= min(nodembr%y2, qbox%y2)) then
+             stackptr = 1
+             stack(stackptr) = int(root_index, int32)
+          end if
+       end if
 
        do while (stackptr > 0)
-          ! Pop current node
-          currnode = stack(stackptr)
+          ! Pop current node (it overlaps qbox: tested before it was pushed)
+          currnode = int(stack(stackptr), int64)
           stackptr = stackptr - 1
-          nodembr = tree_nodes(currnode)%mbr
 
-          ! 1. Evaluate logic DIRECTLY inside the IF to avoid NVFORTRAN scalar logical bugs
-          if (max(nodembr%x1, qbox%x1) <= min(nodembr%x2, qbox%x2)) then
-             if (max(nodembr%y1, qbox%y1) <= min(nodembr%y2, qbox%y2)) then
+          ! 2. Process based on node type
+          if (tree_nodes(currnode)%IsLeaf) then
+             do j = tree_nodes(currnode)%ChildStart, tree_nodes(currnode)%ChildStart + tree_nodes(currnode)%NumChildren - 1
+                ! Replace 'cycle' with an active check to maintain strict warp sync
+                if (j /= i) then
+                   targetbox = sorted_boxes(j)
 
-                ! 2. Process based on node type
-                if (tree_nodes(currnode)%IsLeaf) then
-                   do j = tree_nodes(currnode)%ChildStart, tree_nodes(currnode)%ChildStart + tree_nodes(currnode)%NumChildren - 1
-                      ! Replace 'cycle' with an active check to maintain strict warp sync
-                      if (j /= i) then
-                         targetbox = sorted_boxes(j)
+                   ! Direct evaluation for final intersection check
+                   if (max(targetbox%x1, qbox%x1) <= min(targetbox%x2, qbox%x2)) then
+                      if (max(targetbox%y1, qbox%y1) <= min(targetbox%y2, qbox%y2)) then
+                         ! Interaction found!
+                         is_singleton(i) = .false.
 
-                         ! Direct evaluation for final intersection check
-                         if (max(targetbox%x1, qbox%x1) <= min(targetbox%x2, qbox%x2)) then
-                            if (max(targetbox%y1, qbox%y1) <= min(targetbox%y2, qbox%y2)) then
-                               ! Interaction found!
-                               is_singleton(i) = .false.
-
-                               ! Safely kill both loops without using named exits
-                               stackptr = 0 ! Forces the outer while-loop to terminate
-                               exit         ! Escapes the inner do-j loop
-                            end if
-                         end if
+                         ! Safely kill both loops without using named exits
+                         stackptr = 0 ! Forces the outer while-loop to terminate
+                         exit         ! Escapes the inner do-j loop
                       end if
+                   end if
+                end if
 
-                   end do
+             end do
 
-                else
-                   ! Internal node: Push exact contiguous children to the stack
-                   do j = tree_nodes(currnode)%ChildStart, tree_nodes(currnode)%ChildStart + tree_nodes(currnode)%NumChildren - 1
+          else
+             ! Internal node: push only the children whose MBR overlaps qbox
+             ! (evaluate DIRECTLY inside the IF to avoid NVFORTRAN scalar logical bugs)
+             do j = tree_nodes(currnode)%ChildStart, tree_nodes(currnode)%ChildStart + tree_nodes(currnode)%NumChildren - 1
+                nodembr = tree_nodes(j)%mbr
+                if (max(nodembr%x1, qbox%x1) <= min(nodembr%x2, qbox%x2)) then
+                   if (max(nodembr%y1, qbox%y1) <= min(nodembr%y2, qbox%y2)) then
                       if (stackptr < K_STACK_SIZE) then
                          stackptr = stackptr + 1
-                         stack(stackptr) = j
+                         stack(stackptr) = int(j, int32)
                       else
                          !$omp atomic write
                          stack_overflow = 1_int32
                       end if
-                   end do
+                   end if
                 end if
-
-             end if
+             end do
           end if
        end do
     end do

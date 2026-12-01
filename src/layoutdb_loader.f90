@@ -249,12 +249,12 @@ contains
 
     if (layer_idx <= 0 .or. layer_idx > ctx%max_layers) return
 
-    ! Box coordinates are K_COORDINATE_KIND (int32): narrowing a larger flattened coordinate
-    ! (e.g. a large rotated ARRAY) would wrap silently and corrupt the layer.
+    !> The reader delivers int64 coordinates; boxes are stored in K_COORDINATE_KIND (int32).
+    !> A plain int() would wrap out-of-range values silently into wrong geometry.
     if (max(abs(x1), abs(y1), abs(x2), abs(y2)) > int(huge(cx1), c_int64_t)) then
-       write(*, '(A,4(1X,I0),A,I0,A,I0)') 'ERROR: flattened box', x1, y1, x2, y2, &
-            ' exceeds the coordinate range on layer ', layer_num, '/', datatype
-       error stop 'layout coordinate exceeds the int32 range of the Box type'
+       write(*,'(A,I0,A,I0,A,4(1X,I0))') 'ERROR: layer ', layer_num, '/', datatype, &
+            ': box coordinate exceeds the 32-bit coordinate range:', x1, y1, x2, y2
+       error stop "coordinate out of range"
     end if
     cx1 = int(x1, kind=K_COORDINATE_KIND)
     cy1 = int(y1, kind=K_COORDINATE_KIND)

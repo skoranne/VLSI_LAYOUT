@@ -37,12 +37,13 @@ struct CellRef { bool by_number = false; uint64_t number = 0; std::string name; 
 struct PInst { CellRef ref; LdbTransform tr; };
 struct PText { size_t index; uint64_t ref; };                    // text string by reference, resolved at finish
 struct PCell { CellRef id; LdbCell cell; std::vector<PInst> insts; std::vector<PText> text_refs; };
-struct PVal { bool by_number = false; uint64_t number = 0; std::string s; };
+struct PVal { bool by_number = false; uint64_t number = 0; std::string s; uint8_t type = 0; };
 // kind: 0 file, 1 cell, 2 element, 3 placement (inst_lo..inst_hi: the instances that PLACEMENT made),
 //       4 CELLNAME (cellname_ref: the cell it names)
 struct PProp { long cell; bool name_by_number; uint64_t name_number; std::string name;
                std::vector<PVal> values; int kind = 0; uint64_t cellname_ref = 0;
-               size_t inst_lo = 0, inst_hi = 0; };
+               size_t inst_lo = 0, inst_hi = 0;
+               int elem_kind = -1; size_t elem_lo = 0, elem_hi = 0; };   // kind 2: LdbProperty::elem_*
 
 struct NameTable {
     std::map<uint64_t, std::string> names; uint64_t next_implicit = 0;
@@ -204,6 +205,7 @@ struct Parser {
     bool keep_texts = false;                 // store TEXT elements (LdbCell::texts)
     double unit = 0;                         // START unit: grid steps per micron
     size_t last_inst_lo = 0, last_inst_hi = 0;
+    int last_elem_kind = -1; size_t last_elem_lo = 0, last_elem_hi = 0;   // element a PROPERTY refers to
     std::vector<Rect> rects;                 // scratch
     std::vector<Pt> verts;             // scratch
     // Streaming mode (ldb_stream_boxes): boxes go straight to the callback, nothing is stored.
@@ -539,7 +541,7 @@ struct Parser {
                 else if (t <= 12) v = s.str();
                 else if (t <= 15) { by_number = true; number = s.uint_(); }
                 else s.fail("invalid property value type " + std::to_string(t));
-                m.values.push_back(PVal{ by_number, number, v });
+                m.values.push_back(PVal{ by_number, number, v, (uint8_t)t });
             }
         }
         record_property();
@@ -549,7 +551,8 @@ struct Parser {
         if ((!want_props && ptarget != 3) || ptarget == 5) return;
         if (scan_only) return;
         props.push_back({ ptarget == 0 ? -1 : cur, m.prop_by_number, m.prop_number, m.prop_name,
-                          m.values, ptarget, ptarget_cellname, last_inst_lo, last_inst_hi });
+                          m.values, ptarget, ptarget_cellname, last_inst_lo, last_inst_hi,
+                          ptarget == 2 ? last_elem_kind : -1, last_elem_lo, last_elem_hi });
     }
 
     static void skip_interval(Reader& s) { oasis_codec::skip_interval(s); }
@@ -599,6 +602,11 @@ struct Parser {
         while (!s.eof() && !saw_end) {
             if (top_hook && cblock_depth == 0) top_hook(top_hook_ud, s.off, s.p[s.off]);
             uint8_t id = s.u8();
+            const bool element = (id >= 19 && id <= 27) || id == 33;
+            size_t nb = 0, np = 0, nt = 0;
+            if (element && cur >= 0 && !scan_only && !stream_cb) {
+                const LdbCell& c0 = cells[(size_t)cur].cell; nb = c0.boxes.size(); np = c0.polys.size(); nt = c0.texts.size();
+            }
             switch (id) {
             case 0: break;                                              // PAD
             case 1: {                                                   // START
@@ -641,6 +649,14 @@ struct Parser {
             } break;
             case 34: cblock(s); break;
             default: --s.off; s.fail("unknown OASIS record " + std::to_string((int)id));
+            }
+            if (element && cur >= 0 && !scan_only && !stream_cb) {
+                // the element's entries: exact shape (polys) first, then texts, then boxes
+                const LdbCell& c1 = cells[(size_t)cur].cell;
+                if (c1.polys.size() > np) { last_elem_kind = 1; last_elem_lo = np; last_elem_hi = c1.polys.size(); }
+                else if (c1.texts.size() > nt) { last_elem_kind = 2; last_elem_lo = nt; last_elem_hi = c1.texts.size(); }
+                else if (c1.boxes.size() > nb) { last_elem_kind = 0; last_elem_lo = nb; last_elem_hi = c1.boxes.size(); }
+                else last_elem_kind = -1;
             }
             switch (id) {                                               // property target
             case 1: ptarget = 0; break;
@@ -696,6 +712,9 @@ struct Parser {
                 else vals.push_back(v.s);
             }
             for (size_t i = 0; i < vals.size(); ++i) { if (i) lp.value += ' '; lp.value += vals[i]; }
+            lp.values = vals;
+            for (auto& v : pp.values) lp.types.push_back(v.type);
+            lp.elem_kind = pp.elem_kind; lp.elem_lo = pp.elem_lo; lp.elem_hi = pp.elem_hi;
             if (pp.kind == 4) {                                        // CELLNAME property: the named cell
                 const std::string* cn = cellnames.find(pp.cellname_ref);
                 auto it = cn ? f->cell_index.find(*cn) : f->cell_index.end();
@@ -709,6 +728,7 @@ struct Parser {
                 for (size_t k = pp.inst_lo; k < pp.inst_hi && k < c.instances.size(); ++k) {
                     if (!nm.empty() && c.instances[k].name.empty()) c.instances[k].name = nm;
                     c.instances[k].props.push_back({ lp.name, lp.value });
+                    c.instances[k].propv.push_back({ lp.name, vals });
                 }
                 if (want_props) { lp.target_kind = 3; lp.cell = c.name; c.properties.push_back(std::move(lp)); }
             } else {
