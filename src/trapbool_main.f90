@@ -103,7 +103,7 @@ program trapbool_main
   integer(int64), allocatable :: poffA(:), pxA(:), pyA(:), poffB(:), pxB(:), pyB(:)
   type(TrapList), allocatable :: res(:)
   type(TrapMergeStats) :: st
-  integer(int32) :: ops(16)
+  integer(int32), save :: ops(16)
   character(len=8) :: opn(16), tok
   type(i128) :: a2(16)
   logical :: isint
@@ -263,8 +263,11 @@ program trapbool_main
   write(*, '(6(a,i0))') 'TRAPBOOL out: rectangles=', wst(1), ' trapezoids=', wst(2), &
        ' ctrapezoids=', wst(3), ' polygons=', wst(4), ' degenerate=', wst(5), ' bytes=', wst(6)
   ! exact identities among the requested ops
-  iOR = find(TOP_OR); iAND = find(TOP_AND); iNOT = find(TOP_NOT); iXOR = find(TOP_XOR)
-  iBN = find(TOP_BNOTA); iA = find(TOP_A); iB = find(TOP_B)
+  ! ops/nops are passed explicitly: ifx -qopenmp read the host-associated main-program array
+  ! as zeros inside the internal function (identity lines never printed)
+  iOR = find(TOP_OR, ops, nops); iAND = find(TOP_AND, ops, nops); iNOT = find(TOP_NOT, ops, nops)
+  iXOR = find(TOP_XOR, ops, nops); iBN = find(TOP_BNOTA, ops, nops); iA = find(TOP_A, ops, nops)
+  iB = find(TOP_B, ops, nops)
   if (iOR > 0 .and. iAND > 0 .and. iXOR > 0) call ident('XOR=OR-AND', &
        i128_cmp(a2(iXOR), i128_sub(a2(iOR), a2(iAND))) == 0)
   if (iOR > 0 .and. iAND > 0 .and. iA > 0 .and. iB > 0) call ident('OR+AND=A+B', &
@@ -279,12 +282,14 @@ program trapbool_main
 
 contains
 
-  integer function find(op)
+  integer function find(op, opl, nop)
     integer(int32), intent(in) :: op
+    integer(int32), intent(in) :: opl(:)
+    integer, intent(in) :: nop
     integer :: q
     find = 0
-    do q = 1, nops
-       if (ops(q) == op) then
+    do q = 1, nop
+       if (opl(q) == op) then
           find = q; return
        end if
     end do
