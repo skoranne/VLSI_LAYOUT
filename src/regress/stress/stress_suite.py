@@ -50,6 +50,8 @@ def cases():
              anyangle=True, thin='auto'),
         case('q_arr2x2_r000_box', 'quick', L4, 'quick', array=(SDT, 'COLS 2 ROWS 2 GAP 0 ROT 0')),
         # ---- full (hours / overnight): every identity of RELATIONS.md
+        case('f_census_sdt2x2', 'full', '', '', script=[os.path.join(HERE, 'census', 'run_census.sh'),
+                                                         os.path.join(ROOT, 'src', 'TRAPCENSUS.exe')]),
         case('f_sdt_r000_box_all', 'full', L4, 'full', design=SDT, per_ctr=1000),
         case('f_arr2x2_r090_box_all', 'full', L4, 'full', array=(SDT, 'COLS 2 ROWS 2 GAP 3000 ROT 90'), per_ctr=1000),
         case('f_sdt16s_r015_bool3', 'full', L3, 'bool', design=SDT16S % 15, anyangle=True, thin='auto'),

@@ -233,3 +233,6 @@ TRAPMERGE.exe: trapmerge_main.o $(LIBRARY) db/liblayoutdb.a
 
 TRAPBOOL.exe: trapbool_main.o $(LIBRARY) db/liblayoutdb.a
 	$(FORTRAN_COMPILER) $(FCFLAGS) trapbool_main.o $(LIBRARY) -o $@ $(LDFLAGS) $(LDLIBS)
+
+TRAPCENSUS.exe: trapcensus_main.o repl_trap.o $(LIBRARY) db/liblayoutdb.a
+	$(FORTRAN_COMPILER) $(FCFLAGS) trapcensus_main.o repl_trap.o $(LIBRARY) -o $@ $(LDFLAGS) $(LDLIBS)

@@ -133,3 +133,38 @@ out-of-core and cluster band executors rely on.
 - `run_bandinv.sh [MAGPARSER.exe] [workdir]`: SDT16S at 15°/30°/45° with G = 1024..65536 and m = 1..50. It is in stress tier quick (`q_bandinv`).
 - Seam results also pass the gold checks: all 212 clips with G=8, m=3 stay within the H <= 1/2 tube in both `gold_check.py` and CGAL.
 - Without the variables, nothing changes: the classic one-pass rounding is used.
+
+### Replicated-array census without flattening (`TRAPCENSUS.exe`, `src/regress/stress/census/`)
+`repl_trap.f90` (`ReplTrapModule`) stores a `decl arraydesign` design without replicating it:
+- the leaf cell's polygons, rotated once, with int32 vertices bucketed by seam rows;
+- the integer instance offsets, from `ldb_array_offsets`.
+
+`ReplExtract` rebuilds one band's polygons from the instances that meet it. `BandRunOne` then runs
+`TrapBooleanBand`, which rounds and sweeps that one band. The ops are OR, AND, NOT, XOR, B NOT A, A
+and B, snapped jointly. For each op the band produces:
+- a trapezoid count;
+- the exact twice-area (an integer, because every band corner is a seam pixel centre);
+- a digest that is the same for any band plan (sum and xor of `trap_hash` over the trapezoids, cut at seam rows).
+
+Each band also checks four area identities exactly. One jsonl line per band gives checkpoint and
+resume, and `-bands b0:b1` runs a range of bands (for cluster splits). The census is the sum over
+all bands.
+
+```
+TRAPCENSUS.exe LIB.oas CELL|- COLS ROWS GAP ROT LA/DA LB/DB [-G seam] [-m band_rows] [-o bands.jsonl]
+               [-bands b0:b1] [-flat array.oas] [-memo] [-patterns] [-tmp dir] [-mirror]
+```
+- `-flat`: also flattens the written array and checks that the one-pass seam result equals the census exactly (FLATCHECK).
+- `-memo`: exact replication. It first checks that the instances are pairwise disjoint (a separating-axis test with a 4 dbu margin). It then runs the bands on the leaf only. Each result is multiplied by the instance count for counts and areas, and hashed once per translated copy for the digests. Seams are relative to each instance, so the result differs from a global-seam run by about 1e-8 relative area.
+- `-patterns`: sweeps only AND, NOT and B NOT A, and derives the areas of OR, XOR, A and B from them (2.3x faster).
+
+`run_census.sh` (stress tier full, `f_census_sdt2x2`) runs SMALL_SDT 2x2 at 15° and 30° and checks:
+- FLATCHECK;
+- band-plan invariance (m=3 against m=7, with the second run split and resumed);
+- memo 1x1 equals banded 1x1;
+- patterns equals full.
+
+The global-seam banded census is expensive on this CPU: MW4x4 16x16 at 15°, layers 65/20 and
+66/20, is about 3e11 flat trapezoids and needs about 120 s per 16K-row band, around 3 weeks in
+total. That run is for the cluster or the GPU sweep. `-memo` makes the same design take hours on
+one GB10.

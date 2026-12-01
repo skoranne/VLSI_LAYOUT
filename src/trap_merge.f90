@@ -93,6 +93,8 @@ module TrapMergeModule
      integer(int64) :: y = 0
      integer(int64) :: anomalies = 0
      integer(int64) :: atype(8) = 0
+     integer(int64) :: n_init = 0, n_ev = 0, n_rows = 0, n_clu = 0   !< profile counters
+     real(real64) :: t_setup = 0, t_init = 0, t_rows = 0, t_close = 0
      integer(int32) :: rng = -1831433054_int32
      integer(int64), allocatable :: x1(:), y1(:), x2(:), y2(:), dx(:), dy(:), rec_y(:)
      integer(int32) :: op = TOP_NONZERO
@@ -120,7 +122,7 @@ module TrapMergeModule
   type(Sweep), allocatable, save :: g_sw(:)
 
   public :: TrapMergePolygons, TrapBuildEdges, TrapSnapRound, TrapSweepUnion
-  public :: TrapBooleanPolygons, TrapReleaseArenas, TrapBooleanBanded, TrapStitchSeams
+  public :: TrapBooleanPolygons, TrapReleaseArenas, TrapBooleanBanded, TrapStitchSeams, TrapBooleanBand
   public :: TrapMergeStatsLine, TrapConcatEdges, TrapInside, wpack, wunpack, free_set
 
 
@@ -323,6 +325,79 @@ contains
     end do
     st%t_total = omp_get_wtime() - t0
   end subroutine TrapBooleanBanded
+
+  !> One band of TrapBooleanBanded: the result of the seam-G Booleans restricted to rows lo..hi
+  !> (lo, hi multiples of seam). The polygons must include every polygon with an edge meeting
+  !> rows lo-1..hi+1 (whole polygons, unclipped; extra polygons are harmless). Every trapezoid
+  !> of the result lies in lo <= y <= hi and its corners on rows lo and hi are lattice points
+  !> (seam hot pixel centres), so per-band exact areas are integers and sum to the global area.
+  subroutine TrapBooleanBand(npA, poffA, pxA, pyA, npB, poffB, pxB, pyB, nops, ops, res, &
+                             st, status, seam, lo, hi)
+    integer(int64), intent(in) :: npA, poffA(:), pxA(:), pyA(:)
+    integer(int64), intent(in) :: npB, poffB(:), pxB(:), pyB(:)
+    integer, intent(in) :: nops
+    integer(int32), intent(in) :: ops(:)
+    type(TrapList), intent(inout) :: res(:)
+    type(TrapMergeStats), intent(inout) :: st
+    integer, intent(out) :: status
+    integer(int64), intent(in) :: seam, lo, hi
+    type(FragSet) :: EA, EB, E, F
+    type(TrapMergeStats) :: sk
+    integer :: k, st2
+    real(real64) :: t0
+    t0 = omp_get_wtime()
+    call TrapBuildEdges(npA, poffA, pxA, pyA, EA, status)
+    call TrapBuildEdges(npB, poffB, pxB, pyB, EB, st2)
+    status = max(status, st2)
+    do k = 1, nops
+       res(k)%op = ops(k); res(k)%n = 0
+       if (allocated(res(k)%t)) deallocate(res(k)%t)
+    end do
+    if (status /= 0 .or. seam <= 0 .or. modulo(lo, seam) /= 0 .or. modulo(hi, seam) /= 0) then
+       if (status == 0) status = 4
+       do k = 1, nops
+          allocate(res(k)%t(0))
+       end do
+       return
+    end if
+    call TrapConcatEdges(EA, EB, E)
+    call free_set(EA); call free_set(EB)
+    st%edges = st%edges + E%n
+    sk = TrapMergeStats()
+    call TrapSnapRound(E, F, sk, seam=seam, rlo=lo, rhi=hi)
+    call free_set(E)
+    st%hot_pixels = st%hot_pixels + sk%hot_pixels; st%crossings = st%crossings + sk%crossings
+    st%anomalies = st%anomalies + sk%anomalies
+    st%t_grid = st%t_grid + sk%t_grid; st%t_cross = st%t_cross + sk%t_cross; st%t_hot = st%t_hot + sk%t_hot
+    st%t_hits = st%t_hits + sk%t_hits; st%t_frag = st%t_frag + sk%t_frag
+    st%fragments = st%fragments + F%n
+    do k = 1, nops
+       sk = TrapMergeStats()
+       call TrapSweepUnion(F, band_sweep_bands(), res(k)%t, res(k)%n, sk, ops(k))
+       st%anomalies = st%anomalies + sk%anomalies
+       st%traps = st%traps + res(k)%n
+       st%t_sweep = st%t_sweep + sk%t_sweep; st%t_stitch = st%t_stitch + sk%t_stitch
+    end do
+    call free_set(F)
+    st%t_total = st%t_total + (omp_get_wtime() - t0)
+  end subroutine TrapBooleanBand
+
+  logical function sweep_profile()
+    character(len=8) :: v
+    integer :: ln, ist
+    call get_environment_variable('MAGPARSER_SWEEP_PROFILE', v, ln, ist)
+    sweep_profile = ist == 0 .and. ln > 0 .and. v(1:1) /= '0'
+  end function sweep_profile
+
+  !> Sweep sub-bands for one band (MAGPARSER_BAND_SWEEP_BANDS, default 0 = TrapSweepUnion's 8/thread).
+  integer function band_sweep_bands()
+    character(len=16) :: v
+    integer :: ln, ist
+    band_sweep_bands = 0
+    call get_environment_variable('MAGPARSER_BAND_SWEEP_BANDS', v, ln, ist)
+    if (ist == 0 .and. ln > 0) read(v, *, iostat=ist) band_sweep_bands
+    if (ist /= 0) band_sweep_bands = 0
+  end function band_sweep_bands
 
   !> Join trapezoids that continue each other across a seam row (y = k*seam): same left and
   !> right lattice lines and a%y2 == b%y1 on a seam row. Compacts t(1:n) in place.
@@ -1242,6 +1317,8 @@ contains
        g_sw(tid)%anomalies = 0
        g_sw(tid)%atype = 0
        g_sw(tid)%rng = -1831433054_int32
+       g_sw(tid)%n_init = 0; g_sw(tid)%n_ev = 0; g_sw(tid)%n_clu = 0
+       g_sw(tid)%t_setup = 0; g_sw(tid)%t_init = 0; g_sw(tid)%t_rows = 0; g_sw(tid)%t_close = 0
     end do
     !$omp parallel do schedule(dynamic, 1) private(tid)
     do b = 0, nb - 1
@@ -1268,6 +1345,11 @@ contains
        end if
     end do
     if (any(atot /= 0)) write(*, '(a,8(1x,i0))') 'TrapSweepUnion anomaly types:', atot
+    if (sweep_profile()) write(*, '(a,i0,a,i0,a,i0,a,i0,a,4(f0.2,a),f0.2)') 'SWEEPPROFILE bands=', nb, &
+         ' init=', sum(g_sw(0:nt - 1)%n_init), ' events=', sum(g_sw(0:nt - 1)%n_ev), ' clusters=', &
+         sum(g_sw(0:nt - 1)%n_clu), ' thread-s setup=', sum(g_sw(0:nt - 1)%t_setup), ' init=', &
+         sum(g_sw(0:nt - 1)%t_init), ' rows=', sum(g_sw(0:nt - 1)%t_rows), ' close=', &
+         sum(g_sw(0:nt - 1)%t_close), ' max_thread_rows=', maxval(g_sw(0:nt - 1)%t_rows)
     st%traps_raw = tot
     st%t_sweep = omp_get_wtime() - t0
     t0 = omp_get_wtime()
@@ -1833,7 +1915,9 @@ contains
     integer(int64) :: W
     logical :: prev, now
     integer(int64), parameter :: BIG = huge(1_int64)
+    real(real64) :: tq0, tq1
 
+    tq0 = omp_get_wtime()
     nn = 0; nh = 0
     do i = 1, nid
        if (F%y1(ids(i)) == F%y2(ids(i))) then
@@ -1892,6 +1976,8 @@ contains
     S%starts(1:ns) = int(S%sv(1:ns), int32); S%ends(1:ne) = int(S%ev(1:ne), int32)
 
     ! ---- initial state at ylo
+    tq1 = omp_get_wtime(); S%t_setup = S%t_setup + (tq1 - tq0); tq0 = tq1
+    S%n_init = S%n_init + ni; S%n_ev = S%n_ev + ns + ne + nh
     S%y = ylo
     do i = 1, ni
        call tr_insert(S, int(S%iv(i), int32))
@@ -1914,6 +2000,7 @@ contains
     end if
 
     ! ---- event rows
+    tq1 = omp_get_wtime(); S%t_init = S%t_init + (tq1 - tq0); tq0 = tq1
     call arena_ensure_i64(S%ca, 64_int64); call arena_ensure_i64(S%cb, 64_int64)
     call arena_ensure_i64(S%ce0, 64_int64); call arena_ensure_i64(S%cs0, 64_int64)
     call arena_ensure_i64(S%ce1, 64_int64); call arena_ensure_i64(S%cs1, 64_int64)
@@ -1990,6 +2077,7 @@ contains
                if (x_cmp_int(S, R, S%ca(c2 + 1)) < 0) exit
                c2 = c2 + 1; xb = S%cb(c2)
             end do
+            S%n_clu = S%n_clu + 1
             call process_cluster(S, xa, xb, S%ends, S%ce0(c), S%ce1(c2), S%starts, S%cs0(c), S%cs1(c2))
             c = c2 + 1
          end do
@@ -1998,12 +2086,14 @@ contains
     end do
 
     ! ---- close everything at yhi
+    tq1 = omp_get_wtime(); S%t_rows = S%t_rows + (tq1 - tq0); tq0 = tq1
     S%y = yhi
     n = tr_first(S)
     do while (n /= 0)
        if (S%flb(n) /= 0) call emit(S, S%rec_y(n), yhi, n, S%rec_r(n))
        n = tr_succ(S, n)
     end do
+    S%t_close = S%t_close + (omp_get_wtime() - tq0)
   contains
     subroutine new_cluster()
       if (nc >= size(S%ca, kind=int64)) then

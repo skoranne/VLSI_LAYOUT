@@ -114,3 +114,41 @@ extern "C" int ldb_array_write(const char* lib_path, const char* cell_in, const 
     if (!wr.close()) return fail("arraydesign: " + wr.error());
     return 0;
 }
+
+// Instance offsets of `decl arraydesign` (same arithmetic as ldb_array_write): offs[2k], offs[2k+1]
+// = o_ij for k = j*cols + i; info_out as in ldb_array_write; ext_out = {xmin, ymin, xmax, ymax} of
+// the unrotated cell. Used by the replicated (compact) trapezoid band runner, which flattens the
+// cell once under (angle, mirror) about the origin and translates it by o_ij.
+extern "C" int ldb_array_offsets(const char* lib_path, const char* cell_in,
+                                 int64_t cols, int64_t rows, int64_t step_x, int64_t step_y, int64_t gap,
+                                 double angle_deg, int64_t org_x, int64_t org_y,
+                                 int64_t* offs, int64_t* ext_out, int64_t* info_out, char* err, size_t errsz) {
+    auto fail = [&](const std::string& m) {
+        if (err && errsz) std::snprintf(err, errsz, "%s", m.c_str());
+        return 1;
+    };
+    if (cols < 1 || rows < 1) return fail("array offsets: COLS and ROWS must be >= 1");
+    ldb_open_opts_t o{};
+    o.flags = LDB_OPEN_LOW_MEMORY;
+    ldb_file_t* fh = ldb_open_opts(lib_path, &o, err, errsz);
+    if (!fh) return 1;
+    auto* f = (LdbFile*)fh;
+    std::string cell = (cell_in && cell_in[0] && std::strcmp(cell_in, "-") != 0) ? std::string(cell_in) : root_cell(f);
+    if (cell.empty() || !ldb_find_cell_with_libs(f, cell)) { ldb_close(fh); return fail("array offsets: no cell"); }
+    ldb_extent_t e{};
+    if (ldb_extent_whole_hier(fh, cell.c_str(), &e) != 0 || !e.valid) { ldb_close(fh); return fail("array offsets: empty cell"); }
+    ldb_close(fh);
+    const int64_t w = e.xmax - e.xmin, h = e.ymax - e.ymin;
+    const int64_t sx = step_x > 0 ? step_x : w + gap, sy = step_y > 0 ? step_y : h + gap;
+    double cs, sn;
+    ldbflat::cos_sin_deg(angle_deg, cs, sn);
+    for (int64_t j = 0; j < rows; ++j)
+        for (int64_t i = 0; i < cols; ++i) {
+            const double x = (double)org_x + (double)i * (double)sx, y = (double)org_y + (double)j * (double)sy;
+            offs[2 * (j * cols + i)] = (int64_t)std::llround(cs * x - sn * y);
+            offs[2 * (j * cols + i) + 1] = (int64_t)std::llround(sn * x + cs * y);
+        }
+    ext_out[0] = e.xmin; ext_out[1] = e.ymin; ext_out[2] = e.xmax; ext_out[3] = e.ymax;
+    info_out[0] = w; info_out[1] = h; info_out[2] = sx; info_out[3] = sy; info_out[4] = cols * rows;
+    return 0;
+}
