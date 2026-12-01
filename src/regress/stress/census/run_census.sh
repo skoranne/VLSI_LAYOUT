@@ -33,8 +33,8 @@ tag=sdt_memo; rm -f "$W/$tag"_*.jsonl
 cen() { "$EXE" "$LIB" - "$@" -G 4096 -m 3 -tmp "$W" | grep '^CENSUS op=' | sed 's/ n=[0-9]*//'; }
 a=$(cen 1 1 500 15 65/20 66/20 -o "$W/${tag}_b1.jsonl"); b=$(cen 1 1 500 15 65/20 66/20 -o "$W/${tag}_m1.jsonl" -memo)
 if [ -n "$a" ] && [ "$a" = "$b" ]; then echo "PASS memo 1x1 == banded 1x1"; else echo "FAIL memo 1x1 != banded 1x1"; fail=$((fail+1)); fi
-a=$(cen 2 2 500 15 65/20 66/20 -o "$W/${tag}_m4.jsonl" -memo | grep -oE 'op=[A-Z]+ area2=[^ ]+ a2hi=[0-9-]+ a2lo=[0-9]+')
-b=$(cen 2 2 500 15 65/20 66/20 -o "$W/${tag}_m4p.jsonl" -memo -patterns | grep -oE 'op=[A-Z]+ area2=[^ ]+ a2hi=[0-9-]+ a2lo=[0-9]+')
+a=$(cen 2 2 500 15 65/20 66/20 -o "$W/${tag}_m4.jsonl" -memo | grep -oE 'op=[A-Z]+|a2hi=[0-9-]+ a2lo=[0-9]+' | paste -sd' ')
+b=$(cen 2 2 500 15 65/20 66/20 -o "$W/${tag}_m4p.jsonl" -memo -patterns | grep -oE 'op=[A-Z]+|a2hi=[0-9-]+ a2lo=[0-9]+' | paste -sd' ')
 if [ -n "$a" ] && [ "$a" = "$b" ]; then echo "PASS patterns == full (memo 2x2)"; else echo "FAIL patterns != full"; fail=$((fail+1)); fi
 echo "== census: $fail failure(s) =="
 [ $fail = 0 ]

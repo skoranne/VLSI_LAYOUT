@@ -168,3 +168,20 @@ The global-seam banded census is expensive on this CPU: MW4x4 16x16 at 15°, lay
 66/20, is about 3e11 flat trapezoids and needs about 120 s per 16K-row band, around 3 weeks in
 total. That run is for the cluster or the GPU sweep. `-memo` makes the same design take hours on
 one GB10.
+
+Results for MW4x4 ARRAY 16x16 (GAP 20000), layers 65/20 x 66/20, G=65536, m=1, `-memo -patterns`
+(`/scratch1/skoranne/STRESS_CENSUS/run_l4.sh`). `identities PASS` and 0 anomalies at both angles.
+The swept trapezoid counts (AND + NOT + BNOTA) are 2.66e11 at each angle.
+
+| angle | bands | run | peak RSS | AND n | NOT n | BNOTA n | OR 2A |
+|---|---|---|---|---|---|---|---|
+| 15° | 259 | 37 min | 11.8 GB | 51,925,637,888 | 80,139,243,008 | 133,594,358,272 | 48,863,627,557,903,872 |
+| 30° | 281 | 57 min | 12.9 GB | 51,970,058,496 | 80,142,146,560 | 133,729,074,432 | 48,863,842,412,811,264 |
+
+Sweep performance:
+- **Multi-op sweep (`TrapSweepMulti`, default):**
+  - One treap walk serves every operation of a Boolean call. Only the boundary flags and the open-trapezoid records are kept per operation.
+  - `MAGPARSER_MULTI_SWEEP=0` gives the old one-sweep-per-operation path, with identical output.
+- **Stitch:** stitching only considers raw trapezoids that touch an interior sweep band row. `MAGPARSER_STITCH_ALL=1` gives the reference path, with identical output.
+- **Memo digest:** the memo digest (m pieces × 256 copies) runs as an OpenMP target kernel. `MAGPARSER_DIGEST_GPU=0` keeps it on the host.
+- **Measured** on 13 heavy MW4x4 16x16 bands, 7 operations, memo mode: 315 s before, 129 s after. The sweep went from 9 s to 2–3 s per band.

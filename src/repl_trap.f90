@@ -460,33 +460,85 @@ contains
     type(Trapezoid), intent(in) :: t(:)
     integer(int64), intent(in) :: n, seam, nt, tx(:), ty(:)
     integer(int64), intent(out) :: hsum, hxor
-    type(Trapezoid) :: c, z
-    integer(int64) :: i, a, b, r, h, j
+    type(Trapezoid), allocatable :: c(:)
+    type(Trapezoid) :: z
+    integer(int64), allocatable :: pc(:)
+    integer(int64) :: i, a, b, r, h, j, m, p
+    integer(int32), allocatable :: dx(:), dy(:)
     integer :: st
     hsum = 0; hxor = 0
-    !$omp parallel do schedule(dynamic, 4096) private(a, b, r, c, z, st, h, j) reduction(+:hsum) reduction(ieor:hxor)
+    if (n <= 0) return
+    ! 1. seam cuts (instance-relative seams: the cut is the same for every copy)
+    allocate(pc(0:n))
+    pc(0) = 0
+    !$omp parallel do private(a)
     do i = 1, n
        a = t(i)%y1
+       pc(i) = (int(t(i)%y2, int64) - 1 - (a - modulo(a, seam))) / seam + 1
+    end do
+    !$omp end parallel do
+    do i = 1, n
+       pc(i) = pc(i) + pc(i - 1)
+    end do
+    m = pc(n)
+    allocate(c(m))
+    !$omp parallel do schedule(dynamic, 4096) private(a, b, r, st, p)
+    do i = 1, n
+       a = t(i)%y1; p = pc(i - 1)
        do while (a < t(i)%y2)
           r = a - modulo(a, seam) + seam
           b = min(r, int(t(i)%y2, int64))
+          p = p + 1
           if (a == t(i)%y1 .and. b == t(i)%y2) then
-             c = t(i)
+             c(p) = t(i)
           else
-             call trap_clip_y(t(i), a, b, c, st)
+             call trap_clip_y(t(i), a, b, c(p), st)
           end if
-          do j = 1, nt
-             z = c
-             z%y1 = c%y1 + int(ty(j), int32); z%y2 = c%y2 + int(ty(j), int32)
-             z%l%ax = c%l%ax + int(tx(j), int32); z%r%ax = c%r%ax + int(tx(j), int32)
-             h = trap_hash(z)
-             hsum = hsum + h; hxor = ieor(hxor, h)
-          end do
           a = b
        end do
     end do
     !$omp end parallel do
+    allocate(dx(nt), dy(nt))
+    dx = int(tx(1:nt), int32); dy = int(ty(1:nt), int32)
+    ! 2. hash every translated copy (m * nt hashes: the GPU kernel of memo mode)
+#ifdef MAGPARSER_OFFLOAD
+    if (digest_gpu()) then
+       !$omp target teams distribute parallel do collapse(2) private(z, h) map(to: c(1:m), dx(1:nt), dy(1:nt)) &
+       !$omp& reduction(+:hsum) reduction(ieor:hxor)
+       do i = 1, m
+          do j = 1, nt
+             z = c(i)
+             z%y1 = z%y1 + dy(j); z%y2 = z%y2 + dy(j)
+             z%l%ax = z%l%ax + dx(j); z%r%ax = z%r%ax + dx(j)
+             h = trap_hash(z)
+             hsum = hsum + h; hxor = ieor(hxor, h)
+          end do
+       end do
+       !$omp end target teams distribute parallel do
+       return
+    end if
+#endif
+    !$omp parallel do schedule(static) private(z, h, j) reduction(+:hsum) reduction(ieor:hxor)
+    do i = 1, m
+       do j = 1, nt
+          z = c(i)
+          z%y1 = z%y1 + dy(j); z%y2 = z%y2 + dy(j)
+          z%l%ax = z%l%ax + dx(j); z%r%ax = z%r%ax + dx(j)
+          h = trap_hash(z)
+          hsum = hsum + h; hxor = ieor(hxor, h)
+       end do
+    end do
+    !$omp end parallel do
   end subroutine TrapCutDigestT
+
+  !> MAGPARSER_DIGEST_GPU=0 keeps the memo digest on the host (offload builds default to the GPU).
+  logical function digest_gpu()
+    character(len=8) :: v
+    integer :: ln, ios
+    digest_gpu = .true.
+    call get_environment_variable('MAGPARSER_DIGEST_GPU', v, ln, ios)
+    if (ios == 0 .and. ln > 0) digest_gpu = v(1:1) /= '0'
+  end function digest_gpu
 
   !> Switch D to memo mode: the instances must be pairwise disjoint with a margin of `margin` dbu
   !> (rotated cell rectangles, separating-axis test), so no hot pixel of one instance can touch

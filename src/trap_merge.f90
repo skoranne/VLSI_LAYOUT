@@ -52,6 +52,7 @@ module TrapMergeModule
   integer(int32), parameter, public :: TOP_NONZERO = 0, TOP_OR = 1, TOP_AND = 2, TOP_NOT = 3, &
        TOP_XOR = 4, TOP_BNOTA = 5, TOP_SELF2 = 6, TOP_A = 7, TOP_B = 8
   integer(int64), parameter :: K32 = 4294967296_int64       ! 2**32, operand B weight
+  integer, parameter :: MAXOPS = 8                            !< ops per multi-op sweep
 
   !> Edges or fragments (SoA). Non-horizontal: y1 < y2. Horizontal: y1 == y2, x1 < x2, w = 0.
   type, public :: FragSet
@@ -96,18 +97,23 @@ module TrapMergeModule
      integer(int64) :: n_init = 0, n_ev = 0, n_rows = 0, n_clu = 0   !< profile counters
      real(real64) :: t_setup = 0, t_init = 0, t_rows = 0, t_close = 0
      integer(int32) :: rng = -1831433054_int32
-     integer(int64), allocatable :: x1(:), y1(:), x2(:), y2(:), dx(:), dy(:), rec_y(:)
-     integer(int32) :: op = TOP_NONZERO
+     integer(int64), allocatable :: x1(:), y1(:), x2(:), y2(:), dx(:), dy(:)
+     !> Region predicates swept jointly (multi-op sweep): the treap order and winding sums are
+     !> shared, the boundary flags / open-trapezoid records are per op (first index q = 1..nop).
+     integer :: nop = 1
+     integer(int32) :: ops(MAXOPS) = TOP_NONZERO
      integer(int64), allocatable :: w(:), sw(:)
-     integer(int32), allocatable :: lc(:), rc(:), par(:), pri(:), slb(:), srb(:)
-     integer(int32), allocatable :: rec_r(:)
+     integer(int32), allocatable :: lc(:), rc(:), par(:), pri(:)
+     integer(int32), allocatable :: slb(:,:), srb(:,:), rec_r(:,:)
+     integer(int64), allocatable :: rec_y(:,:)
      integer(int64), allocatable :: gid(:)
-     integer(int8), allocatable :: flb(:), frb(:)
+     integer(int8), allocatable :: flb(:,:), frb(:,:)
      ! work arrays (grown on demand)
      integer(int32), allocatable :: seq(:)
-     integer(int32), allocatable :: oL(:), oR(:), nL(:), nR(:)
-     logical, allocatable :: oLin(:), oRin(:), nLin(:), nRin(:), used(:)
-     integer(int64), allocatable :: oys(:), nys(:)
+     integer(int32), allocatable :: oL(:,:), oR(:,:), nL(:), nR(:)
+     logical, allocatable :: oLin(:,:), oRin(:,:), nLin(:), nRin(:), used(:)
+     integer(int64), allocatable :: oys(:,:), nys(:)
+     integer :: nold(MAXOPS) = 0
      integer(int32) :: nseq = 0
      ! persistent per-thread event & cluster scratch (grown on high-water mark, never freed between bands)
      integer(int64), allocatable :: sk(:), sv(:), ek(:), ev(:), hk(:), hv(:), iv(:), stk(:), sti(:)
@@ -116,12 +122,13 @@ module TrapMergeModule
      ! output: raw trapezoids (y1, y2, left fragment, right fragment), global fragment ids
      integer(int64) :: nout = 0
      integer(int64), allocatable :: oy1(:), oy2(:), outl(:), outr(:)
+    integer(int8), allocatable :: outq(:)
   end type Sweep
 
   !> Persistent per-thread sweep arena pool (Tier 1 consing elimination).
   type(Sweep), allocatable, save :: g_sw(:)
 
-  public :: TrapMergePolygons, TrapBuildEdges, TrapSnapRound, TrapSweepUnion
+  public :: TrapMergePolygons, TrapBuildEdges, TrapSnapRound, TrapSweepUnion, TrapSweepMulti
   public :: TrapBooleanPolygons, TrapReleaseArenas, TrapBooleanBanded, TrapStitchSeams, TrapBooleanBand
   public :: TrapMergeStatsLine, TrapConcatEdges, TrapInside, wpack, wunpack, free_set
 
@@ -208,16 +215,28 @@ contains
        call TrapSnapRound(E, F, st)
     end if
     call free_set(E)
-    do k = 1, nops
+    if (multi_sweep() .and. nops > 1 .and. nops <= MAXOPS) then
        sk = TrapMergeStats()
-       call TrapSweepUnion(F, nb, res(k)%t, res(k)%n, sk, ops(k))
-       res(k)%t_sweep = sk%t_sweep; res(k)%t_stitch = sk%t_stitch
-       res(k)%traps_raw = sk%traps_raw; res(k)%boxes = sk%boxes; res(k)%anomalies = sk%anomalies
+       call TrapSweepMulti(F, nb, nops, ops, res, sk)
+       do k = 1, nops
+          res(k)%t_sweep = sk%t_sweep / nops; res(k)%t_stitch = sk%t_stitch / nops
+       end do
        st%anomalies = st%anomalies + sk%anomalies
        st%t_sweep = st%t_sweep + sk%t_sweep; st%t_stitch = st%t_stitch + sk%t_stitch
        st%bands = sk%bands
-       st%traps = st%traps + res(k)%n
-    end do
+       st%traps = st%traps + sk%traps
+    else
+       do k = 1, nops
+          sk = TrapMergeStats()
+          call TrapSweepUnion(F, nb, res(k)%t, res(k)%n, sk, ops(k))
+          res(k)%t_sweep = sk%t_sweep; res(k)%t_stitch = sk%t_stitch
+          res(k)%traps_raw = sk%traps_raw; res(k)%boxes = sk%boxes; res(k)%anomalies = sk%anomalies
+          st%anomalies = st%anomalies + sk%anomalies
+          st%t_sweep = st%t_sweep + sk%t_sweep; st%t_stitch = st%t_stitch + sk%t_stitch
+          st%bands = sk%bands
+          st%traps = st%traps + res(k)%n
+       end do
+    end if
     call free_set(F)
     st%t_total = omp_get_wtime() - t0
   end subroutine TrapBooleanPolygons
@@ -371,16 +390,43 @@ contains
     st%t_grid = st%t_grid + sk%t_grid; st%t_cross = st%t_cross + sk%t_cross; st%t_hot = st%t_hot + sk%t_hot
     st%t_hits = st%t_hits + sk%t_hits; st%t_frag = st%t_frag + sk%t_frag
     st%fragments = st%fragments + F%n
-    do k = 1, nops
+    if (multi_sweep() .and. nops > 1 .and. nops <= MAXOPS) then
        sk = TrapMergeStats()
-       call TrapSweepUnion(F, band_sweep_bands(), res(k)%t, res(k)%n, sk, ops(k))
+       call TrapSweepMulti(F, band_sweep_bands(), nops, ops, res, sk)
        st%anomalies = st%anomalies + sk%anomalies
-       st%traps = st%traps + res(k)%n
+       st%traps = st%traps + sk%traps
        st%t_sweep = st%t_sweep + sk%t_sweep; st%t_stitch = st%t_stitch + sk%t_stitch
-    end do
+    else
+       do k = 1, nops
+          sk = TrapMergeStats()
+          call TrapSweepUnion(F, band_sweep_bands(), res(k)%t, res(k)%n, sk, ops(k))
+          st%anomalies = st%anomalies + sk%anomalies
+          st%traps = st%traps + res(k)%n
+          st%t_sweep = st%t_sweep + sk%t_sweep; st%t_stitch = st%t_stitch + sk%t_stitch
+       end do
+    end if
     call free_set(F)
     st%t_total = st%t_total + (omp_get_wtime() - t0)
   end subroutine TrapBooleanBand
+
+  !> Multi-op sweep (one treap walk for all ops of a Boolean call); MAGPARSER_MULTI_SWEEP=0
+  !> falls back to one sweep per op (identical output).
+  logical function multi_sweep()
+    character(len=16) :: v
+    integer :: ln, ios
+    multi_sweep = .true.
+    call get_environment_variable('MAGPARSER_MULTI_SWEEP', v, ln, ios)
+    if (ios == 0 .and. ln > 0) multi_sweep = v(1:1) /= '0'
+  end function multi_sweep
+
+  !> MAGPARSER_STITCH_ALL=1: stitch every raw trapezoid (reference for the interior-row filter).
+  logical function stitch_all()
+    character(len=16) :: v
+    integer :: ln, ios
+    stitch_all = .false.
+    call get_environment_variable('MAGPARSER_STITCH_ALL', v, ln, ios)
+    if (ios == 0 .and. ln > 0) stitch_all = v(1:1) == '1'
+  end function stitch_all
 
   logical function sweep_profile()
     character(len=8) :: v
@@ -1225,17 +1271,40 @@ contains
     integer(int64), intent(out) :: ntrap
     type(TrapMergeStats), intent(inout) :: st
     integer(int32), intent(in), optional :: op
+    type(TrapList) :: r1(1)
+    integer(int32) :: o1(1)
+    o1(1) = TOP_NONZERO
+    if (present(op)) o1(1) = op
+    call TrapSweepMulti(F, nbands_req, 1, o1, r1, st)
+    ntrap = r1(1)%n
+    call move_alloc(r1(1)%t, traps)
+  end subroutine TrapSweepUnion
+
+  !> Sweep of several region predicates at once (multi-op sweep): one treap walk over the
+  !> fragments, per-op boundary flags and outputs; res(q) gets the canonical trapezoids of
+  !> ops(q) (identical to separate TrapSweepUnion calls). nops <= MAXOPS.
+  subroutine TrapSweepMulti(F, nbands_req, nops, ops, res, st)
+    type(FragSet), intent(in) :: F
+    integer, intent(in) :: nbands_req, nops
+    integer(int32), intent(in) :: ops(:)
+    type(TrapList), intent(inout) :: res(:)
+    type(TrapMergeStats), intent(inout) :: st
     integer(int64), parameter :: NBIN = 65536
     integer(int64) :: ymin, ymax, i, nnh, tot, acc, b, nb, b0, b1, j, span
     integer(int64), allocatable :: hist(:), ybnd(:), bcnt(:), boff(:), bids(:), bpos(:)
     integer(int64), allocatable :: ry1(:), ry2(:), rl(:), rr(:)
-    integer :: nbw, nt, tid
-    integer(int32) :: op_use
-    real(real64) :: t0
-    integer(int64) :: atot(8)
+    integer :: nbw, nt, tid, q
+    real(real64) :: t0, t1
+    integer(int64) :: atot(8), nq
+    integer(int64), allocatable :: qcnt(:,:), qoff(:,:), qbeg(:)
+    real(real64) :: t2
 
+    if (nops < 1 .or. nops > MAXOPS) error stop 'TrapSweepMulti: 1 <= nops <= MAXOPS'
     t0 = omp_get_wtime()
-    ntrap = 0
+    do q = 1, nops
+       res(q)%op = ops(q); res(q)%n = 0
+       if (allocated(res(q)%t)) deallocate(res(q)%t)
+    end do
     nnh = 0
     ymin = huge(ymin); ymax = -huge(ymax)
     do i = 1, F%n
@@ -1244,7 +1313,10 @@ contains
        ymin = min(ymin, F%y1(i)); ymax = max(ymax, F%y2(i))
     end do
     if (nnh == 0) then
-       allocate(traps(0)); st%t_sweep = omp_get_wtime() - t0; return
+       do q = 1, nops
+          allocate(res(q)%t(0))
+       end do
+       st%t_sweep = omp_get_wtime() - t0; return
     end if
     nbw = nbands_req
     if (nbw <= 0) nbw = 8*omp_get_max_threads()
@@ -1309,10 +1381,10 @@ contains
        deallocate(g_sw)
        allocate(g_sw(0:nt - 1))
     end if
-    op_use = TOP_NONZERO
-    if (present(op)) op_use = op
     do tid = 0, nt - 1
-       g_sw(tid)%op = op_use
+       g_sw(tid)%nop = nops
+       g_sw(tid)%ops = TOP_NONZERO
+       g_sw(tid)%ops(1:nops) = ops(1:nops)
        g_sw(tid)%nout = 0
        g_sw(tid)%anomalies = 0
        g_sw(tid)%atype = 0
@@ -1333,30 +1405,61 @@ contains
        st%anomalies = st%anomalies + g_sw(tid)%anomalies
        atot = atot + g_sw(tid)%atype
     end do
-    allocate(ry1(max(tot, 1_int64)), ry2(max(tot, 1_int64)), rl(max(tot, 1_int64)), rr(max(tot, 1_int64)))
-    j = 0
-    do tid = 0, nt - 1
-       if (g_sw(tid)%nout > 0) then
-          ry1(j + 1:j + g_sw(tid)%nout) = g_sw(tid)%oy1(1:g_sw(tid)%nout)
-          ry2(j + 1:j + g_sw(tid)%nout) = g_sw(tid)%oy2(1:g_sw(tid)%nout)
-          rl(j + 1:j + g_sw(tid)%nout) = g_sw(tid)%outl(1:g_sw(tid)%nout)
-          rr(j + 1:j + g_sw(tid)%nout) = g_sw(tid)%outr(1:g_sw(tid)%nout)
-          j = j + g_sw(tid)%nout
-       end if
-    end do
     if (any(atot /= 0)) write(*, '(a,8(1x,i0))') 'TrapSweepUnion anomaly types:', atot
-    if (sweep_profile()) write(*, '(a,i0,a,i0,a,i0,a,i0,a,4(f0.2,a),f0.2)') 'SWEEPPROFILE bands=', nb, &
-         ' init=', sum(g_sw(0:nt - 1)%n_init), ' events=', sum(g_sw(0:nt - 1)%n_ev), ' clusters=', &
-         sum(g_sw(0:nt - 1)%n_clu), ' thread-s setup=', sum(g_sw(0:nt - 1)%t_setup), ' init=', &
+    if (sweep_profile()) write(*, '(a,i0,a,i0,a,i0,a,i0,a,i0,a,4(f0.2,a),f0.2)') 'SWEEPPROFILE nops=', nops, &
+         ' bands=', nb, ' init=', sum(g_sw(0:nt - 1)%n_init), ' events=', sum(g_sw(0:nt - 1)%n_ev), &
+         ' clusters=', sum(g_sw(0:nt - 1)%n_clu), ' thread-s setup=', sum(g_sw(0:nt - 1)%t_setup), ' init=', &
          sum(g_sw(0:nt - 1)%t_init), ' rows=', sum(g_sw(0:nt - 1)%t_rows), ' close=', &
          sum(g_sw(0:nt - 1)%t_close), ' max_thread_rows=', maxval(g_sw(0:nt - 1)%t_rows)
     st%traps_raw = tot
-    st%t_sweep = omp_get_wtime() - t0
-    t0 = omp_get_wtime()
-    call stitch(F, ry1, ry2, rl, rr, tot, traps, ntrap, st)
-    st%traps = ntrap
-    st%t_stitch = omp_get_wtime() - t0
-  end subroutine TrapSweepUnion
+    t1 = omp_get_wtime()
+    st%t_sweep = st%t_sweep + (t1 - t0)
+    ! per-(thread, op) counts and offsets, then a parallel scatter into op-contiguous arrays
+    allocate(qcnt(nops, 0:nt - 1), qoff(nops, 0:nt - 1))
+    !$omp parallel do private(i, q)
+    do tid = 0, nt - 1
+       qcnt(:, tid) = 0
+       do i = 1, g_sw(tid)%nout
+          q = g_sw(tid)%outq(i); qcnt(q, tid) = qcnt(q, tid) + 1
+       end do
+    end do
+    !$omp end parallel do
+    allocate(qbeg(nops + 1))
+    j = 0
+    do q = 1, nops
+       qbeg(q) = j
+       do tid = 0, nt - 1
+          qoff(q, tid) = j; j = j + qcnt(q, tid)
+       end do
+    end do
+    qbeg(nops + 1) = j
+    allocate(ry1(max(j, 1_int64)), ry2(max(j, 1_int64)), rl(max(j, 1_int64)), rr(max(j, 1_int64)))
+    !$omp parallel do private(i, q, nq)
+    do tid = 0, nt - 1
+       do i = 1, g_sw(tid)%nout
+          q = g_sw(tid)%outq(i)
+          qoff(q, tid) = qoff(q, tid) + 1; nq = qoff(q, tid)
+          ry1(nq) = g_sw(tid)%oy1(i); ry2(nq) = g_sw(tid)%oy2(i)
+          rl(nq) = g_sw(tid)%outl(i); rr(nq) = g_sw(tid)%outr(i)
+       end do
+    end do
+    !$omp end parallel do
+    t2 = omp_get_wtime()
+    do q = 1, nops
+       nq = qbeg(q + 1) - qbeg(q)
+       associate (a1 => ry1(qbeg(q) + 1:qbeg(q + 1)), a2 => ry2(qbeg(q) + 1:qbeg(q + 1)), &
+                  a3 => rl(qbeg(q) + 1:qbeg(q + 1)), a4 => rr(qbeg(q) + 1:qbeg(q + 1)))
+       if (stitch_all()) then
+          call stitch(F, a1, a2, a3, a4, nq, res(q)%t, res(q)%n, st)
+       else
+          call stitch(F, a1, a2, a3, a4, nq, res(q)%t, res(q)%n, st, ybnd, nb)
+       end if
+       end associate
+       st%traps = st%traps + res(q)%n
+    end do
+    if (sweep_profile()) write(*, '(a,f0.3,a,f0.3)') 'SWEEPPROFILE gather=', t2 - t1, ' stitch=', omp_get_wtime() - t2
+    st%t_stitch = st%t_stitch + (omp_get_wtime() - t1)
+  end subroutine TrapSweepMulti
 
   pure integer(int64) function band_of(ybnd, nb, y) result(b)
     integer(int64), intent(in) :: ybnd(0:), nb, y
@@ -1378,9 +1481,14 @@ contains
   subroutine tr_pull(S, n)
     type(Sweep), intent(inout) :: S
     integer(int32), intent(in) :: n
-    S%sw(n) = S%w(n) + S%sw(S%lc(n)) + S%sw(S%rc(n))
-    S%slb(n) = S%flb(n) + S%slb(S%lc(n)) + S%slb(S%rc(n))
-    S%srb(n) = S%frb(n) + S%srb(S%lc(n)) + S%srb(S%rc(n))
+    integer :: q
+    integer(int32) :: l, r
+    l = S%lc(n); r = S%rc(n)
+    S%sw(n) = S%w(n) + S%sw(l) + S%sw(r)
+    do q = 1, S%nop
+       S%slb(q, n) = S%flb(q, n) + S%slb(q, l) + S%slb(q, r)
+       S%srb(q, n) = S%frb(q, n) + S%srb(q, l) + S%srb(q, r)
+    end do
   end subroutine tr_pull
 
   subroutine tr_pull_up(S, n0)
@@ -1478,7 +1586,7 @@ contains
     type(Sweep), intent(inout) :: S
     integer(int32), intent(in) :: e
     integer(int32) :: cur
-    S%lc(e) = 0; S%rc(e) = 0; S%par(e) = 0; S%flb(e) = 0; S%frb(e) = 0
+    S%lc(e) = 0; S%rc(e) = 0; S%par(e) = 0; S%flb(:, e) = 0; S%frb(:, e) = 0
     S%pri(e) = next_pri(S)
     call tr_pull(S, e)
     if (S%root == 0) then
@@ -1608,41 +1716,43 @@ contains
   end function tr_prefix_w
 
   !> Last node at or before n with the left-boundary flag (0 if none).
-  integer(int32) function tr_pred_lb(S, n0) result(r)
+  integer(int32) function tr_pred_lb(S, n0, q) result(r)
     type(Sweep), intent(in) :: S
     integer(int32), intent(in) :: n0
+    integer, intent(in) :: q
     integer(int32) :: n, p, t
     r = 0
     n = n0
-    if (S%flb(n) /= 0) then
+    if (S%flb(q, n) /= 0) then
        r = n; return
     end if
     t = S%lc(n)
-    if (S%slb(t) > 0) then
-       r = max_lb(S, t); return
+    if (S%slb(q, t) > 0) then
+       r = max_lb(S, t, q); return
     end if
     p = S%par(n)
     do while (p /= 0)
        if (S%rc(p) == n) then
-          if (S%flb(p) /= 0) then
+          if (S%flb(q, p) /= 0) then
              r = p; return
           end if
-          if (S%slb(S%lc(p)) > 0) then
-             r = max_lb(S, S%lc(p)); return
+          if (S%slb(q, S%lc(p)) > 0) then
+             r = max_lb(S, S%lc(p), q); return
           end if
        end if
        n = p; p = S%par(n)
     end do
   end function tr_pred_lb
 
-  integer(int32) function max_lb(S, t0) result(t)
+  integer(int32) function max_lb(S, t0, q) result(t)
     type(Sweep), intent(in) :: S
     integer(int32), intent(in) :: t0
+    integer, intent(in) :: q
     t = t0
     do
-       if (S%slb(S%rc(t)) > 0) then
+       if (S%slb(q, S%rc(t)) > 0) then
           t = S%rc(t)
-       else if (S%flb(t) /= 0) then
+       else if (S%flb(q, t) /= 0) then
           return
        else
           t = S%lc(t)
@@ -1651,41 +1761,43 @@ contains
   end function max_lb
 
   !> First node at or after n with the right-boundary flag (0 if none).
-  integer(int32) function tr_succ_rb(S, n0) result(r)
+  integer(int32) function tr_succ_rb(S, n0, q) result(r)
     type(Sweep), intent(in) :: S
     integer(int32), intent(in) :: n0
+    integer, intent(in) :: q
     integer(int32) :: n, p, t
     r = 0
     n = n0
-    if (S%frb(n) /= 0) then
+    if (S%frb(q, n) /= 0) then
        r = n; return
     end if
     t = S%rc(n)
-    if (S%srb(t) > 0) then
-       r = min_rb(S, t); return
+    if (S%srb(q, t) > 0) then
+       r = min_rb(S, t, q); return
     end if
     p = S%par(n)
     do while (p /= 0)
        if (S%lc(p) == n) then
-          if (S%frb(p) /= 0) then
+          if (S%frb(q, p) /= 0) then
              r = p; return
           end if
-          if (S%srb(S%rc(p)) > 0) then
-             r = min_rb(S, S%rc(p)); return
+          if (S%srb(q, S%rc(p)) > 0) then
+             r = min_rb(S, S%rc(p), q); return
           end if
        end if
        n = p; p = S%par(n)
     end do
   end function tr_succ_rb
 
-  integer(int32) function min_rb(S, t0) result(t)
+  integer(int32) function min_rb(S, t0, q) result(t)
     type(Sweep), intent(in) :: S
     integer(int32), intent(in) :: t0
+    integer, intent(in) :: q
     t = t0
     do
-       if (S%srb(S%lc(t)) > 0) then
+       if (S%srb(q, S%lc(t)) > 0) then
           t = S%lc(t)
-       else if (S%frb(t) /= 0) then
+       else if (S%frb(q, t) /= 0) then
           return
        else
           t = S%rc(t)
@@ -1693,12 +1805,18 @@ contains
     end do
   end function min_rb
 
-  subroutine tr_set_flags(S, n, lb, rb)
+  !> Set the boundary flags of op q (q = 0: every op) on node n; lb/rb < 0 keep the flag.
+  subroutine tr_set_flags(S, n, lb, rb, q)
     type(Sweep), intent(inout) :: S
     integer(int32), intent(in) :: n
-    integer, intent(in) :: lb, rb
-    if (lb >= 0) S%flb(n) = int(lb, int8)
-    if (rb >= 0) S%frb(n) = int(rb, int8)
+    integer, intent(in) :: lb, rb, q
+    if (q == 0) then
+       if (lb >= 0) S%flb(1:S%nop, n) = int(lb, int8)
+       if (rb >= 0) S%frb(1:S%nop, n) = int(rb, int8)
+    else
+       if (lb >= 0) S%flb(q, n) = int(lb, int8)
+       if (rb >= 0) S%frb(q, n) = int(rb, int8)
+    end if
     call tr_pull_up(S, n)
   end subroutine tr_set_flags
 
@@ -1714,11 +1832,13 @@ contains
                 (S%x1(b) - S%x1(a))*S%dy(a) == (S%y1(b) - S%y1(a))*S%dx(a)
   end function same_line
 
-  subroutine emit(S, ya, yb, l, r)
+  subroutine emit(S, q, ya, yb, l, r)
     type(Sweep), intent(inout) :: S
+    integer, intent(in) :: q
     integer(int64), intent(in) :: ya, yb
     integer(int32), intent(in) :: l, r
     integer(int64), allocatable :: t(:)
+    integer(int8), allocatable :: t8(:)
     integer(int64) :: m
     if (yb <= ya) then
        if (yb < ya) then
@@ -1732,8 +1852,10 @@ contains
        allocate(t(m)); t(1:S%nout) = S%oy2(1:S%nout); call move_alloc(t, S%oy2)
        allocate(t(m)); t(1:S%nout) = S%outl(1:S%nout); call move_alloc(t, S%outl)
        allocate(t(m)); t(1:S%nout) = S%outr(1:S%nout); call move_alloc(t, S%outr)
+       allocate(t8(m)); t8(1:S%nout) = S%outq(1:S%nout); call move_alloc(t8, S%outq)
     end if
     S%nout = S%nout + 1
+    S%outq(S%nout) = int(q, int8)
     S%oy1(S%nout) = ya; S%oy2(S%nout) = yb
     S%outl(S%nout) = S%gid(l); S%outr(S%nout) = S%gid(r)
   end subroutine emit
@@ -1746,12 +1868,12 @@ contains
     integer :: m
     if (.not. allocated(S%seq)) allocate(S%seq(max(64, n)))
     if (allocated(S%oL)) then
-       if (size(S%oL) >= n .and. size(S%nL) >= n) return
+       if (size(S%oL, 1) >= n .and. size(S%nL) >= n .and. size(S%oL, 2) == S%nop) return
        deallocate(S%oL, S%oR, S%nL, S%nR, S%oLin, S%oRin, S%nLin, S%nRin, S%used, S%oys, S%nys)
     end if
     m = max(64, 2*n)
-    allocate(S%oL(m), S%oR(m), S%nL(m), S%nR(m), S%oLin(m), S%oRin(m), S%nLin(m), &
-             S%nRin(m), S%used(m), S%oys(m), S%nys(m))
+    allocate(S%oL(m, S%nop), S%oR(m, S%nop), S%nL(m), S%nR(m), S%oLin(m, S%nop), &
+             S%oRin(m, S%nop), S%nLin(m), S%nRin(m), S%used(m), S%oys(m, S%nop), S%nys(m))
   end subroutine grow_work
 
   !> Capacity for the new-interval arrays (old-interval arrays are kept).
@@ -1760,7 +1882,7 @@ contains
     integer, intent(in) :: n
     integer :: m
     if (size(S%nL) >= n) return
-    m = max(2*n, size(S%oL))
+    m = max(2*n, size(S%oL, 1))
     deallocate(S%nL, S%nR, S%nLin, S%nRin, S%nys, S%used)
     allocate(S%nL(m), S%nR(m), S%nLin(m), S%nRin(m), S%nys(m), S%used(m))
   end subroutine grow_new
@@ -1795,8 +1917,9 @@ contains
   !> Maximal inside intervals touching the span (L, R): IL/IR are their bounding nodes, ILin /
   !> IRin tell whether the bound lies in S%seq (else it is the left boundary A at or before L,
   !> or the right boundary B at or after R). wend = winding just left of R.
-  subroutine build_iv(S, W0, L, R, IL, IR, ILin, IRin, ni, wend)
+  subroutine build_iv(S, q, W0, L, R, IL, IR, ILin, IRin, ni, wend)
     type(Sweep), intent(inout) :: S
+    integer, intent(in) :: q
     integer(int64), intent(in) :: W0
     integer(int32), intent(in) :: L, R
     integer(int32), intent(inout) :: IL(:), IR(:)
@@ -1807,11 +1930,11 @@ contains
     integer(int32) :: n, curL, A, B
     logical :: prev, now, curLin
     integer :: k
-    ni = 0; W = W0; prev = TrapInside(S%op, W0)
+    ni = 0; W = W0; prev = TrapInside(S%ops(q), W0)
     curL = 0; curLin = .false.
     if (prev) then
        A = 0
-       if (L /= 0) A = tr_pred_lb(S, L)
+       if (L /= 0) A = tr_pred_lb(S, L, q)
        if (A == 0) then
           S%anomalies = S%anomalies + 1; S%atype(3) = S%atype(3) + 1
        end if
@@ -1820,7 +1943,7 @@ contains
     do k = 1, S%nseq
        n = S%seq(k)
        W = W + S%w(n)
-       now = TrapInside(S%op, W)
+       now = TrapInside(S%ops(q), W)
        if (prev .and. .not. now) then
           ni = ni + 1; IL(ni) = curL; IR(ni) = n; ILin(ni) = curLin; IRin(ni) = .true.
        else if (.not. prev .and. now) then
@@ -1830,7 +1953,7 @@ contains
     end do
     if (prev) then
        B = 0
-       if (R /= 0) B = tr_succ_rb(S, R)
+       if (R /= 0) B = tr_succ_rb(S, R, q)
        if (B == 0) then
           S%anomalies = S%anomalies + 1; S%atype(4) = S%atype(4) + 1
        end if
@@ -1846,7 +1969,7 @@ contains
     integer(int64), intent(in) :: e0, e1, s0, s1
     integer(int32) :: L, R, n
     integer(int64) :: W0, wold, wnew
-    integer :: nold, nnew, k, j
+    integer :: nold, nnew, k, j, q
     integer(int64) :: i
     L = tr_last_lt(S, xa)
     R = tr_first_gt(S, xb)
@@ -1854,53 +1977,105 @@ contains
     if (L /= 0) W0 = tr_prefix_w(S, L)
     call collect_seq(S, L, R)
     call grow_work(S, S%nseq + 2)
-    call build_iv(S, W0, L, R, S%oL, S%oR, S%oLin, S%oRin, nold, wold)
-    do k = 1, nold
-       if (S%oL(k) == 0 .or. S%oR(k) == 0) cycle
-       S%oys(k) = S%rec_y(S%oL(k))
-       if (S%rec_r(S%oL(k)) /= S%oR(k)) then
-          S%anomalies = S%anomalies + 1; S%atype(5) = S%atype(5) + 1
-       end if
+    ! old intervals of every op (before the structure changes)
+    do q = 1, S%nop
+       call build_iv(S, q, W0, L, R, S%oL(:, q), S%oR(:, q), S%oLin(:, q), S%oRin(:, q), nold, wold)
+       S%nold(q) = nold
+       do k = 1, nold
+          if (S%oL(k, q) == 0 .or. S%oR(k, q) == 0) cycle
+          S%oys(k, q) = S%rec_y(q, S%oL(k, q))
+          if (S%rec_r(q, S%oL(k, q)) /= S%oR(k, q)) then
+             S%anomalies = S%anomalies + 1; S%atype(5) = S%atype(5) + 1
+          end if
+       end do
     end do
+    ! shared structural update
     do i = e0, e1
        call tr_delete(S, ends(i))
     end do
     do k = 1, S%nseq
        n = S%seq(k)
-       if (S%y2(n) /= S%y) call tr_set_flags(S, n, 0, 0)
+       if (S%y2(n) /= S%y) call tr_set_flags(S, n, 0, 0, 0)
     end do
     do i = s0, s1
        call tr_insert(S, starts(i))
     end do
     call collect_seq(S, L, R)
     call grow_new(S, S%nseq + 2)
-    call build_iv(S, W0, L, R, S%nL, S%nR, S%nLin, S%nRin, nnew, wnew)
-    if (wnew /= wold) then
-       S%anomalies = S%anomalies + 1; S%atype(6) = S%atype(6) + 1
-    end if
-    S%used(1:max(nold, 1)) = .false.
-    do k = 1, nnew
-       S%nys(k) = S%y
-       if (S%nL(k) == 0 .or. S%nR(k) == 0) cycle
+    ! new intervals, matching and emission per op
+    do q = 1, S%nop
+       nold = S%nold(q)
+       call build_iv(S, q, W0, L, R, S%nL, S%nR, S%nLin, S%nRin, nnew, wnew)
+       if (q == 1 .and. wnew /= wold) then
+          S%anomalies = S%anomalies + 1; S%atype(6) = S%atype(6) + 1
+       end if
+       S%used(1:max(nold, 1)) = .false.
+       do k = 1, nnew
+          S%nys(k) = S%y
+          if (S%nL(k) == 0 .or. S%nR(k) == 0) cycle
+          do j = 1, nold
+             if (S%used(j)) cycle
+             if (S%oL(j, q) == 0 .or. S%oR(j, q) == 0) cycle
+             if (same_line(S, S%oL(j, q), S%nL(k)) .and. same_line(S, S%oR(j, q), S%nR(k))) then
+                S%used(j) = .true.; S%nys(k) = S%oys(j, q); exit
+             end if
+          end do
+       end do
        do j = 1, nold
-          if (S%used(j)) cycle
-          if (S%oL(j) == 0 .or. S%oR(j) == 0) cycle
-          if (same_line(S, S%oL(j), S%nL(k)) .and. same_line(S, S%oR(j), S%nR(k))) then
-             S%used(j) = .true.; S%nys(k) = S%oys(j); exit
-          end if
+          if (S%used(j) .or. S%oL(j, q) == 0 .or. S%oR(j, q) == 0) cycle
+          call emit(S, q, S%oys(j, q), S%y, S%oL(j, q), S%oR(j, q))
+       end do
+       do k = 1, nnew
+          if (S%nL(k) == 0 .or. S%nR(k) == 0) cycle
+          S%rec_y(q, S%nL(k)) = S%nys(k); S%rec_r(q, S%nL(k)) = S%nR(k)
+          if (S%nLin(k)) call tr_set_flags(S, S%nL(k), 1, -1, q)
+          if (S%nRin(k)) call tr_set_flags(S, S%nR(k), -1, 1, q)
        end do
     end do
-    do j = 1, nold
-       if (S%used(j) .or. S%oL(j) == 0 .or. S%oR(j) == 0) cycle
-       call emit(S, S%oys(j), S%y, S%oL(j), S%oR(j))
-    end do
-    do k = 1, nnew
-       if (S%nL(k) == 0 .or. S%nR(k) == 0) cycle
-       S%rec_y(S%nL(k)) = S%nys(k); S%rec_r(S%nL(k)) = S%nR(k)
-       if (S%nLin(k)) call tr_set_flags(S, S%nL(k), 1, -1)
-       if (S%nRin(k)) call tr_set_flags(S, S%nR(k), -1, 1)
-    end do
   end subroutine process_cluster
+
+  !> a(1:k, 0:n) capacity (contents not kept); first extent must equal k.
+  subroutine ensure2_i32(a, k, n)
+    integer(int32), allocatable, intent(inout) :: a(:,:)
+    integer, intent(in) :: k
+    integer(int64), intent(in) :: n
+    integer(int64) :: m
+    if (allocated(a)) then
+       if (size(a, 1) == k .and. ubound(a, 2, kind=int64) >= n) return
+       m = max(n, 2_int64*ubound(a, 2, kind=int64)); deallocate(a)
+    else
+       m = max(n, 256_int64)
+    end if
+    allocate(a(k, 0:m))
+  end subroutine ensure2_i32
+
+  subroutine ensure2_i64(a, k, n)
+    integer(int64), allocatable, intent(inout) :: a(:,:)
+    integer, intent(in) :: k
+    integer(int64), intent(in) :: n
+    integer(int64) :: m
+    if (allocated(a)) then
+       if (size(a, 1) == k .and. ubound(a, 2, kind=int64) >= n) return
+       m = max(n, 2_int64*ubound(a, 2, kind=int64)); deallocate(a)
+    else
+       m = max(n, 256_int64)
+    end if
+    allocate(a(k, 0:m))
+  end subroutine ensure2_i64
+
+  subroutine ensure2_i8(a, k, n)
+    integer(int8), allocatable, intent(inout) :: a(:,:)
+    integer, intent(in) :: k
+    integer(int64), intent(in) :: n
+    integer(int64) :: m
+    if (allocated(a)) then
+       if (size(a, 1) == k .and. ubound(a, 2, kind=int64) >= n) return
+       m = max(n, 2_int64*ubound(a, 2, kind=int64)); deallocate(a)
+    else
+       m = max(n, 256_int64)
+    end if
+    allocate(a(k, 0:m))
+  end subroutine ensure2_i8
 
   !> Sweep one band [ylo, yhi]: fragments ids(1:nid) (global indices into F).
   !> Reuses thread-local persistent arena buffers inside S (zero per-band alloc/free after warmup).
@@ -1913,7 +2088,9 @@ contains
     integer(int64) :: qe, qs, qh, x0, x1v, which
     integer(int32) :: n, curL, R
     integer(int64) :: W
-    logical :: prev, now
+    logical :: now, prevq(MAXOPS)
+    integer(int32) :: curLq(MAXOPS)
+    integer :: q
     integer(int64), parameter :: BIG = huge(1_int64)
     real(real64) :: tq0, tq1
 
@@ -1930,18 +2107,18 @@ contains
     call arena_ensure0_i64(S%x1, nn); call arena_ensure0_i64(S%y1, nn)
     call arena_ensure0_i64(S%x2, nn); call arena_ensure0_i64(S%y2, nn)
     call arena_ensure0_i64(S%dx, nn); call arena_ensure0_i64(S%dy, nn)
-    call arena_ensure0_i64(S%rec_y, nn); call arena_ensure0_i64(S%w, nn)
+    call arena_ensure0_i64(S%w, nn)
     call arena_ensure0_i64(S%sw, nn); call arena_ensure0_i64(S%gid, nn)
     call arena_ensure0_i32(S%lc, nn); call arena_ensure0_i32(S%rc, nn)
     call arena_ensure0_i32(S%par, nn); call arena_ensure0_i32(S%pri, nn)
-    call arena_ensure0_i32(S%slb, nn); call arena_ensure0_i32(S%srb, nn)
-    call arena_ensure0_i32(S%rec_r, nn)
-    call arena_ensure0_i8(S%flb, nn); call arena_ensure0_i8(S%frb, nn)
-    S%lc(0:nn) = 0; S%rc(0:nn) = 0; S%par(0:nn) = 0; S%sw(0:nn) = 0
-    S%slb(0:nn) = 0; S%srb(0:nn) = 0; S%flb(0:nn) = 0; S%frb(0:nn) = 0; S%w(0:nn) = 0
-    S%dy(0) = 1; S%dx(0) = 0; S%x1(0) = 0; S%y1(0) = 0; S%rec_y(0:nn) = 0; S%rec_r(0:nn) = 0
+    call ensure2_i32(S%slb, S%nop, nn); call ensure2_i32(S%srb, S%nop, nn)
+    call ensure2_i32(S%rec_r, S%nop, nn); call ensure2_i64(S%rec_y, S%nop, nn)
+    call ensure2_i8(S%flb, S%nop, nn); call ensure2_i8(S%frb, S%nop, nn)
+    S%lc(0:nn) = 0; S%rc(0:nn) = 0; S%par(0:nn) = 0; S%sw(0:nn) = 0; S%w(0:nn) = 0
+    S%slb(:, 0:nn) = 0; S%srb(:, 0:nn) = 0; S%flb(:, 0:nn) = 0; S%frb(:, 0:nn) = 0
+    S%dy(0) = 1; S%dx(0) = 0; S%x1(0) = 0; S%y1(0) = 0; S%rec_y(:, 0:nn) = 0; S%rec_r(:, 0:nn) = 0
     if (.not. allocated(S%oy1)) then
-       allocate(S%oy1(65536), S%oy2(65536), S%outl(65536), S%outr(65536))
+       allocate(S%oy1(65536), S%oy2(65536), S%outl(65536), S%outr(65536), S%outq(65536))
     end if
     S%root = 0
     call grow_work(S, 64)
@@ -1982,17 +2159,21 @@ contains
     do i = 1, ni
        call tr_insert(S, int(S%iv(i), int32))
     end do
-    W = 0; prev = .false.; curL = 0
+    W = 0; prevq = .false.; curLq = 0
     n = tr_first(S)
     do while (n /= 0)
-       W = W + S%w(n); now = TrapInside(S%op, W)
-       if (.not. prev .and. now) then
-          curL = n
-       else if (prev .and. .not. now) then
-          call tr_set_flags(S, curL, 1, -1); call tr_set_flags(S, n, -1, 1)
-          S%rec_y(curL) = ylo; S%rec_r(curL) = n
-       end if
-       prev = now
+       W = W + S%w(n)
+       do q = 1, S%nop
+          now = TrapInside(S%ops(q), W)
+          if (.not. prevq(q) .and. now) then
+             curLq(q) = n
+          else if (prevq(q) .and. .not. now) then
+             curL = curLq(q)
+             call tr_set_flags(S, curL, 1, -1, q); call tr_set_flags(S, n, -1, 1, q)
+             S%rec_y(q, curL) = ylo; S%rec_r(q, curL) = n
+          end if
+          prevq(q) = now
+       end do
        n = tr_succ(S, n)
     end do
     if (W /= 0) then
@@ -2090,7 +2271,9 @@ contains
     S%y = yhi
     n = tr_first(S)
     do while (n /= 0)
-       if (S%flb(n) /= 0) call emit(S, S%rec_y(n), yhi, n, S%rec_r(n))
+       do q = 1, S%nop
+          if (S%flb(q, n) /= 0) call emit(S, q, S%rec_y(q, n), yhi, n, S%rec_r(q, n))
+       end do
        n = tr_succ(S, n)
     end do
     S%t_close = S%t_close + (omp_get_wtime() - tq0)
@@ -2112,31 +2295,54 @@ contains
   ! ======================================================================= 4. stitch
 
   !> Join vertically adjacent raw trapezoids with the same two lines, build Trapezoids.
-  subroutine stitch(F, ry1, ry2, rl, rr, n, traps, ntrap, st)
+  !> ybnd(0:nbnd) (optional): the sweep's band rows. A band sweep already returns maximal
+  !> trapezoids (one stays open while its two lines stay the same), so only raw trapezoids
+  !> starting or ending on an interior band row can join; the others are final as they are.
+  subroutine stitch(F, ry1, ry2, rl, rr, n, traps, ntrap, st, ybnd, nbnd)
     type(FragSet), intent(in) :: F
     integer(int64), intent(inout) :: ry1(:), ry2(:), rl(:), rr(:)
     integer(int64), intent(in) :: n
     type(Trapezoid), allocatable, intent(out) :: traps(:)
     integer(int64), intent(out) :: ntrap
     type(TrapMergeStats), intent(inout) :: st
-    integer(int64), allocatable :: lk(:, :), key(:), ukey(:), ustart(:), pos(:)
+    integer(int64), intent(in), optional :: ybnd(0:), nbnd
+    integer(int64), allocatable :: lk(:, :), key(:), ukey(:), ustart(:), pos(:), cid(:)
     integer(int32), allocatable :: idx(:)
     logical, allocatable :: alive(:)
-    integer(int64) :: i, nu, u, p, q, a, b, m, j, t, nb
+    integer(int64) :: i, nu, u, p, q, a, b, m, j, t, nb, nc
     integer :: status, st2
-    allocate(lk(6, max(n, 1_int64)), key(max(n, 1_int64)), idx(max(n, 1_int64)), alive(max(n, 1_int64)))
-    !$omp parallel do
-    do i = 1, n
-       call line_key(F, rl(i), lk(1, i), lk(2, i), lk(3, i))
-       call line_key(F, rr(i), lk(4, i), lk(5, i), lk(6, i))
+    real(real64) :: tp(5)
+    tp(1) = omp_get_wtime()
+    allocate(alive(max(n, 1_int64)), cid(max(n, 1_int64)))
+    alive(1:n) = .true.
+    if (present(ybnd)) then
+       nc = 0
+       do i = 1, n
+          if (interior_row(ry1(i)) .or. interior_row(ry2(i))) then
+             nc = nc + 1; cid(nc) = i
+          end if
+       end do
+    else
+       nc = n
+       do i = 1, n
+          cid(i) = i
+       end do
+    end if
+    allocate(lk(6, max(nc, 1_int64)), key(max(nc, 1_int64)), idx(max(nc, 1_int64)))
+    !$omp parallel do private(t)
+    do i = 1, nc
+       t = cid(i)
+       call line_key(F, rl(t), lk(1, i), lk(2, i), lk(3, i))
+       call line_key(F, rr(t), lk(4, i), lk(5, i), lk(6, i))
        key(i) = shiftr(mix64(mix64(mix64(mix64(mix64(mix64(lk(1, i)) + lk(2, i)) + lk(3, i)) &
                  + lk(4, i)) + lk(5, i)) + lk(6, i)), 1)
        idx(i) = int(i, int32)
-       alive(i) = .true.
     end do
     !$omp end parallel do
-    if (n > 1) call CompactSortPairs(key, idx, n)
-    call run_starts(key, n, ukey, ustart, nu)
+    tp(2) = omp_get_wtime()
+    if (nc > 1) call CompactSortPairs(key, idx, nc)
+    tp(3) = omp_get_wtime()
+    call run_starts(key, nc, ukey, ustart, nu)
     !$omp parallel do schedule(dynamic, 1024) private(p, q, a, b, j, t, nb)
     do u = 1, nu
        nb = ustart(u + 1) - ustart(u)
@@ -2156,14 +2362,15 @@ contains
           do while (q < ustart(u + 1))
              b = idx(q)
              if (any(lk(:, a) /= lk(:, b))) exit
-             if (ry1(b) /= ry2(a)) exit
-             ry2(a) = ry2(b); alive(b) = .false.
+             if (ry1(cid(b)) /= ry2(cid(a))) exit
+             ry2(cid(a)) = ry2(cid(b)); alive(cid(b)) = .false.
              q = q + 1
           end do
           p = q
        end do
     end do
     !$omp end parallel do
+    tp(4) = omp_get_wtime()
     allocate(pos(max(n, 1_int64)))
     m = 0
     do i = 1, n
@@ -2189,6 +2396,9 @@ contains
        if (trap_is_box(traps(i))) m = m + 1
     end do
     st%boxes = m
+    tp(5) = omp_get_wtime()
+    if (sweep_profile()) write(*, '(a,i0,a,i0,5(a,f0.3))') 'STITCHPROFILE n=', n, ' cand=', nc, ' keys=', &
+         tp(2) - tp(1), ' sort=', tp(3) - tp(2), ' join=', tp(4) - tp(3), ' convert=', omp_get_wtime() - tp(4)
   contains
     logical function raw_less(x, y)
       integer(int64), intent(in) :: x, y
@@ -2198,8 +2408,25 @@ contains
             raw_less = lk(k, x) < lk(k, y); return
          end if
       end do
-      raw_less = ry1(x) < ry1(y)
+      raw_less = ry1(cid(x)) < ry1(cid(y))
     end function raw_less
+
+    logical function interior_row(y)
+      integer(int64), intent(in) :: y
+      integer(int64) :: lo, hi, mid
+      interior_row = .false.
+      lo = 1; hi = nbnd - 1
+      do while (lo <= hi)
+         mid = (lo + hi) / 2
+         if (ybnd(mid) == y) then
+            interior_row = .true.; return
+         else if (ybnd(mid) < y) then
+            lo = mid + 1
+         else
+            hi = mid - 1
+         end if
+      end do
+    end function interior_row
   end subroutine stitch
 
   !> Canonical key of the line through fragment f: primitive (dx, dy), dy > 0, and c = x dy - y dx.
