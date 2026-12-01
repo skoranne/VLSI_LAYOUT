@@ -17,6 +17,7 @@
 #include <CGAL/Boolean_set_operations_2.h>
 #include <CGAL/Polygon_set_2.h>
 #include <CGAL/minkowski_sum_2.h>
+#include <CGAL/convex_hull_2.h>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -140,17 +141,35 @@ static PSet evenodd_of(const std::vector<Ring>& R0) {
     }
     return S;
 }
-static FT area(const PSet& S) {
-    std::vector<PWH> v; S.polygons_with_holes(std::back_inserter(v));
-    FT a = 0;
-    for (auto& p : v) { a += p.outer_boundary().area(); for (auto h = p.holes_begin(); h != p.holes_end(); ++h) a += h->area(); }
-    return a;   // holes are clockwise: negative area
+// Boundary of a set straight from its arrangement: the halfedges with the set on their left
+// (contained face) and the complement on their right. Extracting polygons_with_holes instead
+// trips CGAL's "number_of_outer_ccbs() == 1" precondition when pieces touch at a point (XOR
+// results are full of such pinches), so neither area nor dilation goes through PWH.
+template <class F> static void each_boundary_edge(const PSet& S, F f) {
+    const auto& arr = S.arrangement();
+    for (auto he = arr.halfedges_begin(); he != arr.halfedges_end(); ++he)
+        if (he->face()->contained() && !he->twin()->face()->contained()) f(he->source()->point(), he->target()->point());
 }
+// exact value rounded once (to_double of a lazy number is only interval-accurate)
+static double dbl(const FT& x) { return CGAL::to_double(CGAL::exact(x)); }
+static FT area(const PSet& S) {
+    FT a2 = 0;
+    each_boundary_edge(S, [&](const P2& p, const P2& q) { a2 += p.x() * q.y() - q.x() * p.y(); });
+    return a2 / 2;
+}
+// S (+) [-h,h]^2 = S  u  (e (+) square) over the boundary edges e; each is the convex hexagon
+// hull{p +- h, q +- h}
 static PSet dilate(const PSet& S, const FT& h) {
-    Poly sq; sq.push_back(P2(-h, -h)); sq.push_back(P2(h, -h)); sq.push_back(P2(h, h)); sq.push_back(P2(-h, h));
-    std::vector<PWH> v; S.polygons_with_holes(std::back_inserter(v));
-    PSet R;
-    for (auto& p : v) R.join(CGAL::minkowski_sum_2(p, sq));
+    std::vector<Poly> hex;
+    each_boundary_edge(S, [&](const P2& p, const P2& q) {
+        std::vector<P2> c, hull;
+        for (const P2& v : { p, q })
+            for (int sx : { -1, 1 }) for (int sy : { -1, 1 }) c.push_back(P2(v.x() + sx * h, v.y() + sy * h));
+        CGAL::convex_hull_2(c.begin(), c.end(), std::back_inserter(hull));
+        hex.push_back(Poly(hull.begin(), hull.end()));
+    });
+    PSet R = S;
+    if (!hex.empty()) R.join(hex.begin(), hex.end());
     return R;
 }
 static PSet erode(const PSet& S, const FT& h, const CGAL::Bbox_2& bb) {
@@ -214,30 +233,35 @@ int main(int argc, char** argv) {
             ++errors; std::printf("%-5s ERROR (CGAL exception computing the reference)\n", op); continue;
         }
         const J* cj = C ? C->get(op) : nullptr;
-        if (!cj) { std::printf("%-5s area(E)=%.6f  (no candidate)\n", op, CGAL::to_double(area(E))); continue; }
+        if (!cj) { std::printf("%-5s area(E)=%.6f  (no candidate)\n", op, dbl(area(E))); continue; }
         // CGAL can throw on degenerate rings: retry the candidate in all-fan mode, then report a
         // tool error for this op (never a silent abort of the whole clip)
         bool ok = false, done = false;
         for (int attempt = 0; attempt < 2 && !done; ++attempt) {
             g_fan = attempt == 1;
+            const char* stage = "candidate";
             try {
                 PSet Cs = evenodd_of(rings(cj));
+                stage = "C xor E";
                 PSet D = Cs; D.symmetric_difference(E);
+                stage = "C minus dilate(E)";
                 PSet out = Cs; out.difference(dilate(E, h));          // C outside the H tube of E
+                stage = "erode(E) minus C";
                 PSet in = erode(E, h, bb); in.difference(Cs);         // core of E missing from C
+                stage = "report";
                 ok = out.is_empty() && in.is_empty();
                 std::printf("%-5s area(E)=%.6f area(C)=%.6f dA=%.6f tube(H=%g): %s  [out=%.6f in=%.6f]%s\n", op,
-                            CGAL::to_double(area(E)), CGAL::to_double(area(Cs)), CGAL::to_double(area(D)), H,
-                            ok ? "PASS" : "FAIL", CGAL::to_double(area(out)), CGAL::to_double(area(in)),
+                            dbl(area(E)), dbl(area(Cs)), dbl(area(D)), H,
+                            ok ? "PASS" : "FAIL", dbl(area(out)), dbl(area(in)),
                             g_fan ? "  (candidate as fan triangles)" : "");
                 done = true;
             } catch (const std::exception& ex) {
-                std::fprintf(stderr, "cgal_bool_gold: %s cand=%s op=%s%s: CGAL exception: %s\n", argv[1], cand.c_str(), op,
-                             g_fan ? " (fan retry)" : "", ex.what());
+                std::fprintf(stderr, "cgal_bool_gold: %s cand=%s op=%s%s stage=%s: CGAL exception: %s\n", argv[1], cand.c_str(), op,
+                             g_fan ? " (fan retry)" : "", stage, ex.what());
             }
         }
         g_fan = false;
-        if (!done) { ++errors; std::printf("%-5s ERROR (CGAL exception on candidate, also in fan mode)\n", op); continue; }
+        if (!done) { ++errors; std::printf("%-5s ERROR (CGAL exception in the tube check, also with the candidate as fan triangles)\n", op); continue; }
         if (!ok) ++fails;
     }
     std::printf("== cgal_bool_gold %s cand=%s: %d tube failure(s), %d tool error(s)\n", argv[1], cand.c_str(), fails, errors);
