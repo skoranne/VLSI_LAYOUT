@@ -52,29 +52,44 @@ module RictModule
   type, public :: RictMap
      integer(int32) :: nt = 0, nn = 0, ns = 0
      ! segments (copied from F, upward: (x1, y1) < (x2, y2) lexicographically in (y, x))
-     integer(int64), allocatable :: sx1(:), sy1(:), sx2(:), sy2(:), sw(:)
-     integer(int64), allocatable :: sgid(:)               !< fragment index in F
+     ! int32 coordinates (|c| <= 2**30 - 1, invariant I0) and fragment ids: 28 B per segment
+     integer(int32), allocatable :: cx1(:), cy1(:), cx2(:), cy2(:)
+     integer(int64), allocatable :: sw(:)                 !< packed winding of the fragment
+     integer(int32), allocatable :: sgid(:)               !< fragment index in F
      ! trapezoids: bot / top as point ids (0 = (-INF,-INF), -1 = (+INF,+INF), 2s-1 / 2s = lower /
      ! upper endpoint of segment s): every trapezoid corner point is a segment endpoint
      integer(int32), allocatable :: tb(:), tt(:)
-     integer(int32), allocatable :: tl(:), tr(:), tnode(:), tstamp(:)
+     integer(int32), allocatable :: tl(:), tr(:), tnode(:)
      logical, allocatable :: talive(:)
      ! DAG
      integer(int8), allocatable :: nk(:)
      integer(int32), allocatable :: nref(:), nlo(:), nhi(:)   ! nref: X point id / Y segment / leaf trap
-     integer(int32), allocatable :: nstamp(:)    ! last insertion that visited the node
      ! insertion workspace (per map, so bands can be built concurrently)
      integer(int32), allocatable :: wstk(:), whit(:), wlid(:), wrid(:)
+     ! nodes visited by the current insertion: open-addressing set (no per-node / per-trapezoid
+     ! stamp arrays; an insertion visits ~100 nodes), cleared through the list of used slots
+     integer(int32), allocatable :: vkey(:), vused(:)
+     integer(int32) :: vmask = 0, nvused = 0
      ! statistics
      integer(int64) :: visits = 0, maxdepth = 0, anomalies = 0
      integer(int64) :: atype(8) = 0
   end type RictMap
 
   !> raw output rows of one op (integer rows bounded by fragments of F)
+  !> Raw output rows of one op as an encoded byte stream (LEB128 varints of zigzag deltas):
+  !>   d(y1) from the previous row, y2 - y1 (> 0), d(left fragment id) from the previous row,
+  !>   right id - left id.  ~6-9 bytes per row instead of 32 (4 x int64).
   type :: RictRaw
+     integer(int64) :: n = 0, nbytes = 0
+     integer(int64) :: py1 = 0, pl = 0                    ! encoder state (previous row)
+     integer(int8), allocatable :: buf(:)
+  end type RictRaw
+
+  !> Decoded rows (the canonicaliser's input).
+  type :: RictRows
      integer(int64) :: n = 0
      integer(int64), allocatable :: ry1(:), ry2(:), rl(:), rr(:)
-  end type RictRaw
+  end type RictRows
 
   type, public :: RictStats
      integer(int64) :: segments = 0, traps_live = 0, traps_created = 0, nodes = 0, visits = 0
@@ -88,15 +103,88 @@ contains
 
   ! ======================================================================= helpers
 
+  ! ----------------------------------------------------------------- encoded raw rows
+  pure integer(int64) function zz(x)
+    integer(int64), intent(in) :: x
+    zz = ieor(shiftl(x, 1), -shiftr(x, 63))          ! (x << 1) xor (x >> 63, arithmetic)
+  end function zz
+
+  pure integer(int64) function unzz(u)
+    integer(int64), intent(in) :: u
+    unzz = ieor(shiftr(u, 1), -iand(u, 1_int64))
+  end function unzz
+
+  subroutine raw_put_uv(r, v)
+    type(RictRaw), intent(inout) :: r
+    integer(int64), intent(in) :: v
+    integer(int64) :: u
+    integer(int8), allocatable :: w(:)
+    if (.not. allocated(r%buf)) allocate(r%buf(4096))
+    if (r%nbytes + 10 > size(r%buf, kind=int64)) then
+       allocate(w(2*size(r%buf, kind=int64)))
+       w(1:r%nbytes) = r%buf(1:r%nbytes)
+       call move_alloc(w, r%buf)
+    end if
+    u = v
+    do while (u >= 128_int64 .or. u < 0)
+       r%nbytes = r%nbytes + 1
+       r%buf(r%nbytes) = int(ior(iand(u, 127_int64), 128_int64) - 256_int64, int8)   ! 128..255 as int8
+       u = shiftr(u, 7)
+    end do
+    r%nbytes = r%nbytes + 1
+    r%buf(r%nbytes) = int(u, int8)
+  end subroutine raw_put_uv
+
+  subroutine raw_put_row(r, y1, y2, l, rt)
+    type(RictRaw), intent(inout) :: r
+    integer(int64), intent(in) :: y1, y2, l, rt
+    call raw_put_uv(r, zz(y1 - r%py1))
+    call raw_put_uv(r, y2 - y1)
+    call raw_put_uv(r, zz(l - r%pl))
+    call raw_put_uv(r, zz(rt - l))
+    r%py1 = y1; r%pl = l; r%n = r%n + 1
+  end subroutine raw_put_row
+
+  !> Decode all rows of src into dst(m+1 : m+src%n); m advances.
+  subroutine raw_decode(src, dst, m)
+    type(RictRaw), intent(in) :: src
+    type(RictRows), intent(inout) :: dst
+    integer(int64), intent(inout) :: m
+    integer(int64) :: pos, i, y1, l
+    y1 = 0; l = 0; pos = 0
+    do i = 1, src%n
+       y1 = y1 + unzz(get_uv())
+       dst%ry1(m + i) = y1
+       dst%ry2(m + i) = y1 + get_uv()
+       l = l + unzz(get_uv())
+       dst%rl(m + i) = l
+       dst%rr(m + i) = l + unzz(get_uv())
+    end do
+    m = m + src%n
+  contains
+    integer(int64) function get_uv()
+      integer(int64) :: b
+      integer :: sh
+      get_uv = 0; sh = 0
+      do
+         pos = pos + 1
+         b = iand(int(src%buf(pos), int64), 255_int64)
+         get_uv = ior(get_uv, shiftl(iand(b, 127_int64), sh))
+         if (b < 128) exit
+         sh = sh + 7
+      end do
+    end function get_uv
+  end subroutine raw_decode
+
   !> coordinates of a point id (see RictMap)
   pure integer(int64) function pxi(M, id)
     type(RictMap), intent(in) :: M
     integer(int32), intent(in) :: id
     if (id > 0) then
        if (iand(id, 1_int32) == 1) then
-          pxi = M%sx1((id + 1) / 2)
+          pxi = int(M%cx1((id + 1) / 2), int64)
        else
-          pxi = M%sx2(id / 2)
+          pxi = int(M%cx2(id / 2), int64)
        end if
     else if (id == 0) then
        pxi = -INF
@@ -109,9 +197,9 @@ contains
     integer(int32), intent(in) :: id
     if (id > 0) then
        if (iand(id, 1_int32) == 1) then
-          pyi = M%sy1((id + 1) / 2)
+          pyi = int(M%cy1((id + 1) / 2), int64)
        else
-          pyi = M%sy2(id / 2)
+          pyi = int(M%cy2(id / 2), int64)
        end if
     else if (id == 0) then
        pyi = -INF
@@ -181,12 +269,12 @@ contains
     n = int(M%nt, int64) + 1
     if (n > size(M%tb, kind=int64)) then
        call grow_i32(M%tb, n); call grow_i32(M%tt, n)
-       call grow_i32(M%tl, n); call grow_i32(M%tr, n); call grow_i32(M%tnode, n); call grow_i32(M%tstamp, n)
+       call grow_i32(M%tl, n); call grow_i32(M%tr, n); call grow_i32(M%tnode, n)
        call grow_l(M%talive, n)
     end if
     M%nt = M%nt + 1; t = M%nt
     M%tb(t) = cb; M%tt(t) = ct
-    M%tl(t) = cl; M%tr(t) = cr; M%tnode(t) = 0; M%tstamp(t) = 0; M%talive(t) = .true.
+    M%tl(t) = cl; M%tr(t) = cr; M%tnode(t) = 0; M%talive(t) = .true.
   end function new_trap
 
   integer(int32) function new_node(M) result(k)
@@ -195,11 +283,10 @@ contains
     n = int(M%nn, int64) + 1
     if (n > size(M%nk, kind=int64)) then
        call grow_i8(M%nk, n)
-       call grow_i32(M%nref, n); call grow_i32(M%nlo, n); call grow_i32(M%nhi, n); call grow_i32(M%nstamp, n)
+       call grow_i32(M%nref, n); call grow_i32(M%nlo, n); call grow_i32(M%nhi, n)
     end if
     M%nn = M%nn + 1; k = M%nn
     M%nk(k) = NK_LEAF; M%nref(k) = 0; M%nlo(k) = 0; M%nhi(k) = 0
-    M%nstamp(k) = 0
   end function new_node
 
   !> Leaf node for trapezoid t (created once per trapezoid).
@@ -221,8 +308,8 @@ contains
     integer(int32), intent(in) :: s, t
     integer(int64) :: px, py, qx, qy, ax, ay, bx, by
     integer(int32) :: o
-    px = M%sx1(s); py = M%sy1(s); qx = M%sx2(s); qy = M%sy2(s)
-    ax = M%sx1(t); ay = M%sy1(t); bx = M%sx2(t); by = M%sy2(t)
+    px = int(M%cx1(s), int64); py = int(M%cy1(s), int64); qx = int(M%cx2(s), int64); qy = int(M%cy2(s), int64)
+    ax = int(M%cx1(t), int64); ay = int(M%cy1(t), int64); bx = int(M%cx2(t), int64); by = int(M%cy2(t), int64)
     if (plt(px, py, ax, ay) .and. plt(ax, ay, qx, qy)) then
        o = orient2d(px, py, qx, qy, ax, ay)            ! t's lower end against s
        if (o /= 0) then
@@ -273,7 +360,7 @@ contains
           if (F%y1(i) /= F%y2(i)) n = n + 1
        end do
     end if
-    allocate(M%sx1(max(n, 1_int64)), M%sy1(max(n, 1_int64)), M%sx2(max(n, 1_int64)), M%sy2(max(n, 1_int64)), &
+    allocate(M%cx1(max(n, 1_int64)), M%cy1(max(n, 1_int64)), M%cx2(max(n, 1_int64)), M%cy2(max(n, 1_int64)), &
              M%sw(max(n, 1_int64)), M%sgid(max(n, 1_int64)))
     j = 0
     nsrc = F%n
@@ -286,8 +373,9 @@ contains
        end if
        if (F%y1(i) == F%y2(i)) cycle
        j = j + 1
-       M%sx1(j) = F%x1(i); M%sy1(j) = F%y1(i); M%sx2(j) = F%x2(i); M%sy2(j) = F%y2(i)
-       M%sw(j) = F%w(i); M%sgid(j) = i
+       M%cx1(j) = int(F%x1(i), int32); M%cy1(j) = int(F%y1(i), int32)
+       M%cx2(j) = int(F%x2(i), int32); M%cy2(j) = int(F%y2(i), int32)
+       M%sw(j) = F%w(i); M%sgid(j) = int(i, int32)
     end do
     M%ns = int(n, int32)
     block
@@ -300,15 +388,15 @@ contains
          ncr = 0; nov = 0; ntj = 0
          do a = 1, n
             do b = a + 1, n
-               kk = seg_intersect_kind(M%sx1(a), M%sy1(a), M%sx2(a), M%sy2(a), M%sx1(b), M%sy1(b), M%sx2(b), M%sy2(b))
+               kk = seg_intersect_kind(int(M%cx1(a), int64), int(M%cy1(a), int64), int(M%cx2(a), int64), int(M%cy2(a), int64), int(M%cx1(b), int64), int(M%cy1(b), int64), int(M%cx2(b), int64), int(M%cy2(b), int64))
                if (kk == K_SEG_PROPER) ncr = ncr + 1
                if (kk == K_SEG_OVERLAP) nov = nov + 1
                if (kk == K_SEG_TOUCH) then
-                  if (.not. (peq(M%sx1(a), M%sy1(a), M%sx1(b), M%sy1(b)) .or. peq(M%sx1(a), M%sy1(a), M%sx2(b), M%sy2(b)) .or. &
-                             peq(M%sx2(a), M%sy2(a), M%sx1(b), M%sy1(b)) .or. peq(M%sx2(a), M%sy2(a), M%sx2(b), M%sy2(b)))) then
+                  if (.not. (peq(int(M%cx1(a), int64), int(M%cy1(a), int64), int(M%cx1(b), int64), int(M%cy1(b), int64)) .or. peq(int(M%cx1(a), int64), int(M%cy1(a), int64), int(M%cx2(b), int64), int(M%cy2(b), int64)) .or. &
+                             peq(int(M%cx2(a), int64), int(M%cy2(a), int64), int(M%cx1(b), int64), int(M%cy1(b), int64)) .or. peq(int(M%cx2(a), int64), int(M%cy2(a), int64), int(M%cx2(b), int64), int(M%cy2(b), int64)))) then
                      ntj = ntj + 1
-                     if (ntj <= 5) write(*, '(a,8(1x,i0),2(1x,i0))') 'RICT tjunction', M%sx1(a), M%sy1(a), M%sx2(a), M%sy2(a), &
-                          M%sx1(b), M%sy1(b), M%sx2(b), M%sy2(b), M%sgid(a), M%sgid(b)
+                     if (ntj <= 5) write(*, '(a,8(1x,i0),2(1x,i0))') 'RICT tjunction', int(M%cx1(a), int64), int(M%cy1(a), int64), int(M%cx2(a), int64), int(M%cy2(a), int64), &
+                          int(M%cx1(b), int64), int(M%cy1(b), int64), int(M%cx2(b), int64), int(M%cy2(b), int64), M%sgid(a), M%sgid(b)
                   end if
                end if
             end do
@@ -317,8 +405,8 @@ contains
       end if
     end block
     cap = 4*n + 16
-    allocate(M%tb(cap), M%tt(cap), M%tl(cap), M%tr(cap), M%tnode(cap), M%tstamp(cap), M%talive(cap))
-    allocate(M%nk(3*cap), M%nref(3*cap), M%nlo(3*cap), M%nhi(3*cap), M%nstamp(3*cap))
+    allocate(M%tb(cap), M%tt(cap), M%tl(cap), M%tr(cap), M%tnode(cap), M%talive(cap))
+    allocate(M%nk(3*cap), M%nref(3*cap), M%nlo(3*cap), M%nhi(3*cap))
     t = new_trap(M, 0_int32, -1_int32, 0_int32, 0_int32)
     k = leaf_of(M, t)                                       ! root = node 1
     allocate(perm(max(n, 1_int64)))
@@ -342,7 +430,7 @@ contains
     rs%visits = M%visits
     rs%anomalies = rs%anomalies + M%anomalies
     if (M%anomalies /= 0) write(*, '(a,8(1x,i0))') 'RICT build anomaly types:', M%atype
-    rs%bytes = int(M%nt, int64)*(6*4 + 1) + int(M%nn, int64)*(1 + 4*4) + n*6*8
+    rs%bytes = int(M%nt, int64)*(5*4 + 1) + int(M%nn, int64)*(1 + 3*4) + n*(4*4 + 8 + 4)
     rs%t_build = rs%t_build + (omp_get_wtime() - t0)
   end subroutine RictBuild
 
@@ -352,9 +440,10 @@ contains
   subroutine RictDropDag(M)
     type(RictMap), intent(inout) :: M
     integer(int32) :: t, k
-    if (allocated(M%nk)) deallocate(M%nk, M%nref, M%nlo, M%nhi, M%nstamp)
+    if (allocated(M%nk)) deallocate(M%nk, M%nref, M%nlo, M%nhi)
+    if (allocated(M%vkey)) deallocate(M%vkey, M%vused)
+    if (allocated(M%wstk)) deallocate(M%wstk, M%whit, M%wlid, M%wrid)
     if (allocated(M%tnode)) deallocate(M%tnode)
-    if (allocated(M%tstamp)) deallocate(M%tstamp)
     k = 0
     do t = 1, M%nt
        if (.not. M%talive(t)) cycle
@@ -378,6 +467,60 @@ contains
     M = RictMap()
   end subroutine RictFree
 
+  !> Insert nd into the visited set; .true. if it was already there.
+  logical function visited(M, nd)
+    type(RictMap), intent(inout) :: M
+    integer(int32), intent(in) :: nd
+    integer(int32) :: h
+    if (2*(M%nvused + 1) > M%vmask) call visited_grow(M)
+    h = int(iand(int(nd, int64)*2654435761_int64, int(M%vmask, int64)), int32)
+    do
+       if (M%vkey(h) == nd) then
+          visited = .true.; return
+       end if
+       if (M%vkey(h) == 0) exit
+       h = iand(h + 1, M%vmask)
+    end do
+    M%vkey(h) = nd
+    M%nvused = M%nvused + 1; M%vused(M%nvused) = h
+    visited = .false.
+  end function visited
+
+  subroutine visited_clear(M)
+    type(RictMap), intent(inout) :: M
+    integer(int32) :: i
+    do i = 1, M%nvused
+       M%vkey(M%vused(i)) = 0
+    end do
+    M%nvused = 0
+  end subroutine visited_clear
+
+  subroutine visited_grow(M)
+    type(RictMap), intent(inout) :: M
+    integer(int32), allocatable :: old(:)
+    integer(int32) :: i, n, h
+    if (.not. allocated(M%vkey)) then
+       M%vmask = 1023
+       allocate(M%vkey(0:M%vmask), M%vused(M%vmask + 1)); M%vkey = 0; M%nvused = 0
+       return
+    end if
+    n = M%nvused
+    allocate(old(n))
+    do i = 1, n
+       old(i) = M%vkey(M%vused(i))
+    end do
+    deallocate(M%vkey, M%vused)
+    M%vmask = 2*(M%vmask + 1) - 1
+    allocate(M%vkey(0:M%vmask), M%vused(M%vmask + 1)); M%vkey = 0; M%nvused = 0
+    do i = 1, n
+       h = int(iand(int(old(i), int64)*2654435761_int64, int(M%vmask, int64)), int32)
+       do while (M%vkey(h) /= 0)
+          h = iand(h + 1, M%vmask)
+       end do
+       M%vkey(h) = old(i); M%nvused = M%nvused + 1; M%vused(M%nvused) = h
+    end do
+  end subroutine visited_grow
+
   subroutine insert_segment(M, s, stamp)
     type(RictMap), intent(inout) :: M
     integer(int32), intent(in) :: s, stamp
@@ -385,26 +528,23 @@ contains
     integer(int64) :: px, py, qx, qy, wx, wy
     integer(int32) :: o, pid, qid, wid
     if (.not. allocated(M%wstk)) allocate(M%wstk(1024), M%whit(1024), M%wlid(1024), M%wrid(1024))
-    px = M%sx1(s); py = M%sy1(s); qx = M%sx2(s); qy = M%sy2(s)
+    px = int(M%cx1(s), int64); py = int(M%cy1(s), int64); qx = int(M%cx2(s), int64); qy = int(M%cy2(s), int64)
     pid = 2*s - 1; qid = 2*s
+    call visited_clear(M)
     ! ---- 1. all trapezoids met by s: stack walk of the DAG
     sp = 1; M%wstk(1) = 1; nh = 0
     do while (sp > 0)
        nd = M%wstk(sp); sp = sp - 1
        ! the history is a DAG: a node reachable along several paths is expanded once per
        ! insertion (without this the walk revisits shared subtrees, ~sqrt(n) visits/segment)
-       if (M%nstamp(nd) == stamp) cycle
-       M%nstamp(nd) = stamp
+       if (visited(M, nd)) cycle
        M%visits = M%visits + 1
        select case (M%nk(nd))
        case (NK_LEAF)
-          t = M%nref(nd)
-          if (M%tstamp(t) /= stamp) then
-             M%tstamp(t) = stamp
-             nh = nh + 1
-             if (nh > size(M%whit)) call grow32s(M%whit, int(nh, int64))
-             M%whit(nh) = t
-          end if
+          t = M%nref(nd)                                 ! one leaf per trapezoid: seen once
+          nh = nh + 1
+          if (nh > size(M%whit)) call grow32s(M%whit, int(nh, int64))
+          M%whit(nh) = t
        case (NK_X)
           if (sp + 2 > size(M%wstk)) call grow32s(M%wstk, int(sp + 2, int64))
           wx = pxi(M, M%nref(nd)); wy = pyi(M, M%nref(nd))
@@ -536,17 +676,17 @@ contains
        if (.not. plt(pxi(M, M%tb(t)), pyi(M, M%tb(t)), pxi(M, M%tt(t)), pyi(M, M%tt(t)))) nbad(1) = nbad(1) + 1
        s = M%tl(t)
        if (s /= 0) then
-          if (plt(pxi(M, M%tb(t)), pyi(M, M%tb(t)), M%sx1(s), M%sy1(s)) .or. plt(M%sx2(s), M%sy2(s), pxi(M, M%tt(t)), pyi(M, M%tt(t)))) &
+          if (plt(pxi(M, M%tb(t)), pyi(M, M%tb(t)), int(M%cx1(s), int64), int(M%cy1(s), int64)) .or. plt(int(M%cx2(s), int64), int(M%cy2(s), int64), pxi(M, M%tt(t)), pyi(M, M%tt(t)))) &
                nbad(2) = nbad(2) + 1
-          if (orient2d(M%sx1(s), M%sy1(s), M%sx2(s), M%sy2(s), pxi(M, M%tb(t)), pyi(M, M%tb(t))) > 0 .or. &
-              orient2d(M%sx1(s), M%sy1(s), M%sx2(s), M%sy2(s), pxi(M, M%tt(t)), pyi(M, M%tt(t))) > 0) nbad(3) = nbad(3) + 1
+          if (orient2d(int(M%cx1(s), int64), int(M%cy1(s), int64), int(M%cx2(s), int64), int(M%cy2(s), int64), pxi(M, M%tb(t)), pyi(M, M%tb(t))) > 0 .or. &
+              orient2d(int(M%cx1(s), int64), int(M%cy1(s), int64), int(M%cx2(s), int64), int(M%cy2(s), int64), pxi(M, M%tt(t)), pyi(M, M%tt(t))) > 0) nbad(3) = nbad(3) + 1
        end if
        s = M%tr(t)
        if (s /= 0) then
-          if (plt(pxi(M, M%tb(t)), pyi(M, M%tb(t)), M%sx1(s), M%sy1(s)) .or. plt(M%sx2(s), M%sy2(s), pxi(M, M%tt(t)), pyi(M, M%tt(t)))) &
+          if (plt(pxi(M, M%tb(t)), pyi(M, M%tb(t)), int(M%cx1(s), int64), int(M%cy1(s), int64)) .or. plt(int(M%cx2(s), int64), int(M%cy2(s), int64), pxi(M, M%tt(t)), pyi(M, M%tt(t)))) &
                nbad(2) = nbad(2) + 1
-          if (orient2d(M%sx1(s), M%sy1(s), M%sx2(s), M%sy2(s), pxi(M, M%tb(t)), pyi(M, M%tb(t))) < 0 .or. &
-              orient2d(M%sx1(s), M%sy1(s), M%sx2(s), M%sy2(s), pxi(M, M%tt(t)), pyi(M, M%tt(t))) < 0) nbad(4) = nbad(4) + 1
+          if (orient2d(int(M%cx1(s), int64), int(M%cy1(s), int64), int(M%cx2(s), int64), int(M%cy2(s), int64), pxi(M, M%tb(t)), pyi(M, M%tb(t))) < 0 .or. &
+              orient2d(int(M%cx1(s), int64), int(M%cy1(s), int64), int(M%cx2(s), int64), int(M%cy2(s), int64), pxi(M, M%tt(t)), pyi(M, M%tt(t))) < 0) nbad(4) = nbad(4) + 1
        end if
     end do
     block
@@ -568,7 +708,7 @@ contains
             end if
             do u = 1, M%ns
                if (u == l .or. u == r) cycle
-               if (real(M%sy1(u), real64) >= ym .or. real(M%sy2(u), real64) <= ym) cycle
+               if (real(int(M%cy1(u), int64), real64) >= ym .or. real(int(M%cy2(u), int64), real64) <= ym) cycle
                xu = xat(u, ym)
                if (xu > xl + 1e-6_real64 .and. xu < xr - 1e-6_real64) then
                   nbad(1) = nbad(1) + 1
@@ -588,8 +728,8 @@ contains
     real(real64) function xat(sg, y)
       integer(int32), intent(in) :: sg
       real(real64), intent(in) :: y
-      xat = real(M%sx1(sg), real64) + (y - real(M%sy1(sg), real64)) * real(M%sx2(sg) - M%sx1(sg), real64) / &
-            real(M%sy2(sg) - M%sy1(sg), real64)
+      xat = real(int(M%cx1(sg), int64), real64) + (y - real(int(M%cy1(sg), int64), real64)) * real(int(M%cx2(sg), int64) - int(M%cx1(sg), int64), real64) / &
+            real(int(M%cy2(sg), int64) - int(M%cy1(sg), int64), real64)
     end function xat
   end function RictValidate
 
@@ -701,10 +841,6 @@ contains
        ! raw trapezoids: horizontal runs of selected trapezoids from a bounding fragment on the
        ! left to the next bounding fragment on the right, split where the runs' spans differ
        nraw = raw(k)%n
-       if (.not. allocated(raw(k)%ry1)) then
-          cap2 = max(M%nt, 16)
-          allocate(raw(k)%ry1(cap2), raw(k)%ry2(cap2), raw(k)%rl(cap2), raw(k)%rr(cap2))
-       end if
        do t = 1, M%nt
           if (.not. M%talive(t)) cycle
           if (min(pyi(M, M%tt(t)), yhi) <= max(pyi(M, M%tb(t)), ylo)) cycle
@@ -723,12 +859,7 @@ contains
              end if
              if (bnd(s)) then
                 nraw = nraw + 1
-                if (nraw > size(raw(k)%ry1)) then
-                   call grow_i64(raw(k)%ry1, nraw); call grow_i64(raw(k)%ry2, nraw)
-                   call grow_i64(raw(k)%rl, nraw); call grow_i64(raw(k)%rr, nraw)
-                end if
-                raw(k)%ry1(nraw) = ya; raw(k)%ry2(nraw) = yb
-                raw(k)%rl(nraw) = M%sgid(u); raw(k)%rr(nraw) = M%sgid(s)
+                call raw_put_row(raw(k), ya, yb, int(M%sgid(u), int64), int(M%sgid(s), int64))
                 cycle
              end if
              ! first trapezoid right of s with top.y > ya (binary search: long segments
@@ -755,7 +886,6 @@ contains
              end do
           end do
        end do
-       raw(k)%n = nraw
     end do
     rs%t_out = rs%t_out + (omp_get_wtime() - t0)
     if (any(M%atype(4:6) /= 0)) write(*, '(a,8(1x,i0))') 'RICT select anomaly types:', M%atype
@@ -826,19 +956,32 @@ contains
     do k = 1, nops
        res(k)%op = ops(k)
        if (allocated(res(k)%t)) deallocate(res(k)%t)
-       call canon(F, raw(k), res(k), st)
+       block
+         type(RictRows) :: rw
+         integer(int64) :: m
+         call rows_alloc(rw, raw(k)%n)
+         m = 0
+         if (raw(k)%n > 0) call raw_decode(raw(k), rw, m)
+         rw%n = m
+         if (allocated(raw(k)%buf)) deallocate(raw(k)%buf)
+         call canon(F, rw, res(k), st)
+       end block
     end do
     rs%t_out = rs%t_out + (omp_get_wtime() - t0)
   end subroutine RictSelectMulti
 
+  subroutine rows_alloc(rw, n)
+    type(RictRows), intent(inout) :: rw
+    integer(int64), intent(in) :: n
+    allocate(rw%ry1(max(n, 1_int64)), rw%ry2(max(n, 1_int64)), rw%rl(max(n, 1_int64)), rw%rr(max(n, 1_int64)))
+    rw%n = 0
+  end subroutine rows_alloc
+
   subroutine canon(F, r, res, st)
     type(FragSet), intent(in) :: F
-    type(RictRaw), intent(inout) :: r
+    type(RictRows), intent(inout) :: r
     type(TrapList), intent(inout) :: res
     type(TrapMergeStats), intent(inout) :: st
-    if (.not. allocated(r%ry1)) then
-       allocate(r%ry1(1), r%ry2(1), r%rl(1), r%rr(1)); r%n = 0
-    end if
     call TrapCanonicalize(F, r%ry1, r%ry2, r%rl, r%rr, r%n, res%t, res%n, st)
     res%traps_raw = r%n
   end subroutine canon
@@ -881,6 +1024,7 @@ contains
     st%t_edges = omp_get_wtime() - t0
     call TrapSnapRound(E, F, st)
     call free_set(E)
+    if (rict_memprof()) write(*, '(a,f0.1,a,i0)') 'RICTMEM after snap rss_mb=', rss_mb(), ' fragments=', F%n
     nb = rict_bands()
     if (nb <= 1) then
        call RictBuild(F, M, rs, seed)
@@ -905,6 +1049,25 @@ contains
     call free_set(F)
     st%t_total = omp_get_wtime() - t0
   end subroutine RictBooleanPolygons
+
+  !> Resident set size in MB (Linux /proc/self/statm), for MAGPARSER_RICT_MEM=1 profiles.
+  real(real64) function rss_mb()
+    integer :: u, ios
+    integer(int64) :: sz, res
+    rss_mb = 0
+    open(newunit=u, file='/proc/self/statm', action='read', iostat=ios)
+    if (ios /= 0) return
+    read(u, *, iostat=ios) sz, res
+    close(u)
+    if (ios == 0) rss_mb = real(res, real64) * 4096.0_real64 / 1048576.0_real64
+  end function rss_mb
+
+  logical function rict_memprof()
+    character(len=8) :: v
+    integer :: ln, ist
+    call get_environment_variable('MAGPARSER_RICT_MEM', v, ln, ist)
+    rict_memprof = ist == 0 .and. ln > 0 .and. v(1:1) /= '0'
+  end function rict_memprof
 
   !> Bands for RictBooleanPolygons: MAGPARSER_RICT_BANDS (default 8 per thread; 1 = one map).
   integer function rict_bands()
@@ -936,7 +1099,8 @@ contains
     integer(int64), parameter :: NBIN = 65536
     integer(int64) :: ymin, ymax, span, i, j, acc, tot, nnh, b, b0, b1, nb, sd, m
     integer(int64), allocatable :: hist(:), ybnd(:), bcnt(:), boff(:), bids(:), bpos(:)
-    type(RictRaw), allocatable :: raw(:, :), cat(:)
+    type(RictRaw), allocatable :: raw(:, :)
+    type(RictRows), allocatable :: cat(:)
     type(RictStats), allocatable :: rsb(:)
     integer :: k
     real(real64) :: t0, t1
@@ -1000,6 +1164,8 @@ contains
     allocate(raw(nops, 0:nb - 1), rsb(0:nb - 1))
     sd = 0
     if (present(seed)) sd = seed
+    if (rict_memprof()) write(*, '(a,f0.1,a,i0,a,i0)') 'RICTMEM before bands rss_mb=', rss_mb(), ' F%n=', F%n, &
+         ' band_ids=', boff(nb)
     t1 = omp_get_wtime()
     !$omp parallel do schedule(dynamic, 1)
     do b = 0, nb - 1
@@ -1019,6 +1185,16 @@ contains
        rs%bytes = rs%bytes + rsb(b)%bytes
     end do
     rs%bands = nb
+    if (rict_memprof()) then
+       m = 0; j = 0
+       do k = 1, nops
+          do b = 0, nb - 1
+             m = m + raw(k, b)%n; j = j + raw(k, b)%nbytes
+          end do
+       end do
+       write(*, '(a,f0.1,a,i0,a,i0,a,f0.2)') 'RICTMEM after bands rss_mb=', rss_mb(), ' raw_rows=', m, &
+            ' raw_bytes=', j, ' bytes/row=', real(j, real64)/max(1_int64, m)
+    end if
     ! concatenate per op (band order) and canonicalise
     t1 = omp_get_wtime()
     allocate(cat(nops))
@@ -1027,20 +1203,16 @@ contains
        do b = 0, nb - 1
           m = m + raw(k, b)%n
        end do
-       allocate(cat(k)%ry1(max(m, 1_int64)), cat(k)%ry2(max(m, 1_int64)), cat(k)%rl(max(m, 1_int64)), &
-                cat(k)%rr(max(m, 1_int64)))
+       call rows_alloc(cat(k), m)
        m = 0
        do b = 0, nb - 1
-          j = raw(k, b)%n
-          if (j > 0) then
-             cat(k)%ry1(m + 1:m + j) = raw(k, b)%ry1(1:j); cat(k)%ry2(m + 1:m + j) = raw(k, b)%ry2(1:j)
-             cat(k)%rl(m + 1:m + j) = raw(k, b)%rl(1:j); cat(k)%rr(m + 1:m + j) = raw(k, b)%rr(1:j)
-             deallocate(raw(k, b)%ry1, raw(k, b)%ry2, raw(k, b)%rl, raw(k, b)%rr)
-          end if
-          m = m + j
+          if (raw(k, b)%n > 0) call raw_decode(raw(k, b), cat(k), m)
+          if (allocated(raw(k, b)%buf)) deallocate(raw(k, b)%buf)
        end do
        cat(k)%n = m
        call canon(F, cat(k), res(k), st)
+       if (rict_memprof()) write(*, '(a,i0,a,f0.1,a,i0,a,i0)') 'RICTMEM canon op ', k, ' rss_mb=', rss_mb(), &
+            ' rows=', cat(k)%n, ' traps=', res(k)%n
        deallocate(cat(k)%ry1, cat(k)%ry2, cat(k)%rl, cat(k)%rr)
     end do
     rs%t_out = rs%t_out + (omp_get_wtime() - t1)
