@@ -952,7 +952,7 @@ contains
   !> winding number and lapcount analysis
   pure function calculate_union_area(boxes) result(area)
     type(Box), intent(in) :: boxes(:)
-    integer(kind=real64) :: area
+    integer(kind=int64) :: area
 
     integer :: n, num_y, i, j
     type(Event), allocatable :: events(:)

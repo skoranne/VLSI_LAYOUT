@@ -725,6 +725,17 @@ contains
     end do
   end function all_boxes_valid
 
+  !> Exact box area in int64; widths are formed in int64 so they cannot overflow int32.
+  pure elemental function box_area_i64( b ) result(a)
+    type(Box), intent(in) :: b
+    integer(kind=int64) :: a
+    if( b%x2 > b%x1 .and. b%y2 > b%y1 ) then
+       a = ( int(b%x2, int64) - int(b%x1, int64) ) * ( int(b%y2, int64) - int(b%y1, int64) )
+    else
+       a = 0_int64
+    end if
+  end function box_area_i64
+
   !------------------------------------------------------------------
   !  Healing (UNION)
   !------------------------------------------------------------------
@@ -777,7 +788,8 @@ contains
     integer(kind=int64), allocatable :: permutation(:)
     type(BucketBoundary), allocatable :: segments(:)
     type(Box)         :: mbr_before, mbr_after
-    real(kind=real64) :: raw_area, healed_area
+    !> exact integer areas (dbu^2): real64 sums stop being exact above 2**53
+    integer(kind=int64) :: raw_area, healed_area
     logical           :: has_overlap, dominated_by_squares
 
     if( input_layer%n_used == 0 ) return
@@ -813,11 +825,11 @@ contains
           deallocate( polygon_boxes )
           allocate( polygon_boxes( 2*box_count ) )
        end if
-       raw_area = 0.0_real64
+       raw_area = 0_int64
        do j = 1, box_count
           polygon_boxes(j) = input_layer%layer_boxes( permutation( segments(i)%start_idx + j - 1 ) )
           if( .not. polygon_boxes(j)%is_valid() ) error stop "BOX NOT VALID"
-          raw_area = raw_area + box_area_vectorized( polygon_boxes(j) )
+          raw_area = raw_area + box_area_i64( polygon_boxes(j) )
        end do
        mbr_before  = mbr_of_array( polygon_boxes, box_count )
        has_overlap = bsearch_int64( polygon_number, area_overlap_roots ) /= 0
@@ -834,7 +846,7 @@ contains
           healed_area  = raw_area
        end if
 
-       if( abs( healed_area - box_area_vectorized( mbr_before ) ) < K_SMALL_EPSILON ) then
+       if( healed_area == box_area_i64( mbr_before ) ) then
           !> disjoint boxes that exactly tile their bounding box: one rectangle
           call append_boxes( [ mbr_before ], 1_int64 )
        else
