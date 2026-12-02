@@ -220,6 +220,35 @@ db_mvi bench file.oas [frac] [n]             # random windows: units touched, de
 
 Run the tests with `julia --project=julia/LayoutDB -e 'using Pkg; Pkg.test()'`. Set `LAYOUTDB_TEST_OAS=flat_strict.oas` to add a real design. JuliaXLS uses this package through `bsc_julia/src/PhysicalImplementation/layout_io.jl`. `ENV["LAYOUTDB_LIB"]` overrides the library path.
 
+## keyhole: hole cutting for rectilinear and curvilinear polygons
+
+`keyhole.{hpp,cpp}` turns polygons with holes into single-contour (weakly simple) polygons for
+GDSII/OASIS POLYGON records: `keyhole::cut(rings, out)`. Outer rings are counter-clockwise, holes
+clockwise; islands inside holes are further outers, and no nesting information is needed.
+- Holes are attached west to east by their leftmost-lowest vertex M. A ray from M to the west hits
+  the nearest contour edge (outers, holes already attached, earlier cuts). The cut goes to that
+  point when it is a vertex or an integer point inside an edge (the edge is split exactly). The cut
+  is then horizontal, so rectilinear input gives rectilinear output.
+- Otherwise (a rational hit on a sloped edge) the cut goes to a visible existing vertex: the west
+  end of the edge, or the vertex of minimum angle inside the triangle (M, hit, end), following
+  Eberly's bridge. No rounded coordinate is ever introduced.
+- At a coordinate shared by several contour vertices (earlier cuts, touching loops) the vertex
+  whose interior wedge contains the cut is chosen.
+- All predicates are exact (`__int128`). Edges are found with a y-slab segment tree, cuts with
+  per-row ordered sets, and candidate vertices with a uniform grid: O((n+h) log n).
+- `keyhole::validate(out, area2)` is an independent check: no proper crossings, collinear overlaps
+  only between the two sides of a cut, and exact area.
+
+Users:
+- `prop_oasis_writer.cpp`: FASCL polygons, rectilinear. It replaced an O(n·h) per-hole rebuild.
+- `db_dxf2oas --keyhole`: the curvilinear DXF region on the base datatype instead of depth
+  datatypes.
+
+`db_keyhole_test [--perf] [--oas DIR]` is the self-test and benchmark (100k rectilinear holes:
+0.3 s; 40k any-angle holes: 0.6 s). `src/regress/keyhole/run_keyhole_regression.sh` adds the
+KLayout check (keyholed XOR nesting-rule region) over those cases and over the MEMS and Persian
+curvilinear DXF sets.
+
 ## db_defcheck: layout vs DEF (+ LEF) cross-check
 
 `db_defcheck [--lef F]... [--stack SPEC] [--top CELL] design.def[.gz] layout.{oas,gds}`

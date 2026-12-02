@@ -16,10 +16,10 @@ include $(dir $(lastword $(MAKEFILE_LIST)))nvcomp.mk
 CXXFLAGS += $(NVCOMP_CXXFLAGS)
 LDFLAGS += $(NVCOMP_LDLIBS) $(NVCOMP_CUDART) -pthread
 
-CORE_SRCS = layoutdb.cpp layoutdb_hier.cpp anyangle_capi.cpp array_synth.cpp trap_out.cpp gdsii.cpp oasis.cpp oasis_writer.cpp oasis_model_writer.cpp db_stats.cpp nvcomp_support.cpp lefdef_export.cpp oasis_tables.cpp oasis_sidecar.cpp prop_oasis_writer.cpp def_probe.cpp net_xcheck.cpp dxf_reader.cpp
+CORE_SRCS = layoutdb.cpp layoutdb_hier.cpp anyangle_capi.cpp array_synth.cpp trap_out.cpp gdsii.cpp oasis.cpp oasis_writer.cpp oasis_model_writer.cpp db_stats.cpp nvcomp_support.cpp lefdef_export.cpp oasis_tables.cpp oasis_sidecar.cpp prop_oasis_writer.cpp def_probe.cpp net_xcheck.cpp dxf_reader.cpp keyhole.cpp
 CORE_OBJS = $(CORE_SRCS:.cpp=.o)
 
-TESTS = MPW_MERGE db_extent db_extent_by_cell_layer db_hierarchy db_propnames db_roundtrip db_oasis2lefdef db_hier_extent bin2oas db_oasinfo db_oas_stats db_mvi db_defcheck db_def2oas db_oasis_selftest db_rotcheck db_def2oasis db_oasis2def db_netxcheck db_dxf2oas
+TESTS = MPW_MERGE db_extent db_extent_by_cell_layer db_hierarchy db_propnames db_roundtrip db_oasis2lefdef db_hier_extent bin2oas db_oasinfo db_oas_stats db_mvi db_defcheck db_def2oas db_oasis_selftest db_rotcheck db_def2oasis db_oasis2def db_netxcheck db_dxf2oas db_keyhole_test
 
 all: $(TESTS) liblayoutdb.a liblayoutdb.so
 
@@ -59,7 +59,11 @@ db_oasis2def: db_oasis2def.cpp lefdef_model.o lefdef_model.hpp def_oasis_schema.
 db_oasinfo: db_oasinfo.cpp $(CORE_OBJS)
 	$(CXX) $(CXXFLAGS) $^ -o $@ $(LDFLAGS)
 
-db_dxf2oas: db_dxf2oas.cpp dxf_reader.hpp $(CORE_OBJS)
+db_dxf2oas: db_dxf2oas.cpp dxf_reader.hpp keyhole.hpp $(CORE_OBJS)
+	$(CXX) $(CXXFLAGS) $(filter %.cpp %.o,$^) -o $@ $(LDFLAGS)
+
+# Keyhole hole cutting self-test / benchmark (regress/keyhole/run_keyhole_regression.sh).
+db_keyhole_test: db_keyhole_test.cpp keyhole.hpp $(CORE_OBJS)
 	$(CXX) $(CXXFLAGS) $(filter %.cpp %.o,$^) -o $@ $(LDFLAGS)
 
 # Layer/bbox/text/property stats for OASIS/GDSII -> parseable text for CTR generation.

@@ -25,6 +25,7 @@
 //     tables are written as contiguous blocks of explicit-reference records after the
 //     cell, and END carries their strict table offsets.  END is padded to 256 bytes.
 
+#include "keyhole.hpp"
 #include "oasis_codec.hpp"
 #include <zlib.h>
 #if defined(LAYOUTDB_USE_NVCOMP)
@@ -107,15 +108,6 @@ static int dir_of(const P& a, const P& b) {   // 0 E, 1 N, 2 W, 3 S
     if (b.y > a.y) return 1;
     if (b.x < a.x) return 2;
     return 3;
-}
-
-static int64_t area2(const std::vector<P>& L) {
-    __int128 s = 0;
-    for (size_t i = 0, n = L.size(); i < n; ++i) {
-        const P& a = L[i]; const P& b = L[(i + 1) % n];
-        s += (__int128)a.x * b.y - (__int128)b.x * a.y;
-    }
-    return s > 0 ? 1 : (s < 0 ? -1 : 0);
 }
 
 static void simplify(std::vector<P>& L) {
@@ -229,52 +221,14 @@ static bool trace_loops(const std::vector<std::array<int64_t, 4>>& boxes,
 static std::vector<P> trace_outline(const std::vector<std::array<int64_t, 4>>& boxes) {
     std::vector<std::vector<P>> loops;
     if (!trace_loops(boxes, loops, nullptr)) return {};
+    // holes joined by exact horizontal keyhole cuts (keyhole.hpp; rectilinear in, rectilinear out)
+    std::vector<keyhole::Ring> rings(loops.size()), out;
+    for (size_t k = 0; k < loops.size(); ++k)
+        for (const P& p : loops[k]) rings[k].push_back({p.x, p.y});
+    if (!keyhole::cut(rings, out) || out.size() != 1) return {};   // one polygon = one outer loop
     std::vector<P> outer;
-    std::vector<std::vector<P>> holes;
-    for (auto& L : loops) {
-        if (area2(L) > 0) { if (outer.empty()) outer = L; else return {}; }   // one polygon = one outer loop
-        else holes.push_back(L);
-    }
-    if (outer.empty()) return {};
-    // Keyhole the holes in order of their leftmost (then lowest) vertex.
-    auto leftmost = [](const std::vector<P>& L) {
-        size_t k = 0;
-        for (size_t i = 1; i < L.size(); ++i) if (L[i].x < L[k].x || (L[i].x == L[k].x && L[i].y < L[k].y)) k = i;
-        return k;
-    };
-    std::sort(holes.begin(), holes.end(), [&](const std::vector<P>& a, const std::vector<P>& b) {
-        const P& pa = a[leftmost(a)]; const P& pb = b[leftmost(b)];
-        return pa.x != pb.x ? pa.x < pb.x : pa.y < pb.y;
-    });
-    for (auto& H : holes) {
-        size_t hk = leftmost(H);
-        P h = H[hk];
-        // nearest vertical edge of the current contour strictly left of h spanning h.y
-        size_t best = SIZE_MAX; int64_t bx = INT64_MIN;
-        size_t n = outer.size();
-        for (size_t i = 0; i < n; ++i) {
-            const P& a = outer[i]; const P& b = outer[(i + 1) % n];
-            if (a.x != b.x || a.x >= h.x) continue;
-            int64_t lo = std::min(a.y, b.y), hi = std::max(a.y, b.y);
-            if (h.y < lo || h.y > hi) continue;
-            if (a.x > bx) { bx = a.x; best = i; }
-        }
-        if (best == SIZE_MAX) return {};
-        P hit{ bx, h.y };
-        std::vector<P> o;
-        o.reserve(outer.size() + H.size() + 3);
-        for (size_t i = 0; i <= best; ++i) o.push_back(outer[i]);
-        if (!(hit == outer[best])) o.push_back(hit);
-        for (size_t i = 0; i < H.size(); ++i) o.push_back(H[(hk + i) % H.size()]);
-        o.push_back(h);
-        o.push_back(hit);
-        for (size_t i = best + 1; i < n; ++i) o.push_back(outer[i]);
-        // drop consecutive duplicates (hit on a vertex)
-        std::vector<P> d;
-        for (auto& p : o) if (d.empty() || !(d.back() == p)) d.push_back(p);
-        while (d.size() > 1 && d.front() == d.back()) d.pop_back();
-        outer.swap(d);
-    }
+    outer.reserve(out[0].size());
+    for (const keyhole::Pt& p : out[0]) outer.push_back({p.x, p.y});
     return outer;
 }
 
