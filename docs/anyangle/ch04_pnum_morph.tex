@@ -51,7 +51,13 @@ Naive polygon offsetting shifts every edge along its normal and intersects conse
 Here $C_{\text{out}}$ (resp.\ $C_{\text{in}}$) is the union of simple convex \emph{collar polygons} constructed along every directed edge and every diverging corner of the unbridged boundary loops $\partial A$:
 \begin{itemize}
   \item \textbf{Edge Offset Quad:} Every boundary edge $e = (p \to q)$ with unit outward normal $\mathbf{n}_{\text{out}}$ (or inward normal $\mathbf{n}_{\text{in}}$ for \texttt{SHRINK}) emits the quadrilateral $(p, q, q + \mathbf{o}, p + \mathbf{o})$ where $\mathbf{o} = \operatorname{nint}(d\,\mathbf{n})$ (preserving the exact edge slope!).
-  \item \textbf{Corner Cap (Isotropic Mode 2):} At every diverging corner (convex vertex for \texttt{GROW}, reflex vertex for \texttt{SHRINK}), if the turning angle is $\le 90^\circ$, a miter quad $(v, q_1, m, q_2)$ connects the two offset edges; for sharper turning angles ($> 90^\circ$), an \textbf{octagon bevel 5-gon} cuts the miter at distance $\sqrt{2}\,d$ along the angle bisector, matching KLayout's \texttt{Region.sized(d, mode=2)}.
+  \item \textbf{Corner points (isotropic, KLayout mode 2):} At every diverging corner (a convex vertex for \texttt{GROW}, a reflex vertex for \texttt{SHRINK}) the two adjacent offset quads end and start at \emph{one shared rounded point}, computed from the exact unit normals:
+    \begin{itemize}
+      \item turning angle $\le 90^\circ$: the miter point $m = v + d\,(\mathbf{n}_1+\mathbf{n}_2)/(1+\mathbf{n}_1\!\cdot\!\mathbf{n}_2)$;
+      \item turning angle $> 90^\circ$: both offset edges are extended by $d$ to $p_1 = v + d(\mathbf{n}_1+\mathbf{t}_1)$ and $p_2 = v + d(\mathbf{n}_2-\mathbf{t}_2)$, and the triangle $(v,p_1,p_2)$ closes the cut. The tip reach is $d(\sin h + \cos h)$ for half tip angle $h$, which is KLayout's \texttt{Region.sized(d)} default (mode 2);
+      \item near reversal ($|\sin \text{turn}| < 0.01$, a tip angle below about $0.57^\circ$): no extension and no corner piece.
+    \end{itemize}
+    Before the collar is built, 1-dbu spikes (``micro ears'') are removed from the loops. Chapter~\ref{ch:morph_validation} gives the measurements behind each of these rules.
   \item \textbf{Anisotropic 4-Directional Sizing $(d_E, d_N, d_W, d_S)$:} Uses the exact support function of the rectangle $[-d_W, d_E] \times [-d_S, d_N]$ along each edge normal.
 \end{itemize}
 
@@ -68,7 +74,7 @@ Here $C_{\text{out}}$ (resp.\ $C_{\text{in}}$) is the union of simple convex \em
     \fill[amberaccent!25, draw=amberaccent, thick] (3.0,0.5) -- (4.0,2.5) -- (4.45,2.28) -- (3.45,0.28) -- cycle;
     % Miter/bevel corner cap at (3.0, 0.5)
     \fill[crimson!25, draw=crimson, thick] (3.0,0.5) -- (3.0,0.0) -- (3.35,0.0) -- (3.45,0.28) -- cycle;
-    \node[font=\scriptsize\sffamily, color=crimson, anchor=west] at (3.55,0.15) {bevel cap ($\sqrt{2}\,d$)};
+    \node[font=\scriptsize\sffamily, color=crimson, anchor=west] at (3.55,0.15) {corner piece (mode 2)};
     \node[font=\scriptsize\sffamily, color=amberaccent] at (1.75,-0.25) {edge quad};
     \node[font=\footnotesize\bfseries, color=navy] at (2.4,-0.8) {(a) $\operatorname{GROW}(A, d) = A \;\cup\; C_{\text{out}}$};
   \end{scope}

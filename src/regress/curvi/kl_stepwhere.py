@@ -1,14 +1,16 @@
-import pya
+import pya, os
+exec(open(os.path.join(os.path.dirname(os.path.abspath(__file__)) if "__file__" in globals() else ".", "kl_ears.py")).read())
+exec(open(os.path.join(globals().get("here", "."), "kl_loops.py")).read())
 def reg(fn):
-    o = pya.Layout(); o.read(fn); return pya.Region(o.top_cells()[0].begin_shapes_rec(o.find_layer(1, 0))).merged()
-G = reg(g); M = reg(ou); d = int(dd)
-R = G.sized(-d)
+    o = pya.Layout(); o.read(fn); return loops_region(o)
+G = reg(g); M = reg(ou); d = int(dd); sg = int(globals().get("sgn", "1"))
+R = deear(G).sized(-sg * d)
 for nm, X in (("ours-kl", M - R), ("kl-ours", R - M)):
     W = X.sized(-1).sized(1) & X
     ps = sorted(W.each(), key=lambda p: -p.area())[:3]
     print(nm, "wide", W.area(), W.count())
     for p in ps:
-        b = p.bbox(); c = b.center(); w = 1500
+        b = p.bbox(); c = b.center(); w = int(globals().get("win", "1500"))
         print("  piece area=%d bbox=%s" % (p.area(), b))
         box = pya.Region(pya.Box(c.x - w, c.y - w, c.x + w, c.y + w))
         for n2, Q in (("G", G), ("ours", M), ("kl", R)):

@@ -41,14 +41,14 @@ for f in "$@"; do
   L=$(sed -n 's/^AUG layer \([0-9]*\)\/0 .*/\1/p' "$d/aug.log" | tr '\n' ' ')
   echo "$n layers: $L" > "$d/layers.txt"
   python3 "$H/gen_ctr.py" "$d/aug.oas" "$d" "$L" "$DISTS" > "$d/run.ctr"
-  ( cd "$(dirname "$MP")" && MAGPARSER_LAYER_DIGEST=1 /usr/bin/time -f "TIME %e s MAXRSS %M KB" \
+  ( cd "$(dirname "$MP")" && MAGPARSER_OAS_LOOPS=1 MAGPARSER_LAYER_DIGEST=1 /usr/bin/time -f "TIME %e s MAXRSS %M KB" \
       timeout 3600 "$MP" "$d/run.ctr" 64 > "$d/mag.log" 2> "$d/mag.err"; echo "RC $?" >> "$d/mag.log" )
   rm -rf "$d/tmp"
 done
 
 kl "for f in $DES; do n=\$(basename \$f .oas); d=$OUT/\$n; L=\$(cut -d: -f2 \$d/layers.txt); \
-  klayout -b -r $H/kl_morph_check.py -rd aug=\$d/aug.oas -rd res=\$d -rd layers=\"\$L\" -rd dists=\"$DISTS\" > \$d/kl.log 2>&1 & \
-  klayout -b -r $H/kl_idwidth.py -rd res=\$d > \$d/idw.log 2>&1 & wait; done"
+  klayout -b -r $H/kl_morph_check.py -rd here=$H -rd aug=\$d/aug.oas -rd res=\$d -rd layers=\"\$L\" -rd dists=\"$DISTS\" > \$d/kl.log 2>&1 & \
+  klayout -b -r $H/kl_idwidth.py -rd here=$H -rd res=\$d > \$d/idw.log 2>&1 & wait; done"
 
 for f in $DES; do
   d=$OUT/$(basename "$f" .oas)

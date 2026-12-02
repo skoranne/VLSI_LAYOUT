@@ -30,7 +30,7 @@ module TrapMorphModule
   implicit none
   private
 
-  public :: TrapMorph, TrapMorphStats
+  public :: TrapMorph, TrapMorphStats, TrapBoundaryLoops
 
   type :: TrapMorphStats
      integer(int64) :: loops = 0, collar_polys = 0, out_traps = 0, anomalies = 0
@@ -128,6 +128,7 @@ contains
     allocate(loff(nloop + 1), lx(max(nlvert, 1_int64)), ly(max(nlvert, 1_int64)))
     call ldb_trapset_polys_get(hloops, loff, lx, ly)
     call ldb_trapset_polys_free(hloops)
+    call drop_micro_ears(nloop, loff, lx, ly)
 
     cstat = 0
     hpolys = ldb_trapset_polys(ntrap, traps, cstat)
@@ -201,6 +202,82 @@ contains
     end if
   end subroutine TrapMorph
 
+  !> Remove "micro ears" from the boundary loops used to build the collar: a vertex whose two
+  !> edges are both at most 2 dbu long, turn by more than 90 deg (a spike: e1.e2 < 0) and whose
+  !> ear triangle is a minimal lattice triangle (|cross| <= 1, area 1/2 dbu^2). Gentle turns of a
+  !> 1-dbu staircase (rounded tips) are real geometry and are kept. Trapezoid snap rounding leaves such 1-dbu jogs where a
+  !> slanted edge crosses a horizontal trapezoid cut; their edge directions are meaningless, but a
+  !> miter or mode-2 cut built from them reaches up to 1.4 d (KLayout's merge does not keep them).
+  !> Only the collar is built from the simplified loops; A itself stays exact.
+  subroutine drop_micro_ears(nloop, loff, lx, ly)
+    integer(int64), intent(in) :: nloop
+    integer(int64), intent(inout) :: loff(:), lx(:), ly(:)
+    integer(int64) :: l, a, m, i, k, w, ax, ay, bx, by, cx, cy, e1x, e1y, e2x, e2y
+    integer(int64), allocatable :: tx(:), ty(:)
+    logical :: changed
+    w = 0
+    do l = 1, nloop
+       a = loff(l); m = loff(l + 1) - a
+       allocate(tx(m), ty(m))
+       tx(1:m) = lx(a:a + m - 1); ty(1:m) = ly(a:a + m - 1)
+       changed = .true.
+       do while (changed .and. m > 3)
+          changed = .false.
+          k = 0
+          do i = 1, m
+             ! candidate tx(i) with neighbours: previous kept vertex and next original one
+             if (k > 0) then
+                ax = tx(k); ay = ty(k)
+             else
+                ax = tx(m); ay = ty(m)
+             end if
+             bx = tx(i); by = ty(i)
+             cx = tx(mod(i, m) + 1); cy = ty(mod(i, m) + 1)
+             e1x = bx - ax; e1y = by - ay; e2x = cx - bx; e2y = cy - by
+             if (m - (i - 1 - k) > 3 .and. e1x * e1x + e1y * e1y <= 4 .and. e2x * e2x + e2y * e2y <= 4 .and. &
+                 abs(e1x * e2y - e1y * e2x) <= 1 .and. e1x * e2x + e1y * e2y < 0) then
+                changed = .true.          ! drop tx(i)
+             else
+                k = k + 1; tx(k) = bx; ty(k) = by
+             end if
+          end do
+          m = k
+       end do
+       loff(l) = w + 1
+       lx(w + 1:w + m) = tx(1:m); ly(w + 1:w + m) = ty(1:m)
+       w = w + m
+       deallocate(tx, ty)
+    end do
+    loff(nloop + 1) = w + 1
+  end subroutine drop_micro_ears
+
+  !> Exact oriented boundary loops of a canonical trapezoid set (outer CCW, holes CW), unbridged,
+  !> CSR with 1-based offsets: loop l is (lx(i), ly(i)), i = loff(l) .. loff(l+1)-1. Used by the
+  !> MAGPARSER_OAS_LOOPS test export, so a reference tool sees the exact union without having to
+  !> merge the trapezoids itself (KLayout's merge moves sub-dbu ears and gaps by up to 1 dbu).
+  subroutine TrapBoundaryLoops(traps, ntrap, nloop, loff, lx, ly)
+    type(Trapezoid), intent(in) :: traps(:)
+    integer(int64), intent(in) :: ntrap
+    integer(int64), intent(out) :: nloop
+    integer(int64), allocatable, intent(out) :: loff(:), lx(:), ly(:)
+    type(TrapPolys) :: P
+    integer(c_int64_t) :: cstat(8)
+    type(c_ptr) :: h
+    integer(int64) :: nlvert
+    nloop = 0
+    if (ntrap <= 0) then
+       allocate(loff(1), lx(1), ly(1)); loff(1) = 1
+       return
+    end if
+    call TrapPNum(traps, ntrap, P)
+    cstat = 0
+    h = ldb_trapset_loops(ntrap, traps, P%lab, P%np, cstat)
+    nloop = ldb_trapset_polys_count(h, nlvert)
+    allocate(loff(nloop + 1), lx(max(nlvert, 1_int64)), ly(max(nlvert, 1_int64)))
+    call ldb_trapset_polys_get(h, loff, lx, ly)
+    call ldb_trapset_polys_free(h)
+  end subroutine TrapBoundaryLoops
+
   pure subroutine edge_offset(dx, dy, dE, dN, dW, dS, iso, is_shrink, ox, oy, nx, ny, elen)
     integer(int64), intent(in) :: dx, dy, dE, dN, dW, dS
     logical, intent(in) :: iso, is_shrink
@@ -256,7 +333,8 @@ contains
   !> kind 0: not diverging (the edge offsets end/start at v+o1 / v+o2);
   !> kind 1: diverging, turn <= 90 deg: miter point m (one rounded vertex shared by both edges);
   !> kind 2: diverging, turn > 90 deg: KLayout mode-2 cut, both offset edges extended by d to
-  !>         p1 / p2. pin is where the incoming edge's offset ends, pout where the outgoing starts.
+  !>         p1 / p2.
+  !> kind 3: diverging near-reversal (|sin turn| < 0.01): no extension and no corner piece. pin is where the incoming edge's offset ends, pout where the outgoing starts.
   !> Sharing one rounded point between the adjacent offset edges keeps the collar boundary free
   !> of the 1-dbu kinks that independent rounding of q1, q2 and m produced (each kink is a sharp
   !> corner to a following SHRINK, which cut a d x d miter notch there).
@@ -284,7 +362,11 @@ contains
     ! Region.sized does not extend the offset edges there, it joins q1 and q2 straight (measured:
     ! spikes of half angle 0.29 deg reach 0, 0.30 deg reach d). Follow it, so slits 1-2 dbu wide
     ! left by a GROW of rotated geometry are not cut d further by the following SHRINK.
-    if (dot < 0.0_real64 .and. abs(real(icross, real64)) < 0.01_real64 * l1 * l2) return
+    ! KLayout then runs the boundary q1 -> v -> q2 (a notch at v), so no corner piece at all.
+    if (dot < 0.0_real64 .and. abs(real(icross, real64)) < 0.01_real64 * l1 * l2) then
+       kind = 3
+       return
+    end if
     ! The shared points come from the exact unit normals (not the rounded offsets): a miter of
     ! two nearly parallel edges built from rounded offsets can land arbitrarily far away.
     if (dot >= -1.0e-12_real64) then

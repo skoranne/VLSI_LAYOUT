@@ -1,0 +1,245 @@
+% Any-angle morphology on curvilinear designs: experiments, bugs found, fixes, and how to check against KLayout.
+\chapter{Morphology on Curvilinear Designs: Validation against KLayout}
+\label{ch:morph_validation}
+
+\input{docs/anyangle/figs/morph/morph_numbers}
+
+This chapter records a validation campaign of the any-angle morphology operators \texttt{GROW},
+\texttt{SHRINK}, \texttt{OVERUNDER} (closing, GROW then SHRINK) and \texttt{UNDEROVER} (opening,
+SHRINK then GROW), plus the Boolean \emph{BBOX NOT curve}, on curvilinear layouts. It explains
+every disagreement with KLayout that was found, what was wrong (in the engine, or in how
+the comparison was made), and what was changed. All data and the scripts that draw the figures
+are in \texttt{docs/anyangle/figs/morph/}; the harness is \texttt{src/regress/curvi/run\_morph.sh}.
+
+\section{Test corpus and harness}
+
+\begin{description}
+  \item[Persian ornaments (17 designs).] Rational compass-and-straightedge constructions from
+    \texttt{src/regress/curvi/gen\_persian.py}: folds 5 to 16, rotations $0^\circ$, $7.3^\circ$ and
+    $22.5^\circ$, eight or nine layers (rosette, shamseh, girih bands, islimi scrolls, interlocking
+    knots, harmonic circles, and the SHADOW layer whose flattening differs from the SHAMSEH layer).
+    Loops of one layer are disjoint or nested. Distances $d = 0.25$, $1$ and $4\,\mu$m. (The 8-layer
+    \texttt{persian\_f7\_r0} and its 9-layer SHADOW variant share a file name; only the SHADOW
+    variant's results are kept.)
+  \item[MEMS and DXF test designs (15 designs).] Comb drives, gears, ring resonators, membranes, splines,
+    converted from DXF (Chapter~\ref{ch:snapround}). Distances $0.25$, $1$, $4\,\mu$m.
+  \item[Rotated SDT16S clips (10 designs).] $40\times40\,\mu$m windows of the SKY130 SDT16S block
+    rotated by $0^\circ$, $7^\circ$, $22^\circ$, $37^\circ$ and $45^\circ$, five layers each. The raw
+    shapes \emph{overlap}, so their union has vertices at off-grid intersections. Distances
+    $0.05$, $0.1$ and $0.3\,\mu$m.
+\end{description}
+
+For every layer $A$ the generated CTR computes:
+\begin{itemize}
+  \item $bn = B \mathbin{@} A$, where $B$ is the bounding box of $A$, and the same with the box made
+    by \texttt{A EXTENT nothing}. Self checks: $\text{EXTENT}(A) \oplus B = \emptyset$,
+    $(\text{EXTENT} \mathbin{@} A) \oplus bn = \emptyset$ (both \texttt{ASSERT\_ZERO});
+  \item for each $d$: $g = \text{GROW}(A,d)$, $s = \text{SHRINK}(A,d)$, $ou = \text{SHRINK}(g,d)$,
+    $uo = \text{GROW}(s,d)$, the inclusions $A \subseteq g$, $s \subseteq A$, $A \subseteq ou$,
+    $uo \subseteq A$, $uo \subseteq ou$, and the duality
+    $\text{SHRINK}(A,d) = F \mathbin{@} \text{GROW}(F \mathbin{@} A, d)$ ($F$ = bbox grown by
+    $12\,\mu$m), each with \texttt{ASSERT\_THIN 1}.
+\end{itemize}
+KLayout 0.30.11 (run in the IIC-OSIC-TOOLS image; the host KLayout 0.27 is too old and crashes on
+some of these regions) then compares every output.
+
+\subsection{The BBOX NOT curve golden}
+
+For a layer whose loops are disjoint or nested, $B \setminus A$ needs no new vertex: every loop of
+$A$ simply becomes a hole cycle of the box (nested loops alternate). The expected result is
+therefore \emph{exact}, and three exact checks apply: $bn \oplus (B - A)_{\text{KLayout}} = \emptyset$,
+$bn \cap A = \emptyset$ and $(bn \cup A) \oplus B = \emptyset$.
+\textbf{Result: \MorphBnOK{} of \MorphBnN{} layers exact; the other \MorphBnThin{} are ``THIN''}
+(nowhere wider than 2 dbu). All THIN layers are rotated SDT16S layers whose raw shapes overlap.
+There the union itself has off-grid intersection points that each engine rounds onto the grid, so no
+exact golden exists. Every Persian and MEMS layer is exact.
+
+\section{Verdicts}
+
+\begin{description}
+  \item[OK] exact for $bn$; for the other operations, the XOR with the reference is nowhere wider
+    than 1 dbu (the XOR shrunk by 1 dbu is empty).
+  \item[THIN] ($bn$ only) not exact, but nowhere wider than 2 dbu.
+  \item[ENV] the strict comparison fails, but the result lies inside the KLayout envelope
+    $\mathrm{op}(X \ominus 1) \subseteq \text{ours} \subseteq \mathrm{op}(X \oplus 1)$, allowing 1 dbu, where op is
+    the (monotone) operation and $X$ its input: the 1-dbu uncertainty of snap rounding.
+  \item[BAD] anything else.
+\end{description}
+
+\paragraph{Which reference.} \texttt{GROW} and \texttt{SHRINK} are compared with KLayout's
+\texttt{sized($\pm d$)} applied to \emph{our exact union} of $A$ (lines \texttt{g}, \texttt{s}).
+The comparison with KLayout's own merge of the raw shapes is still reported (\texttt{g\_raw},
+\texttt{s\_raw}) but is informational: on overlapping rotated shapes, KLayout's merge rounds the
+off-grid intersections differently. For the composite operations the decisive lines are
+\texttt{ou\_step} and \texttt{uo\_step}: KLayout's second step applied to \emph{our} intermediate.
+The full composites (\texttt{ou}, \texttt{uo}) are informational, for the reason given in
+Section~\ref{sec:composite}.
+
+\section{Results}
+
+\begin{figure}[htbp]
+\centering
+\includegraphics[width=\textwidth]{docs/anyangle/figs/morph/fig_morph_results.pdf}
+\caption{(a) Verdicts of the final sweep over the \MorphDesigns{} designs. The single-step checks (GROW,
+SHRINK, and the second step of OU and UO) have \MorphSingleBad{} BAD out of \MorphSingleN{}.
+(b) BAD single-step checks over the course of the work described in Section~\ref{sec:bugs}.}
+\label{fig:morph_results}
+\end{figure}
+
+No run crashed, no \texttt{ASSERT\_ZERO} failed, and \texttt{EXTENT} equals the drawn box on every layer.
+Figure~\ref{fig:morph_results} and Table~\ref{tab:morph_designs} give the verdicts.
+Figure~\ref{fig:morph_overview} shows one layer with its GROW, SHRINK and UNDEROVER results.
+
+\begin{figure}[htbp]
+\centering
+\includegraphics[width=0.6\textwidth]{docs/anyangle/figs/morph/fig_morph_overview.pdf}
+\caption{Engine output on the Persian f6 rosette layer, $d=4\,\mu$m (centre $120\times120\,\mu$m).
+Opening removes the petal tips: a tip thinner than $2d$ cannot contain the structuring element.}
+\label{fig:morph_overview}
+\end{figure}
+
+{\small
+\input{docs/anyangle/figs/morph/tab_morph_designs}
+}
+
+\section{Problems found and how they were fixed}
+\label{sec:bugs}
+
+Figure~\ref{fig:morph_cases} shows the real geometry of each case (input in grey, KLayout reference
+as a wide green line, the engine before the fix dashed red, after the fix solid blue).
+
+\begin{figure}[p]
+\centering
+\includegraphics[width=\textwidth]{docs/anyangle/figs/morph/fig_morph_cases.pdf}
+\caption{The corner cases, clipped from the sweep outputs (coordinates relative to the window
+centre, in dbu). (a)--(e): input, KLayout, engine before and after. (f) the three trapezoids
+that make a 1-dbu ear, on both sides of a mirror-symmetric design.}
+\label{fig:morph_cases}
+\end{figure}
+
+\subsection{Sharp corners: from a bisector cut to KLayout mode 2}
+The first version cut every corner sharper than $90^\circ$ at distance $\sqrt2\,d$ along the
+bisector. KLayout's \texttt{Region.sized(d)} (mode 2, the default) instead extends both offset
+edges by $d$ and joins their ends, a tip reach of $d(\sin h + \cos h)$ for half tip angle $h$.
+On the Persian rosette the difference was 93\,000 dbu$^2$ per petal tip at $d=1\,\mu$m.
+Figure~\ref{fig:morph_reach}(a) shows the tip reach of the engine against the KLayout formula,
+measured on isosceles triangles with tip angles 10 to $100^\circ$ (\texttt{src/regress/curvi/tip}).
+
+\begin{figure}[htbp]
+\centering
+\includegraphics[width=\textwidth]{docs/anyangle/figs/morph/fig_morph_reach.pdf}
+\caption{(a) GROW tip reach against tip angle ($d=1000$ dbu): the engine follows KLayout's mode 2
+within 1 dbu; the earlier constant $\sqrt2 d$ was wrong for every tip sharper than $90^\circ$.
+(b) KLayout does not extend a tip whose turn has $|\sin| < 0.01$ (tip angle below about
+$0.57^\circ$): measured on thin spikes of three lengths, the threshold depends on the angle only.}
+\label{fig:morph_reach}
+\end{figure}
+
+\subsection{Shared corner points (Figure~\ref{fig:morph_cases}a, b)}
+Each edge offset quad used its own rounded end points $q_1 = \text{nint}(v + d\mathbf{n}_1)$,
+$q_2 = \text{nint}(v + d\mathbf{n}_2)$ and the miter point was rounded separately. The collar boundary
+therefore had 1-dbu kinks. A following SHRINK treats each kink as a sharp corner and cuts a
+$d \times d$ notch into the closing (a): the widest $A - ou$ residue on Persian L1 at
+$d=0.25\,\mu$m was 549\,000 dbu$^2$. Now the adjacent quads end at one shared point
+computed from the exact unit normals; the residue is 0. Computing the miter from the
+\emph{rounded} offsets also placed it far away when two edges are almost parallel (b, a
+33\,000 dbu$^2$ GROW error on Persian L6).
+
+\subsection{Near-reversal tips (Figure~\ref{fig:morph_reach}b, Figure~\ref{fig:morph_cases}d, e)}
+Measured on thin spikes, KLayout does not extend a tip whose turn has $|\sin| < 0.01$: the boundary
+of the sized polygon runs from the end of one offset edge back to the tip vertex and out to the
+other (a notch at the tip). Copying this rule removed two failure modes:
+\begin{itemize}
+  \item (e) slits 1--2 dbu wide that a GROW of rotated geometry leaves behind: the mode-2 cut
+    extended each slit tip by $d$ and the following SHRINK cut straight through the shape
+    (1.9 million dbu$^2$ on the $7^\circ$ clip);
+  \item (d) a wedge with a $0.56^\circ$ tip on \texttt{hatch\_mixed\_edges}: closing the two offset
+    ends with a straight segment filled the notch that KLayout leaves (63\,000 dbu$^2$).
+\end{itemize}
+
+\subsection{1-dbu spikes (``micro ears'', Figure~\ref{fig:morph_cases}c, f)}
+Where a slanted edge crosses the horizontal cut between two trapezoids, snap rounding can leave a
+lattice triangle of area $\tfrac12$ dbu$^2$ on the boundary (f). Its edge directions carry no
+information, but its corners turn by $135^\circ$, so the mode-2 rule extends it by up to
+$1.4d$ (c: a 1.9 million dbu$^2$ spike at $d=4\,\mu$m). The engine now drops, from the loops used to build the
+collar (never from $A$ itself), every vertex whose two edges are at most 2 dbu long, whose
+turn exceeds $90^\circ$ and whose triangle has $|\text{cross}| \le 1$. A first version without the
+$90^\circ$ condition also removed the gentle 1-dbu steps of rounded tips (real geometry) and caused
+3.6 million dbu$^2$ errors on \texttt{insert\_arrays}; the turn condition fixed that.
+
+KLayout itself is not consistent here: (f) shows the same ear on both sides of a mirror-symmetric
+Persian design; KLayout's merge drops it on one side and keeps it on the other, and its sizing
+then produces the $1.4d$ spike only on the side where it kept the ear.
+
+\subsection{Measuring against KLayout without KLayout's merge}
+\label{sec:loops}
+The output of an any-angle layer is written as exact trapezoids and lattice polygons. Reading them,
+KLayout merges them itself, and that merge moves sub-dbu features by up to 1 dbu. Figure~\ref{fig:morph_needle}
+shows a 99 dbu$^2$ needle gap between two trapezoids whose bases are 1 dbu apart: it is part of our exact GROW
+result and the engine's SHRINK erodes around it, but KLayout's merge fills it, so the reference does
+not. Sizing turns such 1-dbu differences into $d$-sized ones.
+
+\begin{figure}[htbp]
+\centering
+\includegraphics[width=0.85\textwidth]{docs/anyangle/figs/morph/fig_morph_needle.pdf}
+\caption{A needle gap between two trapezoids of one layer (left) and the same region after
+KLayout's merge (right), where the gap is filled.}
+\label{fig:morph_needle}
+\end{figure}
+
+The test export \texttt{MAGPARSER\_OAS\_LOOPS=1} (in \texttt{src/prop\_oasis.f90}) therefore
+writes the engine's exact boundary loops instead: outer loops on datatype $D$, hole loops on
+$D+1$. The loops never cross, so the layer is their \emph{even-odd} fill: the points inside an odd
+number of loops (\texttt{kl\_loops.py}; KLayout's \texttt{merged(false, k)} keeps wrap count
+$\ge \max(k,1)$, so the odd counts are $[1,2) \cup [3,4) \cup \dots$). ``Outer NOT holes'' is wrong:
+it deletes an island that lies inside a hole, which first showed up as a 1.4 million dbu$^2$
+false failure.
+
+A dead end is worth recording: ignoring hole loops thinner than 1 dbu on average when building
+the collar (and applying the same rule to the KLayout reference) produced \emph{more} failures
+(60 instead of 43, up to 19 million dbu$^2$), because the engine and KLayout's merge see different
+versions of the same thin holes. It was reverted; exact loops solved the problem properly.
+
+\subsection{Why the composite closing and opening are informational}
+\label{sec:composite}
+$\text{SHRINK}(\text{GROW}(A))$ is not stable under snap rounding: a sliver less than 1 dbu wide that survives
+one engine's first step but not the other's is enlarged to about $d$ by the second step. KLayout
+does not satisfy the closing and opening inclusions itself (on Persian L1 at
+$d=4\,\mu$m KLayout's $A - ou$ has 16\,772 dbu$^2$ wider than 1 dbu, and its $uo - A$ has
+797\,000). This is the cost of mode-2 corners. Judging each step on the same input
+(\texttt{ou\_step}, \texttt{uo\_step}) separates engine errors from this amplification.
+
+\section{What remains}
+
+\begin{itemize}
+  \item \MorphSingleBad{} single-step result of \MorphSingleN{} is BAD: \texttt{SDT16S\_R045\_W1} layer 5,
+    \texttt{ou\_step} at $d=0.1\,\mu$m (62\,703 dbu$^2$). Our GROW output there has a sub-dbu sliver gap
+    across a $45^\circ$ neck (the needle case of Figure~\ref{fig:morph_needle} again); the engine's SHRINK
+    erodes a $2d$ strip along it, and KLayout's merge closes it. Shifting every exact loop by
+    $-1$ dbu \emph{before} KLayout merges anything (\texttt{loops\_shifted} in \texttt{kl\_loops.py}) cuts
+    the envelope violation from 59\,145 to 10\,876 dbu$^2$, but the tip of the needle stays closed. Whether a
+    sliver gap thinner than 1 dbu should separate material is a policy question for snap rounding,
+    not a sizing bug; KLayout answers ``no'' and the engine ``yes''.
+  \item \MorphRawBad{} informational \texttt{g\_raw}/\texttt{s\_raw} lines differ from KLayout's own merge
+    of overlapping rotated raw shapes; against our exact union (lines \texttt{g}, \texttt{s}) all
+    \MorphSingleN{} GROW/SHRINK/step results except the one above agree.
+  \item Corners joined by a very short edge (about 10 dbu) are handled per corner by both engines,
+    but KLayout's sizing merges the offset contour by wrap count, while the engine unions convex
+    collar pieces (a Minkowski union). The two can differ by about 1\,000 dbu$^2$ there.
+  \item The CGAL XOR exception (\texttt{number\_of\_outer\_ccbs() == 1}) in \texttt{cgal\_bool\_gold}
+    is caught and reported but not fixed.
+\end{itemize}
+
+\section{Reproducing}
+
+\begin{lstlisting}[language=bash,style=ctrstyle]
+cd src/regress/curvi
+./run_morph.sh OUT persian/*.oas persian_shadow/*.oas dxfout/*.oas
+SEL=66/20,65/20,67/20,68/20,69/20 DISTS="0.05 0.1 0.3" \
+  ./run_morph.sh OUT clips/SDT16S_R0*_W*.oas
+tip/run_tip.sh                      # tip reach (Figure 7.4a)
+cd ../../../docs/anyangle/figs/morph
+python3 summarize.py OUT_DIRS...    # summary.json, tab_morph_designs.tex, morph_numbers.tex
+klayout -b -r dump_cases.py -rd jobs=jobs.json -rd out=cases.json -rd here=.
+python3 make_morph_figs.py
+\end{lstlisting}

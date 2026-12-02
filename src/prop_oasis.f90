@@ -13,6 +13,7 @@ module PropOasisModule
   use PropertyTableModule
   use FASCLModule, only: LayerEnsureProperties
   use AnyAngleOpsModule, only: AnyAngleLayerPolys
+  use TrapMorphModule, only: TrapBoundaryLoops
   use CommonModule, only: GetPrecision
   implicit none
   private
@@ -183,6 +184,10 @@ contains
        block
          integer(int64) :: npa
          integer(int64), allocatable :: poff(:), px(:), py(:)
+         if( oas_loops_export() .and. L%n_traps > 0 .and. L%n_used == 0 .and. .not. L%is_compact ) then
+            call write_loops( status ); if( status /= 0 ) return
+            return
+         end if
          call AnyAngleLayerPolys( L, npa, poff, px, py )
          errbuf = ''
          status = fpo_write_polygons( w%h, int(layer_no, c_int64_t), int(datatype, c_int64_t), &
@@ -326,6 +331,65 @@ contains
         status = fpo_column( w%h, cname, cfield, int( d%kind, c_int32_t ), c_loc( pr ), pi, pr_, po, pc )
       end block
     end subroutine send
+
+    !> MAGPARSER_OAS_LOOPS=1 (testing): write the exact boundary loops of the layer, outer loops
+    !> on datatype D and holes on D+1, so that a reference tool gets the exact union (outer NOT holes)
+    !> without merging the trapezoids itself.
+    logical function oas_loops_export()
+      character(len=8) :: v
+      integer :: ln
+      call get_environment_variable( 'MAGPARSER_OAS_LOOPS', v, ln )
+      oas_loops_export = ( ln > 0 .and. v(1:1) /= '0' )
+    end function oas_loops_export
+
+    subroutine write_loops( st )
+      integer, intent(out) :: st
+      integer(int64) :: nloop, il, a, m, i, k, a2, nsel, nv, pass
+      integer(int64), allocatable :: loff(:), lx(:), ly(:), po(:), qx(:), qy(:)
+      logical, allocatable :: is_hole(:)
+      st = 0
+      call TrapLayerWarm( L )
+      call TrapBoundaryLoops( L%traps, L%n_traps, nloop, loff, lx, ly )
+      allocate( is_hole(max(nloop, 1_int64)) )
+      do il = 1, nloop
+         a = loff(il); m = loff(il + 1) - a; a2 = 0
+         do i = 0, m - 1
+            k = mod( i + 1, m )
+            a2 = a2 + lx(a + i) * ly(a + k) - lx(a + k) * ly(a + i)
+         end do
+         is_hole(il) = ( a2 < 0 )
+      end do
+      do pass = 0, 1
+         nsel = 0; nv = 0
+         do il = 1, nloop
+            if( is_hole(il) .eqv. (pass == 1) ) then
+               nsel = nsel + 1; nv = nv + loff(il + 1) - loff(il)
+            end if
+         end do
+         allocate( po(nsel + 1), qx(max(nv, 1_int64)), qy(max(nv, 1_int64)) )
+         nsel = 0; nv = 0
+         do il = 1, nloop
+            if( is_hole(il) .eqv. (pass == 1) ) then
+               nsel = nsel + 1; po(nsel) = nv + 1
+               m = loff(il + 1) - loff(il)
+               qx(nv + 1:nv + m) = lx(loff(il):loff(il + 1) - 1); qy(nv + 1:nv + m) = ly(loff(il):loff(il + 1) - 1)
+               nv = nv + m
+            end if
+         end do
+         po(nsel + 1) = nv + 1
+         errbuf = ''
+         st = fpo_write_polygons( w%h, int(layer_no, c_int64_t), int(datatype + pass, c_int64_t), &
+              int(nsel, c_int64_t), po, qx, qy, errbuf, int( len(errbuf), c_int32_t ) )
+         if( st /= 0 ) then
+            msg = 'OASIS writer: ' // c_trim( errbuf ); return
+         end if
+         clname = cstr(lname)
+         st = fpo_finish_rect_layer( w%h, clname, int(layer_no, c_int64_t), int(datatype + pass, c_int64_t) )
+         write(*,'(A,A,A,I0,A,I0,A,I0,A)') 'INFO: OASIS layer ', trim(lname), ' -> ', layer_no, '/', &
+              datatype + pass, ' : ', nsel, merge(' hole loops   ', ' outer loops  ', pass == 1)
+         deallocate( po, qx, qy )
+      end do
+    end subroutine write_loops
   end subroutine OasisPropAddLayer
 
   subroutine OasisPropClose( w, status, msg )

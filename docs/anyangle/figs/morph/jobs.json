@@ -1,0 +1,188 @@
+{
+ "kink": {
+  "x": 184617,
+  "y": -3246,
+  "win": 700,
+  "layers": {
+   "A": {
+    "file": "/scratch1/skoranne/ROT_XCHK/morph/o1/persian_f6_r0/aug.oas",
+    "layer": 1,
+    "aug": true
+   },
+   "before": {
+    "file": "/scratch1/skoranne/ROT_XCHK/morph/o1/persian_f6_r0/L1_ou_0.oas"
+   },
+   "after": {
+    "file": "/scratch1/skoranne/ROT_XCHK/morph/H_grp_02/persian_f6_r0/L1_ou_0.oas"
+   },
+   "kl": {
+    "of": "A",
+    "size": 250,
+    "size2": -250
+   }
+  }
+ },
+ "farmiter": {
+  "x": -460478,
+  "y": -130466,
+  "win": 450,
+  "layers": {
+   "A": {
+    "file": "/scratch1/skoranne/ROT_XCHK/morph/o2/persian_f6_r0/aug.oas",
+    "layer": 6,
+    "aug": true
+   },
+   "before": {
+    "file": "/scratch1/skoranne/ROT_XCHK/morph/o2/persian_f6_r0/L6_g_1.oas"
+   },
+   "after": {
+    "file": "/scratch1/skoranne/ROT_XCHK/morph/H_grp_02/persian_f6_r0/L6_g_1.oas"
+   },
+   "kl": {
+    "of": "A",
+    "size": 1000
+   }
+  }
+ },
+ "ear": {
+  "x": 233990,
+  "y": -159040,
+  "win": 6000,
+  "layers": {
+   "A": {
+    "file": "/scratch1/skoranne/ROT_XCHK/morph/F_grp_02/persian_f8_r0/L2_s_2.oas"
+   },
+   "before": {
+    "file": "/scratch1/skoranne/ROT_XCHK/morph/F_grp_02/persian_f8_r0/L2_uo_2.oas"
+   },
+   "after": {
+    "file": "/scratch1/skoranne/ROT_XCHK/morph/H_grp_02/persian_f8_r0/L2_uo_2.oas"
+   },
+   "kl": {
+    "of": "A",
+    "size": 4000
+   }
+  }
+ },
+ "earzoom": {
+  "x": 229544,
+  "y": -159678,
+  "win": 4,
+  "layers": {
+   "traps": {
+    "file": "/scratch1/skoranne/ROT_XCHK/morph/F_grp_02/persian_f8_r0/L2_s_2.oas",
+    "raw": true
+   },
+   "union": {
+    "file": "/scratch1/skoranne/ROT_XCHK/morph/F_grp_02/persian_f8_r0/L2_s_2.oas"
+   }
+  }
+ },
+ "earzoomR": {
+  "x": -229544,
+  "y": -159678,
+  "win": 4,
+  "layers": {
+   "traps": {
+    "file": "/scratch1/skoranne/ROT_XCHK/morph/F_grp_02/persian_f8_r0/L2_s_2.oas",
+    "raw": true
+   },
+   "union": {
+    "file": "/scratch1/skoranne/ROT_XCHK/morph/F_grp_02/persian_f8_r0/L2_s_2.oas"
+   }
+  }
+ },
+ "notch": {
+  "x": -19,
+  "y": 0,
+  "win": 80,
+  "layers": {
+   "A": {
+    "file": "/scratch1/skoranne/ROT_XCHK/morph/F_grp_00/hatch_mixed_edges/aug.oas",
+    "layer": 1,
+    "aug": true
+   },
+   "before": {
+    "file": "/scratch1/skoranne/ROT_XCHK/morph/F_grp_00/hatch_mixed_edges/L1_g_2.oas"
+   },
+   "after": {
+    "file": "/scratch1/skoranne/ROT_XCHK/morph/H_grp_00/hatch_mixed_edges/L1_g_2.oas"
+   },
+   "kl": {
+    "of": "A",
+    "size": 4000
+   }
+  }
+ },
+ "slit": {
+  "x": 217939,
+  "y": 356805,
+  "win": 1500,
+  "layers": {
+   "A": {
+    "file": "/scratch1/skoranne/ROT_XCHK/morph/sdt/SDT16S_R007_W0/L2_g_2.oas"
+   },
+   "before": {
+    "file": "/scratch1/skoranne/ROT_XCHK/morph/sdt/SDT16S_R007_W0/L2_ou_2.oas"
+   },
+   "after": {
+    "file": "/scratch1/skoranne/ROT_XCHK/morph/H_sdt/SDT16S_R007_W0/L2_ou_2.oas"
+   },
+   "kl": {
+    "of": "A",
+    "size": -300
+   }
+  }
+ },
+ "needle": {
+  "x": 16362,
+  "y": 756214,
+  "win": 260,
+  "layers": {
+   "traps": {
+    "file": "/scratch1/skoranne/ROT_XCHK/morph/dbg2/g.oas",
+    "raw": true
+   },
+   "klmerge": {
+    "file": "/scratch1/skoranne/ROT_XCHK/morph/dbg2/g.oas",
+    "aug": true
+   }
+  }
+ },
+ "overview": {
+  "x": 0,
+  "y": 0,
+  "win": 60000,
+  "layers": {
+   "A": {
+    "file": "/scratch1/skoranne/ROT_XCHK/morph/H_grp_02/persian_f6_r0/aug.oas",
+    "layer": 1,
+    "aug": true
+   },
+   "g": {
+    "file": "/scratch1/skoranne/ROT_XCHK/morph/H_grp_02/persian_f6_r0/L1_g_2.oas"
+   },
+   "s": {
+    "file": "/scratch1/skoranne/ROT_XCHK/morph/H_grp_02/persian_f6_r0/L1_s_2.oas"
+   },
+   "uo": {
+    "file": "/scratch1/skoranne/ROT_XCHK/morph/H_grp_02/persian_f6_r0/L1_uo_2.oas"
+   }
+  }
+ },
+ "needlezoom": {
+  "x": 16356,
+  "y": 756162,
+  "win": 6,
+  "layers": {
+   "traps": {
+    "file": "/scratch1/skoranne/ROT_XCHK/morph/dbg2/g.oas",
+    "raw": true
+   },
+   "klmerge": {
+    "file": "/scratch1/skoranne/ROT_XCHK/morph/dbg2/g.oas",
+    "aug": true
+   }
+  }
+ }
+}
