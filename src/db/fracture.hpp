@@ -80,21 +80,31 @@ inline int64_t slant_strips() {
 // ordinates is cut into at most slant_strips() strips; a strip spans the
 // polygon's even-odd interior at its mid height, rounded to the grid.
 inline void fracture_general(const std::vector<Pt>& v, std::vector<Rect>& out) {
+    // slab sweep: only the edges that span a slab are intersected. Same boxes as testing every
+    // edge in every strip, without its O(slabs x edges) cost on big polygons (keyholed regions).
+    struct E { int64_t ylo, yhi; size_t i; };
     std::vector<int64_t> ys; std::vector<double> xs;
-    for (auto& q : v) ys.push_back(q.y);
-    std::sort(ys.begin(), ys.end()); ys.erase(std::unique(ys.begin(), ys.end()), ys.end());
+    std::vector<E> edges, live;
     const size_t n = v.size();
+    for (size_t e = 0; e < n; ++e) {
+        ys.push_back(v[e].y);
+        const Pt& a = v[e]; const Pt& b = v[(e + 1) % n];
+        if (a.y != b.y) edges.push_back({ std::min(a.y, b.y), std::max(a.y, b.y), e });
+    }
+    std::sort(ys.begin(), ys.end()); ys.erase(std::unique(ys.begin(), ys.end()), ys.end());
+    std::sort(edges.begin(), edges.end(), [](const E& a, const E& b) { return a.ylo < b.ylo; });
+    size_t next = 0;
     for (size_t i = 0; i + 1 < ys.size(); ++i) {
+        live.erase(std::remove_if(live.begin(), live.end(), [&](const E& e) { return e.yhi <= ys[i]; }), live.end());
+        while (next < edges.size() && edges[next].ylo <= ys[i]) live.push_back(edges[next++]);
         const int64_t height = ys[i + 1] - ys[i];
         const int64_t strips = std::min<int64_t>(slant_strips(), height);
         for (int64_t k = 0; k < strips; ++k) {
             const int64_t y0 = ys[i] + height * k / strips, y1 = ys[i] + height * (k + 1) / strips;
             const double ym = 0.5 * ((double)y0 + (double)y1);
             xs.clear();
-            for (size_t e = 0; e < n; ++e) {
-                const Pt& a = v[e]; const Pt& b = v[(e + 1) % n];
-                if (a.y == b.y) continue;
-                if (ym < (double)std::min(a.y, b.y) || ym > (double)std::max(a.y, b.y)) continue;
+            for (const E& le : live) {
+                const Pt& a = v[le.i]; const Pt& b = v[(le.i + 1) % n];
                 xs.push_back((double)a.x + ((double)b.x - (double)a.x) * (ym - (double)a.y) / ((double)b.y - (double)a.y));
             }
             std::sort(xs.begin(), xs.end());
