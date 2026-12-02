@@ -1,7 +1,8 @@
 # klayout -b -r kl_cands.py -rd case=W/<case>.json -rd res=W/<case>/ -rd out=W/<case>_c.json
 #   ours: MAGPARSER's exact loop export (outer loops 1/0, holes 1/1), raw rings, no merge;
 #   kl  : KLayout 0.30 Region.sized (mode 2) of the merged input, composites from KLayout's own steps;
-#   klst: KLayout's second step applied to *our* intermediate (ou_step, uo_step).
+#   klst: KLayout's second step applied to *our* intermediate (ou_step, uo_step);
+#   fused: MAGPARSER's fused OVERUNDER / UNDEROVER (finer-grid intermediate), raw rings.
 import json, os
 C = json.load(open(case)); d = C["d"][0] // C["d"][1]
 def raw_rings(path):
@@ -42,6 +43,8 @@ g, s = A.sized(d), A.sized(-d)
 kl = {"g": region_rings(g), "s": region_rings(s), "ou": region_rings(g.sized(-d)), "uo": region_rings(s.sized(d))}
 og, os_ = loops_region(ours["g"]), loops_region(ours["s"])
 klst = {"ou": region_rings(og.sized(-d)), "uo": region_rings(os_.sized(d))}
-C["cands"] = {"ours": ours, "kl": kl, "klst": klst}
+fused = {k: raw_rings(os.path.join(res, "f" + k + ".oas")) for k in ("ou", "uo")
+         if os.path.exists(os.path.join(res, "f" + k + ".oas"))}
+C["cands"] = {"ours": ours, "kl": kl, "klst": klst, "fused": fused}
 json.dump(C, open(out, "w"))
 print("CANDS", os.path.basename(case), {k: len(v) for k, v in ours.items()})

@@ -1610,7 +1610,9 @@ contains
                         end if
                         banded_done = .true.
                      end if
-                     if( ( .not. banded_done ) .and. ( aa_any .or. AnyAngleForce() ) .and. associated( lhs_layer ) ) then
+                     if( ( .not. banded_done ) .and. ( aa_any .or. AnyAngleForce() .or. &
+                         primary_operator == 'OVERUNDER' .or. primary_operator == 'UNDEROVER' ) .and. &
+                         associated( lhs_layer ) ) then
                         aa_op = AnyAngleOpFromName( primary_operator, .not. associated( rhs2_layer ) )
                         if( aa_op >= 0 .and. ( aa_op == TOP_SELF2 .or. associated( rhs2_layer ) ) ) then
                            if( rhs1_layer%n_used == 0 .and. rhs1_layer%n_traps == 0 .and. .not. rhs1_layer%is_compact ) &
@@ -1625,6 +1627,19 @@ contains
                            banded_done = .true.
                         else if( AnyAngleTopoCode( primary_operator ) > 0 .and. associated( rhs2_layer ) ) then
                            call AnyAngleTopo( rhs1_layer, rhs2_layer, lhs_layer, AnyAngleTopoCode( primary_operator ), aa_status )
+                           banded_done = .true.
+                        else if( primary_operator == 'OVERUNDER' .or. primary_operator == 'UNDEROVER' ) then
+                           !> d:L OVERUNDER nothing d  = SHRINK(GROW(X, d), d)  (closing)
+                           !> d:L UNDEROVER nothing d  = GROW(SHRINK(X, d), d)  (opening)
+                           !> fused, with a finer-grid intermediate (MAGPARSER_MORPH_FUSE_K, default 1024)
+                           if( rhs1_layer%n_used == 0 .and. rhs1_layer%n_traps == 0 .and. .not. rhs1_layer%is_compact ) &
+                                call RestoreSnapToLayer( rhs1_layer, rhs1_layer%fileName )
+                           rvar = 0.0_real64
+                           read(rest, *, iostat=ios) buf1, buf2, rvar(1)
+                           if( ios /= 0 .or. rvar(1) < 0.0_real64 ) &
+                                error stop "OVERUNDER/UNDEROVER need: X OVERUNDER nothing d (d >= 0)"
+                           call AnyAngleMorphPair( rhs1_layer, lhs_layer, nint(used_precision*rvar(1), int64), &
+                                primary_operator == 'UNDEROVER', aa_status )
                            banded_done = .true.
                         else if( primary_operator == 'GROW' .or. primary_operator == 'SHRINK' .or. &
                                  primary_operator == 'SIZE' ) then

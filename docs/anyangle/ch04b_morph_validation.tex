@@ -226,15 +226,16 @@ Results are judged with the tube check ($H=1$ per step: rounding of the collar v
 snap-rounded union; $H=2$ for a composite).
 
 \begin{center}\small
-\begin{tabular}{@{}llll@{}}\toprule
-case ($d$) & GROW, SHRINK, UO & OU, MAGPARSER & OU, KLayout \\ \midrule
-gap\_open, 2 bars, gap 200.2 (100) & pass & \textbf{fail} (0.30 M dbu$^2$ bridge) & pass \\
-gap\_close, gap 199.8 (100) & pass & pass & pass \\
-slot\_open, slot 200.2 (100) & pass & \textbf{fail} (0.27 M) & \textbf{fail} (0.27 M) \\
-slot\_close, slot 199.8 (100) & pass & pass & pass \\
-lens (1000, 20000) & pass & pass & pass \\
-rosette (500, 2000) & pass & pass & pass \\
-\multicolumn{4}{@{}l}{16$\times$ finer grid: gap\_open passes; slot\_open still fails in both (63k units$^2$, a tilted slot end)}\\
+\begin{tabular}{@{}lllll@{}}\toprule
+case ($d$) & GROW, SHRINK & OU chain, MAGPARSER & OU, KLayout & fused OU and UO \\ \midrule
+gap\_open, 2 bars, gap 200.2 (100) & pass & \textbf{fail} (0.30 M dbu$^2$ bridge) & pass & pass \\
+gap\_close, gap 199.8 (100) & pass & pass & pass & pass \\
+slot\_open, slot 200.2 (100) & pass & \textbf{fail} (0.27 M) & \textbf{fail} (0.27 M) & pass \\
+slot\_close, slot 199.8 (100) & pass & pass & pass & pass \\
+lens (1000, 20000) & pass & pass & pass & pass \\
+rosette (500, 2000) & pass & pass & pass & pass \\
+\multicolumn{5}{@{}l}{UO chain passes everywhere in both tools. 16$\times$ finer input grid: chain gap\_open passes, slot\_open still fails}\\
+\multicolumn{5}{@{}l}{in both tools (63k units$^2$, a tilted slot end); the fused ops pass every case on both grids.}\\
 \bottomrule\end{tabular}
 \end{center}
 
@@ -248,6 +249,53 @@ rounded intermediate, not of the sizing rule; a fused OU/UO on a $k$-times finer
 intermediate shrinks mode (1) to gaps below $1/k$ dbu and mode (2) by about $k$.
 The single remaining BAD of the sweep (\texttt{SDT16S\_R045\_W1}) is mode (1) with the roles swapped:
 there KLayout's merge closes the sub-dbu gap and the engine keeps it.
+
+\subsection{Fused OVERUNDER and UNDEROVER}
+\label{sec:fused_ou}
+\texttt{X OVERUNDER nothing d} and \texttt{X UNDEROVER nothing d} (\texttt{TrapMorphPair} in
+\texttt{src/trap\_morph.f90}) compose the two steps on a $k$-times finer grid. $A$ is magnified exactly (its
+vertices are multiplied by $k$; the micro-ear filter has already run on the dbu grid), both steps run with
+distance $kd$, and the result is brought back once: every vertex of its exact polygons is rounded to the
+nearest dbu and one snap-rounded union removes what collapsed. $k$ is the largest power of two up to
+\texttt{MAGPARSER\_MORPH\_FUSE\_K} (default 1024; $k=1$ is the plain chain) with
+$k\,(\text{extent}+2d+4) \le 2^{30}-1$, the coordinate limit of the exact predicates. The trapezoid engine's
+cost does not depend on the coordinate magnitude, so the fused op costs about two steps plus one union.
+
+Mode (1) needs only a small $k$: the 0.2 dbu gap of gap\_open survives from $k=4$. Mode (2) falls like
+$d/(0.2k)$: the end of slot\_open's sliver is an edge $0.2k$ units long whose rounded direction the second
+step offsets by $d$; it is inside the $H=2$ tube from $k=512$ (Figure~\ref{fig:morph_rational}d). The
+default 1024 leaves a factor of two.
+
+\paragraph{Snap kinks.} The finer grid exposed one more amplifier.
+In the exact SHRINK of the rosette (UO, $d=500$) a lens tip is a clean vertex; on the fine grid its lower
+edge ends in the 6.7-unit edge $(-6,-3)$, where the true direction is $(-6,-3.5)$: a slanted edge snapped
+through a hot pixel near the tip. The tip's mode-2 cut was built from that $4^\circ$-off edge and turned with
+it, 14\,000 dbu$^2$ outside the tube (Figure~\ref{fig:morph_rational}c, dotted). The second step of a
+fused op now drops such a vertex of its intermediate: within 1 unit of the chord of its neighbours, a turn
+below $30^\circ$, and one edge at least 4 times shorter than the other ($\ge 10$ units). The triangle
+(prev, $v$, next) is added to the collar, so $\text{GROW}=A\cup C$ and $\text{SHRINK}=A\setminus C$ move by
+at most one unit. A real 1-dbu jog ($90^\circ$) or a staircase (two short edges) is not touched.
+
+The rule is deliberately \emph{not} applied to a layer as given. A first version dropped snap kinks in every
+GROW and SHRINK; the design sweep then had 32 BAD \texttt{uo\_step} and 4 BAD \texttt{ou\_step} checks on
+the first 11 MEMS designs alone (none before), with differences up to 0.5\,M dbu$^2$. On a lattice polygon
+that \emph{has} the kink, KLayout (and the exact mode-2 sizing of that polygon) builds the cut from the
+kink, so a single step must too. Only in the fused op do we know that the kink is our own rounding of an
+intermediate whose exact version has none.
+
+With both changes the fused OU and UO pass all eight cases at scale 1 and at 16$\times$, and their area is
+closer to the exact one throughout (lens $d=1000$, UO: $|\Delta A|$ from 589\,177 to 186 dbu$^2$).
+
+\begin{figure}[htbp]
+\centering
+\includegraphics[width=\textwidth]{docs/anyangle/figs/morph/fig_morph_rational.pdf}
+\caption{Fused OVERUNDER/UNDEROVER against the exact rational result. (a) gap\_open: the chain (red, filled)
+bridges the 200.2-dbu gap; the fused result (blue) and the exact closing (green) keep it. (b) The slot end of
+slot\_open: the chain fills the slot; at $k=16$ the fused result still closes part of it (dotted), at
+$k=1024$ it matches. (c) A rosette lens tip, UNDEROVER $d=500$: before the snap-kink rule the fused cut at
+$k=256$ was tilted (dotted). (d) Tube violation of the fused OVERUNDER against $k$.}
+\label{fig:morph_rational}
+\end{figure}
 
 \section{What remains}
 

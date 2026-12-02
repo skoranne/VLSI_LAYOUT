@@ -38,7 +38,7 @@ module AnyAngleOpsModule
 
   public :: AnyAngleEnabled, AnyAngleForce, AnyAngleSetEnabled, LoadAnyAngleLayers, LoadDxfDesign, AnyAngleLayerPolys
   public :: TOP_OR, TOP_AND, TOP_NOT, TOP_XOR, TOP_BNOTA, TOP_SELF2
-  public :: AnyAngleTopo, AnyAngleTopoCode, AnyAngleMorph
+  public :: AnyAngleTopo, AnyAngleTopoCode, AnyAngleMorph, AnyAngleMorphPair
   public :: AnyAnglePredCode, AnyAngleParsePredArgs, AnyAnglePredicate
   public :: AnyAngleBoolean, AnyAngleMeasure, AnyAngleDigest, AnyAngleOpFromChar, AnyAngleOpFromName
 
@@ -786,6 +786,42 @@ contains
          ' traps=', nres, ' t_loops=', st%t_loops, ' t_collar=', st%t_collar, &
          ' t_bool=', st%t_bool, ' t_total=', st%t_total
   end subroutine AnyAngleMorph
+
+  !> out = OVERUNDER (shrink_first = .false.) or UNDEROVER (.true.) of A at distance d >= 0, fused
+  !> with a k-times finer intermediate (TrapMorphPair). k is the largest power of two up to
+  !> MAGPARSER_MORPH_FUSE_K (default 1024; 1 = the plain GROW/SHRINK chain) that keeps the
+  !> magnified coordinates exact.
+  subroutine AnyAngleMorphPair(A, out, d, shrink_first, status)
+    type(Layer), intent(inout), target :: A, out
+    integer(int64), intent(in) :: d
+    logical, intent(in) :: shrink_first
+    integer, intent(out) :: status
+    type(Trapezoid), allocatable :: tA(:), res(:)
+    integer(int64) :: nA, nres, kmax, k
+    integer :: ios, ln
+    character(len=32) :: ev
+    type(TrapMorphStats) :: st
+    status = 0
+    kmax = 1024
+    call get_environment_variable('MAGPARSER_MORPH_FUSE_K', ev, ln)
+    if (ln > 0) then
+       read(ev, *, iostat=ios) kmax
+       if (ios /= 0 .or. kmax < 1) kmax = 1024
+    end if
+    call layer_traps(A, tA, nA, status); if (status /= 0) return
+    k = TrapMorphPairScale(tA, nA, d, kmax)
+    call TrapMorphPair(tA, nA, d, shrink_first, k, res, nres, st, status)
+    if (status /= 0 .or. st%anomalies /= 0) then
+       write(*, '(A,I0,A,I0)') 'ERROR: anyangle fused morph failed: status=', status, ' anomalies=', st%anomalies
+       if (status == 0) status = 3
+       call ClearLayer(out)
+       return
+    end if
+    call store_traps(out, res, nres)
+    write(*, '(A,A,3(A,I0),4(A,F0.3))') 'INFO: anyangle fused ', merge('UNDEROVER', 'OVERUNDER', shrink_first), &
+         ' d=', d, ' k=', k, ' traps=', nres, ' t_loops=', st%t_loops, ' t_collar=', st%t_collar, &
+         ' t_bool=', st%t_bool, ' t_total=', st%t_total
+  end subroutine AnyAngleMorphPair
 
   ! ------------------------------------------------------------------ polygon predicates
 

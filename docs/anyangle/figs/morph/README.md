@@ -15,6 +15,8 @@ or a script that turns it into a figure or table.
 | `tip_final.txt` | engine GROW tip reach on isosceles triangles, tip angle 10..100 deg, d = 1000 | `src/regress/curvi/tip/run_tip.sh` |
 | `fig_morph_*.pdf` | the five figures | `make_morph_figs.py` |
 | `kl_loops.py` | copy of `src/regress/curvi/kl_loops.py` (even-odd fill of the exact loop export) | |
+| `rational_fused.json` | rational golden cases (exact, chain, fused OU/UO), tube violations, k sweep (2026-12-02) | `make_rational_fig.py extract WORK KSWEEP` |
+| `fig_morph_rational.pdf` | fused OVERUNDER/UNDEROVER vs the exact result (Section "Fused OVERUNDER and UNDEROVER") | `make_rational_fig.py` |
 
 The "before" geometry in `jobs.json` comes from runs of commit 82b7328 (`o1`, `o2`, `F_*` dirs); the "after"
 geometry from the final sweep (`H_*` dirs). Those run directories are not in git (they are hundreds of MB);
@@ -37,3 +39,9 @@ Regenerate:
 
 The stage counts in `summarize.py` (43, 60, 27) are from earlier sweeps of this work and are hard-coded;
 the last stage is computed from the sweep given on the command line.
+
+Fused OVERUNDER/UNDEROVER figure (data from `src/regress/curvi/rational/run_rational.sh WORK` plus a k sweep of
+the fused ops, one line per k: `<case> K=<k> dA=<a> PASS|FAIL out=<o> in=<i>`):
+
+    python3 make_rational_fig.py extract WORK ksweep_fused.txt
+    python3 make_rational_fig.py

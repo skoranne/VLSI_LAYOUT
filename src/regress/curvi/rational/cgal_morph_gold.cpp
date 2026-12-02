@@ -274,7 +274,9 @@ int main(int argc, char** argv) {
         o << "}\n";
     }
     const J* cands = root.get("cands");
-    int fails = 0;
+    // counted: MAGPARSER's GROW/SHRINK ("ours" g, s) and its fused OVERUNDER/UNDEROVER ("fused" ou, uo);
+    // the plain chain SHRINK(GROW) / GROW(SHRINK) ("ours" ou, uo) is reported separately
+    int fails = 0, chain_fails = 0;
     for (auto& op : ops) {
         PSet clo = *op.E; clo.difference(A); PSet chi = A; chi.difference(*op.E);
         std::printf("GOLD %-2s area(E)=%.6f  E-A=%.6f  A-E=%.6f\n", op.name, CGAL::to_double(area(*op.E)),
@@ -289,7 +291,9 @@ int main(int argc, char** argv) {
             PSet out = Cs; out.difference(dilate(*op.E, h));
             PSet in = erode(*op.E, h, A); in.difference(Cs);
             bool ok = out.is_empty() && in.is_empty();
-            if (!ok && c.first == "ours") ++fails;
+            const bool composite = std::string(op.name) == "ou" || std::string(op.name) == "uo";
+            if (!ok && c.first == "fused") ++fails;
+            if (!ok && c.first == "ours") ++(composite ? chain_fails : fails);
             std::printf("  %-4s %-2s area(C)=%.3f dA=%.3f tube(H=%g): %s [out=%.3f in=%.3f]\n", c.first.c_str(), op.name,
                         CGAL::to_double(area(Cs)), CGAL::to_double(area(D)), op.H, ok ? "PASS" : "FAIL",
                         CGAL::to_double(area(out)), CGAL::to_double(area(in)));
@@ -305,6 +309,7 @@ int main(int argc, char** argv) {
             }
         }
     }
-    std::printf("== cgal_morph_gold %s: %d tube failure(s) of ours\n", argv[1], fails);
+    std::printf("== cgal_morph_gold %s: %d tube failure(s) of MAGPARSER (GROW, SHRINK, fused OU/UO); "
+                "plain chain OU/UO: %d\n", argv[1], fails, chain_fails);
     return (do_assert && fails) ? 1 : 0;
 }
