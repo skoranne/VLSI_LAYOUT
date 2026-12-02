@@ -131,6 +131,7 @@ module TrapMergeModule
   public :: TrapMergePolygons, TrapBuildEdges, TrapSnapRound, TrapSweepUnion, TrapSweepMulti
   public :: TrapBooleanPolygons, TrapReleaseArenas, TrapBooleanBanded, TrapStitchSeams, TrapBooleanBand
   public :: TrapMergeStatsLine, TrapConcatEdges, TrapInside, wpack, wunpack, free_set
+  public :: TrapCanonicalize
 
 
 contains
@@ -140,13 +141,16 @@ contains
   !> Merge (single-layer OR) of npoly polygons. Polygon i has the vertices
   !> (px(j), py(j)), j = poff(i) .. poff(i+1)-1 (implicitly closed, any orientation).
   !> nbands <= 0 picks 8 bands per thread. status: 0 ok, 2 coordinate out of range.
-  subroutine TrapMergePolygons(npoly, poff, px, py, traps, ntrap, st, status, nbands)
+  !> oriented = .true. keeps the given orientation (ccw adds +1, cw adds -1; non-zero winding):
+  !> cw holes inside ccw hulls are subtracted, as in DXF/curvilinear inputs.
+  subroutine TrapMergePolygons(npoly, poff, px, py, traps, ntrap, st, status, nbands, oriented)
     integer(int64), intent(in) :: npoly, poff(:), px(:), py(:)
     type(Trapezoid), allocatable, intent(out) :: traps(:)
     integer(int64), intent(out) :: ntrap
     type(TrapMergeStats), intent(inout) :: st
     integer, intent(out) :: status
     integer, intent(in), optional :: nbands
+    logical, intent(in), optional :: oriented
     type(FragSet) :: E, F
     real(real64) :: t0, t1
     integer :: nb
@@ -154,7 +158,7 @@ contains
     if (present(nbands)) nb = nbands
     t0 = omp_get_wtime()
     st%polygons = npoly
-    call TrapBuildEdges(npoly, poff, px, py, E, status)
+    call TrapBuildEdges(npoly, poff, px, py, E, status, oriented)
     t1 = omp_get_wtime(); st%t_edges = t1 - t0
     ntrap = 0
     if (status /= 0) then
@@ -635,14 +639,20 @@ contains
 
   ! ======================================================================= 1. edges
 
-  subroutine TrapBuildEdges(npoly, poff, px, py, E, status)
+  !> Directed edges of npoly polygons. By default every polygon is normalised to ccw (each one
+  !> adds +1 inside); with oriented = .true. the given orientation is kept (cw adds -1).
+  subroutine TrapBuildEdges(npoly, poff, px, py, E, status, oriented)
     integer(int64), intent(in) :: npoly, poff(:), px(:), py(:)
     type(FragSet), intent(inout) :: E
     integer, intent(out) :: status
+    logical, intent(in), optional :: oriented
     integer(int64), allocatable :: cnt(:), off(:)
     integer(int32), allocatable :: ori(:)
     integer(int64) :: i, tot
     integer :: st1
+    logical :: keep
+    keep = .false.
+    if (present(oriented)) keep = oriented
     status = 0
     allocate(cnt(max(npoly, 1_int64)), ori(max(npoly, 1_int64)), off(max(npoly, 1_int64) + 1))
     !$omp parallel do schedule(dynamic, 1024) private(st1) reduction(max:status)
@@ -654,6 +664,7 @@ contains
     if (status /= 0) then
        call alloc_set(E, 0_int64); return
     end if
+    if (keep) where (ori /= 0) ori = 1_int32      ! emit as given: cw loops contribute -1
     off(1) = 0
     do i = 1, npoly
        off(i + 1) = off(i) + cnt(i)
@@ -2293,6 +2304,19 @@ contains
   end subroutine sweep_band
 
   ! ======================================================================= 4. stitch
+
+  !> Canonical trapezoids from raw trapezoids (integer rows ry1 < ry2 bounded by the fragments
+  !> rl / rr of F): the same full stitch as the sweep, so kernels that produce raw trapezoids
+  !> over the same fragments (RICT S mode) yield bit-identical results. ry*/rl/rr are reordered.
+  subroutine TrapCanonicalize(F, ry1, ry2, rl, rr, n, traps, ntrap, st)
+    type(FragSet), intent(in) :: F
+    integer(int64), intent(inout) :: ry1(:), ry2(:), rl(:), rr(:)
+    integer(int64), intent(in) :: n
+    type(Trapezoid), allocatable, intent(out) :: traps(:)
+    integer(int64), intent(out) :: ntrap
+    type(TrapMergeStats), intent(inout) :: st
+    call stitch(F, ry1, ry2, rl, rr, n, traps, ntrap, st)
+  end subroutine TrapCanonicalize
 
   !> Join vertically adjacent raw trapezoids with the same two lines, build Trapezoids.
   !> ybnd(0:nbnd) (optional): the sweep's band rows. A band sweep already returns maximal

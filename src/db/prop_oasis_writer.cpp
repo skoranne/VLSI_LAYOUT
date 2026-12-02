@@ -593,6 +593,24 @@ struct OasisPropWriter {
             if (wl) e.uint_(L);
             if (wd) e.uint_(D);
             if (wp) {
+                bool manh = true;
+                {
+                    P pv{ 0, 0 };
+                    for (auto& q : s.pts) { if (q.x != pv.x && q.y != pv.y) { manh = false; break; } pv = q; }
+                    if (manh && !s.pts.empty() && s.pts.back().x != 0 && s.pts.back().y != 0) manh = false;
+                }
+                if (!manh) {                                     // any-angle: g-delta list (type 4)
+                    e.uint_(4); e.uint_(s.pts.size());
+                    P pv{ 0, 0 };
+                    for (auto& q : s.pts) {
+                        int64_t dx = q.x - pv.x, dy = q.y - pv.y;
+                        uint64_t ax = (uint64_t)(dx < 0 ? -dx : dx);
+                        e.uint_((ax << 2) | (dx < 0 ? 2u : 0u) | 1u);
+                        e.sint(dy);
+                        pv = q;
+                    }
+                    mpts = s.pts; m_pts = true;
+                } else {
                 e.uint_(2); e.uint_(s.pts.size());               // Manhattan 1-deltas, closing edge implied
                 P prev{ 0, 0 };
                 for (auto& q : s.pts) {
@@ -604,6 +622,7 @@ struct OasisPropWriter {
                     prev = q;
                 }
                 mpts = s.pts; m_pts = true;
+                }
             }
             if (wx) e.sint(x - mx);
             if (wy) e.sint(y - my);
@@ -632,6 +651,19 @@ struct OasisPropWriter {
             return std::hash<int64_t>()(k.w * 1000003LL ^ k.h);
         }
     };
+
+    bool write_polygons(int64_t lno, int64_t dt, int64_t np, const int64_t* poff, const int64_t* xs,
+                        const int64_t* ys) {
+        layer = lno; datatype = dt;
+        for (int64_t i = 0; i < np; ++i) {
+            int64_t a = poff[i] - 1, b = poff[i + 1] - 1;      // [a, b)
+            if (b - a < 3) continue;
+            Shape s; s.rect = false; s.x = xs[a]; s.y = ys[a];
+            for (int64_t k = a + 1; k < b; ++k) s.pts.push_back({ xs[k] - s.x, ys[k] - s.y });
+            write_element(s, s.x, s.y, nullptr);
+        }
+        return true;
+    }
 
     bool write_rect_chunk(int64_t lno, int64_t dt, int64_t nb, const int64_t* bx) {
         layer = lno; datatype = dt;
@@ -1058,6 +1090,16 @@ int32_t fpo_write_rect_chunk(void* h, int64_t layer, int64_t datatype, int64_t n
                              const int64_t* boxes, char* errbuf, int32_t errlen) {
     auto* w = (OasisPropWriter*)h;
     bool ok = w->write_rect_chunk(layer, datatype, nbox, boxes);
+    if (!ok) set_err(w, errbuf, errlen);
+    return ok ? 0 : 1;
+}
+
+// Any-angle polygons (no properties): npoly polygons, 1-based offsets poff(npoly+1) into xs/ys
+// (implicitly closed). Followed by fpo_finish_rect_layer for the layer name.
+int32_t fpo_write_polygons(void* h, int64_t layer, int64_t datatype, int64_t npoly, const int64_t* poff,
+                           const int64_t* xs, const int64_t* ys, char* errbuf, int32_t errlen) {
+    auto* w = (OasisPropWriter*)h;
+    bool ok = w->write_polygons(layer, datatype, npoly, poff, xs, ys);
     if (!ok) set_err(w, errbuf, errlen);
     return ok ? 0 : 1;
 }

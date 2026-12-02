@@ -7,6 +7,11 @@
 //     CTRAPEZOID / TRAPEZOID records chosen per shape) and polygons (oasis_writer::Writer).
 #include "layoutdb.h"
 #include "oasis_writer.hpp"
+#include "dxf_reader.hpp"
+#include <fstream>
+#include <regex>
+#include <set>
+#include <sstream>
 #include <cstdio>
 #include <cstring>
 #include <algorithm>
@@ -20,6 +25,8 @@ struct PolySet {
     std::map<std::pair<int, int>, int> sel;
     std::vector<LayerPolys> L;
     double unit = 0;
+    std::vector<std::string> names;              // DXF: source layer name per selection
+    std::vector<std::pair<int, int>> ld;         // DXF: assigned (layer, datatype)
 };
 }
 
@@ -95,6 +102,81 @@ extern "C" void ldb_polys_get(void* h, int k, int64_t* poff, int64_t* xs, int64_
         std::memcpy(ys, L.ys.data(), L.ys.size() * sizeof(int64_t));
     }
     L = LayerPolys();                 // release
+}
+
+// ldb_dxf_load: rudimentary DXF (db/dxf_reader.hpp) as a PolySet, one selection per DXF layer
+// that carries loops. Loops are flattened to chord sagitta <= tol_dbu and oriented by the
+// nesting rule (CCW filled, CW holes): use the oriented (non-normalised) winding when merging.
+// Layer numbers: `layermap` lines "NAME L D" (or "NAME L/D"); otherwise names of the form
+// L<n>_D<m>, <n>/<m> or <n> map to themselves and other names get the next free layer, dt 0.
+extern "C" void* ldb_dxf_load(const char* path, double tol_dbu, double dbu_um, double unit_um,
+                              const char* layermap, char* err, size_t errsz) {
+    dxf::Options o;
+    o.tol_dbu = tol_dbu > 0 ? tol_dbu : 1.0;
+    o.dbu_um = dbu_um > 0 ? dbu_um : 0.001;
+    o.unit_um = unit_um;
+    dxf::Drawing D;
+    std::string e;
+    if (!dxf::read(path, o, D, e)) {
+        if (err && errsz) std::snprintf(err, errsz, "ldb_dxf_load: %s", e.c_str());
+        return nullptr;
+    }
+    for (auto& w : D.st.warnings) std::fprintf(stderr, "DXF warning: %s\n", w.c_str());
+    std::map<std::string, std::pair<int, int>> m;
+    if (layermap && *layermap) {
+        std::ifstream f(layermap);
+        if (!f) {
+            if (err && errsz) std::snprintf(err, errsz, "ldb_dxf_load: cannot open layer map %s", layermap);
+            return nullptr;
+        }
+        std::string line;
+        while (std::getline(f, line)) {
+            for (auto& ch : line) if (ch == '/') ch = ' ';
+            std::istringstream is(line);
+            std::string nm; int l, d = 0;
+            if (is >> nm >> l) { if (!(is >> d)) d = 0; m[nm] = {l, d}; }
+        }
+    }
+    std::set<int> taken;
+    std::regex r1("^L([0-9]+)_D([0-9]+)$"), r2("^([0-9]+)/([0-9]+)$"), r3("^([0-9]+)$");
+    for (auto& nm : D.layers) {
+        std::smatch sm;
+        if (m.count(nm)) continue;
+        if (std::regex_match(nm, sm, r1) || std::regex_match(nm, sm, r2)) m[nm] = {std::stoi(sm[1]), std::stoi(sm[2])};
+        else if (std::regex_match(nm, sm, r3)) m[nm] = {std::stoi(sm[1]), 0};
+    }
+    for (auto& kv : m) taken.insert(kv.second.first);
+    int next = 1;
+    for (auto& nm : D.layers) {
+        if (m.count(nm)) continue;
+        while (taken.count(next)) ++next;
+        m[nm] = {next, 0}; taken.insert(next);
+    }
+    auto* P = new PolySet();
+    P->unit = 1.0 / o.dbu_um;
+    std::map<std::string, int> idx;
+    for (auto& nm : D.layers) {
+        idx[nm] = (int)P->names.size();
+        P->names.push_back(nm);
+        P->ld.push_back(m[nm]);
+        P->sel[m[nm]] = idx[nm];
+    }
+    P->L.resize(P->names.size());
+    for (auto& lp : D.loops) {
+        LayerPolys& L = P->L[(size_t)idx[lp.layer]];
+        L.xs.insert(L.xs.end(), lp.xs.begin(), lp.xs.end());
+        L.ys.insert(L.ys.end(), lp.ys.begin(), lp.ys.end());
+        L.off.push_back((int64_t)L.xs.size() + 1);
+    }
+    return P;
+}
+
+extern "C" int ldb_dxf_nlayers(void* h) { return (int)((PolySet*)h)->names.size(); }
+
+extern "C" void ldb_dxf_layer(void* h, int k, int* layer, int* dt, char* name, size_t namesz) {
+    auto* P = (PolySet*)h;
+    *layer = P->ld[(size_t)k].first; *dt = P->ld[(size_t)k].second;
+    if (name && namesz) std::snprintf(name, namesz, "%s", P->names[(size_t)k].c_str());
 }
 
 extern "C" double ldb_polys_unit(void* h) { return ((PolySet*)h)->unit; }

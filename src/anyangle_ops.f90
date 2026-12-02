@@ -23,6 +23,7 @@ module AnyAngleOpsModule
   use omp_lib
   use GeometryModule, only: Box
   use DesignModule
+  use hash_mod, only: hash_create, hash_put
   use LayerMeasureModule, only: LayerMeasures
   use WideIntModule
   use TrapezoidModule
@@ -35,7 +36,7 @@ module AnyAngleOpsModule
   implicit none
   private
 
-  public :: AnyAngleEnabled, AnyAngleForce, AnyAngleSetEnabled, LoadAnyAngleLayers
+  public :: AnyAngleEnabled, AnyAngleForce, AnyAngleSetEnabled, LoadAnyAngleLayers, LoadDxfDesign, AnyAngleLayerPolys
   public :: TOP_OR, TOP_AND, TOP_NOT, TOP_XOR, TOP_BNOTA, TOP_SELF2
   public :: AnyAngleTopo, AnyAngleTopoCode, AnyAngleMorph
   public :: AnyAnglePredCode, AnyAngleParsePredArgs, AnyAnglePredicate
@@ -83,6 +84,28 @@ module AnyAngleOpsModule
        import :: c_ptr
        type(c_ptr), value :: h
      end subroutine ldb_polys_free
+     function ldb_dxf_load(path, tol_dbu, dbu_um, unit_um, layermap, err, errsz) result(h) &
+          bind(c, name='ldb_dxf_load')
+       import :: c_ptr, c_char, c_double, c_size_t
+       character(kind=c_char), intent(in) :: path(*), layermap(*)
+       real(c_double), value :: tol_dbu, dbu_um, unit_um
+       character(kind=c_char), intent(inout) :: err(*)
+       integer(c_size_t), value :: errsz
+       type(c_ptr) :: h
+     end function ldb_dxf_load
+     function ldb_dxf_nlayers(h) result(n) bind(c, name='ldb_dxf_nlayers')
+       import :: c_ptr, c_int
+       type(c_ptr), value :: h
+       integer(c_int) :: n
+     end function ldb_dxf_nlayers
+     subroutine ldb_dxf_layer(h, k, layer, dt, name, namesz) bind(c, name='ldb_dxf_layer')
+       import :: c_ptr, c_int, c_char, c_size_t
+       type(c_ptr), value :: h
+       integer(c_int), value :: k
+       integer(c_int), intent(out) :: layer, dt
+       character(kind=c_char), intent(inout) :: name(*)
+       integer(c_size_t), value :: namesz
+     end subroutine ldb_dxf_layer
      function ldb_trapset_polys(n, rec, stats) result(h) bind(c, name='ldb_trapset_polys')
        import :: c_ptr, c_int32_t, c_int64_t
        integer(c_int64_t), value :: n
@@ -283,6 +306,126 @@ contains
     write(*, '(A,F0.3,A)') 'INFO: anyangle load done (', omp_get_wtime() - t0, ' s)'
   end subroutine LoadAnyAngleLayers
 
+  !> Load a DXF drawing (db/dxf_reader) as a design of exact any-angle layers.
+  !> Curves are flattened to a chord sagitta <= MAGPARSER_DXF_TOL dbu (default 1); the database
+  !> unit is MAGPARSER_DXF_DBU um (default 0.001); MAGPARSER_DXF_UNIT overrides $INSUNITS (um per
+  !> drawing unit) and MAGPARSER_DXF_LAYERMAP names a "NAME L D" map. Every DXF layer becomes
+  !> L<n>_D<m>; its loops are merged with their nesting orientation kept (cw holes subtract).
+  !> Enables the any-angle engine for the rest of the run.
+  subroutine LoadDxfDesign(d, MAX_LAYERS, path)
+    type(Design), intent(inout), target :: d
+    integer, intent(in) :: MAX_LAYERS
+    character(len=*), intent(in) :: path
+    character(kind=c_char), allocatable :: cpath(:), cmap(:)
+    character(kind=c_char) :: err(1024), cname(256)
+    character(len=1024) :: mapf
+    character(len=64) :: a1, a2, a3, a4, v
+    type(c_ptr) :: h
+    integer :: k, q, nl, ln, ist, li
+    integer(c_int) :: lnum, dnum
+    real(c_double) :: tol, dbu, unit
+    integer(int64) :: npoly, nvert, ntrap
+    integer(int64), allocatable :: poff(:), px(:), py(:)
+    type(Trapezoid), allocatable :: traps(:)
+    type(TrapMergeStats) :: st
+    integer :: status
+    logical :: ins
+    real(real64) :: t0
+    t0 = omp_get_wtime()
+    tol = 1.0_c_double; dbu = 0.001_c_double; unit = 0.0_c_double; mapf = ''
+    call get_environment_variable('MAGPARSER_DXF_TOL', v, ln, ist)
+    if (ist == 0 .and. ln > 0) read(v, *, iostat=ist) tol
+    call get_environment_variable('MAGPARSER_DXF_DBU', v, ln, ist)
+    if (ist == 0 .and. ln > 0) read(v, *, iostat=ist) dbu
+    call get_environment_variable('MAGPARSER_DXF_UNIT', v, ln, ist)
+    if (ist == 0 .and. ln > 0) read(v, *, iostat=ist) unit
+    call get_environment_variable('MAGPARSER_DXF_LAYERMAP', mapf, ln, ist)
+    if (ist /= 0) mapf = ''
+    allocate(cpath(len_trim(path) + 1), cmap(len_trim(mapf) + 1))
+    do q = 1, len_trim(path)
+       cpath(q) = path(q:q)
+    end do
+    cpath(len_trim(path) + 1) = c_null_char
+    do q = 1, len_trim(mapf)
+       cmap(q) = mapf(q:q)
+    end do
+    cmap(len_trim(mapf) + 1) = c_null_char
+    err = c_null_char
+    if (allocated(d%layers)) deallocate(d%layers)
+    if (allocated(d%layerNames)) deallocate(d%layerNames)
+    allocate(d%layers(MAX_LAYERS), d%layerNames(MAX_LAYERS))
+    d%layerNames = ''
+    call hash_create(d%ht, MAX_LAYERS * 4)
+    call d%DESIGN_EXTENT%reset_to_infinity()
+    h = ldb_dxf_load(cpath, tol, dbu, unit, cmap, err, int(size(err), c_size_t))
+    if (.not. c_associated(h)) then
+       write(*, '(A,A)') 'ERROR: ', trim(c_to_f(err))
+       error stop 'dxf: cannot load'
+    end if
+    call AnyAngleSetEnabled(.true.)
+    nl = ldb_dxf_nlayers(h)
+    if (nl > MAX_LAYERS) write(*, '(A,I0,A,I0,A)') 'WARNING: ', nl - MAX_LAYERS, &
+         ' DXF layer(s) not loaded (max_layers=', MAX_LAYERS, ')'
+    li = 0
+    do k = 1, min(nl, MAX_LAYERS)
+       cname = c_null_char
+       call ldb_dxf_layer(h, int(k - 1, c_int), lnum, dnum, cname, int(size(cname), c_size_t))
+       li = li + 1
+       write(a1, '("L",I0,"_D",I0)') lnum, dnum
+       write(a2, '("L",I0,"_",I0)') lnum, dnum
+       write(a3, '(I0,":",I0)') lnum, dnum
+       write(a4, '(I0,"_",I0)') lnum, dnum
+       d%layerNames(li) = trim(a1)
+       d%layers(li)%n_used = 0; d%layers(li)%n_alloc = 0
+       d%layers(li)%layerState = LAYER_STATE_NONE
+       call hash_put(d%ht, trim(a1), li, ins)
+       call hash_put(d%ht, trim(a2), li, ins)
+       call hash_put(d%ht, trim(a3), li, ins)
+       call hash_put(d%ht, trim(a4), li, ins)
+       npoly = ldb_polys_count(h, int(k - 1, c_int), nvert)
+       allocate(poff(npoly + 1), px(max(nvert, 1_int64)), py(max(nvert, 1_int64)))
+       call ldb_polys_get(h, int(k - 1, c_int), poff, px, py)
+       if (nvert > 0) then
+          d%DESIGN_EXTENT%x1 = int(min(int(d%DESIGN_EXTENT%x1, int64), minval(px(1:nvert))), kind(d%DESIGN_EXTENT%x1))
+          d%DESIGN_EXTENT%y1 = int(min(int(d%DESIGN_EXTENT%y1, int64), minval(py(1:nvert))), kind(d%DESIGN_EXTENT%y1))
+          d%DESIGN_EXTENT%x2 = int(max(int(d%DESIGN_EXTENT%x2, int64), maxval(px(1:nvert))), kind(d%DESIGN_EXTENT%x2))
+          d%DESIGN_EXTENT%y2 = int(max(int(d%DESIGN_EXTENT%y2, int64), maxval(py(1:nvert))), kind(d%DESIGN_EXTENT%y2))
+       end if
+       st = TrapMergeStats()
+       call TrapMergePolygons(npoly, poff, px, py, traps, ntrap, st, status, oriented=.true.)
+       if (status /= 0 .or. st%anomalies /= 0) then
+          write(*, '(A,A,A,I0,A,I0)') 'ERROR: dxf: merge of ', trim(a1), ' failed: status=', status, &
+               ' anomalies=', st%anomalies
+          error stop 'dxf: merge failed'
+       end if
+       ! Only the merged trapezoids are kept: the raw loops carry hole orientation, which the
+       ! normalising re-merge of layer_polys would lose.
+       call store_traps(d%layers(li), traps, ntrap)
+       write(*, '(A,A,A,A,A,I0,A,I0,A,I0)') 'INFO: dxf layer ', trim(c_to_f(cname)), ' -> ', trim(a1), &
+            ': loops=', npoly, ' vertices=', nvert, ' trapezoids=', ntrap
+       deallocate(poff, px, py)
+       if (allocated(traps)) deallocate(traps)
+    end do
+    call ldb_polys_free(h)
+    write(*, '(A,I0,A,A,A,F0.3,A)') 'INFO: Loaded ', li, ' DXF layers from ', trim(path), ' (', &
+         omp_get_wtime() - t0, ' s)'
+  contains
+    function c_to_f(cs) result(fs)
+      character(kind=c_char), intent(in) :: cs(:)
+      character(len=:), allocatable :: fs
+      integer :: i, n
+      n = 0
+      do i = 1, size(cs)
+         if (cs(i) == c_null_char) exit
+         n = i
+      end do
+      allocate(character(len=n) :: fs)
+      do i = 1, n
+         fs(i:i) = cs(i)
+      end do
+    end function c_to_f
+  end subroutine LoadDxfDesign
+
   pure logical function poly_is_slanted(px, py, a, b) result(sl)
     integer(int64), intent(in) :: px(:), py(:), a, b
     integer(int64) :: j, k
@@ -471,6 +614,14 @@ contains
     !$omp end parallel do
     L%raw_np = np
   end subroutine store_raw
+
+  !> Exact hole-free lattice polygons of a layer (boxes and trapezoids), e.g. for OASIS output.
+  subroutine AnyAngleLayerPolys(L, np, poff, px, py)
+    type(Layer), intent(inout), target :: L
+    integer(int64), intent(out) :: np
+    integer(int64), allocatable, intent(out) :: poff(:), px(:), py(:)
+    call layer_polys(L, np, poff, px, py)
+  end subroutine AnyAngleLayerPolys
 
   !> Exact polygons of a layer: boxes as rectangles, trapezoids as their lattice polygons.
   subroutine layer_polys(L, np, poff, px, py)

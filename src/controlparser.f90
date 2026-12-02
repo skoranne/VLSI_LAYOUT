@@ -68,6 +68,10 @@ contains
        call LoadLayoutDBFile(load_design, MAX_LAYERS)
        if( AnyAngleEnabled() ) call LoadAnyAngleLayers(load_design, fn)
        call PostProcessDesign(load_design, MAX_LAYERS, min(hash_nitems(load_design%ht), MAX_LAYERS), .false.)
+    else if(lower_ext == 'dxf') then
+       write(*,*) 'INFO: CTR loading DXF design (any-angle): ', trim(fn)
+       call LoadDxfDesign(load_design, MAX_LAYERS, fn)
+       call PostProcessDesign(load_design, MAX_LAYERS, min(hash_nitems(load_design%ht), MAX_LAYERS), .false.)
     else
        if( present(filter_ht) .and. present(filter_prefix) ) then
           call parseMagicLayoutFile(load_design, MAX_LAYERS, filter_ht, filter_prefix)
@@ -1662,6 +1666,12 @@ contains
                                       .true., aa_status )
                               end if
                            end if
+                           banded_done = .true.
+                        else if( aa_any .and. primary_operator == 'EXTENT' ) then
+                           !> d:L EXTENT nothing on an any-angle layer: its bounding box as one box
+                           if( .not. is_nothing_ref( rhs2_source_name ) ) &
+                                error stop "EXTENT must use nothing as second layer"
+                           call AnyAngleExtentLayer( rhs1_layer, lhs_layer )
                            banded_done = .true.
                         else if( aa_any .and. primary_operator == 'COPY' ) then
                            call CopyLayer( lhs_layer, rhs1_layer )
@@ -3444,5 +3454,41 @@ contains
       if(c>=iachar('a') .and. c<=iachar('z')) r(i:i)=achar(c-32)
     end do
   end function to_upper_f
+
+  !> EXTENT of an any-angle layer: the bounding box of its trapezoids and boxes, as a one-box
+  !> (Manhattan) layer. Trapezoid corners are lattice points after snap rounding, so the
+  !> floor/ceil MBR of trap_mbr is the exact bounding box. src may alias dst.
+  subroutine AnyAngleExtentLayer( src, dst )
+    use GeometryModule, only: Box
+    use TrapezoidModule, only: trap_mbr
+    type(Layer), intent(inout) :: src, dst
+    integer(int64) :: x1, y1, x2, y2, a1, b1, a2, b2, j
+    type(Box) :: mbr
+    logical :: found
+    found = .false.
+    x1 = huge(x1); y1 = huge(y1); x2 = -huge(x2); y2 = -huge(y2)
+    if( src%n_traps > 0 ) then
+       call TrapLayerWarm( src )
+       do j = 1, src%n_traps
+          call trap_mbr( src%traps(j), a1, b1, a2, b2 )
+          x1 = min( x1, a1 ); y1 = min( y1, b1 ); x2 = max( x2, a2 ); y2 = max( y2, b2 )
+       end do
+       found = .true.
+    end if
+    if( src%is_compact ) call LayerExpand( src, build_tree = .false. )
+    if( src%n_used > 0 ) then
+       do j = 1, src%n_used
+          x1 = min( x1, int( src%layer_boxes(j)%x1, int64 ) ); y1 = min( y1, int( src%layer_boxes(j)%y1, int64 ) )
+          x2 = max( x2, int( src%layer_boxes(j)%x2, int64 ) ); y2 = max( y2, int( src%layer_boxes(j)%y2, int64 ) )
+       end do
+       found = .true.
+    end if
+    call ClearLayer( dst )
+    if( .not. found ) return
+    mbr%x1 = int( x1, K_COORDINATE_KIND ); mbr%y1 = int( y1, K_COORDINATE_KIND )
+    mbr%x2 = int( x2, K_COORDINATE_KIND ); mbr%y2 = int( y2, K_COORDINATE_KIND )
+    call AssignFromBox( dst, mbr )
+  end subroutine AnyAngleExtentLayer
+
 end module ControlModule
 

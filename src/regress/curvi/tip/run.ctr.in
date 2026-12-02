@@ -1,0 +1,10 @@
+program TIP
+var temp_folder @W@/
+var temporary_layers 2
+var anyangle 1
+decl design d = @W@/tips.oas
+decl memory m = nothing
+exec init m:nothing
+exec run m:g = d:1:0 GROW m:nothing 1.0
+exec oasout m:g @W@/g.oas 1 0
+end
