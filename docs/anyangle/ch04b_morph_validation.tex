@@ -209,6 +209,46 @@ $d=4\,\mu$m KLayout's $A - ou$ has 16\,772 dbu$^2$ wider than 1 dbu, and its $uo
 797\,000). This is the cost of mode-2 corners. Judging each step on the same input
 (\texttt{ou\_step}, \texttt{uo\_step}) separates engine errors from this amplification.
 
+
+\section{An exact rational golden for OVERUNDER and UNDEROVER}
+\label{sec:rational_golden}
+KLayout is a second rounded implementation, not ground truth. \texttt{src/regress/curvi/rational}
+computes the chamfered offset and both composites \emph{without any rounding} (CGAL, exact rationals):
+GROW is the input united with the edge quads, the miters (turn $\le 90^\circ$) and the mode-2 chamfers
+(turn $> 90^\circ$, none below $|\sin| = 1/100$); SHRINK is its complement dual; OU and UO use the
+exact intermediate. Unit normals are rational only on edges of rational length, so the eight inputs
+are built to stay rational in every intermediate: bars in the Pythagorean directions $(4,3)/5$ and
+$(-3,4)/5$, and lenses whose vertices lie on an integer circle at angles $2\alpha$ with rational
+$(\cos\alpha,\sin\alpha)$; a chord between $2\alpha$ and $2\beta$ points along $\alpha+\beta+90^\circ$
+(a product of rational unit vectors), and the tip chamfer is perpendicular to the lens axis.
+A rosette of three such lenses (rotated by $\arctan\frac34$ and $90^\circ$) adds concave crossings.
+Results are judged with the tube check ($H=1$ per step: rounding of the collar vertices plus the
+snap-rounded union; $H=2$ for a composite).
+
+\begin{center}\small
+\begin{tabular}{@{}llll@{}}\toprule
+case ($d$) & GROW, SHRINK, UO & OU, MAGPARSER & OU, KLayout \\ \midrule
+gap\_open, 2 bars, gap 200.2 (100) & pass & \textbf{fail} (0.30 M dbu$^2$ bridge) & pass \\
+gap\_close, gap 199.8 (100) & pass & pass & pass \\
+slot\_open, slot 200.2 (100) & pass & \textbf{fail} (0.27 M) & \textbf{fail} (0.27 M) \\
+slot\_close, slot 199.8 (100) & pass & pass & pass \\
+lens (1000, 20000) & pass & pass & pass \\
+rosette (500, 2000) & pass & pass & pass \\
+\multicolumn{4}{@{}l}{16$\times$ finer grid: gap\_open passes; slot\_open still fails in both (63k units$^2$, a tilted slot end)}\\
+\bottomrule\end{tabular}
+\end{center}
+
+Every single step of both tools is inside the tube. OVERUNDER fails only where the exact gap is just
+wider than $2d$, in two ways. (1) The exact GROW leaves a 0.2 dbu gap; rounding the intermediate
+closes it, which one step may do, and SHRINK turns it into a $2d$-wide bridge. KLayout avoids this
+for two separate polygons (it keeps them apart) but not inside one polygon (the slot). (2) On a finer
+grid the gap survives, but its 3.2-unit end is a very short edge whose direction the rounding
+changes, and the second step offsets that edge by $d$. Both are properties of a composite with a
+rounded intermediate, not of the sizing rule; a fused OU/UO on a $k$-times finer (or exact)
+intermediate shrinks mode (1) to gaps below $1/k$ dbu and mode (2) by about $k$.
+The single remaining BAD of the sweep (\texttt{SDT16S\_R045\_W1}) is mode (1) with the roles swapped:
+there KLayout's merge closes the sub-dbu gap and the engine keeps it.
+
 \section{What remains}
 
 \begin{itemize}
