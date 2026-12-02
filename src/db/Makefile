@@ -16,10 +16,10 @@ include $(dir $(lastword $(MAKEFILE_LIST)))nvcomp.mk
 CXXFLAGS += $(NVCOMP_CXXFLAGS)
 LDFLAGS += $(NVCOMP_LDLIBS) $(NVCOMP_CUDART) -pthread
 
-CORE_SRCS = layoutdb.cpp layoutdb_hier.cpp anyangle_capi.cpp array_synth.cpp trap_out.cpp gdsii.cpp oasis.cpp oasis_writer.cpp oasis_model_writer.cpp db_stats.cpp nvcomp_support.cpp lefdef_export.cpp oasis_tables.cpp oasis_sidecar.cpp prop_oasis_writer.cpp def_probe.cpp net_xcheck.cpp dxf_reader.cpp keyhole.cpp
+CORE_SRCS = layoutdb.cpp layoutdb_hier.cpp anyangle_capi.cpp array_synth.cpp trap_out.cpp gdsii.cpp oasis.cpp oasis_writer.cpp oasis_model_writer.cpp db_stats.cpp nvcomp_support.cpp lefdef_export.cpp oasis_tables.cpp oasis_sidecar.cpp prop_oasis_writer.cpp def_probe.cpp net_xcheck.cpp dxf_reader.cpp keyhole.cpp dxf_model.cpp
 CORE_OBJS = $(CORE_SRCS:.cpp=.o)
 
-TESTS = MPW_MERGE db_extent db_extent_by_cell_layer db_hierarchy db_propnames db_roundtrip db_oasis2lefdef db_hier_extent bin2oas db_oasinfo db_oas_stats db_mvi db_defcheck db_def2oas db_oasis_selftest db_rotcheck db_def2oasis db_oasis2def db_netxcheck db_dxf2oas db_keyhole_test
+TESTS = MPW_MERGE db_extent db_extent_by_cell_layer db_hierarchy db_propnames db_roundtrip db_oasis2lefdef db_hier_extent bin2oas db_oasinfo db_oas_stats db_mvi db_defcheck db_def2oas db_oasis_selftest db_rotcheck db_def2oasis db_oasis2def db_netxcheck db_dxf2oas db_keyhole_test db_dxf2oasis db_oasis2dxf
 
 all: $(TESTS) liblayoutdb.a liblayoutdb.so
 
@@ -60,6 +60,13 @@ db_oasinfo: db_oasinfo.cpp $(CORE_OBJS)
 	$(CXX) $(CXXFLAGS) $^ -o $@ $(LDFLAGS)
 
 db_dxf2oas: db_dxf2oas.cpp dxf_reader.hpp keyhole.hpp $(CORE_OBJS)
+	$(CXX) $(CXXFLAGS) $(filter %.cpp %.o,$^) -o $@ $(LDFLAGS)
+
+# Lossless DXF <-> OASIS data lake (DXF_OASIS_SCHEMA.md).
+db_dxf2oasis: db_dxf2oasis.cpp dxf_model.hpp dxf_oasis_schema.hpp dxf_reader.hpp keyhole.hpp $(CORE_OBJS)
+	$(CXX) $(CXXFLAGS) $(filter %.cpp %.o,$^) -o $@ $(LDFLAGS)
+
+db_oasis2dxf: db_oasis2dxf.cpp dxf_oasis_schema.hpp $(CORE_OBJS)
 	$(CXX) $(CXXFLAGS) $(filter %.cpp %.o,$^) -o $@ $(LDFLAGS)
 
 # Keyhole hole cutting self-test / benchmark (regress/keyhole/run_keyhole_regression.sh).

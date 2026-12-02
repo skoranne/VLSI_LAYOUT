@@ -331,6 +331,24 @@ OASIS file and back.
   design, units, #nets, #components, #pins]`. `ldb_oas_info_fileprop` reads file properties
   (following CBLOCKs) without loading the layout.
 
+## db_dxf2oasis / db_oasis2dxf: lossless DXF <-> OASIS data lake
+
+DXF → OASIS → DXF gives back the DXF byte for byte, and OASIS → DXF → OASIS gives a byte-identical
+OASIS. The DXF records are kept verbatim as properties: `DXF_ITEM` holds the sections in file order,
+`DXF_BLOCK` sits on each block cell, and `DXF_ENT` rides on the element that draws the entity.
+The OASIS also carries a drawing view for other tools:
+- the region of each DXF layer, as the CTR path sees it;
+- entity outlines, texts and points per BLOCK cell;
+- INSERTs as placements, with any angle, magnification, mirror and arrays.
+
+A lake re-written by KLayout still converts back exactly, and a lake that lost an entity is reported.
+Schema: `DXF_OASIS_SCHEMA.md`. Regression: `src/regress/dxf_lake/run_dxf_lake.sh`.
+
+```
+db_dxf2oasis IN.dxf OUT.oas [--tol dbu] [--dbu um] [--unit um] [--layermap f] [--no-region]
+db_oasis2dxf IN.oas OUT.dxf [--stats]
+```
+
 ## db_netxcheck: geometry against the data lake's net properties
 
 `db_netxcheck in.oas [errors.oas] [--csv f] [--max-per-pair N] [--max N] [--lines N]` takes a
