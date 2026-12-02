@@ -43,3 +43,35 @@ Overlaps occur only between layers.
 
 Environment variables: `MAGPARSER_EXE`, `DXF2OAS_EXE`, `RICTCMP_EXE`. The exit status is the number of failures.
 Tiers: `persian_quick` (folds 6 and 7 at 0° and 7.3°) in quick, `persian_full` in full.
+
+## Morphology and BBOX NOT curve (`run_morph.sh`)
+
+`run_morph.sh OUT design.oas...` runs these operations with `var anyangle 1`, for every layer A of every design:
+
+| op | CTR | golden |
+|---|---|---|
+| BBOX NOT curve | `bn = B @ A`, where B is the drawn bbox on layer L+100; also the bbox from `A EXTENT nothing` | **exact**, because the curve loops become hole cycles of the box and no new vertices appear. Checks: `bn ^ KL(B-A) = 0`, `bn * A = 0`, `(bn + A) ^ B = 0`, `EXTENT(A) ^ B = 0`, `(EXTENT @ A) ^ bn = 0` |
+| GROW / SHRINK d | `A GROW d`, `A SHRINK d` | KLayout `sized(+-d)` (mode 2): the part of the XOR wider than 1 dbu must be 0 |
+| OVERUNDER / UNDEROVER | `ou = g SHRINK d`, `uo = s GROW d` | `ou`/`uo`: KLayout's full composite. `ou_step`/`uo_step`: KLayout's second step applied to *our* intermediate |
+| identities | `A @ g`, `s @ A`, `A @ ou`, `uo @ A`, `uo @ ou`, and the duality `SHRINK(A) == F @ GROW(F @ A)` | `ASSERT_THIN 1` (residue thinner than 2 dbu); the widths are in `idw.log` |
+
+Verdicts in kl.log:
+- `OK`: exact for bn; for the other ops, the XOR is nowhere wider than 1 dbu (wide1 = 0).
+- `THIN`: bn is not exact, but its XOR is nowhere wider than 2 dbu. This happens only when the raw input
+  shapes overlap (see the `input_overlap` INFO line): their union has off-grid intersection points.
+- `BAD`: anything else.
+
+**Judge by `ou_step`/`uo_step`, not by `ou`/`uo`.** Under snap rounding the composite is chaotic: a sub-dbu
+sliver that survives one engine's first step but not the other's is blown up to about d by the second step.
+
+Helpers:
+- `kl_where.py` and `kl_stepwhere.py` locate the wide XOR pieces.
+- `kl_spike_threshold*.py` measure KLayout's near-reversal rule: it does not extend the tip when |sin turn| < 0.01.
+- `tip/run_tip.sh` checks the tip reach against KLayout's d*(sin h + cos h).
+
+Examples:
+
+    ./run_morph.sh OUT persian/*.oas persian_shadow/*.oas dxfout/*.oas
+    SEL=66/20,65/20,67/20,68/20,69/20 DISTS="0.05 0.1 0.3" ./run_morph.sh OUT clips/SDT16S_R0*_W*.oas
+
+The results of the 2026-12-01 sweep (43 designs) are in the commit message that added this section.

@@ -7,11 +7,13 @@
 !   1. Extract unbridged oriented boundary loops of A (outer CCW, holes CW) via TrapPNum +
 !      ldb_trapset_loops (db/trap_out.cpp). Every vertex lies on the integer lattice.
 !   2. Build the boundary collar C in parallel over loops:
-!      - Every boundary edge e = (p -> q) emits its offset quad (p, q, q+o, p+o) where
-!        o = nint(d * n_out) (GROW) or nint(d * n_in) (SHRINK), preserving the exact slope.
-!      - Every diverging corner (convex for GROW, reflex for SHRINK) emits a miter quad
-!        (v, q1, m, q2) when turning angle <= 90 deg, or an octagon bevel 5-gon cut at
-!        sqrt(2)*d along the bisector (matching KLayout Region.sized(d) mode=2).
+!      - Every boundary edge e = (p -> q) emits its offset quad (p, q, q', p') where
+!        o = nint(d * n_out) (GROW) or nint(d * n_in) (SHRINK) and p' = p+o, q' = q+o except
+!        at diverging corners, where p' / q' is the corner point shared with the next edge.
+!      - At a diverging corner (convex for GROW, reflex for SHRINK) the two adjacent offset
+!        quads end/start at one shared rounded point: the miter point m when the turning angle
+!        is <= 90 deg; for sharper corners both offset edges are extended by d to p1, p2 and the
+!        triangle (v, p1, p2) closes the cut (KLayout Region.sized(d) mode=2, the default).
 !      - Anisotropic 4-directional (E, N, W, S) uses the exact support function of [-W,E]x[-S,N].
 !   3. Resolve exact topology via TrapBooleanPolygons:
 !      - GROW(A, d)   = A OR  C   (guarantees A <= GROW(A, d), zero self-intersection artifacts)
@@ -250,48 +252,94 @@ contains
     end if
   end subroutine edge_offset
 
+  !> Corner of loop vertex j (incoming edge jm->j, outgoing edge j->jp), isotropic case.
+  !> kind 0: not diverging (the edge offsets end/start at v+o1 / v+o2);
+  !> kind 1: diverging, turn <= 90 deg: miter point m (one rounded vertex shared by both edges);
+  !> kind 2: diverging, turn > 90 deg: KLayout mode-2 cut, both offset edges extended by d to
+  !>         p1 / p2. pin is where the incoming edge's offset ends, pout where the outgoing starts.
+  !> Sharing one rounded point between the adjacent offset edges keeps the collar boundary free
+  !> of the 1-dbu kinks that independent rounding of q1, q2 and m produced (each kink is a sharp
+  !> corner to a following SHRINK, which cut a d x d miter notch there).
+  pure subroutine corner_pts(lx, ly, a, m, j, d, is_shrink, kind, pinx, piny, poutx, pouty, &
+                             o1x, o1y, o2x, o2y)
+    integer(int64), intent(in) :: lx(:), ly(:), a, m, j, d
+    logical, intent(in) :: is_shrink
+    integer, intent(out) :: kind
+    integer(int64), intent(out) :: pinx, piny, poutx, pouty, o1x, o1y, o2x, o2y
+    integer(int64) :: jp, jm, vx, vy, dx1, dy1, dx2, dy2, icross, q1x, q1y, q2x, q2y
+    real(real64) :: nx1, ny1, l1, nx2, ny2, l2, dot, t, tx1, ty1, tx2, ty2
+    jp = mod(j + 1, m); jm = mod(j + m - 1, m)
+    vx = lx(a + j); vy = ly(a + j)
+    dx1 = vx - lx(a + jm); dy1 = vy - ly(a + jm)
+    dx2 = lx(a + jp) - vx; dy2 = ly(a + jp) - vy
+    call edge_offset(dx1, dy1, d, d, d, d, .true., is_shrink, o1x, o1y, nx1, ny1, l1)
+    call edge_offset(dx2, dy2, d, d, d, d, .true., is_shrink, o2x, o2y, nx2, ny2, l2)
+    q1x = vx + o1x; q1y = vy + o1y; q2x = vx + o2x; q2y = vy + o2y
+    pinx = q1x; piny = q1y; poutx = q2x; pouty = q2y; kind = 0
+    ! exact corner classification (|d| < 2**31 under K_SAFE_COORD: no int64 overflow)
+    icross = dx1 * dy2 - dy1 * dx2
+    if (merge(-icross, icross, is_shrink) <= 0_int64) return
+    dot = nx1 * nx2 + ny1 * ny2
+    ! Near-reversal (spike / slit tip, |sin turn| < 0.01, i.e. tip angle < ~0.57 deg): KLayout
+    ! Region.sized does not extend the offset edges there, it joins q1 and q2 straight (measured:
+    ! spikes of half angle 0.29 deg reach 0, 0.30 deg reach d). Follow it, so slits 1-2 dbu wide
+    ! left by a GROW of rotated geometry are not cut d further by the following SHRINK.
+    if (dot < 0.0_real64 .and. abs(real(icross, real64)) < 0.01_real64 * l1 * l2) return
+    ! The shared points come from the exact unit normals (not the rounded offsets): a miter of
+    ! two nearly parallel edges built from rounded offsets can land arbitrarily far away.
+    if (dot >= -1.0e-12_real64) then
+       kind = 1                                   ! m = v + d (n1 + n2) / (1 + n1.n2), |m - v| <= sqrt(2) d
+       t = real(d, real64) / (1.0_real64 + dot)
+       pinx = vx + nint(t * (nx1 + nx2), int64)
+       piny = vy + nint(t * (ny1 + ny2), int64)
+       poutx = pinx; pouty = piny
+    else
+       kind = 2                                   ! p1 = v + d (n1 + t1), p2 = v + d (n2 - t2)
+       tx1 = real(dx1, real64) / l1; ty1 = real(dy1, real64) / l1
+       tx2 = real(dx2, real64) / l2; ty2 = real(dy2, real64) / l2
+       pinx = vx + nint(real(d, real64) * (nx1 + tx1), int64)
+       piny = vy + nint(real(d, real64) * (ny1 + ty1), int64)
+       poutx = vx + nint(real(d, real64) * (nx2 - tx2), int64)
+       pouty = vy + nint(real(d, real64) * (ny2 - ty2), int64)
+    end if
+  end subroutine corner_pts
+
   pure subroutine loop_collar_count(lx, ly, a, b, dE, dN, dW, dS, iso, is_shrink, np, nv)
     integer(int64), intent(in) :: lx(:), ly(:), a, b, dE, dN, dW, dS
     logical, intent(in) :: iso, is_shrink
     integer(int64), intent(out) :: np, nv
     integer(int64) :: m, j, jp, jm, dx1, dy1, dx2, dy2, ox1, oy1, ox2, oy2, icross
-    real(real64) :: nx1, ny1, l1, nx2, ny2, l2, cross, dot, sgn
+    integer(int64) :: pinx, piny, poutx, pouty
+    real(real64) :: nx1, ny1, l1, nx2, ny2, l2
+    integer :: kind
     np = 0; nv = 0
     m = b - a + 1
     if (m < 3) return
-    sgn = merge(-1.0_real64, 1.0_real64, is_shrink)
     do j = 0, m - 1
        jp = mod(j + 1, m)
        jm = mod(j + m - 1, m)
+       if (iso) then
+          call corner_pts(lx, ly, a, m, j, dE, is_shrink, kind, pinx, piny, poutx, pouty, ox1, oy1, ox2, oy2)
+          if (ox2 /= 0 .or. oy2 /= 0) then
+             np = np + 1; nv = nv + 4                    ! offset quad of edge j -> jp
+          end if
+          if (kind == 2) then
+             np = np + 1; nv = nv + 3                    ! cut triangle (v, p1, p2)
+          else if (kind == 0 .and. (ox1 /= ox2 .or. oy1 /= oy2)) then
+             np = np + 1; nv = nv + 3                    ! (v, v+o1, v+o2)
+          end if
+          cycle
+       end if
        dx2 = lx(a + jp) - lx(a + j); dy2 = ly(a + jp) - ly(a + j)
        call edge_offset(dx2, dy2, dE, dN, dW, dS, iso, is_shrink, ox2, oy2, nx2, ny2, l2)
        if (ox2 /= 0 .or. oy2 /= 0) then
           np = np + 1; nv = nv + 4
        end if
        dx1 = lx(a + j) - lx(a + jm); dy1 = ly(a + j) - ly(a + jm)
-       ! Exact corner classification: |d| < 2**31 under K_SAFE_COORD, so the int64
-       ! cross product cannot overflow.  The former real64 product lost the sign of
-       ! nearly collinear corners once |dx*dy| exceeded 2**53 (edges > ~2**26 dbu).
        icross = dx1 * dy2 - dy1 * dx2
-       cross = real(icross, real64)
        if (merge(-icross, icross, is_shrink) > 0_int64) then
-          if (iso) then
-             call edge_offset(dx1, dy1, dE, dN, dW, dS, iso, is_shrink, ox1, oy1, nx1, ny1, l1)
-             dot = nx1 * nx2 + ny1 * ny2
-             if (dot >= -1.0e-12_real64) then
-                np = np + 1; nv = nv + 4
-             else
-                np = np + 1; nv = nv + 5
-             end if
-          else
-             if ((dE + dW > 0) .and. (dN + dS > 0)) then
-                np = np + 1; nv = nv + 4
-             end if
-          end if
-       else if (iso) then
-          call edge_offset(dx1, dy1, dE, dN, dW, dS, iso, is_shrink, ox1, oy1, nx1, ny1, l1)
-          if (ox1 /= ox2 .or. oy1 /= oy2) then
-             np = np + 1; nv = nv + 3
+          if ((dE + dW > 0) .and. (dN + dS > 0)) then
+             np = np + 1; nv = nv + 4
           end if
        end if
     end do
@@ -304,13 +352,13 @@ contains
     integer(int64), intent(inout) :: poC(:), xC(:), yC(:)
     integer(int64) :: m, j, jp, jm, ip, iv, vx, vy, qx, qy
     integer(int64) :: dx1, dy1, dx2, dy2, ox1, oy1, ox2, oy2, icross
-    integer(int64) :: q1x, q1y, q2x, q2y, mx, my, p1x, p1y, p2x, p2y, bx1, bx2, by1, by2
-    real(real64) :: nx1, ny1, l1, nx2, ny2, l2, cross, dot, sgn, det, t
-    real(real64) :: bx, by, blen, ubx, uby, dcut, tx1, ty1, tx2, ty2, den1, den2, s1, s2
+    integer(int64) :: bx1, bx2, by1, by2
+    integer(int64) :: pinx, piny, poutx, pouty, ex, ey, fx, fy, t1x, t1y, t2x, t2y
+    real(real64) :: nx2, ny2, l2
+    integer :: kind, kind_q
 
     m = b - a + 1
     if (m < 3) return
-    sgn = merge(-1.0_real64, 1.0_real64, is_shrink)
     ip = pbase
     iv = vbase
     do j = 0, m - 1
@@ -318,6 +366,34 @@ contains
        jm = mod(j + m - 1, m)
        vx = lx(a + j);  vy = ly(a + j)
        qx = lx(a + jp); qy = ly(a + jp)
+       if (iso) then
+          ! start of edge j's offset at v (corner j), end at q (corner jp)
+          call corner_pts(lx, ly, a, m, j, dE, is_shrink, kind, pinx, piny, poutx, pouty, ox1, oy1, ox2, oy2)
+          call corner_pts(lx, ly, a, m, jp, dE, is_shrink, kind_q, ex, ey, fx, fy, t1x, t1y, t2x, t2y)
+          if (ox2 /= 0 .or. oy2 /= 0) then
+             ip = ip + 1; poC(ip) = iv + 1
+             xC(iv + 1) = vx;    yC(iv + 1) = vy
+             xC(iv + 2) = qx;    yC(iv + 2) = qy
+             xC(iv + 3) = ex;    yC(iv + 3) = ey          ! pin of corner jp
+             xC(iv + 4) = poutx; yC(iv + 4) = pouty       ! pout of corner j
+             iv = iv + 4
+          end if
+          if (kind == 2) then
+             ip = ip + 1; poC(ip) = iv + 1
+             xC(iv + 1) = vx;    yC(iv + 1) = vy
+             xC(iv + 2) = pinx;  yC(iv + 2) = piny
+             xC(iv + 3) = poutx; yC(iv + 3) = pouty
+             iv = iv + 3
+          else if (kind == 0 .and. (ox1 /= ox2 .or. oy1 /= oy2)) then
+             ip = ip + 1; poC(ip) = iv + 1
+             xC(iv + 1) = vx;       yC(iv + 1) = vy
+             xC(iv + 2) = vx + ox1; yC(iv + 2) = vy + oy1
+             xC(iv + 3) = vx + ox2; yC(iv + 3) = vy + oy2
+             iv = iv + 3
+          end if
+          cycle
+       end if
+       ! anisotropic [-W,E]x[-S,N]: exact support-function offsets plus a box at diverging corners
        dx2 = qx - vx; dy2 = qy - vy
        call edge_offset(dx2, dy2, dE, dN, dW, dS, iso, is_shrink, ox2, oy2, nx2, ny2, l2)
        if (ox2 /= 0 .or. oy2 /= 0) then
@@ -329,68 +405,9 @@ contains
           iv = iv + 4
        end if
        dx1 = vx - lx(a + jm); dy1 = vy - ly(a + jm)
-       ! Exact corner classification: |d| < 2**31 under K_SAFE_COORD, so the int64
-       ! cross product cannot overflow.  The former real64 product lost the sign of
-       ! nearly collinear corners once |dx*dy| exceeded 2**53 (edges > ~2**26 dbu).
        icross = dx1 * dy2 - dy1 * dx2
-       cross = real(icross, real64)
        if (merge(-icross, icross, is_shrink) > 0_int64) then
-          if (iso) then
-             call edge_offset(dx1, dy1, dE, dN, dW, dS, iso, is_shrink, ox1, oy1, nx1, ny1, l1)
-             q1x = vx + ox1; q1y = vy + oy1
-             q2x = vx + ox2; q2y = vy + oy2
-             dot = nx1 * nx2 + ny1 * ny2
-             if (dot >= -1.0e-12_real64) then
-                det = cross
-                t = (real(q2x - q1x, real64) * real(dy2, real64) - &
-                     real(q2y - q1y, real64) * real(dx2, real64)) / det
-                mx = nint(real(q1x, real64) + t * real(dx1, real64), int64)
-                my = nint(real(q1y, real64) + t * real(dy1, real64), int64)
-                ip = ip + 1; poC(ip) = iv + 1
-                xC(iv + 1) = vx;  yC(iv + 1) = vy
-                xC(iv + 2) = q1x; yC(iv + 2) = q1y
-                xC(iv + 3) = mx;  yC(iv + 3) = my
-                xC(iv + 4) = q2x; yC(iv + 4) = q2y
-                iv = iv + 4
-             else
-                ! Acute corner (> 90 deg turn): octagon bevel cut at sqrt(2)*d along bisector
-                bx = nx1 + nx2; by = ny1 + ny2
-                blen = hypot(bx, by)
-                tx1 = real(dx1, real64) / l1; ty1 = real(dy1, real64) / l1
-                tx2 = real(dx2, real64) / l2; ty2 = real(dy2, real64) / l2
-                if (blen > 1.0e-9_real64) then
-                   ubx = bx / blen; uby = by / blen
-                else
-                   bx = tx1 - tx2; by = ty1 - ty2
-                   blen = max(hypot(bx, by), 1.0e-12_real64)
-                   ubx = bx / blen; uby = by / blen
-                end if
-                dcut = sqrt(2.0_real64) * real(dE, real64)
-                den1 = tx1 * ubx + ty1 * uby
-                den2 = -(tx2 * ubx + ty2 * uby)
-                if (den1 > 1.0e-9_real64) then
-                   s1 = max(0.0_real64, (dcut - (real(q1x - vx, real64) * ubx + real(q1y - vy, real64) * uby)) / den1)
-                else
-                   s1 = 0.0_real64
-                end if
-                if (den2 > 1.0e-9_real64) then
-                   s2 = max(0.0_real64, (dcut - (real(q2x - vx, real64) * ubx + real(q2y - vy, real64) * uby)) / den2)
-                else
-                   s2 = 0.0_real64
-                end if
-                p1x = nint(real(q1x, real64) + s1 * tx1, int64)
-                p1y = nint(real(q1y, real64) + s1 * ty1, int64)
-                p2x = nint(real(q2x, real64) - s2 * tx2, int64)
-                p2y = nint(real(q2y, real64) - s2 * ty2, int64)
-                ip = ip + 1; poC(ip) = iv + 1
-                xC(iv + 1) = vx;  yC(iv + 1) = vy
-                xC(iv + 2) = q1x; yC(iv + 2) = q1y
-                xC(iv + 3) = p1x; yC(iv + 3) = p1y
-                xC(iv + 4) = p2x; yC(iv + 4) = p2y
-                xC(iv + 5) = q2x; yC(iv + 5) = q2y
-                iv = iv + 5
-             end if
-          else if ((dE + dW > 0) .and. (dN + dS > 0)) then
+          if ((dE + dW > 0) .and. (dN + dS > 0)) then
              if (.not. is_shrink) then
                 bx1 = vx - dW; bx2 = vx + dE; by1 = vy - dS; by2 = vy + dN
              else
@@ -402,15 +419,6 @@ contains
              xC(iv + 3) = bx2; yC(iv + 3) = by2
              xC(iv + 4) = bx1; yC(iv + 4) = by2
              iv = iv + 4
-          end if
-       else if (iso) then
-          call edge_offset(dx1, dy1, dE, dN, dW, dS, iso, is_shrink, ox1, oy1, nx1, ny1, l1)
-          if (ox1 /= ox2 .or. oy1 /= oy2) then
-             ip = ip + 1; poC(ip) = iv + 1
-             xC(iv + 1) = vx;       yC(iv + 1) = vy
-             xC(iv + 2) = vx + ox1; yC(iv + 2) = vy + oy1
-             xC(iv + 3) = vx + ox2; yC(iv + 3) = vy + oy2
-             iv = iv + 3
           end if
        end if
     end do
