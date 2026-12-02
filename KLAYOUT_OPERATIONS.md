@@ -88,7 +88,12 @@
 | `^` | `BandedRun(K_BAND_XOR)` or `CalculateBoostOperation(...,K_BOOST_CONTROL_XOR,0)` | abort_on_xor check |
 
 ### `exec run` text operators
-`OR2`, `ASSERT_ZERO`, `AND2`, `NOT`, `FRAMENOT`, `EXTENT`, `AND` (single-layer self-overlap), `XOR`, `INTERACT`, `NOT_INTERACT`, `CUT`, `NOT_CUT`, `TOUCH`, `NOT_TOUCH`, `INSIDE`, `NOT_INSIDE`, `OUTSIDE`, `NOT_OUTSIDE`, `INSIDE_EDGE`, `NOT_INSIDE_EDGE`, `OUTSIDE_EDGE`, `NOT_OUTSIDE_EDGE`, `COINCIDENT_INSIDE_EDGE`, `NOT_COINCIDENT_INSIDE_EDGE`, `COINCIDENT_OUTSIDE_EDGE`, `NOT_COINCIDENT_OUTSIDE_EDGE`, `EQUAL`, `NOT_EQUAL`, `DISJOINT`, `NOT_DISJOINT`, `MEET`, `NOT_MEET`, `OVERLAPS`, `NOT_OVERLAPS`, `COVERS`, `NOT_COVERS`, `COVEREDBY`, `NOT_COVEREDBY`, `CONTAINS`, `NOT_CONTAINS`, `COPY`, `GRID`, `GROW`, `SHRINK`, `SIZE`, `WORMHOLE` (parsed/logged, implementation TBD).
+`OR2`, `ASSERT_ZERO`, `AND2`, `NOT`, `FRAMENOT`, `EXTENT`, `AND` (single-layer self-overlap), `XOR`, `INTERACT`, `NOT_INTERACT`, `CUT`, `NOT_CUT`, `TOUCH`, `NOT_TOUCH`, `INSIDE`, `NOT_INSIDE`, `OUTSIDE`, `NOT_OUTSIDE`, `INSIDE_EDGE`, `NOT_INSIDE_EDGE`, `OUTSIDE_EDGE`, `NOT_OUTSIDE_EDGE`, `COINCIDENT_INSIDE_EDGE`, `NOT_COINCIDENT_INSIDE_EDGE`, `COINCIDENT_OUTSIDE_EDGE`, `NOT_COINCIDENT_OUTSIDE_EDGE`, `EQUAL`, `NOT_EQUAL`, `DISJOINT`, `NOT_DISJOINT`, `MEET`, `NOT_MEET`, `OVERLAPS`, `NOT_OVERLAPS`, `COVERS`, `NOT_COVERS`, `COVEREDBY`, `NOT_COVEREDBY`, `CONTAINS`, `NOT_CONTAINS`, `COPY`, `GRID`, `GROW`, `SHRINK`, `SIZE`, `OVERUNDER`, `UNDEROVER`, `WORMHOLE` (parsed/logged, implementation TBD).
+
+`X OVERUNDER nothing d` = KLayout `X.sized(d).sized(-d)` and `X UNDEROVER nothing d` = `X.sized(-d).sized(d)`,
+but fused: both steps run on a k-times finer grid (default k up to 1024, env `MAGPARSER_MORPH_FUSE_K`) and only the
+result is rounded, so a sub-dbu gap or a short intermediate edge is not amplified by the second step
+(see `src/regress/curvi/rational/README.md`). KLayout's own composite rounds the intermediate.
 
 ## Existing Comparison / Benchmark Infrastructure
 - `src/boolean_ops.rb`: KLayout RBA batch boolean op (AND/OR/NOT/XOR) over two GDS/OASIS/bin inputs, writes output layout; good seed for op-by-op golden harness.

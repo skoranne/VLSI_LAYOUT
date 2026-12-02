@@ -167,6 +167,8 @@ exec run t1:poly_xor = d1:66:20 ^ d1:65:20
 # 2. Morphology (Minkowski collar duality)
 exec run t1:poly_grow   = d1:66:20 GROW nothing 0.02
 exec run t1:poly_shrink = d1:66:20 SHRINK nothing 0.01
+exec run t1:poly_close  = d1:66:20 OVERUNDER nothing 0.02   # SHRINK(GROW), fused
+exec run t1:poly_open   = d1:66:20 UNDEROVER nothing 0.02   # GROW(SHRINK), fused
 
 # 3. Polygon-level DE-9IM Topologicals (+ NOT_*)
 exec run t1:poly_int   = d1:66:20 INTERACT d1:65:20

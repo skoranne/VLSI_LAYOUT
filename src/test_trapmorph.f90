@@ -5,6 +5,8 @@
 !             vanishing narrow bar (exact integer area2 checks).
 !          2. 0/15/30/45/90-degree rotated square & ring: inclusion identities (A <= grow,
 !             shrink <= A), opening/closing identities, and rotation invariance of area & perimeter.
+!          3. Fused OVERUNDER / UNDEROVER (TrapMorphPair) at grid refinements k = 1, 64, 1024:
+!             closing/opening of a square is the square; k = 1 equals the plain chain; refinement choice.
 program test_trapmorph
   use, intrinsic :: iso_fortran_env, only: int32, int64, real64
   use TrapezoidModule
@@ -21,6 +23,7 @@ program test_trapmorph
   call test_manhattan_lshape(nfail)
   call test_manhattan_ring_and_vanish(nfail)
   call test_rotated_angles(nfail)
+  call test_fused_pair(nfail)
 
   if (nfail == 0) then
      write(*, '(A)') 'test_trapmorph: PASS'
@@ -187,5 +190,34 @@ contains
        end if
     end do
   end subroutine test_rotated_angles
+
+  subroutine test_fused_pair(nfail)
+    integer, intent(inout) :: nfail
+    type(Trapezoid), allocatable :: A(:), R(:), G(:), C(:)
+    integer(int64) :: nA, nR, nG, nC, ks(3), i
+    type(TrapMorphStats) :: st
+    integer :: status
+    character(len=32) :: nm
+    call make_rect(-100_int64, 0_int64, 100_int64, 200_int64, A, nA)
+    ks = [1_int64, 64_int64, 1024_int64]
+    do i = 1, 3
+       write(nm, '(A,I0)') 'fused_ou_k', ks(i)
+       call TrapMorphPair(A, nA, 50_int64, .false., ks(i), R, nR, st, status)
+       call check_eq(trim(nm) // '_status', int(status, int64) + st%anomalies, 0_int64, nfail)
+       call check_eq(trim(nm) // '_a2', area2_of(R, nR), 2_int64 * 200_int64 * 200_int64, nfail)
+       write(nm, '(A,I0)') 'fused_uo_k', ks(i)
+       call TrapMorphPair(A, nA, 30_int64, .true., ks(i), R, nR, st, status)
+       call check_eq(trim(nm) // '_status', int(status, int64) + st%anomalies, 0_int64, nfail)
+       call check_eq(trim(nm) // '_a2', area2_of(R, nR), 2_int64 * 200_int64 * 200_int64, nfail)
+    end do
+    ! k = 1 is exactly the chain SHRINK(GROW(A))
+    call TrapMorph(A, nA, 50_int64, 50_int64, 50_int64, 50_int64, .false., G, nG, st, status)
+    call TrapMorph(G, nG, 50_int64, 50_int64, 50_int64, 50_int64, .true., C, nC, st, status)
+    call TrapMorphPair(A, nA, 50_int64, .false., 1_int64, R, nR, st, status)
+    call check_eq('fused_k1_is_chain', area2_of(R, nR), area2_of(C, nC), nfail)
+    ! refinement: largest power of two <= kmax with k * (extent + 2d + 4) <= 2**30 - 1
+    call check_eq('fused_scale_cap', TrapMorphPairScale(A, nA, 50_int64, 1024_int64), 1024_int64, nfail)
+    call check_eq('fused_scale_range', TrapMorphPairScale(A, nA, 50_int64, 2_int64**40), 2_int64**21, nfail)
+  end subroutine test_fused_pair
 
 end program test_trapmorph

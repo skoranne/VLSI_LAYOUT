@@ -57,7 +57,15 @@ Here $C_{\text{out}}$ (resp.\ $C_{\text{in}}$) is the union of simple convex \em
       \item turning angle $> 90^\circ$: both offset edges are extended by $d$ to $p_1 = v + d(\mathbf{n}_1+\mathbf{t}_1)$ and $p_2 = v + d(\mathbf{n}_2-\mathbf{t}_2)$, and the triangle $(v,p_1,p_2)$ closes the cut. The tip reach is $d(\sin h + \cos h)$ for half tip angle $h$, which is KLayout's \texttt{Region.sized(d)} default (mode 2);
       \item near reversal ($|\sin \text{turn}| < 0.01$, a tip angle below about $0.57^\circ$): no extension and no corner piece.
     \end{itemize}
-    Before the collar is built, 1-dbu spikes (``micro ears'') are removed from the loops. Chapter~\ref{ch:morph_validation} gives the measurements behind each of these rules.
+    Before the collar is built, 1-dbu spikes (``micro ears'') are removed from the loops.
+    Chapter~\ref{ch:morph_validation} gives the measurements behind each of these rules.
+  \item \textbf{Fused OVERUNDER / UNDEROVER:} \texttt{X OVERUNDER nothing d} $=\text{SHRINK}(\text{GROW}(X,d),d)$
+    and \texttt{X UNDEROVER nothing d} $=\text{GROW}(\text{SHRINK}(X,d),d)$ run both steps on a $k$-times finer
+    grid (\texttt{TrapMorphPair}): $X$ is magnified exactly, the steps use $kd$, and only the final result is
+    rounded back. $k$ is the largest power of two up to \texttt{MAGPARSER\_MORPH\_FUSE\_K} (default 1024)
+    that keeps the magnified coordinates inside $2^{30}-1$. The second step also drops \emph{snap kinks} of
+    that intermediate (Section~\ref{sec:fused_ou}). Section~\ref{sec:rational_golden} shows why the plain
+    chain with a rounded intermediate is not enough.
   \item \textbf{Anisotropic 4-Directional Sizing $(d_E, d_N, d_W, d_S)$:} Uses the exact support function of the rectangle $[-d_W, d_E] \times [-d_S, d_N]$ along each edge normal.
 \end{itemize}
 

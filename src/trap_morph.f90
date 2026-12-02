@@ -30,7 +30,7 @@ module TrapMorphModule
   implicit none
   private
 
-  public :: TrapMorph, TrapMorphStats, TrapBoundaryLoops
+  public :: TrapMorph, TrapMorphStats, TrapBoundaryLoops, TrapMorphPair, TrapMorphPairScale
 
   type :: TrapMorphStats
      integer(int64) :: loops = 0, collar_polys = 0, out_traps = 0, anomalies = 0
@@ -72,7 +72,13 @@ module TrapMorphModule
 
 contains
 
-  subroutine TrapMorph(traps, ntrap, dE, dN, dW, dS, is_shrink, out_traps, out_n, st, status)
+  !> scale (optional, default 1): the input is first magnified by `scale` (exactly: loop and
+  !> polygon vertices are multiplied after the micro-ear filter, which works on the input grid),
+  !> and the result is on the `scale`-times finer grid. dE..dS are in units of that finer grid.
+  !> drop_kinks (optional, default .false.): also drop snap kinks (see drop_micro_ears). Used only on the
+  !> fused ops' own finer-grid intermediate, never on a layer as given: there KLayout (and the exact sizing of
+  !> that lattice polygon) builds the cut from the kink too, and the single steps must agree with it.
+  subroutine TrapMorph(traps, ntrap, dE, dN, dW, dS, is_shrink, out_traps, out_n, st, status, scale, drop_kinks)
     type(Trapezoid), intent(in) :: traps(:)
     integer(int64), intent(in) :: ntrap, dE, dN, dW, dS
     logical, intent(in) :: is_shrink
@@ -80,6 +86,11 @@ contains
     integer(int64), intent(out) :: out_n
     type(TrapMorphStats), intent(out) :: st
     integer, intent(out) :: status
+    integer(int64), intent(in), optional :: scale
+    logical, intent(in), optional :: drop_kinks
+    logical :: kinks
+    integer(int64) :: ks, nkt, it
+    integer(int64), allocatable :: ktx(:), kty(:)
 
     type(TrapPolys) :: P
     integer(c_int64_t) :: cstat(8)
@@ -98,6 +109,15 @@ contains
     status = 0
     out_n = 0
     t0 = omp_get_wtime()
+    ks = 1
+    if (present(scale)) ks = max(scale, 1_int64)
+    kinks = .false.
+    if (present(drop_kinks)) kinks = drop_kinks
+    if (ks > 1 .and. dE == 0 .and. dN == 0 .and. dW == 0 .and. dS == 0) then
+       status = 2                                  ! a pure magnification is not a morph
+       allocate(out_traps(0))
+       return
+    end if
 
     if (ntrap <= 0) then
        allocate(out_traps(0))
@@ -128,7 +148,7 @@ contains
     allocate(loff(nloop + 1), lx(max(nlvert, 1_int64)), ly(max(nlvert, 1_int64)))
     call ldb_trapset_polys_get(hloops, loff, lx, ly)
     call ldb_trapset_polys_free(hloops)
-    call drop_micro_ears(nloop, loff, lx, ly)
+    call drop_micro_ears(nloop, loff, lx, ly, kinks, nkt, ktx, kty)
 
     cstat = 0
     hpolys = ldb_trapset_polys(ntrap, traps, cstat)
@@ -137,6 +157,11 @@ contains
     allocate(poA(npA + 1), xA(max(nvA, 1_int64)), yA(max(nvA, 1_int64)))
     call ldb_trapset_polys_get(hpolys, poA, xA, yA)
     call ldb_trapset_polys_free(hpolys)
+    if (ks > 1) then                               ! exact magnification onto the finer grid
+       lx = lx * ks; ly = ly * ks
+       xA = xA * ks; yA = yA * ks
+       ktx(1:3 * nkt) = ktx(1:3 * nkt) * ks; kty(1:3 * nkt) = kty(1:3 * nkt) * ks
+    end if
     t1 = omp_get_wtime()
     st%t_loops = t1 - t0
     st%loops = nloop
@@ -160,7 +185,7 @@ contains
     end do
     npC = off_p(nloop + 1)
     nvC = off_v(nloop + 1)
-    allocate(poC(npC + 1), xC(max(nvC, 1_int64)), yC(max(nvC, 1_int64)))
+    allocate(poC(npC + nkt + 1), xC(max(nvC + 3 * nkt, 1_int64)), yC(max(nvC + 3 * nkt, 1_int64)))
     if (npC > 0) then
        !$omp parallel do schedule(dynamic, 256)
        do l = 1, nloop
@@ -169,6 +194,12 @@ contains
        end do
        !$omp end parallel do
     end if
+    do it = 1, nkt                                 ! the triangles of the dropped snap kinks
+       poC(npC + it) = nvC + 3 * (it - 1) + 1
+       xC(nvC + 3 * (it - 1) + 1:nvC + 3 * it) = ktx(3 * it - 2:3 * it)
+       yC(nvC + 3 * (it - 1) + 1:nvC + 3 * it) = kty(3 * it - 2:3 * it)
+    end do
+    npC = npC + nkt; nvC = nvC + 3 * nkt
     poC(npC + 1) = nvC + 1
     deallocate(loff, lx, ly, cnt_p, cnt_v, off_p, off_v)
     t2 = omp_get_wtime()
@@ -209,13 +240,19 @@ contains
   !> slanted edge crosses a horizontal trapezoid cut; their edge directions are meaningless, but a
   !> miter or mode-2 cut built from them reaches up to 1.4 d (KLayout's merge does not keep them).
   !> Only the collar is built from the simplified loops; A itself stays exact.
-  subroutine drop_micro_ears(nloop, loff, lx, ly)
+  !> With kinks = .true. (only the fused ops' finer-grid intermediate) snap kinks are dropped as well.
+  subroutine drop_micro_ears(nloop, loff, lx, ly, kinks, nkt, ktx, kty)
     integer(int64), intent(in) :: nloop
+    logical, intent(in) :: kinks
     integer(int64), intent(inout) :: loff(:), lx(:), ly(:)
-    integer(int64) :: l, a, m, i, k, w, ax, ay, bx, by, cx, cy, e1x, e1y, e2x, e2y
+    integer(int64), intent(out) :: nkt
+    integer(int64), allocatable, intent(inout) :: ktx(:), kty(:)
+    integer(int64) :: l, a, m, i, k, w, ax, ay, bx, by, cx, cy, e1x, e1y, e2x, e2y, s1, s2
     integer(int64), allocatable :: tx(:), ty(:)
-    logical :: changed
+    logical :: changed, ear, kink
     w = 0
+    nkt = 0
+    if (.not. allocated(ktx)) allocate(ktx(48), kty(48))
     do l = 1, nloop
        a = loff(l); m = loff(l + 1) - a
        allocate(tx(m), ty(m))
@@ -234,9 +271,33 @@ contains
              bx = tx(i); by = ty(i)
              cx = tx(mod(i, m) + 1); cy = ty(mod(i, m) + 1)
              e1x = bx - ax; e1y = by - ay; e2x = cx - bx; e2y = cy - by
-             if (m - (i - 1 - k) > 3 .and. e1x * e1x + e1y * e1y <= 4 .and. e2x * e2x + e2y * e2y <= 4 .and. &
-                 abs(e1x * e2y - e1y * e2x) <= 1 .and. e1x * e2x + e1y * e2y < 0) then
+             s1 = e1x * e1x + e1y * e1y; s2 = e2x * e2x + e2y * e2y
+             ear = s1 <= 4 .and. s2 <= 4 .and. abs(e1x * e2y - e1y * e2x) <= 1 .and. e1x * e2x + e1y * e2y < 0
+             ! snap kink: a vertex that lies within 1 unit of the chord (prev, next), turns by less
+             ! than 30 deg, and has one edge at least 4 times shorter than the other (which is >= 10).
+             ! The short edge's direction is a lattice artefact (a slanted edge snapped through a hot
+             ! pixel: (-6,-3) for a true (-6,-3.5)); next to a sharp tip it is the edge the mode-2
+             ! cut is built from, and the cut turns with it (rational golden, fused UNDEROVER of the
+             ! rosette: 35 dbu at d = 500). The vertex is dropped and the triangle (prev, v, next)
+             ! goes into the collar, so GROW = A OR C and SHRINK = A NOT C move by at most 1 unit.
+             ! Real 1-unit jogs (turn 90 deg) and staircases (both edges short) are kept.
+             kink = kinks .and. ((16 * s1 <= s2 .and. s2 >= 100) .or. (16 * s2 <= s1 .and. s1 >= 100)) .and. &
+                    e1x * e2x + e1y * e2y > 0
+             if (kink) then
+                kink = 2.0_real64 * abs(real(e1x * e2y - e1y * e2x, real64)) <= &
+                       sqrt(real(s1, real64) * real(s2, real64)) .and. &
+                       real(e1x * e2y - e1y * e2x, real64)**2 <= &
+                       real(cx - ax, real64)**2 + real(cy - ay, real64)**2
+             end if
+             if (m - (i - 1 - k) > 3 .and. (ear .or. kink)) then
                 changed = .true.          ! drop tx(i)
+                if (kink .and. .not. ear) then
+                   if (3 * (nkt + 1) > size(ktx)) call grow_i64(ktx, kty, 6 * (nkt + 1))
+                   ktx(3 * nkt + 1) = ax; kty(3 * nkt + 1) = ay
+                   ktx(3 * nkt + 2) = bx; kty(3 * nkt + 2) = by
+                   ktx(3 * nkt + 3) = cx; kty(3 * nkt + 3) = cy
+                   nkt = nkt + 1
+                end if
              else
                 k = k + 1; tx(k) = bx; ty(k) = by
              end if
@@ -250,6 +311,14 @@ contains
     end do
     loff(nloop + 1) = w + 1
   end subroutine drop_micro_ears
+
+  subroutine grow_i64(x, y, n)
+    integer(int64), allocatable, intent(inout) :: x(:), y(:)
+    integer(int64), intent(in) :: n
+    integer(int64), allocatable :: t(:)
+    allocate(t(n)); t(1:size(x)) = x; call move_alloc(t, x)
+    allocate(t(n)); t(1:size(y)) = y; call move_alloc(t, y)
+  end subroutine grow_i64
 
   !> Exact oriented boundary loops of a canonical trapezoid set (outer CCW, holes CW), unbridged,
   !> CSR with 1-based offsets: loop l is (lx(i), ly(i)), i = loff(l) .. loff(l+1)-1. Used by the
@@ -277,6 +346,125 @@ contains
     call ldb_trapset_polys_get(h, loff, lx, ly)
     call ldb_trapset_polys_free(h)
   end subroutine TrapBoundaryLoops
+
+  !> Grid refinement of a fused OVERUNDER / UNDEROVER: the largest power of two <= kmax such that
+  !> the magnified input plus the intermediate's reach (<= 2d) stays inside K_SAFE_COORD.
+  function TrapMorphPairScale(traps, ntrap, d, kmax) result(k)
+    use ExactPredicatesModule, only: K_SAFE_COORD
+    type(Trapezoid), intent(in) :: traps(:)
+    integer(int64), intent(in) :: ntrap, d, kmax
+    integer(int64) :: k, i, x1, y1, x2, y2, m
+    m = 0
+    do i = 1, ntrap
+       call trap_mbr(traps(i), x1, y1, x2, y2)
+       m = max(m, abs(x1), abs(y1), abs(x2), abs(y2))
+    end do
+    m = m + 2 * abs(d) + 4
+    k = 1
+    do while (2 * k <= kmax .and. 2 * k * m <= K_SAFE_COORD)
+       k = 2 * k
+    end do
+  end function TrapMorphPairScale
+
+  !> Fused two-step morphology with a k-times finer intermediate (isotropic, d >= 0):
+  !>   shrink_first = .false.: OVERUNDER  (closing) = SHRINK(GROW(A, d), d)
+  !>   shrink_first = .true. : UNDEROVER  (opening) = GROW(SHRINK(A, d), d)
+  !> The plain chain snap-rounds the intermediate to the dbu grid, and the second step amplifies
+  !> that rounding: a sub-dbu gap closed by the rounded GROW becomes a bridge 2d wide after the
+  !> SHRINK, and the rounded direction of a short intermediate edge is offset by d. Here A is
+  !> magnified exactly by k, both steps run on the fine grid (distance k*d), and only the final
+  !> result is rounded back (vertices to the nearest dbu, then one snap-rounded union), so the
+  !> intermediate's rounding error shrinks k-fold. k = 1 is the plain chain.
+  subroutine TrapMorphPair(traps, ntrap, d, shrink_first, k, out_traps, out_n, st, status)
+    type(Trapezoid), intent(in) :: traps(:)
+    integer(int64), intent(in) :: ntrap, d, k
+    logical, intent(in) :: shrink_first
+    type(Trapezoid), allocatable, intent(out) :: out_traps(:)
+    integer(int64), intent(out) :: out_n
+    type(TrapMorphStats), intent(out) :: st
+    integer, intent(out) :: status
+    type(Trapezoid), allocatable :: t1(:), t2(:)
+    type(TrapMorphStats) :: s1, s2
+    integer(int64) :: n1, n2, dk, np, nv, h2, i
+    integer(int64), allocatable :: po(:), px(:), py(:)
+    integer(int64) :: poB(1), xB(1), yB(1)
+    integer(c_int64_t) :: cstat(8)
+    type(c_ptr) :: hp
+    integer(int32) :: ops(1)
+    type(TrapList) :: res(1)
+    type(TrapMergeStats) :: bst
+    real(real64) :: t0, tb
+
+    st = TrapMorphStats(); status = 0; out_n = 0
+    t0 = omp_get_wtime()
+    if (d < 0 .or. k < 1) then
+       status = 2; allocate(out_traps(0)); return
+    end if
+    if (ntrap <= 0 .or. d == 0) then
+       allocate(out_traps(max(ntrap, 0_int64)))
+       if (ntrap > 0) out_traps(1:ntrap) = traps(1:ntrap)
+       out_n = max(ntrap, 0_int64); st%out_traps = out_n
+       return
+    end if
+    dk = d * k
+    call TrapMorph(traps, ntrap, dk, dk, dk, dk, shrink_first, t1, n1, s1, status, scale=k)
+    if (status /= 0) then
+       allocate(out_traps(0)); return
+    end if
+    call TrapMorph(t1, n1, dk, dk, dk, dk, .not. shrink_first, t2, n2, s2, status, drop_kinks = .true.)
+    deallocate(t1)
+    st%loops = s1%loops + s2%loops
+    st%collar_polys = s1%collar_polys + s2%collar_polys
+    st%anomalies = s1%anomalies + s2%anomalies
+    st%t_loops = s1%t_loops + s2%t_loops
+    st%t_collar = s1%t_collar + s2%t_collar
+    st%t_bool = s1%t_bool + s2%t_bool
+    if (status /= 0) then
+       allocate(out_traps(0)); return
+    end if
+    if (k == 1 .or. n2 == 0) then
+       call move_alloc(t2, out_traps); out_n = n2
+       st%out_traps = out_n; st%t_total = omp_get_wtime() - t0
+       return
+    end if
+
+    ! back to the dbu grid: exact polygons of the fine result, every vertex rounded to the nearest
+    ! multiple of k (halves up), then one snap-rounded union (collapsed and folded parts vanish)
+    tb = omp_get_wtime()
+    cstat = 0
+    hp = ldb_trapset_polys(n2, t2, cstat)
+    st%anomalies = st%anomalies + cstat(7)
+    np = ldb_trapset_polys_count(hp, nv)
+    allocate(po(np + 1), px(max(nv, 1_int64)), py(max(nv, 1_int64)))
+    call ldb_trapset_polys_get(hp, po, px, py)
+    call ldb_trapset_polys_free(hp)
+    deallocate(t2)
+    h2 = k / 2
+    !$omp parallel do schedule(static)
+    do i = 1, nv
+       px(i) = (px(i) + h2 - modulo(px(i) + h2, k)) / k
+       py(i) = (py(i) + h2 - modulo(py(i) + h2, k)) / k
+    end do
+    !$omp end parallel do
+    poB(1) = 1; xB(1) = 0; yB(1) = 0
+    ops(1) = TOP_OR
+    bst = TrapMergeStats()
+    call TrapBooleanPolygons(np, po, px, py, 0_int64, poB, xB, yB, 1, ops, res, bst, status)
+    deallocate(po, px, py)
+    st%anomalies = st%anomalies + bst%anomalies
+    st%t_bool = st%t_bool + (omp_get_wtime() - tb)
+    st%t_total = omp_get_wtime() - t0
+    if (status /= 0) then
+       allocate(out_traps(0)); return
+    end if
+    out_n = res(1)%n
+    st%out_traps = out_n
+    if (out_n > 0) then
+       call move_alloc(res(1)%t, out_traps)
+    else
+       allocate(out_traps(0))
+    end if
+  end subroutine TrapMorphPair
 
   pure subroutine edge_offset(dx, dy, dE, dN, dW, dS, iso, is_shrink, ox, oy, nx, ny, elen)
     integer(int64), intent(in) :: dx, dy, dE, dN, dW, dS
