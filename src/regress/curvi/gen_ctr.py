@@ -20,6 +20,10 @@ for L in layers:
     p(f"exec run m:id_bnx_{L} = m:bnx_{L} ^ m:bn_{L}")
     p(f"exec run m:z = m:id_bnx_{L} ASSERT_ZERO m:nothing")
     p(f"exec oasout m:bn_{L} {out}/L{L}_bn.oas 1 0")
+    # our exact union of A (bbox AND A), so GROW/SHRINK can be checked against KLayout sizing of the
+    # same exact input (KLayout's own merge of overlapping rotated raw shapes snaps differently)
+    p(f"exec run m:au_{L} = {B} * {A}")
+    p(f"exec oasout m:au_{L} {out}/L{L}_A.oas 1 0")
     p(f"exec oasout m:id_bnand_{L} {out}/L{L}_id_bnand.oas 1 0")
     p(f"exec oasout m:id_bnor_{L} {out}/L{L}_id_bnor.oas 1 0")
     for k, d in enumerate(dists):

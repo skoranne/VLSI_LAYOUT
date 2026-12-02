@@ -1,0 +1,1947 @@
+{
+ "counts": {
+  "bn": {
+   "OK": 188,
+   "THIN": 24
+  },
+  "bn_and_A": {
+   "OK": 193,
+   "THIN": 19
+  },
+  "bn_or_A_xor_B": {
+   "OK": 189,
+   "THIN": 23
+  },
+  "g_raw": {
+   "OK": 628,
+   "BAD": 7,
+   "ENV": 1
+  },
+  "s_raw": {
+   "OK": 621,
+   "ENV": 4,
+   "BAD": 11
+  },
+  "ou": {
+   "OK": 138,
+   "BAD": 498
+  },
+  "uo": {
+   "OK": 119,
+   "BAD": 517
+  },
+  "g": {
+   "OK": 636
+  },
+  "s": {
+   "OK": 636
+  },
+  "ou_step": {
+   "OK": 635,
+   "BAD": 1
+  },
+  "uo_step": {
+   "OK": 636
+  }
+ },
+ "designs": [
+  {
+   "name": "allangle_polygons",
+   "assert_fail": 0,
+   "rc": "RC 0",
+   "time_s": 17.47,
+   "rss_mb": 163,
+   "layers": 3,
+   "v": {
+    "bn": {
+     "OK": 3
+    },
+    "bn_and_A": {
+     "OK": 3
+    },
+    "bn_or_A_xor_B": {
+     "OK": 3
+    },
+    "g_raw": {
+     "OK": 9
+    },
+    "s_raw": {
+     "OK": 9
+    },
+    "ou": {
+     "OK": 9
+    },
+    "uo": {
+     "OK": 9
+    },
+    "g": {
+     "OK": 9
+    },
+    "s": {
+     "OK": 9
+    },
+    "ou_step": {
+     "OK": 9
+    },
+    "uo_step": {
+     "OK": 9
+    }
+   }
+  },
+  {
+   "name": "cantilever_elliptic_tip",
+   "assert_fail": 0,
+   "rc": "RC 0",
+   "time_s": 13.06,
+   "rss_mb": 115,
+   "layers": 1,
+   "v": {
+    "bn": {
+     "OK": 1
+    },
+    "bn_and_A": {
+     "OK": 1
+    },
+    "bn_or_A_xor_B": {
+     "OK": 1
+    },
+    "g_raw": {
+     "OK": 3
+    },
+    "s_raw": {
+     "OK": 3
+    },
+    "ou": {
+     "OK": 3
+    },
+    "uo": {
+     "BAD": 3
+    },
+    "g": {
+     "OK": 3
+    },
+    "s": {
+     "OK": 3
+    },
+    "ou_step": {
+     "OK": 3
+    },
+    "uo_step": {
+     "OK": 3
+    }
+   }
+  },
+  {
+   "name": "comb_drive",
+   "assert_fail": 0,
+   "rc": "RC 0",
+   "time_s": 40.36,
+   "rss_mb": 237,
+   "layers": 2,
+   "v": {
+    "bn": {
+     "OK": 2
+    },
+    "bn_and_A": {
+     "OK": 2
+    },
+    "bn_or_A_xor_B": {
+     "OK": 2
+    },
+    "g_raw": {
+     "OK": 6
+    },
+    "s_raw": {
+     "OK": 6
+    },
+    "ou": {
+     "OK": 6
+    },
+    "uo": {
+     "OK": 4,
+     "BAD": 2
+    },
+    "g": {
+     "OK": 6
+    },
+    "s": {
+     "OK": 6
+    },
+    "ou_step": {
+     "OK": 6
+    },
+    "uo_step": {
+     "OK": 6
+    }
+   }
+  },
+  {
+   "name": "extrusion_flip",
+   "assert_fail": 0,
+   "rc": "RC 0",
+   "time_s": 12.19,
+   "rss_mb": 127,
+   "layers": 1,
+   "v": {
+    "bn": {
+     "OK": 1
+    },
+    "bn_and_A": {
+     "OK": 1
+    },
+    "bn_or_A_xor_B": {
+     "OK": 1
+    },
+    "g_raw": {
+     "OK": 3
+    },
+    "s_raw": {
+     "OK": 3
+    },
+    "ou": {
+     "OK": 3
+    },
+    "uo": {
+     "BAD": 3
+    },
+    "g": {
+     "OK": 3
+    },
+    "s": {
+     "OK": 3
+    },
+    "ou_step": {
+     "OK": 3
+    },
+    "uo_step": {
+     "OK": 3
+    }
+   }
+  },
+  {
+   "name": "hatch_mixed_edges",
+   "assert_fail": 0,
+   "rc": "RC 0",
+   "time_s": 15.12,
+   "rss_mb": 106,
+   "layers": 1,
+   "v": {
+    "bn": {
+     "OK": 1
+    },
+    "bn_and_A": {
+     "OK": 1
+    },
+    "bn_or_A_xor_B": {
+     "OK": 1
+    },
+    "g_raw": {
+     "OK": 3
+    },
+    "s_raw": {
+     "OK": 3
+    },
+    "ou": {
+     "BAD": 3
+    },
+    "uo": {
+     "BAD": 3
+    },
+    "g": {
+     "OK": 3
+    },
+    "s": {
+     "OK": 3
+    },
+    "ou_step": {
+     "OK": 3
+    },
+    "uo_step": {
+     "OK": 3
+    }
+   }
+  },
+  {
+   "name": "insert_arrays",
+   "assert_fail": 0,
+   "rc": "RC 0",
+   "time_s": 43.15,
+   "rss_mb": 152,
+   "layers": 3,
+   "v": {
+    "bn": {
+     "OK": 3
+    },
+    "bn_and_A": {
+     "OK": 3
+    },
+    "bn_or_A_xor_B": {
+     "OK": 3
+    },
+    "g_raw": {
+     "OK": 9
+    },
+    "s_raw": {
+     "OK": 9
+    },
+    "ou": {
+     "OK": 9
+    },
+    "uo": {
+     "OK": 6,
+     "BAD": 3
+    },
+    "g": {
+     "OK": 9
+    },
+    "s": {
+     "OK": 9
+    },
+    "ou_step": {
+     "OK": 9
+    },
+    "uo_step": {
+     "OK": 9
+    }
+   }
+  },
+  {
+   "name": "involute_gear",
+   "assert_fail": 0,
+   "rc": "RC 0",
+   "time_s": 18.74,
+   "rss_mb": 106,
+   "layers": 1,
+   "v": {
+    "bn": {
+     "OK": 1
+    },
+    "bn_and_A": {
+     "OK": 1
+    },
+    "bn_or_A_xor_B": {
+     "OK": 1
+    },
+    "g_raw": {
+     "OK": 3
+    },
+    "s_raw": {
+     "OK": 3
+    },
+    "ou": {
+     "OK": 2,
+     "BAD": 1
+    },
+    "uo": {
+     "BAD": 3
+    },
+    "g": {
+     "OK": 3
+    },
+    "s": {
+     "OK": 3
+    },
+    "ou_step": {
+     "OK": 3
+    },
+    "uo_step": {
+     "OK": 3
+    }
+   }
+  },
+  {
+   "name": "microfluidic_mixer",
+   "assert_fail": 0,
+   "rc": "RC 0",
+   "time_s": 35.21,
+   "rss_mb": 181,
+   "layers": 1,
+   "v": {
+    "bn": {
+     "OK": 1
+    },
+    "bn_and_A": {
+     "OK": 1
+    },
+    "bn_or_A_xor_B": {
+     "OK": 1
+    },
+    "g_raw": {
+     "OK": 3
+    },
+    "s_raw": {
+     "OK": 3
+    },
+    "ou": {
+     "OK": 3
+    },
+    "uo": {
+     "OK": 1,
+     "BAD": 2
+    },
+    "g": {
+     "OK": 3
+    },
+    "s": {
+     "OK": 3
+    },
+    "ou_step": {
+     "OK": 3
+    },
+    "uo_step": {
+     "OK": 3
+    }
+   }
+  },
+  {
+   "name": "perforated_membrane",
+   "assert_fail": 0,
+   "rc": "RC 0",
+   "time_s": 14.91,
+   "rss_mb": 125,
+   "layers": 1,
+   "v": {
+    "bn": {
+     "OK": 1
+    },
+    "bn_and_A": {
+     "OK": 1
+    },
+    "bn_or_A_xor_B": {
+     "OK": 1
+    },
+    "g_raw": {
+     "OK": 3
+    },
+    "s_raw": {
+     "OK": 3
+    },
+    "ou": {
+     "OK": 3
+    },
+    "uo": {
+     "OK": 1,
+     "BAD": 2
+    },
+    "g": {
+     "OK": 3
+    },
+    "s": {
+     "OK": 3
+    },
+    "ou_step": {
+     "OK": 3
+    },
+    "uo_step": {
+     "OK": 3
+    }
+   }
+  },
+  {
+   "name": "rational_spline_circle",
+   "assert_fail": 0,
+   "rc": "RC 0",
+   "time_s": 11.94,
+   "rss_mb": 118,
+   "layers": 1,
+   "v": {
+    "bn": {
+     "OK": 1
+    },
+    "bn_and_A": {
+     "OK": 1
+    },
+    "bn_or_A_xor_B": {
+     "OK": 1
+    },
+    "g_raw": {
+     "OK": 3
+    },
+    "s_raw": {
+     "OK": 3
+    },
+    "ou": {
+     "OK": 3
+    },
+    "uo": {
+     "BAD": 3
+    },
+    "g": {
+     "OK": 3
+    },
+    "s": {
+     "OK": 3
+    },
+    "ou_step": {
+     "OK": 3
+    },
+    "uo_step": {
+     "OK": 3
+    }
+   }
+  },
+  {
+   "name": "ring_resonator",
+   "assert_fail": 0,
+   "rc": "RC 0",
+   "time_s": 11.72,
+   "rss_mb": 121,
+   "layers": 2,
+   "v": {
+    "bn": {
+     "OK": 2
+    },
+    "bn_and_A": {
+     "OK": 2
+    },
+    "bn_or_A_xor_B": {
+     "OK": 2
+    },
+    "g_raw": {
+     "OK": 6
+    },
+    "s_raw": {
+     "OK": 6
+    },
+    "ou": {
+     "OK": 5,
+     "BAD": 1
+    },
+    "uo": {
+     "BAD": 3,
+     "OK": 3
+    },
+    "g": {
+     "OK": 6
+    },
+    "s": {
+     "OK": 6
+    },
+    "ou_step": {
+     "OK": 6
+    },
+    "uo_step": {
+     "OK": 6
+    }
+   }
+  },
+  {
+   "name": "serpentine_spring",
+   "assert_fail": 0,
+   "rc": "RC 0",
+   "time_s": 14.05,
+   "rss_mb": 118,
+   "layers": 1,
+   "v": {
+    "bn": {
+     "OK": 1
+    },
+    "bn_and_A": {
+     "OK": 1
+    },
+    "bn_or_A_xor_B": {
+     "OK": 1
+    },
+    "g_raw": {
+     "OK": 3
+    },
+    "s_raw": {
+     "OK": 3
+    },
+    "ou": {
+     "OK": 3
+    },
+    "uo": {
+     "BAD": 2,
+     "OK": 1
+    },
+    "g": {
+     "OK": 3
+    },
+    "s": {
+     "OK": 3
+    },
+    "ou_step": {
+     "OK": 3
+    },
+    "uo_step": {
+     "OK": 3
+    }
+   }
+  },
+  {
+   "name": "persian_f10_r0",
+   "assert_fail": 0,
+   "rc": "RC 0",
+   "time_s": 305.85,
+   "rss_mb": 523,
+   "layers": 8,
+   "v": {
+    "bn": {
+     "OK": 8
+    },
+    "bn_and_A": {
+     "OK": 8
+    },
+    "bn_or_A_xor_B": {
+     "OK": 8
+    },
+    "g_raw": {
+     "OK": 24
+    },
+    "s_raw": {
+     "OK": 24
+    },
+    "ou": {
+     "BAD": 24
+    },
+    "uo": {
+     "BAD": 24
+    },
+    "g": {
+     "OK": 24
+    },
+    "s": {
+     "OK": 24
+    },
+    "ou_step": {
+     "OK": 24
+    },
+    "uo_step": {
+     "OK": 24
+    }
+   }
+  },
+  {
+   "name": "persian_f10_r7p3",
+   "assert_fail": 0,
+   "rc": "RC 0",
+   "time_s": 282.3,
+   "rss_mb": 575,
+   "layers": 8,
+   "v": {
+    "bn": {
+     "OK": 8
+    },
+    "bn_and_A": {
+     "OK": 8
+    },
+    "bn_or_A_xor_B": {
+     "OK": 8
+    },
+    "g_raw": {
+     "OK": 24
+    },
+    "s_raw": {
+     "OK": 24
+    },
+    "ou": {
+     "BAD": 23,
+     "OK": 1
+    },
+    "uo": {
+     "BAD": 24
+    },
+    "g": {
+     "OK": 24
+    },
+    "s": {
+     "OK": 24
+    },
+    "ou_step": {
+     "OK": 24
+    },
+    "uo_step": {
+     "OK": 24
+    }
+   }
+  },
+  {
+   "name": "persian_f12_r0",
+   "assert_fail": 0,
+   "rc": "RC 0",
+   "time_s": 240.15,
+   "rss_mb": 606,
+   "layers": 8,
+   "v": {
+    "bn": {
+     "OK": 8
+    },
+    "bn_and_A": {
+     "OK": 8
+    },
+    "bn_or_A_xor_B": {
+     "OK": 8
+    },
+    "g_raw": {
+     "OK": 24
+    },
+    "s_raw": {
+     "OK": 24
+    },
+    "ou": {
+     "BAD": 23,
+     "OK": 1
+    },
+    "uo": {
+     "OK": 1,
+     "BAD": 23
+    },
+    "g": {
+     "OK": 24
+    },
+    "s": {
+     "OK": 24
+    },
+    "ou_step": {
+     "OK": 24
+    },
+    "uo_step": {
+     "OK": 24
+    }
+   }
+  },
+  {
+   "name": "persian_f12_r7p3",
+   "assert_fail": 0,
+   "rc": "RC 0",
+   "time_s": 205.02,
+   "rss_mb": 545,
+   "layers": 8,
+   "v": {
+    "bn": {
+     "OK": 8
+    },
+    "bn_and_A": {
+     "OK": 8
+    },
+    "bn_or_A_xor_B": {
+     "OK": 8
+    },
+    "g_raw": {
+     "OK": 24
+    },
+    "s_raw": {
+     "OK": 24
+    },
+    "ou": {
+     "BAD": 23,
+     "OK": 1
+    },
+    "uo": {
+     "BAD": 24
+    },
+    "g": {
+     "OK": 24
+    },
+    "s": {
+     "OK": 24
+    },
+    "ou_step": {
+     "OK": 24
+    },
+    "uo_step": {
+     "OK": 24
+    }
+   }
+  },
+  {
+   "name": "persian_f16_r0",
+   "assert_fail": 0,
+   "rc": "RC 0",
+   "time_s": 206.87,
+   "rss_mb": 619,
+   "layers": 8,
+   "v": {
+    "bn": {
+     "OK": 8
+    },
+    "bn_and_A": {
+     "OK": 8
+    },
+    "bn_or_A_xor_B": {
+     "OK": 8
+    },
+    "g_raw": {
+     "OK": 24
+    },
+    "s_raw": {
+     "OK": 24
+    },
+    "ou": {
+     "BAD": 22,
+     "OK": 2
+    },
+    "uo": {
+     "BAD": 24
+    },
+    "g": {
+     "OK": 24
+    },
+    "s": {
+     "OK": 24
+    },
+    "ou_step": {
+     "OK": 24
+    },
+    "uo_step": {
+     "OK": 24
+    }
+   }
+  },
+  {
+   "name": "persian_f16_r7p3",
+   "assert_fail": 0,
+   "rc": "RC 0",
+   "time_s": 249.49,
+   "rss_mb": 696,
+   "layers": 8,
+   "v": {
+    "bn": {
+     "OK": 8
+    },
+    "bn_and_A": {
+     "OK": 8
+    },
+    "bn_or_A_xor_B": {
+     "OK": 8
+    },
+    "g_raw": {
+     "OK": 24
+    },
+    "s_raw": {
+     "OK": 24
+    },
+    "ou": {
+     "BAD": 22,
+     "OK": 2
+    },
+    "uo": {
+     "BAD": 24
+    },
+    "g": {
+     "OK": 24
+    },
+    "s": {
+     "OK": 24
+    },
+    "ou_step": {
+     "OK": 24
+    },
+    "uo_step": {
+     "OK": 24
+    }
+   }
+  },
+  {
+   "name": "persian_f5_r0",
+   "assert_fail": 0,
+   "rc": "RC 0",
+   "time_s": 122.78,
+   "rss_mb": 519,
+   "layers": 8,
+   "v": {
+    "bn": {
+     "OK": 8
+    },
+    "bn_and_A": {
+     "OK": 8
+    },
+    "bn_or_A_xor_B": {
+     "OK": 8
+    },
+    "g_raw": {
+     "OK": 24
+    },
+    "s_raw": {
+     "OK": 24
+    },
+    "ou": {
+     "BAD": 24
+    },
+    "uo": {
+     "BAD": 24
+    },
+    "g": {
+     "OK": 24
+    },
+    "s": {
+     "OK": 24
+    },
+    "ou_step": {
+     "OK": 24
+    },
+    "uo_step": {
+     "OK": 24
+    }
+   }
+  },
+  {
+   "name": "persian_f5_r7p3",
+   "assert_fail": 0,
+   "rc": "RC 0",
+   "time_s": 190.32,
+   "rss_mb": 496,
+   "layers": 8,
+   "v": {
+    "bn": {
+     "OK": 8
+    },
+    "bn_and_A": {
+     "OK": 8
+    },
+    "bn_or_A_xor_B": {
+     "OK": 8
+    },
+    "g_raw": {
+     "OK": 24
+    },
+    "s_raw": {
+     "OK": 24
+    },
+    "ou": {
+     "BAD": 23,
+     "OK": 1
+    },
+    "uo": {
+     "BAD": 24
+    },
+    "g": {
+     "OK": 24
+    },
+    "s": {
+     "OK": 24
+    },
+    "ou_step": {
+     "OK": 24
+    },
+    "uo_step": {
+     "OK": 24
+    }
+   }
+  },
+  {
+   "name": "spiral_inductor",
+   "assert_fail": 0,
+   "rc": "RC 0",
+   "time_s": 16.54,
+   "rss_mb": 194,
+   "layers": 1,
+   "v": {
+    "bn": {
+     "OK": 1
+    },
+    "bn_and_A": {
+     "OK": 1
+    },
+    "bn_or_A_xor_B": {
+     "OK": 1
+    },
+    "g_raw": {
+     "OK": 3
+    },
+    "s_raw": {
+     "OK": 3
+    },
+    "ou": {
+     "BAD": 3
+    },
+    "uo": {
+     "BAD": 2,
+     "OK": 1
+    },
+    "g": {
+     "OK": 3
+    },
+    "s": {
+     "OK": 3
+    },
+    "ou_step": {
+     "OK": 3
+    },
+    "uo_step": {
+     "OK": 3
+    }
+   }
+  },
+  {
+   "name": "torsion_mirror",
+   "assert_fail": 0,
+   "rc": "RC 0",
+   "time_s": 15.24,
+   "rss_mb": 142,
+   "layers": 2,
+   "v": {
+    "bn": {
+     "OK": 2
+    },
+    "bn_and_A": {
+     "OK": 2
+    },
+    "bn_or_A_xor_B": {
+     "OK": 2
+    },
+    "g_raw": {
+     "OK": 6
+    },
+    "s_raw": {
+     "OK": 6
+    },
+    "ou": {
+     "BAD": 1,
+     "OK": 5
+    },
+    "uo": {
+     "BAD": 3,
+     "OK": 3
+    },
+    "g": {
+     "OK": 6
+    },
+    "s": {
+     "OK": 6
+    },
+    "ou_step": {
+     "OK": 6
+    },
+    "uo_step": {
+     "OK": 6
+    }
+   }
+  },
+  {
+   "name": "wide_polyline",
+   "assert_fail": 0,
+   "rc": "RC 0",
+   "time_s": 0.5,
+   "rss_mb": 45,
+   "layers": 1,
+   "v": {
+    "bn": {
+     "OK": 1
+    },
+    "bn_and_A": {
+     "OK": 1
+    },
+    "bn_or_A_xor_B": {
+     "OK": 1
+    },
+    "g_raw": {
+     "OK": 3
+    },
+    "s_raw": {
+     "OK": 3
+    },
+    "ou": {
+     "OK": 3
+    },
+    "uo": {
+     "OK": 3
+    },
+    "g": {
+     "OK": 3
+    },
+    "s": {
+     "OK": 3
+    },
+    "ou_step": {
+     "OK": 3
+    },
+    "uo_step": {
+     "OK": 3
+    }
+   }
+  },
+  {
+   "name": "persian_f11_r0",
+   "assert_fail": 0,
+   "rc": "RC 0",
+   "time_s": 262.32,
+   "rss_mb": 754,
+   "layers": 9,
+   "v": {
+    "bn": {
+     "OK": 9
+    },
+    "bn_and_A": {
+     "OK": 9
+    },
+    "bn_or_A_xor_B": {
+     "OK": 9
+    },
+    "g_raw": {
+     "OK": 27
+    },
+    "s_raw": {
+     "OK": 27
+    },
+    "ou": {
+     "BAD": 25,
+     "OK": 2
+    },
+    "uo": {
+     "BAD": 27
+    },
+    "g": {
+     "OK": 27
+    },
+    "s": {
+     "OK": 27
+    },
+    "ou_step": {
+     "OK": 27
+    },
+    "uo_step": {
+     "OK": 27
+    }
+   }
+  },
+  {
+   "name": "persian_f11_r22p5",
+   "assert_fail": 0,
+   "rc": "RC 0",
+   "time_s": 308.85,
+   "rss_mb": 726,
+   "layers": 9,
+   "v": {
+    "bn": {
+     "OK": 9
+    },
+    "bn_and_A": {
+     "OK": 9
+    },
+    "bn_or_A_xor_B": {
+     "OK": 9
+    },
+    "g_raw": {
+     "OK": 27
+    },
+    "s_raw": {
+     "OK": 27
+    },
+    "ou": {
+     "BAD": 26,
+     "OK": 1
+    },
+    "uo": {
+     "BAD": 27
+    },
+    "g": {
+     "OK": 27
+    },
+    "s": {
+     "OK": 27
+    },
+    "ou_step": {
+     "OK": 27
+    },
+    "uo_step": {
+     "OK": 27
+    }
+   }
+  },
+  {
+   "name": "persian_f6_r0",
+   "assert_fail": 0,
+   "rc": "RC 0",
+   "time_s": 265.43,
+   "rss_mb": 460,
+   "layers": 8,
+   "v": {
+    "bn": {
+     "OK": 8
+    },
+    "bn_and_A": {
+     "OK": 8
+    },
+    "bn_or_A_xor_B": {
+     "OK": 8
+    },
+    "g_raw": {
+     "OK": 24
+    },
+    "s_raw": {
+     "OK": 24
+    },
+    "ou": {
+     "BAD": 24
+    },
+    "uo": {
+     "BAD": 24
+    },
+    "g": {
+     "OK": 24
+    },
+    "s": {
+     "OK": 24
+    },
+    "ou_step": {
+     "OK": 24
+    },
+    "uo_step": {
+     "OK": 24
+    }
+   }
+  },
+  {
+   "name": "persian_f6_r7p3",
+   "assert_fail": 0,
+   "rc": "RC 0",
+   "time_s": 230.72,
+   "rss_mb": 446,
+   "layers": 8,
+   "v": {
+    "bn": {
+     "OK": 8
+    },
+    "bn_and_A": {
+     "OK": 8
+    },
+    "bn_or_A_xor_B": {
+     "OK": 8
+    },
+    "g_raw": {
+     "OK": 24
+    },
+    "s_raw": {
+     "OK": 24
+    },
+    "ou": {
+     "BAD": 24
+    },
+    "uo": {
+     "BAD": 24
+    },
+    "g": {
+     "OK": 24
+    },
+    "s": {
+     "OK": 24
+    },
+    "ou_step": {
+     "OK": 24
+    },
+    "uo_step": {
+     "OK": 24
+    }
+   }
+  },
+  {
+   "name": "persian_f7_r0",
+   "assert_fail": 0,
+   "rc": "RC 0",
+   "time_s": 140.15,
+   "rss_mb": 694,
+   "layers": 9,
+   "v": {
+    "bn": {
+     "OK": 9
+    },
+    "bn_and_A": {
+     "OK": 9
+    },
+    "bn_or_A_xor_B": {
+     "OK": 9
+    },
+    "g_raw": {
+     "OK": 27
+    },
+    "s_raw": {
+     "OK": 27
+    },
+    "ou": {
+     "BAD": 27
+    },
+    "uo": {
+     "BAD": 27
+    },
+    "g": {
+     "OK": 27
+    },
+    "s": {
+     "OK": 27
+    },
+    "ou_step": {
+     "OK": 27
+    },
+    "uo_step": {
+     "OK": 27
+    }
+   }
+  },
+  {
+   "name": "persian_f7_r22p5",
+   "assert_fail": 0,
+   "rc": "RC 0",
+   "time_s": 149.01,
+   "rss_mb": 632,
+   "layers": 9,
+   "v": {
+    "bn": {
+     "OK": 9
+    },
+    "bn_and_A": {
+     "OK": 9
+    },
+    "bn_or_A_xor_B": {
+     "OK": 9
+    },
+    "g_raw": {
+     "OK": 27
+    },
+    "s_raw": {
+     "OK": 27
+    },
+    "ou": {
+     "BAD": 27
+    },
+    "uo": {
+     "BAD": 27
+    },
+    "g": {
+     "OK": 27
+    },
+    "s": {
+     "OK": 27
+    },
+    "ou_step": {
+     "OK": 27
+    },
+    "uo_step": {
+     "OK": 27
+    }
+   }
+  },
+  {
+   "name": "persian_f7_r7p3",
+   "assert_fail": 0,
+   "rc": "RC 0",
+   "time_s": 170.04,
+   "rss_mb": 542,
+   "layers": 8,
+   "v": {
+    "bn": {
+     "OK": 8
+    },
+    "bn_and_A": {
+     "OK": 8
+    },
+    "bn_or_A_xor_B": {
+     "OK": 8
+    },
+    "g_raw": {
+     "OK": 24
+    },
+    "s_raw": {
+     "OK": 24
+    },
+    "ou": {
+     "BAD": 24
+    },
+    "uo": {
+     "BAD": 24
+    },
+    "g": {
+     "OK": 24
+    },
+    "s": {
+     "OK": 24
+    },
+    "ou_step": {
+     "OK": 24
+    },
+    "uo_step": {
+     "OK": 24
+    }
+   }
+  },
+  {
+   "name": "persian_f8_r0",
+   "assert_fail": 0,
+   "rc": "RC 0",
+   "time_s": 167.72,
+   "rss_mb": 537,
+   "layers": 8,
+   "v": {
+    "bn": {
+     "OK": 8
+    },
+    "bn_and_A": {
+     "OK": 8
+    },
+    "bn_or_A_xor_B": {
+     "OK": 8
+    },
+    "g_raw": {
+     "OK": 24
+    },
+    "s_raw": {
+     "OK": 24
+    },
+    "ou": {
+     "BAD": 24
+    },
+    "uo": {
+     "BAD": 24
+    },
+    "g": {
+     "OK": 24
+    },
+    "s": {
+     "OK": 24
+    },
+    "ou_step": {
+     "OK": 24
+    },
+    "uo_step": {
+     "OK": 24
+    }
+   }
+  },
+  {
+   "name": "persian_f8_r7p3",
+   "assert_fail": 0,
+   "rc": "RC 0",
+   "time_s": 187.84,
+   "rss_mb": 568,
+   "layers": 8,
+   "v": {
+    "bn": {
+     "OK": 8
+    },
+    "bn_and_A": {
+     "OK": 8
+    },
+    "bn_or_A_xor_B": {
+     "OK": 8
+    },
+    "g_raw": {
+     "OK": 24
+    },
+    "s_raw": {
+     "OK": 24
+    },
+    "ou": {
+     "BAD": 24
+    },
+    "uo": {
+     "BAD": 24
+    },
+    "g": {
+     "OK": 24
+    },
+    "s": {
+     "OK": 24
+    },
+    "ou_step": {
+     "OK": 24
+    },
+    "uo_step": {
+     "OK": 24
+    }
+   }
+  },
+  {
+   "name": "SDT16S_R000_W0",
+   "assert_fail": 0,
+   "rc": "RC 0",
+   "time_s": 5.55,
+   "rss_mb": 93,
+   "layers": 5,
+   "v": {
+    "bn": {
+     "OK": 5
+    },
+    "bn_and_A": {
+     "OK": 5
+    },
+    "bn_or_A_xor_B": {
+     "OK": 5
+    },
+    "g_raw": {
+     "OK": 15
+    },
+    "s_raw": {
+     "OK": 15
+    },
+    "ou": {
+     "OK": 15
+    },
+    "uo": {
+     "OK": 15
+    },
+    "g": {
+     "OK": 15
+    },
+    "s": {
+     "OK": 15
+    },
+    "ou_step": {
+     "OK": 15
+    },
+    "uo_step": {
+     "OK": 15
+    }
+   }
+  },
+  {
+   "name": "SDT16S_R000_W1",
+   "assert_fail": 0,
+   "rc": "RC 0",
+   "time_s": 6.83,
+   "rss_mb": 106,
+   "layers": 5,
+   "v": {
+    "bn": {
+     "OK": 5
+    },
+    "bn_and_A": {
+     "OK": 5
+    },
+    "bn_or_A_xor_B": {
+     "OK": 5
+    },
+    "g_raw": {
+     "OK": 15
+    },
+    "s_raw": {
+     "OK": 15
+    },
+    "ou": {
+     "OK": 15
+    },
+    "uo": {
+     "OK": 15
+    },
+    "g": {
+     "OK": 15
+    },
+    "s": {
+     "OK": 15
+    },
+    "ou_step": {
+     "OK": 15
+    },
+    "uo_step": {
+     "OK": 15
+    }
+   }
+  },
+  {
+   "name": "SDT16S_R007_W0",
+   "assert_fail": 0,
+   "rc": "RC 0",
+   "time_s": 68.45,
+   "rss_mb": 276,
+   "layers": 5,
+   "v": {
+    "bn": {
+     "THIN": 3,
+     "OK": 2
+    },
+    "bn_and_A": {
+     "OK": 3,
+     "THIN": 2
+    },
+    "bn_or_A_xor_B": {
+     "THIN": 3,
+     "OK": 2
+    },
+    "g_raw": {
+     "OK": 15
+    },
+    "s_raw": {
+     "OK": 15
+    },
+    "ou": {
+     "OK": 7,
+     "BAD": 8
+    },
+    "uo": {
+     "OK": 12,
+     "BAD": 3
+    },
+    "g": {
+     "OK": 15
+    },
+    "s": {
+     "OK": 15
+    },
+    "ou_step": {
+     "OK": 15
+    },
+    "uo_step": {
+     "OK": 15
+    }
+   }
+  },
+  {
+   "name": "SDT16S_R007_W1",
+   "assert_fail": 0,
+   "rc": "RC 0",
+   "time_s": 85.81,
+   "rss_mb": 206,
+   "layers": 5,
+   "v": {
+    "bn": {
+     "THIN": 3,
+     "OK": 2
+    },
+    "bn_and_A": {
+     "OK": 3,
+     "THIN": 2
+    },
+    "bn_or_A_xor_B": {
+     "THIN": 3,
+     "OK": 2
+    },
+    "g_raw": {
+     "OK": 15
+    },
+    "s_raw": {
+     "ENV": 2,
+     "OK": 12,
+     "BAD": 1
+    },
+    "ou": {
+     "OK": 6,
+     "BAD": 9
+    },
+    "uo": {
+     "BAD": 6,
+     "OK": 9
+    },
+    "g": {
+     "OK": 15
+    },
+    "s": {
+     "OK": 15
+    },
+    "ou_step": {
+     "OK": 15
+    },
+    "uo_step": {
+     "OK": 15
+    }
+   }
+  },
+  {
+   "name": "SDT16S_R022_W0",
+   "assert_fail": 0,
+   "rc": "RC 0",
+   "time_s": 103.45,
+   "rss_mb": 248,
+   "layers": 5,
+   "v": {
+    "bn": {
+     "OK": 3,
+     "THIN": 2
+    },
+    "bn_and_A": {
+     "OK": 3,
+     "THIN": 2
+    },
+    "bn_or_A_xor_B": {
+     "OK": 3,
+     "THIN": 2
+    },
+    "g_raw": {
+     "OK": 14,
+     "BAD": 1
+    },
+    "s_raw": {
+     "OK": 15
+    },
+    "ou": {
+     "OK": 5,
+     "BAD": 10
+    },
+    "uo": {
+     "OK": 8,
+     "BAD": 7
+    },
+    "g": {
+     "OK": 15
+    },
+    "s": {
+     "OK": 15
+    },
+    "ou_step": {
+     "OK": 15
+    },
+    "uo_step": {
+     "OK": 15
+    }
+   }
+  },
+  {
+   "name": "SDT16S_R022_W1",
+   "assert_fail": 0,
+   "rc": "RC 0",
+   "time_s": 81.02,
+   "rss_mb": 271,
+   "layers": 5,
+   "v": {
+    "bn": {
+     "THIN": 3,
+     "OK": 2
+    },
+    "bn_and_A": {
+     "OK": 3,
+     "THIN": 2
+    },
+    "bn_or_A_xor_B": {
+     "THIN": 3,
+     "OK": 2
+    },
+    "g_raw": {
+     "OK": 15
+    },
+    "s_raw": {
+     "BAD": 3,
+     "OK": 12
+    },
+    "ou": {
+     "OK": 5,
+     "BAD": 10
+    },
+    "uo": {
+     "OK": 8,
+     "BAD": 7
+    },
+    "g": {
+     "OK": 15
+    },
+    "s": {
+     "OK": 15
+    },
+    "ou_step": {
+     "OK": 15
+    },
+    "uo_step": {
+     "OK": 15
+    }
+   }
+  },
+  {
+   "name": "SDT16S_R037_W0",
+   "assert_fail": 0,
+   "rc": "RC 0",
+   "time_s": 82.48,
+   "rss_mb": 235,
+   "layers": 5,
+   "v": {
+    "bn": {
+     "THIN": 4,
+     "OK": 1
+    },
+    "bn_and_A": {
+     "THIN": 3,
+     "OK": 2
+    },
+    "bn_or_A_xor_B": {
+     "THIN": 4,
+     "OK": 1
+    },
+    "g_raw": {
+     "OK": 15
+    },
+    "s_raw": {
+     "BAD": 3,
+     "OK": 12
+    },
+    "ou": {
+     "OK": 6,
+     "BAD": 9
+    },
+    "uo": {
+     "BAD": 9,
+     "OK": 6
+    },
+    "g": {
+     "OK": 15
+    },
+    "s": {
+     "OK": 15
+    },
+    "ou_step": {
+     "OK": 15
+    },
+    "uo_step": {
+     "OK": 15
+    }
+   }
+  },
+  {
+   "name": "SDT16S_R037_W1",
+   "assert_fail": 0,
+   "rc": "RC 0",
+   "time_s": 78.16,
+   "rss_mb": 260,
+   "layers": 5,
+   "v": {
+    "bn": {
+     "THIN": 3,
+     "OK": 2
+    },
+    "bn_and_A": {
+     "OK": 3,
+     "THIN": 2
+    },
+    "bn_or_A_xor_B": {
+     "THIN": 3,
+     "OK": 2
+    },
+    "g_raw": {
+     "OK": 15
+    },
+    "s_raw": {
+     "BAD": 1,
+     "ENV": 1,
+     "OK": 13
+    },
+    "ou": {
+     "OK": 5,
+     "BAD": 10
+    },
+    "uo": {
+     "BAD": 9,
+     "OK": 6
+    },
+    "g": {
+     "OK": 15
+    },
+    "s": {
+     "OK": 15
+    },
+    "ou_step": {
+     "OK": 15
+    },
+    "uo_step": {
+     "OK": 15
+    }
+   }
+  },
+  {
+   "name": "SDT16S_R045_W0",
+   "assert_fail": 0,
+   "rc": "RC 0",
+   "time_s": 101.72,
+   "rss_mb": 219,
+   "layers": 5,
+   "v": {
+    "bn": {
+     "THIN": 3,
+     "OK": 2
+    },
+    "bn_and_A": {
+     "THIN": 3,
+     "OK": 2
+    },
+    "bn_or_A_xor_B": {
+     "OK": 3,
+     "THIN": 2
+    },
+    "g_raw": {
+     "OK": 13,
+     "BAD": 2
+    },
+    "s_raw": {
+     "OK": 14,
+     "BAD": 1
+    },
+    "ou": {
+     "BAD": 11,
+     "OK": 4
+    },
+    "uo": {
+     "BAD": 11,
+     "OK": 4
+    },
+    "g": {
+     "OK": 15
+    },
+    "s": {
+     "OK": 15
+    },
+    "ou_step": {
+     "OK": 15
+    },
+    "uo_step": {
+     "OK": 15
+    }
+   }
+  },
+  {
+   "name": "SDT16S_R045_W1",
+   "assert_fail": 0,
+   "rc": "RC 0",
+   "time_s": 83.65,
+   "rss_mb": 263,
+   "layers": 5,
+   "v": {
+    "bn": {
+     "THIN": 3,
+     "OK": 2
+    },
+    "bn_and_A": {
+     "THIN": 3,
+     "OK": 2
+    },
+    "bn_or_A_xor_B": {
+     "THIN": 3,
+     "OK": 2
+    },
+    "g_raw": {
+     "OK": 10,
+     "BAD": 4,
+     "ENV": 1
+    },
+    "s_raw": {
+     "BAD": 2,
+     "OK": 12,
+     "ENV": 1
+    },
+    "ou": {
+     "BAD": 13,
+     "OK": 2
+    },
+    "uo": {
+     "BAD": 12,
+     "OK": 3
+    },
+    "g": {
+     "OK": 15
+    },
+    "s": {
+     "OK": 15
+    },
+    "ou_step": {
+     "OK": 14,
+     "BAD": 1
+    },
+    "uo_step": {
+     "OK": 15
+    }
+   }
+  }
+ ],
+ "stages": [
+  {
+   "label": "82b7328\n(KLayout-merged ref.)",
+   "bad": 43
+  },
+  {
+   "label": "+notch, ears,\nsub-dbu holes",
+   "bad": 60
+  },
+  {
+   "label": "exact-loop ref.,\nholes reverted",
+   "bad": 27
+  },
+  {
+   "label": "final: spike-only ears,\nexact-A ref.",
+   "bad": 1
+  }
+ ]
+}

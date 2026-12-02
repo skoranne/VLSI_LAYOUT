@@ -61,7 +61,7 @@ test_compact_wire.o: compact_wire.o compact_layer.o geometry.o
 property_table.o: geometry.o datastructures.o compact_layer.o
 fascl.o: design.o property_table.o pnummerge.o trap_pnum.o trapezoid.o
 fascl_connect.o: fascl.o design.o property_table.o tech_stacks.o commonmodule.o trapezoid.o
-prop_oasis.o: fascl.o design.o property_table.o anyangle_ops.o
+prop_oasis.o: fascl.o design.o property_table.o anyangle_ops.o trap_morph.o
 tech_stacks.o: hashtable.o
 
 # Any-angle exact kernel (wide_int: portable int128; exact_predicates: orientation, hot pixels)

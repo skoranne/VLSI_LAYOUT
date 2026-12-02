@@ -35,7 +35,7 @@ The contributions of $A$ and $B$ are packed into one 64-bit word, $w = w_A + 2^{
 
 \section{Step 2: Joint Hobby Snap Rounding}
 
-The crossing of two lattice segments is a rational point (\texttt{×} in Figure~\ref{fig:aa_snap}a). The engine never stores it.
+The crossing of two lattice segments is a rational point ($\times$ in Figure~\ref{fig:aa_snap}a). The engine never stores it.
 
 \texttt{TrapSnapRound} works in four stages:
 \begin{enumerate}
@@ -189,7 +189,7 @@ $2A$(\textsc{xor}) & 1432 & 1402 & 1237 & 1147 & 1176 & 1297 \\
 
 \section{Real Rotated Layout}
 
-Figure~\ref{fig:aa_real} applies the same pipeline to an 8\,µm $\times$ 7\,µm window of the SKY130 design \texttt{SDT16S} rotated by $15^\circ$ and by $30^\circ$. The two layers are 65/20 (diffusion, $A$) and 66/20 (polysilicon, $B$).
+Figure~\ref{fig:aa_real} applies the same pipeline to an 8\,$\mu$m $\times$ 7\,$\mu$m window of the SKY130 design \texttt{SDT16S} rotated by $15^\circ$ and by $30^\circ$. The two layers are 65/20 (diffusion, $A$) and 66/20 (polysilicon, $B$).
 
 Polygons whose bounding box meets the window are loaded unmerged, exactly as the full-design run reads them. A single joint snap rounding and one multi-op sweep produce all five results:
 \begin{itemize}

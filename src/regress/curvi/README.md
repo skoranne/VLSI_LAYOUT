@@ -59,7 +59,33 @@ Verdicts in kl.log:
 - `OK`: exact for bn; for the other ops, the XOR is nowhere wider than 1 dbu (wide1 = 0).
 - `THIN`: bn is not exact, but its XOR is nowhere wider than 2 dbu. This happens only when the raw input
   shapes overlap (see the `input_overlap` INFO line): their union has off-grid intersection points.
-- `BAD`: anything else.
+- `ENV` (g, s, ou_step and uo_step only): the strict check fails, but the result lies inside the KLayout envelope
+  `op(X sized -1) <= ours <= op(X sized +1)`, allowing 1 dbu. Here op is the operation (monotone) and X is its input.
+  This is the 1-dbu uncertainty of snap rounding. KLayout's merge of our exact trapezoid output moves sub-dbu
+  features by up to 1 dbu, and not consistently: the same 1-dbu ear is kept on one side of a symmetric design
+  and dropped on the mirrored side, and a 99 dbu² needle gap between two trapezoids is filled. Sizing then
+  turns that 1-dbu move into a difference about d in size. A real corner bug, such as a wrong tip reach or a
+  kink notch, still fails the envelope.
+- `BAD`: anything else; when the envelope was tried, the line also gives `env_wide1`.
+
+**Reading our output.** `run_morph.sh` runs MAGPARSER with `MAGPARSER_OAS_LOOPS=1`: every any-angle output
+layer is written as the engine's exact boundary loops (outer loops on datatype 0, hole loops on datatype 1)
+instead of trapezoids, so KLayout's own merge (which moves sub-dbu features by 1 dbu, see above) never touches
+our result. Loops never cross, so the layer is their **even-odd** fill: `kl_loops.py:loops_region` (KLayout's
+`merged(false, k)` keeps wrap count >= max(k,1), so the odd counts are k = 1, 3, 5, ...). "Outer NOT holes" is
+wrong: it deletes islands inside holes. `loops_shifted(o, +-1)` moves every loop by 1 dbu before any merge;
+it gives the envelope bounds when the input X is one of our loop files.
+
+**References.**
+- `g`, `s`: KLayout `sized(+-d)` of *our exact union* of A (`L<n>_A.oas` = B * A, written by the CTR), after
+  the engine's micro-ear rule. `g_raw`, `s_raw`: against KLayout's own merge of the raw shapes; informational,
+  because on overlapping rotated shapes the two merges round off-grid intersections differently.
+- `ou_step`, `uo_step`: KLayout's second step applied to our intermediate g / s, same ear rule.
+
+The micro-ear rule (`kl_ears.py`, the same as `drop_micro_ears` in `trap_morph.f90`): drop a vertex whose two
+edges are both at most 2 dbu long, whose |cross| is at most 1, and whose turn exceeds 90 degrees (dot < 0).
+Without the turn condition the gentle 1-dbu steps of rounded tips would be removed too. (A sub-dbu hole rule
+was tried and reverted: it made things worse.)
 
 **Judge by `ou_step`/`uo_step`, not by `ou`/`uo`.** Under snap rounding the composite is chaotic: a sub-dbu
 sliver that survives one engine's first step but not the other's is blown up to about d by the second step.
@@ -74,4 +100,6 @@ Examples:
     ./run_morph.sh OUT persian/*.oas persian_shadow/*.oas dxfout/*.oas
     SEL=66/20,65/20,67/20,68/20,69/20 DISTS="0.05 0.1 0.3" ./run_morph.sh OUT clips/SDT16S_R0*_W*.oas
 
-The results of the 2026-12-01 sweep (43 designs) are in the commit message that added this section.
+Results of the 2026-12-01 sweep (42 designs, 2544 single-step checks, 1 BAD), the figures, and an explanation of
+every corner case: chapter "Morphology on Curvilinear Designs" of `ANYANGLE_ENGINE_GUIDE.pdf`
+(`docs/anyangle/ch04b_morph_validation.tex`, data in `docs/anyangle/figs/morph/`).
