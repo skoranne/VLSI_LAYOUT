@@ -157,6 +157,7 @@ contains
     ! For each layer (from 1 to MAX_LAYERS), array of Box objects
     ! The allocation occurs at initialization time, making subsequent box insertions
     ! into layers very fast as they simply require array indexing rather than memory allocation
+    call ResetPeakMemory()
     call StartMarkTime("ReadDB")
     write (*,*) '+-----------------------------------------------------------------+'
     allocate(load_design%layers(MAX_LAYERS))
@@ -364,6 +365,7 @@ contains
     end do
     call system_clock(count_rate=clock_rate)
 
+    call ResetPeakMemory()
     call StartMarkTime("SortBuildRTree")
     call cpu_time(t1)
     call system_clock(count=start_tick)
@@ -402,6 +404,7 @@ contains
     end do tree_check_loop
     write (*,*) '+--------------------------------------------------+'
     call StopMarkTime("TreeCheckLoop")
+    call ResetPeakMemory()
     call StartMarkTime("PNumLoop")
     write (*,*) '+-----------------------------------------------------------------------------+'
     write(*,'(A8,3(A12),A5,A30)') 'Layer','Polygons','Rects','Total','ST','RTree CPU and REAL time'
@@ -541,6 +544,7 @@ contains
     write (*,*) '+-----------------------------------------------------------------+'
     write(*,*) ''
     if( CompactLayersEnabled() ) then
+       call ResetPeakMemory()
        call StartMarkTime("CompactLoad")
        do i = 1, nL
           call LayerCompact( layers(i) )

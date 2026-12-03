@@ -40,6 +40,8 @@ module ControlModule
   use AnyAngleOpsModule
   use ArrayStmtModule, only: ArrayDeclToHier
   use TrapCompactModule, only: TrapColdBytes
+  use CompactLayerModule, only: CompactLayer, CompactDecodeBlocks, CompactBytes, K_CL_BLOCK
+  use GeometryModule, only: Box
   use iso_fortran_env, only: int32, int64, real64
   implicit none
   public :: ParseControlFile, GetLayerFromDBName
@@ -374,7 +376,11 @@ contains
     end if
     n = lyr%n_used
     hsum = 0; hxor = 0; area = 0
-    if( n > 0 .and. allocated( lyr%layer_boxes ) ) then
+    if( lyr%is_compact ) then
+       !> compact (possibly multi-part) layer: digest the decoded boxes block by block, so the
+       !> digest describes the geometry whatever its representation (it used to print n=0)
+       call compact_digest( lyr, n, area, hsum, hxor )
+    else if( n > 0 .and. allocated( lyr%layer_boxes ) ) then
        do i = 1, n
           associate( b => lyr%layer_boxes(i) )
             area = area + int(b%x2 - b%x1, int64) * int(b%y2 - b%y1, int64)
@@ -392,6 +398,53 @@ contains
     write(*,'(A,I0,A,A,A,I0,A,I0,A,I0,A,I0)') 'LAYER_DIGEST line=', line_no, ' layer=', lname, &
          ' n=', n, ' area=', area, ' hsum=', hsum, ' hxor=', hxor
   end subroutine PrintLayerDigest
+
+  !> PrintLayerDigest of a compact layer (all parts), without expanding it: blocks are decoded
+  !> one at a time per thread. Same per-box hash and the same (n, area, hsum mod 2**48, hxor).
+  subroutine compact_digest( lyr, n, area, hsum, hxor )
+    type(Layer), intent(in), target :: lyr
+    integer(kind=int64), intent(out) :: n, area, hsum, hxor
+    integer(kind=int64), parameter :: M32 = int(z'FFFFFFFF', int64), M48 = int(z'FFFFFFFFFFFF', int64)
+    integer :: ip, np
+    integer(kind=int64) :: k, i, nout, h, bs, ba, bx
+    type(CompactLayer), pointer :: cp
+    type(Box) :: buf(K_CL_BLOCK)
+    n = 0; area = 0; hsum = 0; hxor = 0
+    np = 1
+    if( allocated( lyr%cextra ) ) np = 1 + size( lyr%cextra )
+    do ip = 1, np
+       if( ip == 1 ) then
+          cp => lyr%compact
+       else
+          cp => lyr%cextra(ip-1)
+       end if
+       n = n + cp%n
+       bs = 0; ba = 0; bx = 0
+       !$omp parallel do private(k, i, nout, h, buf) reduction(+:ba) reduction(+:bs) reduction(ieor:bx) &
+       !$omp   schedule(dynamic, 256)
+       do k = 1, cp%nblk
+          call CompactDecodeBlocks( cp, k, k, buf, nout )
+          do i = 1, nout
+             associate( b => buf(i) )
+               ba = ba + int(b%x2 - b%x1, int64) * int(b%y2 - b%y1, int64)
+               h = iand( int(b%x1, int64) * 73856093_int64, M32 )
+               h = iand( ieor( h, int(b%y1, int64) * 19349663_int64 ) * 83492791_int64, M32 )
+               h = iand( ieor( h, int(b%x2, int64) * 2654435761_int64 ) * 40503_int64, M32 )
+               h = iand( ieor( h, int(b%y2, int64) * 2246822519_int64 ), M32 )
+               h = iand( ieor( h, ishft( h, -15 ) ) * 668265263_int64, M32 )
+               h = ieor( h, ishft( h, -13 ) )
+             end associate
+             bs = bs + h            !> < 2**32 per box: no int64 overflow below 2**31 boxes
+             bx = ieor( bx, h )
+          end do
+          bs = iand( bs, M48 )      !> keep the private partial sum small (sum is mod 2**48)
+       end do
+       !$omp end parallel do
+       area = area + ba
+       hsum = iand( hsum + iand( bs, M48 ), M48 )
+       hxor = ieor( hxor, bx )
+    end do
+  end subroutine compact_digest
 
   !> `exec measure` of one db:layer reference: heal (PreprocessLayer) when needed, then print
   !> MEASURE line=<n> layer=<ref> boxes= polygons= holes= vertices= area= perimeter= time=
@@ -736,6 +789,7 @@ contains
        line_number = line_number+1
        ! Check if line is empty or contains only spaces
        if (len_trim(line) == 0) cycle
+       call ResetPeakMemory()   !> the HWM printed by this line's StopMarkTime is its true peak
        if( compact_on ) call enforce_compact_budget( design_dbs, db_count, compact_budget )
        line = adjustl(line)       ! Remove leading whitespace
        if (len(line) == 0) cycle  ! Skip empty lines
@@ -2923,9 +2977,9 @@ contains
     type(Design), intent(in), target :: dbs(:)
     integer, intent(in) :: ndb
     integer(kind=int64), intent(in) :: budget_total
-    integer(kind=int64) :: tw, tc, rw, bx, nl
-    integer :: d, l
-    tw = 0; tc = 0; rw = 0; bx = 0; nl = 0
+    integer(kind=int64) :: tw, tc, rw, bx, nl, cb, vm, rss
+    integer :: d, l, ip
+    tw = 0; tc = 0; rw = 0; bx = 0; nl = 0; cb = 0
     do d = 1, min( ndb, size(dbs) )
        if( .not. allocated( dbs(d)%layers ) ) cycle
        do l = 1, size( dbs(d)%layers )
@@ -2934,12 +2988,20 @@ contains
             if( L_%is_tcold ) tc = tc + TrapColdBytes( L_%tcold )
             if( allocated( L_%raw_x ) ) rw = rw + 8_int64 * size( L_%raw_x, kind=int64 )
             bx = bx + LayerExpandedBytes( L_ )
-            if( allocated( L_%traps ) .or. L_%is_tcold .or. L_%n_used > 0 ) nl = nl + 1
+            if( L_%is_compact .or. L_%compact_shadow ) cb = cb + CompactBytes( L_%compact )
+            if( allocated( L_%cextra ) ) then
+               do ip = 1, size( L_%cextra )
+                  cb = cb + CompactBytes( L_%cextra(ip) )
+               end do
+            end if
+            if( allocated( L_%traps ) .or. L_%is_tcold .or. L_%n_used > 0 .or. L_%is_compact ) nl = nl + 1
           end associate
        end do
     end do
-    write(*,'(A,I0,A,5(F0.2,A),I0)') 'MEMREPORT layers=', nl, ' traps_warm=', tw/1.0d9, ' GB cold=', tc/1.0d9, &
-         ' GB raw=', rw/1.0d9, ' GB boxes=', bx/1.0d9, ' GB counted=', budget_total/1.0d9, ' GB', 0
+    call ReadProcessMemoryUsage( vm, rss )
+    write(*,'(A,I0,A,7(F0.2,A))') 'MEMREPORT layers=', nl, ' traps_warm=', tw/1.0d9, ' GB cold=', tc/1.0d9, &
+         ' GB raw=', rw/1.0d9, ' GB boxes=', bx/1.0d9, ' GB compact=', cb/1.0d9, ' GB counted=', budget_total/1.0d9, &
+         ' GB rss=', rss*1024.0d0/1.0d9, ' GB'
   end subroutine mem_report
 
   !> True for the dummy operand of unary ops: `nothing` or `<db>:nothing` (any db name,
