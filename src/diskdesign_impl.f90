@@ -27,7 +27,7 @@ contains
     type(Layer), intent(inout), target :: input_layer
     real(kind=real64)           :: t_start, t_phase
     integer(kind=int64)         :: total_nodes, num_squares, n_used, i
-    logical                     :: dominated_by_squares
+    logical                     :: dominated_by_squares, sorted_on_gpu
     dominated_by_squares = .false.
 
     if (profiling_enabled) t_start = get_cpu_time()
@@ -61,29 +61,32 @@ contains
        if( num_squares*1.0_real64 / (n_used*1.0_real64) > K_SQUARE_DOMINATION_THRESHOLD ) then
           dominated_by_squares = .true.
        end if
-#if defined(MAGPARSER_OFFLOAD)
-       t_phase = PhaseBegin('load.sort_gpu')
-       call SortBoxesDirect( input_layer%layer_boxes, int( n_used, kind=int64 ) )
-       call PhaseEnd('load.sort_gpu', t_phase, n_used)
-#else
-       if( dominated_by_squares ) then
-          if( size( input_layer%layer_boxes, kind=int64 ) == n_used ) then
-             call MortonSort( input_layer%layer_boxes )
-          else
-             block
-               type(Box), allocatable :: sort_boxes(:)
-               allocate( sort_boxes(n_used) )
-               sort_boxes = input_layer%layer_boxes(1:n_used)
-               call MortonSort( sort_boxes )
-               call move_alloc( from=sort_boxes, to=input_layer%layer_boxes )
-               input_layer%n_alloc = n_used
-             end block
-          end if
-       else
-          ! omt_pack sorts the slice in place without copying the full layer
-          call omt_pack( input_layer%layer_boxes(1:n_used), K_LEAF_CAPACITY )
+       ! Large layers: Thrust Morton sort on the device (any shape mix; much faster than the
+       ! host OMT packing). The device is used only when the offload policy allows it
+       ! (GpuSortAllowed: not OMP_TARGET_OFFLOAD=DISABLED, device present, n large enough);
+       ! a device failure (e.g. OOM on a shared GB10) falls back to the host sort below.
+       sorted_on_gpu = .false.
+       if( GpuSortAllowed( n_used ) ) then
+          t_phase = PhaseBegin('load.sort_gpu')
+          sorted_on_gpu = TrySortBoxesDirectGPU( input_layer%layer_boxes, n_used )
+          call PhaseEnd('load.sort_gpu', t_phase, n_used)
        end if
+       if( .not. sorted_on_gpu ) then
+          t_phase = PhaseBegin('load.sort_cpu')
+#if defined(MAGPARSER_OFFLOAD)
+          ! Offload builds load in Morton order in both modes, as they always did (the GPU
+          ! sort ran even under OMP_TARGET_OFFLOAD=DISABLED): same order, same R-trees,
+          ! whether the sort ran on the device or here. Non-offload builds are unchanged.
+          dominated_by_squares = .true.
 #endif
+          if( dominated_by_squares ) then
+             call SortBoxesHost( input_layer%layer_boxes, n_used )
+          else
+             ! omt_pack sorts the slice in place without copying the full layer
+             call omt_pack( input_layer%layer_boxes(1:n_used), K_LEAF_CAPACITY )
+          end if
+          call PhaseEnd('load.sort_cpu', t_phase, n_used)
+       end if
        call LayerMark( input_layer, LAYER_STATE_SORT )
     end if
     ! Boxes may have been sorted above and the tree is replaced: drop device copies first.

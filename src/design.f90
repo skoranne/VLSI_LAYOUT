@@ -702,37 +702,51 @@ contains
   end function is_square_dominated
 
   !> Put the boxes in packing order. layer_boxes must hold exactly n_used boxes.
+  !> Device sorts follow the offload policy (GpuSortAllowed) and fall back to the host sort
+  !> on any device failure, so OMP_TARGET_OFFLOAD=DISABLED never touches the GPU here.
   subroutine sort_layer_boxes( input_layer, use_morton )
     type(Layer), intent(inout), target :: input_layer
     logical, intent(in)        :: use_morton
     call LayerDeviceRelease( input_layer )   !> boxes are reordered in place
     if( use_morton ) then
-#if defined(MAGPARSER_OFFLOAD)
-       call SortBoxesDirect( input_layer%layer_boxes, input_layer%n_used )
-#else
-       call MortonSort( input_layer%layer_boxes )
-#endif
-    else
-#if defined(MAGPARSER_OFFLOAD)
-       !> Experimental (MAGPARSER_PRESORT_GPU=1): Thrust Morton sort (~7x faster than the CPU
-       !> OMT packing on 1e8 boxes) at the cost of a less overlap-minimising R-tree order.
-       if( presort_gpu_enabled() .and. input_layer%n_used >= 65536_int64 ) then
-          call SortBoxesDirect( input_layer%layer_boxes, input_layer%n_used )
-          call LayerMark( input_layer, LAYER_STATE_SORT )
-          return
+       if( GpuSortAllowed( input_layer%n_used ) ) then
+          if( TrySortBoxesDirectGPU( input_layer%layer_boxes, input_layer%n_used ) ) then
+             call LayerMark( input_layer, LAYER_STATE_SORT )
+             return
+          end if
        end if
-#endif
+       call SortBoxesHost( input_layer%layer_boxes, input_layer%n_used )
+    else
+       !> GPU presort (MAGPARSER_PRESORT_GPU, see presort_gpu_enabled): Thrust Morton sort
+       !> (~7x faster than the CPU OMT packing on 1e8 boxes) at the cost of a less
+       !> overlap-minimising R-tree order.
+       if( presort_gpu_enabled( input_layer%n_used ) ) then
+          if( TrySortBoxesDirectGPU( input_layer%layer_boxes, input_layer%n_used ) ) then
+             call LayerMark( input_layer, LAYER_STATE_SORT )
+             return
+          end if
+       end if
        call omt_pack( input_layer%layer_boxes(1:input_layer%n_used), K_LEAF_CAPACITY )
     end if
     call LayerMark( input_layer, LAYER_STATE_SORT )
   end subroutine sort_layer_boxes
 
-  logical function presort_gpu_enabled()
+  !> MAGPARSER_PRESORT_GPU: 1 = Morton-presort large result layers on the device, 0 = always
+  !> use the host OMT packing; unset = K_PRESORT_GPU_DEFAULT. Only when GpuSortAllowed(n).
+  !> Default on since 2026-12-02: on GB10 identical digests on study_small / study_check_small
+  !> / study_sdt16oas, and SDT16_6x6 237 s -> 217 s (SIZE 32 -> 24 s), small SDT 14.7 -> 12.6 s.
+  logical function presort_gpu_enabled( n )
+    integer(kind=int64), intent(in) :: n
     character(len=8) :: ev
     integer :: evlen, evstat
+    logical, parameter :: K_PRESORT_GPU_DEFAULT = .true.
     call get_environment_variable( 'MAGPARSER_PRESORT_GPU', ev, evlen, evstat )
-    presort_gpu_enabled = ( evstat == 0 .and. evlen > 0 .and. ev(1:1) /= '0' )
-    if( presort_gpu_enabled ) presort_gpu_enabled = gpu_offload_enabled( 65536_int64 )
+    if( evstat == 0 .and. evlen > 0 ) then
+       presort_gpu_enabled = ( ev(1:1) /= '0' )
+    else
+       presort_gpu_enabled = K_PRESORT_GPU_DEFAULT
+    end if
+    if( presort_gpu_enabled ) presort_gpu_enabled = GpuSortAllowed( n )
   end function presort_gpu_enabled
 
   pure function all_boxes_valid( boxes ) result(retval)

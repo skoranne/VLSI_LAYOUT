@@ -3,6 +3,309 @@
 // Purpose: NVFORTRAN OpenMP is still slower than Thrust based sort functions
 //        : once you have 1B boxes, these things matter.
 
+// ----------------------------------------------------------------------------
+// Shared by the CPU-stub and the CUDA builds: the GPU sort policy and the CPU Morton sort
+// that is the fallback whenever the device must not (policy) or cannot (CUDA error, OOM)
+// do a sort.
+//  * magparser_gpu_sort_allowed(n): 0 if OMP_TARGET_OFFLOAD=DISABLED, MAGPARSER_GPU_SORT=0,
+//    no CUDA device, or n < MAGPARSER_GPU_SORT_MIN (default 65536 elements): small sorts
+//    are faster on the host than an H2D/sort/D2H round trip serialised by the sort mutex.
+//  * magparser_cpu_sort_boxes_morton: stable sort by the same 64-bit Morton key as the
+//    Thrust radix sort_by_key (which is stable), so the CPU fallback gives the same order.
+//    Parallel stable LSD radix sort with std::thread (no OpenMP runtime dependency here);
+//    the CPU key sorts (thrust_sort_u64_host / _u64_i32_host fallbacks) use it too.
+// ----------------------------------------------------------------------------
+#include <algorithm>
+#include <vector>
+#include <cstdint>
+#include <cstdlib>
+#include <cstring>
+#include <cctype>
+#include <string>
+#include <utility>
+#include <memory>
+#include <thread>
+#if defined(__linux__)
+#include <sched.h>
+#include <unistd.h>
+#endif
+
+namespace magparser_sortpolicy
+{
+    struct PBox
+    {
+        int32_t x1, y1, x2, y2;
+    };
+    inline uint64_t morton_key(const PBox &b)
+    {
+        uint32_t cx = (uint32_t)(((int64_t)b.x1 + b.x2) / 2) ^ 0x80000000;
+        uint32_t cy = (uint32_t)(((int64_t)b.y1 + b.y2) / 2) ^ 0x80000000;
+        uint64_t mx = cx;
+        mx = (mx | (mx << 16)) & 0x0000FFFF0000FFFFULL;
+        mx = (mx | (mx << 8)) & 0x00FF00FF00FF00FFULL;
+        mx = (mx | (mx << 4)) & 0x0F0F0F0F0F0F0F0FULL;
+        mx = (mx | (mx << 2)) & 0x3333333333333333ULL;
+        mx = (mx | (mx << 1)) & 0x5555555555555555ULL;
+        uint64_t my = cy;
+        my = (my | (my << 16)) & 0x0000FFFF0000FFFFULL;
+        my = (my | (my << 8)) & 0x00FF00FF00FF00FFULL;
+        my = (my | (my << 4)) & 0x0F0F0F0F0F0F0F0FULL;
+        my = (my | (my << 2)) & 0x3333333333333333ULL;
+        my = (my | (my << 1)) & 0x5555555555555555ULL;
+        return (my << 1) | mx;
+    }
+    inline bool env_is(const char *name, const char *val)
+    {
+        const char *e = std::getenv(name);
+        if (!e)
+            return false;
+        std::string a(e), b(val);
+        if (a.size() != b.size())
+            return false;
+        for (size_t i = 0; i < a.size(); ++i)
+            if (std::tolower((unsigned char)a[i]) != std::tolower((unsigned char)b[i]))
+                return false;
+        return true;
+    }
+    // Read once (thread-safe static init); the policy is fixed for the run.
+    inline bool offload_disabled()
+    {
+        static const bool off = env_is("OMP_TARGET_OFFLOAD", "DISABLED") || env_is("MAGPARSER_GPU_SORT", "0");
+        return off;
+    }
+    inline int64_t gpu_sort_min()
+    {
+        static const int64_t m = []
+        {
+            const char *e = std::getenv("MAGPARSER_GPU_SORT_MIN");
+            if (e && *e)
+                return (int64_t)std::strtoll(e, nullptr, 10);
+            return (int64_t)65536;
+        }();
+        return m;
+    }
+    // Host threads for the CPU sort: OMP_NUM_THREADS if set, else the hardware count.
+    inline unsigned host_threads()
+    {
+        static const unsigned t = []
+        {
+            // Not hardware_concurrency(): glibc derives it from the calling thread's affinity
+            // mask, which is a single core under OMP_PROC_BIND=TRUE.
+            unsigned h = std::thread::hardware_concurrency();
+#if defined(__linux__)
+            long on = sysconf(_SC_NPROCESSORS_ONLN);
+            if (on > 0)
+                h = (unsigned)on;
+#endif
+            if (const char *e = std::getenv("OMP_NUM_THREADS"))
+            {
+                long v = std::strtol(e, nullptr, 10);
+                if (v > 0)
+                    h = (unsigned)v;
+            }
+            return std::max(1u, std::min(h, 64u));
+        }();
+        return t;
+    }
+    // Worker threads inherit the creating thread's affinity: with OMP_PROC_BIND=TRUE the
+    // Fortran master is pinned to one core and every sort worker would share that core
+    // (widening the mask inside an already running worker does not help: short-lived threads
+    // are not rebalanced in time). So the creating thread widens its own mask to all CPUs
+    // while it spawns and joins the workers, and restores it afterwards.
+    struct WidenAffinity
+    {
+#if defined(__linux__)
+        cpu_set_t saved;
+        bool ok = false;
+        WidenAffinity()
+        {
+            long ncpu = sysconf(_SC_NPROCESSORS_CONF);
+            if (ncpu <= 0 || ncpu > CPU_SETSIZE || sched_getaffinity(0, sizeof(saved), &saved) != 0)
+                return;
+            cpu_set_t all;
+            CPU_ZERO(&all);
+            for (long c = 0; c < ncpu; ++c)
+                CPU_SET((int)c, &all);
+            ok = (sched_setaffinity(0, sizeof(all), &all) == 0); // kernel intersects with the cpuset
+        }
+        ~WidenAffinity()
+        {
+            if (ok)
+                sched_setaffinity(0, sizeof(saved), &saved);
+        }
+#endif
+    };
+    // Run f(lo, hi) over [0, n) split into nt contiguous parts, one std::thread each.
+    template <class F>
+    void parallel_ranges(int64_t n, unsigned nt, F f)
+    {
+        if (nt <= 1 || n < 65536)
+        {
+            f((int64_t)0, n);
+            return;
+        }
+        WidenAffinity widen;
+        std::vector<std::thread> th;
+        for (unsigned t = 0; t < nt; ++t)
+        {
+            int64_t lo = n * t / nt, hi = n * (t + 1) / nt;
+            th.emplace_back([=] { f(lo, hi); });
+        }
+        for (auto &x : th)
+            x.join();
+    }
+    // Parallel stable LSD radix sort on 8-bit digits. digit(rec, pass) returns the digit of
+    // pass `pass` (pass 0 = least significant). Passes in which every record has the same
+    // digit are skipped (Morton keys of one layer share most high bits). Stable, so the
+    // result equals the Thrust radix sort / any stable sort by the same key.
+    template <class T, class Dig>
+    void radix_sort(T *a, int64_t n, int npass, Dig digit)
+    {
+        if (n <= 1)
+            return;
+        const unsigned nt = (n < 65536) ? 1u : host_threads();
+        // new T[] (not std::vector) leaves the pages untouched: the workers fault them in.
+        std::unique_ptr<T[]> buf(new T[(size_t)n]);
+        T *src = a, *dst = buf.get();
+        std::vector<int64_t> b(nt + 1);
+        for (unsigned t = 0; t <= nt; ++t)
+            b[t] = n * t / nt;
+        std::vector<int64_t> cnt((size_t)nt * 256);
+        WidenAffinity widen; // whole sort: all passes spawn workers
+        auto run = [&](auto f)
+        {
+            if (nt == 1)
+            {
+                f(0u);
+                return;
+            }
+            std::vector<std::thread> th;
+            for (unsigned t = 0; t < nt; ++t)
+                th.emplace_back(f, t);
+            for (auto &x : th)
+                x.join();
+        };
+        for (int p = 0; p < npass; ++p)
+        {
+            run([&](unsigned t)
+                {
+                    int64_t *c = &cnt[(size_t)t * 256];
+                    std::fill(c, c + 256, (int64_t)0);
+                    for (int64_t i = b[t]; i < b[t + 1]; ++i)
+                        ++c[digit(src[i], p)]; });
+            bool trivial = false;
+            for (int d = 0; d < 256 && !trivial; ++d)
+            {
+                int64_t tot = 0;
+                for (unsigned t = 0; t < nt; ++t)
+                    tot += cnt[(size_t)t * 256 + d];
+                trivial = (tot == n);
+            }
+            if (trivial)
+                continue;
+            int64_t run_off = 0;
+            for (int d = 0; d < 256; ++d)
+                for (unsigned t = 0; t < nt; ++t)
+                {
+                    int64_t c = cnt[(size_t)t * 256 + d];
+                    cnt[(size_t)t * 256 + d] = run_off;
+                    run_off += c;
+                }
+            run([&](unsigned t)
+                {
+                    int64_t *o = &cnt[(size_t)t * 256];
+                    for (int64_t i = b[t]; i < b[t + 1]; ++i)
+                        dst[o[digit(src[i], p)]++] = src[i]; });
+            std::swap(src, dst);
+        }
+        if (src != a)
+            run([&](unsigned t)
+                { std::copy(src + b[t], src + b[t + 1], a + b[t]); });
+    }
+    inline void sort_u64(uint64_t *k, int64_t n)
+    {
+        if (n < 65536)
+        {
+            std::sort(k, k + n);
+            return;
+        }
+        radix_sort(k, n, 8, [](uint64_t v, int p)
+                   { return (unsigned)((v >> (8 * p)) & 0xFF); });
+    }
+    // Lexicographic (key, value) with value compared as signed int32 (std::pair order).
+    inline void sort_u64_i32(uint64_t *k, int32_t *v, int64_t n)
+    {
+        struct KV
+        {
+            uint64_t k;
+            int32_t v;
+        };
+        const unsigned nt = host_threads();
+        std::unique_ptr<KV[]> r(new KV[(size_t)n]);
+        parallel_ranges(n, nt, [&](int64_t lo, int64_t hi)
+                        { for (int64_t i = lo; i < hi; ++i) r[(size_t)i] = KV{k[i], v[i]}; });
+        radix_sort(r.get(), n, 12, [](const KV &x, int p)
+                   {
+                       if (p < 4)
+                           return (unsigned)(((uint32_t)x.v ^ 0x80000000u) >> (8 * p)) & 0xFFu;
+                       return (unsigned)((x.k >> (8 * (p - 4))) & 0xFF); });
+        parallel_ranges(n, nt, [&](int64_t lo, int64_t hi)
+                        { for (int64_t i = lo; i < hi; ++i) { k[i] = r[(size_t)i].k; v[i] = r[(size_t)i].v; } });
+    }
+    // Stable Morton sort of boxes (or of a 1-based permutation when perm_1based is given).
+    inline void sort_boxes_morton(PBox *boxes, int64_t n, int64_t *perm_1based)
+    {
+        if (n <= 1)
+        {
+            if (n == 1 && perm_1based)
+                perm_1based[0] = 1;
+            return;
+        }
+        const unsigned nt = host_threads();
+        auto kdig = [](uint64_t k, int p)
+        { return (unsigned)((k >> (8 * p)) & 0xFF); };
+        if (perm_1based)
+        {
+            struct KI
+            {
+                uint64_t k;
+                int64_t i;
+            };
+            std::unique_ptr<KI[]> r(new KI[(size_t)n]);
+            parallel_ranges(n, nt, [&](int64_t lo, int64_t hi)
+                            { for (int64_t i = lo; i < hi; ++i) r[(size_t)i] = KI{morton_key(boxes[i]), i + 1}; });
+            radix_sort(r.get(), n, 8, [&](const KI &x, int p)
+                       { return kdig(x.k, p); });
+            parallel_ranges(n, nt, [&](int64_t lo, int64_t hi)
+                            { for (int64_t i = lo; i < hi; ++i) perm_1based[i] = r[(size_t)i].i; });
+            return;
+        }
+        struct KB
+        {
+            uint64_t k;
+            PBox b;
+        };
+        std::unique_ptr<KB[]> r(new KB[(size_t)n]);
+        parallel_ranges(n, nt, [&](int64_t lo, int64_t hi)
+                        { for (int64_t i = lo; i < hi; ++i) r[(size_t)i] = KB{morton_key(boxes[i]), boxes[i]}; });
+        radix_sort(r.get(), n, 8, [&](const KB &x, int p)
+                   { return kdig(x.k, p); });
+        parallel_ranges(n, nt, [&](int64_t lo, int64_t hi)
+                        { for (int64_t i = lo; i < hi; ++i) boxes[i] = r[(size_t)i].b; });
+    }
+} // namespace magparser_sortpolicy
+
+extern "C" int32_t magparser_cpu_sort_boxes_morton(void *h_boxes, int64_t n)
+{
+    magparser_sortpolicy::sort_boxes_morton((magparser_sortpolicy::PBox *)h_boxes, n, nullptr);
+    return 0;
+}
+extern "C" int32_t magparser_cpu_sort_boxes_morton_indirect(void *h_boxes, int64_t *h_indices, int64_t n)
+{
+    magparser_sortpolicy::sort_boxes_morton((magparser_sortpolicy::PBox *)h_boxes, n, h_indices);
+    return 0;
+}
+
 #ifndef USE_GPU
 #include <algorithm>
 #include <vector>
@@ -127,28 +430,21 @@ extern "C"
     }
 }
 
+// No device in this build: every sort runs on the host.
+extern "C" int32_t magparser_gpu_sort_allowed(int64_t) { return 0; }
 // Sort plain uint64 keys (CompactLayerModule: Morton/shape keys). CPU build: std::sort.
 extern "C" int32_t thrust_sort_u64_host(uint64_t *h_keys, int64_t n)
 {
     if (n > 1)
-        std::sort(h_keys, h_keys + n);
+        magparser_sortpolicy::sort_u64(h_keys, n);
     return 0;
 }
 // Sort (key, value) pairs lexicographically (CompactLayerModule wide layers: Morton key +
 // shape id). CPU build: sort an index permutation, then apply it.
 extern "C" int32_t thrust_sort_u64_i32_host(uint64_t *h_keys, int32_t *h_vals, int64_t n)
 {
-    if (n <= 1)
-        return 0;
-    std::vector<std::pair<uint64_t, int32_t>> v((size_t)n);
-    for (int64_t i = 0; i < n; ++i)
-        v[(size_t)i] = std::make_pair(h_keys[i], h_vals[i]);
-    std::sort(v.begin(), v.end());
-    for (int64_t i = 0; i < n; ++i)
-    {
-        h_keys[i] = v[(size_t)i].first;
-        h_vals[i] = v[(size_t)i].second;
-    }
+    if (n > 1)
+        magparser_sortpolicy::sort_u64_i32(h_keys, h_vals, n);
     return 0;
 }
 // NVTX range shims for the Fortran phase timers (ProfilerModule); no-ops without CUDA.
@@ -471,7 +767,10 @@ extern "C"
         const size_t box_bytes = (size_t)n * sizeof(Box);
         Box *d_boxes = (Box *)g_boxes.get(box_bytes);
         if (!d_boxes)
+        {
+            end_call();
             return 1;
+        }
         uint64_t *d_keys = (uint64_t *)g_keys.get((size_t)n * sizeof(uint64_t));
         if (!d_keys)
         {
@@ -565,7 +864,10 @@ extern "C"
         int64_t last[2] = {0, 0};
         // in[n-1] must be read before a possible in-place scan overwrites it.
         if (cudaMemcpyAsync(&last[0], d_in + (n - 1), sizeof(int64_t), cudaMemcpyDeviceToHost, s) != cudaSuccess)
+        {
+            end_call();
             return 1;
+        }
         try
         {
             thrust::exclusive_scan(policy(), d_in, d_in + n, d_out, (int64_t)0);
@@ -573,10 +875,15 @@ extern "C"
         catch (...)
         {
             cudaStreamSynchronize(s);
+            end_call();
             return 4;
         }
         if (cudaMemcpyAsync(&last[1], d_out + (n - 1), sizeof(int64_t), cudaMemcpyDeviceToHost, s) != cudaSuccess)
+        {
+            cudaStreamSynchronize(s);
+            end_call();
             return 2;
+        }
         cudaError_t serr = cudaStreamSynchronize(s);
         end_call();
         if (serr != cudaSuccess)
@@ -592,6 +899,24 @@ extern "C"
         return is_device_pointer(p) ? 1 : 0;
     }
 }
+// GPU sort policy (see the top of the file). The device count is probed once.
+extern "C" int32_t magparser_gpu_sort_allowed(int64_t n)
+{
+    if (magparser_sortpolicy::offload_disabled() || n < magparser_sortpolicy::gpu_sort_min())
+        return 0;
+    static const int ndev = []
+    {
+        int d = 0;
+        if (cudaGetDeviceCount(&d) != cudaSuccess)
+        {
+            cudaGetLastError();
+            d = 0;
+        }
+        return d;
+    }();
+    return ndev > 0 ? 1 : 0;
+}
+
 // Sort plain uint64 keys on the device (CompactLayerModule: Morton/shape keys). Radix sort;
 // reuses the cached key scratch buffer. Returns 0 on success (caller falls back to CPU).
 static int32_t thrust_sort_u64_dev(uint64_t *h_keys, int64_t n)
@@ -602,7 +927,10 @@ static int32_t thrust_sort_u64_dev(uint64_t *h_keys, int64_t n)
     const size_t bytes = (size_t)n * sizeof(uint64_t);
     uint64_t *d_keys = (uint64_t *)g_keys.get(bytes);
     if (!d_keys)
+    {
+        end_call();
         return 1;
+    }
     cudaStream_t s = stream();
     if (cudaMemcpyAsync(d_keys, h_keys, bytes, cudaMemcpyHostToDevice, s) != cudaSuccess)
     {
@@ -638,7 +966,10 @@ static int32_t thrust_sort_u64_i32_dev(uint64_t *h_keys, int32_t *h_vals, int64_
     uint64_t *d_keys = (uint64_t *)g_keys.get(kb);
     int32_t *d_vals = (int32_t *)g_idx.get(vb);
     if (!d_keys || !d_vals)
+    {
+        end_call();
         return 1;
+    }
     cudaStream_t s = stream();
     if (cudaMemcpyAsync(d_keys, h_keys, kb, cudaMemcpyHostToDevice, s) != cudaSuccess ||
         cudaMemcpyAsync(d_vals, h_vals, vb, cudaMemcpyHostToDevice, s) != cudaSuccess)
@@ -673,28 +1004,20 @@ extern "C" int32_t thrust_sort_u64_host(uint64_t *h_keys, int64_t n)
 {
     if (n <= 1)
         return 0;
-    if (thrust_sort_u64_dev(h_keys, n) == 0)
+    if (magparser_gpu_sort_allowed(n) && thrust_sort_u64_dev(h_keys, n) == 0)
         return 0;
     cudaGetLastError();
-    std::sort(h_keys, h_keys + n);
+    magparser_sortpolicy::sort_u64(h_keys, n);
     return 0;
 }
 extern "C" int32_t thrust_sort_u64_i32_host(uint64_t *h_keys, int32_t *h_vals, int64_t n)
 {
     if (n <= 1)
         return 0;
-    if (thrust_sort_u64_i32_dev(h_keys, h_vals, n) == 0)
+    if (magparser_gpu_sort_allowed(n) && thrust_sort_u64_i32_dev(h_keys, h_vals, n) == 0)
         return 0;
     cudaGetLastError();
-    std::vector<std::pair<uint64_t, int32_t>> v((size_t)n);
-    for (int64_t i = 0; i < n; ++i)
-        v[(size_t)i] = std::make_pair(h_keys[i], h_vals[i]);
-    std::sort(v.begin(), v.end());
-    for (int64_t i = 0; i < n; ++i)
-    {
-        h_keys[i] = v[(size_t)i].first;
-        h_vals[i] = v[(size_t)i].second;
-    }
+    magparser_sortpolicy::sort_u64_i32(h_keys, h_vals, n);
     return 0;
 }
 
