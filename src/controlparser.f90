@@ -44,6 +44,12 @@ module ControlModule
   use GeometryModule, only: Box
   use iso_fortran_env, only: int32, int64, real64
   implicit none
+  !> Every operand use in the CTR (db:layer key, line), from dag_liveness_scan: the budget
+  !> enforcer evicts the expanded layer whose next use is farthest (Belady), never one the
+  !> current line reads.
+  integer, save :: n_dag_uses = 0
+  character(len=128), allocatable, save :: dag_use_key(:)
+  integer, allocatable, save :: dag_use_line(:)
   public :: ParseControlFile, GetLayerFromDBName
   integer, parameter :: PARSE_OK = 0
   integer, parameter :: PARSE_ERR_SYNTAX = 1
@@ -790,7 +796,7 @@ contains
        ! Check if line is empty or contains only spaces
        if (len_trim(line) == 0) cycle
        call ResetPeakMemory()   !> the HWM printed by this line's StopMarkTime is its true peak
-       if( compact_on ) call enforce_compact_budget( design_dbs, db_count, compact_budget )
+       if( compact_on ) call enforce_compact_budget( design_dbs, db_count, compact_budget, line_number-1 )
        line = adjustl(line)       ! Remove leading whitespace
        if (len(line) == 0) cycle  ! Skip empty lines
 
@@ -1492,6 +1498,25 @@ contains
                             error stop
                          end if
                       end select
+                      banded_done = .true.
+                   end if
+                end if
+                !> A * B with an empty operand: CalculateAND heals both operands (no-op when they
+                !> are healed) and returns an empty, healed result. Do exactly that without first
+                !> expanding the other, possibly huge, compact operand (e.g. 486M edge boxes).
+                if( .not. banded_done .and. operator_char == '*' ) then
+                   if( .not. rhs1_layer%is_compact .and. rhs1_layer%n_used == 0 ) &
+                        call RestoreSnapToLayer( rhs1_layer, rhs1_layer%fileName )
+                   if( .not. rhs2_layer%is_compact .and. rhs2_layer%n_used == 0 ) &
+                        call RestoreSnapToLayer( rhs2_layer, rhs2_layer%fileName )
+                   if( ( LayerBoxCount( rhs1_layer ) == 0 .or. LayerBoxCount( rhs2_layer ) == 0 ) .and. &
+                       LayerIsHealed( rhs1_layer ) .and. LayerIsHealed( rhs2_layer ) ) then
+                      call StartMarkTime("AND")
+                      call LayerDropCompact( lhs_layer )
+                      call touch_layers( lhs_layer, rhs1_layer, rhs2_layer )
+                      call ClearLayer( lhs_layer )
+                      lhs_layer%layerState = ior( lhs_layer%layerState, LAYER_STATE_HEAL )
+                      call StopMarkTime("AND")
                       banded_done = .true.
                    end if
                 end if
@@ -2940,40 +2965,47 @@ contains
     character(len=32) :: ev
     integer :: evlen, evstat, ios
     real(kind=8) :: gb
-    gb = 16.0d0
+    !> Default 2 GB (was 16 GB): with banded/owner-band execution of the large ops the
+    !> expanded working set is only what unbanded ops on mid-size layers need; idle expanded
+    !> layers are compacted (re-compaction of an unchanged layer reuses its shadow for free).
+    gb = 2.0d0
     call get_environment_variable( 'MAGPARSER_COMPACT_BUDGET_GB', ev, evlen, evstat )
     if( evstat == 0 .and. evlen > 0 ) then
        read(ev, *, iostat=ios) gb
-       if( ios /= 0 ) gb = 16.0d0
+       if( ios /= 0 ) gb = 2.0d0
     end if
     nb = int( gb * 1073741824.0d0, int64 )
   end function compact_budget_bytes
 
-  !> Compact least-recently-used expanded layers until the expanded working set fits
-  !> the budget. Layers used by the op on the previous line are compacted last.
-  subroutine enforce_compact_budget( dbs, ndb, budget )
+  !> Compact expanded layers until the expanded working set (boxes + R-tree + PNum table of
+  !> every Box layer, warm trapezoids) fits the budget. Victim: the layer whose next use in the
+  !> CTR is farthest away (Belady's rule; ties: least recently used); layers read by the
+  !> current line are never evicted (they would be re-expanded at once). A layer whose compact
+  !> encoding would drop duplicate boxes is never compacted here: compaction must be lossless.
+  subroutine enforce_compact_budget( dbs, ndb, budget, cur_line )
     type(Design), intent(inout), target :: dbs(:)
-    integer, intent(in) :: ndb
+    integer, intent(in) :: ndb, cur_line
     integer(kind=int64), intent(in) :: budget
     integer(kind=int64) :: total, oldest
-    integer :: d, l, bd, bl
+    integer :: d, l, bd, bl, nu, far
     do
-       total = 0; oldest = huge(oldest); bd = 0; bl = 0
+       total = 0; oldest = huge(oldest); bd = 0; bl = 0; far = -1
        do d = 1, min( ndb, size(dbs) )
           if( .not. allocated( dbs(d)%layers ) ) cycle
           do l = 1, size( dbs(d)%layers )
              associate( L_ => dbs(d)%layers(l) )
                if( L_%n_traps >= 65536_int64 .and. .not. L_%is_tcold ) then   !> warm trapezoid layer
                   total = total + TrapLayerExpandedBytes( L_ )
-                  if( L_%last_use < oldest ) then
-                     oldest = L_%last_use; bd = d; bl = l
-                  end if
+               else if( L_%is_compact .or. L_%n_used < 65536_int64 ) then
                   cycle
+               else
+                  total = total + LayerExpandedBytes( L_ )
                end if
-               if( L_%is_compact .or. L_%n_used < 65536_int64 ) cycle
-               total = total + LayerExpandedBytes( L_ )
-               if( L_%last_use < oldest ) then
-                  oldest = L_%last_use; bd = d; bl = l
+               if( L_%last_use == huge(oldest) ) cycle                     !> not encodable
+               nu = dag_next_use( dbs(d), l, cur_line )
+               if( nu == cur_line ) cycle                                  !> read by this line
+               if( nu > far .or. ( nu == far .and. L_%last_use < oldest ) ) then
+                  far = nu; oldest = L_%last_use; bd = d; bl = l
                end if
              end associate
           end do
@@ -2985,8 +3017,12 @@ contains
           if( .not. dbs(bd)%layers(bl)%is_tcold ) dbs(bd)%layers(bl)%last_use = huge(oldest)
           cycle
        end if
-       call LayerCompact( dbs(bd)%layers(bl) )
-       if( .not. dbs(bd)%layers(bl)%is_compact ) dbs(bd)%layers(bl)%last_use = huge(oldest)  !> not encodable: skip
+       call LayerCompact( dbs(bd)%layers(bl), lossless=.true. )
+       if( .not. dbs(bd)%layers(bl)%is_compact ) then
+          dbs(bd)%layers(bl)%last_use = huge(oldest)   !> not encodable (or has duplicates): skip
+          write(*,'(A,A,A,A)') 'INFO: budget: layer ', trim(dbs(bd)%designName), ':', &
+               trim(dbs(bd)%layerNames(bl))//' kept expanded (no lossless compact form)'
+       end if
     end do
   end subroutine enforce_compact_budget
 
@@ -3109,6 +3145,47 @@ contains
     end if
   end function layer_has_output_ext
 
+  subroutine dag_note_use( key, line_no )
+    character(len=*), intent(in) :: key
+    integer, intent(in) :: line_no
+    character(len=128), allocatable :: k2(:)
+    integer, allocatable :: l2(:)
+    if( .not. allocated( dag_use_key ) ) then
+       allocate( dag_use_key(256), dag_use_line(256) )
+       n_dag_uses = 0
+    end if
+    if( n_dag_uses == size( dag_use_key ) ) then
+       allocate( k2( 2*n_dag_uses ), l2( 2*n_dag_uses ) )
+       k2(1:n_dag_uses) = dag_use_key(1:n_dag_uses)
+       l2(1:n_dag_uses) = dag_use_line(1:n_dag_uses)
+       call move_alloc( k2, dag_use_key )
+       call move_alloc( l2, dag_use_line )
+    end if
+    n_dag_uses = n_dag_uses + 1
+    dag_use_key(n_dag_uses) = key
+    dag_use_line(n_dag_uses) = line_no
+  end subroutine dag_note_use
+
+  !> First CTR line >= cur_line reading layer l of design d (huge if none). Memory/output
+  !> layers are named MTL_<ctr name> internally, so both spellings are tried.
+  integer function dag_next_use( dsg, l, cur_line ) result(nu)
+    type(Design), intent(in) :: dsg
+    integer, intent(in) :: l, cur_line
+    character(len=128) :: k1, k2
+    integer :: i
+    nu = huge(nu)
+    if( .not. allocated( dag_use_key ) .or. .not. allocated( dsg%designName ) ) return
+    k1 = trim(dsg%designName)//':'//trim(dsg%layerNames(l))
+    k2 = k1
+    if( len_trim( dsg%layerNames(l) ) > 4 ) then
+       if( dsg%layerNames(l)(1:4) == 'MTL_' ) k2 = trim(dsg%designName)//':'//trim(dsg%layerNames(l)(5:))
+    end if
+    do i = 1, n_dag_uses
+       if( dag_use_line(i) < cur_line .or. dag_use_line(i) >= nu ) cycle
+       if( dag_use_key(i) == k1 .or. dag_use_key(i) == k2 ) nu = dag_use_line(i)
+    end do
+  end function dag_next_use
+
   subroutine dag_record_ref( tok, line_no, last_use, db_refs )
     character(len=*), intent(in) :: tok
     integer, intent(in) :: line_no
@@ -3125,6 +3202,7 @@ contains
     db_part = tok(1:c-1)
     lyr_part = trim(tok(c+1:))
     if( lyr_part == 'nothing' ) return
+    call dag_note_use( trim(tok), line_no )
     call hash_get( last_use, trim(tok), prev, found )
     if( .not. found .or. line_no > prev ) then
        call hash_put( last_use, trim(tok), line_no, ins )
@@ -3184,6 +3262,7 @@ contains
     character(len=4096) :: raw, line, rest
     character(len=256) :: kw, sub, t1, t2, t3
     logical :: ins
+    n_dag_uses = 0
     call hash_create( last_use, 1024 )
     call hash_create( db_refs, 64 )
     call hash_create( whole_db, 64 )
