@@ -147,9 +147,10 @@ contains
 
   !> Load the leaf cell `cell` of `lib` rotated by `angle` (and mirrored) about the origin on the
   !> given layers, and the cols x rows instance offsets. leaf_tmp: path of a scratch wrapper file.
+  !> win (optional, leaf frame x0,y0,x1,y1): keep only leaf polygons whose bbox meets it.
   !> status: 0 ok, 1 C error (msg), 2 coordinate range.
   subroutine ReplLoad(lib, cell, cols, rows, sx, sy, gap, angle, mirror, nlay, lays, dts, seam, &
-                      leaf_tmp, D, status, msg)
+                      leaf_tmp, D, status, msg, win)
     character(len=*), intent(in) :: lib, cell, leaf_tmp
     integer(int64), intent(in) :: cols, rows, sx, sy, gap, seam
     real(real64), intent(in) :: angle
@@ -158,6 +159,9 @@ contains
     type(ReplDesign), intent(inout) :: D
     integer, intent(out) :: status
     character(len=*), intent(out) :: msg
+    integer(int64), intent(in), optional :: win(4)
+    integer(c_int64_t), target :: cwin(4)
+    type(c_ptr) :: pwin
     character(kind=c_char) :: err(512)
     character(kind=c_char, len=:), allocatable, target :: libz
     type(c_ptr) :: libs(1), h
@@ -188,7 +192,11 @@ contains
     D%cext = ext
     libz = cstr(lib)
     libs(1) = c_loc(libz)
-    h = ldb_polys_load2(cstr(leaf_tmp), 1_c_int, libs, int(nlay, c_int), lays, dts, c_null_ptr, err, &
+    pwin = c_null_ptr
+    if (present(win)) then
+       cwin = win; pwin = c_loc(cwin)
+    end if
+    h = ldb_polys_load2(cstr(leaf_tmp), 1_c_int, libs, int(nlay, c_int), lays, dts, pwin, err, &
                         size(err, kind=c_size_t))
     if (.not. c_associated(h)) then
        status = 1; msg = 'load: '//c2f(err); return
