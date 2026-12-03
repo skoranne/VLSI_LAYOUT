@@ -2968,14 +2968,17 @@ contains
     character(len=32) :: ev
     integer :: evlen, evstat, ios
     real(kind=8) :: gb
-    !> Default 2 GB (was 16 GB): with banded/owner-band execution of the large ops the
-    !> expanded working set is only what unbanded ops on mid-size layers need; idle expanded
-    !> layers are compacted (re-compaction of an unchanged layer reuses its shadow for free).
-    gb = 2.0d0
+    !> Default 16 GB. A smaller budget (e.g. 2) cuts the expanded working set further, but it is
+    !> not decomposition-neutral: a banded op plans its bands from the operands' current form
+    !> (every 128th box of an expanded layer, block MBRs of a compact one), so compacting an
+    !> operand that would otherwise have stayed expanded moves the band seams. The region is
+    !> the same (equal area, XOR = 0) but the box count and digest of that op's output change
+    !> (sdt16oas study, lines 22-23). The default therefore keeps the historical budget.
+    gb = 16.0d0
     call get_environment_variable( 'MAGPARSER_COMPACT_BUDGET_GB', ev, evlen, evstat )
     if( evstat == 0 .and. evlen > 0 ) then
        read(ev, *, iostat=ios) gb
-       if( ios /= 0 ) gb = 2.0d0
+       if( ios /= 0 ) gb = 16.0d0
     end if
     nb = int( gb * 1073741824.0d0, int64 )
   end function compact_budget_bytes

@@ -159,7 +159,8 @@ that keeps the shape ids in a separate stream.
 **Operations** (`MAGPARSER_COMPACT_LAYERS=1`):
 - Layers are compacted when they finish loading (a MAG design's KLBIN layers are loaded,
   checked and compacted one at a time), expanded when an op needs them, and kept within
-  `MAGPARSER_COMPACT_BUDGET_GB` (default 2 GB) by evicting the expanded layer whose next use
+  `MAGPARSER_COMPACT_BUDGET_GB` (default 16 GB; smaller budgets save memory but can move band
+  seams, see `../COMPRESSED_GEOMETRY.md`) by evicting the expanded layer whose next use
   in the CTR is farthest away. Budget compaction is lossless only: a layer whose encoding
   would drop duplicate boxes stays expanded.
 - An expanded layer keeps its packed copy. If the layer is unchanged, re-compacting it

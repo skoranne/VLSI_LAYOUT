@@ -50,7 +50,8 @@ Three exactness classes:
 | load of a MAG design | one KLBIN layer at a time: load, PNum/heal, measure, encode | exact | this branch |
 | flush | one layer decoded at a time by the writer | exact | this branch |
 
-Still expanded (whole layer decoded while the op runs, then kept within the 2 GB budget):
+Still expanded (whole layer decoded while the op runs, then kept within the compact budget,
+`MAGPARSER_COMPACT_BUDGET_GB`, default 16):
 Booleans/morphology whose inputs are below 2 bands (96M boxes: on MW4x4 every op on `diff`
 alone, e.g. `diff ^ diff`, `diff GROW`), `COPY`, `MERGE`, `EXTENT` of Box layers, keyword `AND`
 (self-overlap), `GRID`, `XOR`/`ANDNOT` keywords, any-angle trapezoid ops (trapezoid bands are
@@ -71,6 +72,17 @@ The kernel is unchanged and keeps or emits whole boxes, so the union of the band
 the unbanded output multiset. The compact code de-duplicates; if any band or the merge would
 drop a duplicate, `BandedSelect` discards its result and the unbanded op runs. A must already
 be healed (the unbanded op would heal it and select from the healed boxes).
+
+### Representation is not always neutral
+Exactness classes E1 and E3 do not depend on how operands are stored. E2 does: `TilePlan` puts
+the band seams at quantiles of y samples taken from the operands' current form (every 128th
+box of an expanded layer, the block MBRs of a compact one). So whether an operand is compact
+or expanded when a banded op runs changes the seams and therefore the output decomposition
+(never the region). A smaller compact budget compacts more operands earlier: in the sdt16oas
+study a 2 GB budget changed the box count of two FRAMENOT outputs (equal area). The default
+budget stays at 16 GB for that reason. Making the plan representation-independent (sample the
+same canonical quantity in both forms) would remove this coupling at the cost of a one-time
+digest change, and is a prerequisite for budgets below the working set.
 
 ## 3. Group structure of layout data
 
