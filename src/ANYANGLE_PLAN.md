@@ -75,6 +75,36 @@ registrations (no load imbalance), the kernels are bound by 64-bit integer multi
 is ~3-5% of a Boolean. The GPU pays off only once grid build, crossings, hot-pixel sort and hits
 stay device-resident (no per-phase round trip).
 
+**G1 steps 1-5 (done, branch `feat/trap-gpu-snapchain`): the whole snap-rounding chain on the
+device.** `snap_gpu_chain` (`trap_merge.f90`) maps the edges once and returns only the merged
+fragments: registrations counted / scanned / filled by OpenMP target kernels (same cell walk as
+`edge_cells`) and sorted by cell with CUB; crossings (`cross_pair`) and seam pixels written into
+one device key array with the vertex keys; hot pixels sorted / uniqued / windowed and sorted by
+cell with CUB; hits per registration (`pixel_hits_segment`, plus an exact int64 line/square
+reject filter `pix_line_miss`), scanned, filled, CUB-sorted; fragment chains, identical-fragment
+merge and compaction in CUDA (`trap_gpu_frag_*` in `gpu_morton.cu`: one 64-bit hash sort, exact
+fallback to a two-pass lexicographic sort when a hash run holds different fragments). Device
+primitives take `use_device_addr` addresses; the D2H goes into host memory first-touched by all
+threads (untouched pageable memory ran at ~0.25 GB/s). Switches: `MAGPARSER_TRAP_GPU=0|1`;
+default GPU when `E%n >= MAGPARSER_TRAP_GPU_MIN` (now edges, default 2e6) outside parallel
+regions; `MAGPARSER_TRAP_GPU_CHECK=1` runs CPU and GPU and compares every phase element by
+element (registrations, crossing multiset + counters, hot pixels, hits, final fragments);
+`MAGPARSER_TRAP_GPU_LEXSORT=1` forces the exact merge sort (testing); a device failure falls
+back to the CPU path. Exact: check PASS on the 12 gold clips, 536 band snaps of bandinv,
+SDT16S R015/R030/R045, MW_R015. GB10 (shared, load 11-34), best of 3, s:
+
+| phase | SDT16S_R015 CPU | GPU | MW_R015 CPU | GPU |
+|---|---|---|---|---|
+| grid (incl. H2D) | 0.336 | 0.265 | 1.242 | 0.712 |
+| cross | 0.079 | 0.070 | 2.714 | 1.258 |
+| hot | 0.158 | 0.040 | 1.592 | 0.369 |
+| hits | 0.153 | 0.077 | 3.249 | 1.654 |
+| frag (incl. D2H) | 0.348 | 0.128 | 5.983 | 2.001 |
+| snap rounding | 1.07 | 0.58 | 14.8 | 6.0 |
+
+MW_R015 AND t_total 66.6-75.8 s CPU vs 55.5-63.7 s GPU (sweep 45-53 s, write ~13 s dominate):
+the next step is G2 (banded sweep).
+
 | Phase | Bottleneck on Large Layouts | GPU Kernel Design | Expected Speedup |
 |---|---|---|---|
 | **G1: Snap-Rounding Grid & Crossings** (`TrapSnapRound`) | `t_grid`, `t_cross`, `t_hits` (~55–70% of Boolean time) | 1. GPU edge->cell registration (2-pass count + CUB prefix sum + scatter).<br>2. GPU CUB radix sort `(cell_id, edge_id)` (`gpu_morton.cu`).<br>3. CUDA kernel (1 warp/cell, `__int128` exact orientation & rational crossing) emitting hot pixels.<br>4. GPU CUB sort + unique hot pixels.<br>5. GPU fragment split & identical-fragment winding reduction (`cub::DeviceReduce::ReduceByKey`). | 8–20x |
