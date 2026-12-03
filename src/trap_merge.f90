@@ -802,6 +802,216 @@ contains
     ustart(nu + 1) = n + 1
   end subroutine run_starts
 
+  !> One candidate pair (a, b) of the grid cell `own` in the crossings phase of TrapSnapRound,
+  !> shared by the CPU loop and the GPU kernels so both make exactly the same decisions.
+  !> r = 0: rejected by the bounding boxes; 1: tested, no proper crossing owned by `own`;
+  !> 2 / 3: a proper crossing whose floor lies in cell `own` (3 if it is not a lattice point),
+  !> key = its hot pixel (rounded half up), packed (y + KB)*K31 + (x + KB).
+  !> Integer / i128 arithmetic only (exact on host and device).
+  pure subroutine cross_pair(ax1, ay1, ax2, ay2, bx1, by1, bx2, by2, gs, gx0, gy0, ncx, ncy, own, &
+                             r, key)
+    !$omp declare target
+    integer(int64), intent(in) :: ax1, ay1, ax2, ay2, bx1, by1, bx2, by2
+    integer(int64), intent(in) :: gs, gx0, gy0, ncx, ncy, own
+    integer, intent(out) :: r
+    integer(int64), intent(out) :: key
+    type(i128) :: xn, yn
+    integer(int64) :: den, fx, fy, rx, ry, hx, hy, cx, cy
+    logical :: ok
+    r = 0; key = 0
+    if (max(ax1, ax2) < min(bx1, bx2)) return
+    if (min(ax1, ax2) > max(bx1, bx2)) return
+    if (ay2 < by1 .or. ay1 > by2) return
+    r = 1
+    if (seg_intersect_kind(ax1, ay1, ax2, ay2, bx1, by1, bx2, by2) /= K_SEG_PROPER) return
+    call seg_intersection_rational(ax1, ay1, ax2, ay2, bx1, by1, bx2, by2, xn, yn, den, ok)
+    if (.not. ok) return
+    call i128_divmod(xn, den, fx, rx)
+    call i128_divmod(yn, den, fy, ry)
+    cx = min(max((fx - gx0) / gs, 0_int64), ncx - 1)        ! cell_x / cell_y
+    cy = min(max((fy - gy0) / gs, 0_int64), ncy - 1)
+    if (cy*ncx + cx /= own) return
+    r = 2
+    if (rx /= 0 .or. ry /= 0) r = 3
+    hx = fx; hy = fy
+    if (rx >= den - rx) hx = hx + 1
+    if (ry >= den - ry) hy = hy + 1
+    key = (hy + KB)*K31 + (hx + KB)
+  end subroutine cross_pair
+
+  !> Where the crossings phase runs: 0 CPU, 1 GPU, 2 both (check mode, compared).
+  !> MAGPARSER_TRAP_GPU=0 forces the CPU, =1 forces the GPU (any size, also inside a host
+  !> parallel region); unset: GPU when the candidate pair count sum_cells k(k-1)/2 is at
+  !> least MAGPARSER_TRAP_GPU_MIN (default 5e7) and not inside a parallel region.
+  !> MAGPARSER_TRAP_GPU_CHECK=1 runs both and compares. Always 0 without an offload build,
+  !> without a device, or with OMP_TARGET_OFFLOAD=DISABLED.
+  integer function trap_gpu_mode(ustart, nu) result(mode)
+    integer(int64), intent(in) :: ustart(:), nu
+    mode = 0
+#if defined(MAGPARSER_OFFLOAD)
+    block
+      character(len=32) :: v
+      integer :: ln, ios
+      integer(int64) :: u, k, work, wmin
+      if (omp_get_num_devices() <= 0) return
+      call get_environment_variable('OMP_TARGET_OFFLOAD', v, ln, ios)
+      if (ios == 0 .and. ln > 0) then
+         if (trim(v) == 'DISABLED' .or. trim(v) == 'disabled') return
+      end if
+      call get_environment_variable('MAGPARSER_TRAP_GPU', v, ln, ios)
+      if (ios == 0 .and. ln > 0) then
+         if (trim(v) == '0') return
+      end if
+      call get_environment_variable('MAGPARSER_TRAP_GPU_CHECK', v, ln, ios)
+      if (ios == 0 .and. ln > 0) then
+         if (trim(v) /= '0') then
+            mode = 2; return
+         end if
+      end if
+      call get_environment_variable('MAGPARSER_TRAP_GPU', v, ln, ios)
+      if (ios == 0 .and. ln > 0) then
+         if (trim(v) == '1') then
+            mode = 1; return
+         end if
+      end if
+      if (omp_in_parallel()) return
+      wmin = 50000000_int64
+      call get_environment_variable('MAGPARSER_TRAP_GPU_MIN', v, ln, ios)
+      if (ios == 0 .and. ln > 0) then
+         read(v, *, iostat=ios) wmin
+         if (ios /= 0) wmin = 50000000_int64
+      end if
+      work = 0
+      do u = 1, nu
+         k = ustart(u + 1) - ustart(u)
+         work = work + k*(k - 1)/2
+      end do
+      if (work >= wmin) mode = 1
+    end block
+#else
+    if (nu < 0 .or. size(ustart) < 0) mode = 0      ! (arguments unused without offload)
+#endif
+  end function trap_gpu_mode
+
+  logical function trap_gpu_profile()
+    character(len=16) :: v
+    integer :: ln, ios
+    trap_gpu_profile = .false.
+    call get_environment_variable('MAGPARSER_TRAP_GPU_PROFILE', v, ln, ios)
+    if (ios == 0 .and. ln > 0) trap_gpu_profile = trim(v) /= '0'
+  end function trap_gpu_profile
+
+#if defined(MAGPARSER_OFFLOAD)
+  !> GPU crossings phase (OpenMP target), same result as the CPU loop of TrapSnapRound: the
+  !> multiset of crossing hot pixel keys keys(1:nk) (unordered: the caller sorts them) and the
+  !> counters. One work item per registration p (the edge rval(p) in cell u(p)) testing it
+  !> against the later registrations of its cell, so a heavy cell is spread over many threads.
+  !> Two passes, no device-side dynamic memory: (1) count the crossings owned by each item and
+  !> keep its first key; the exact total nk sizes the output. (2) Each item with crossings takes
+  !> a slot range of keys by an atomic counter (the slot order does not matter: the keys are
+  !> sorted next) and writes the key kept by pass 1, or recomputes its pairs when it owns two or
+  !> more crossings. Edges are packed AoS (one 32 B record).
+  !> nvfortran 26.1 caveat: variants of the conditional key stores below (one-line IFs, keeping
+  !> two keys per item) were miscompiled and silently dropped or misplaced stores; the form
+  !> here is verified by MAGPARSER_TRAP_GPU_CHECK=1 on SDT16S/MW (rerun it after any change).
+  !> prof = (pack+h2d+setup, count, alloc, fill, d2h) seconds.
+  subroutine trap_cross_gpu(n, x1, y1, x2, y2, nr, rval, nu, ucell, ustart, gs, gx0, gy0, ncx, ncy, &
+                            keys, nk, ncross, ninexact, npairs, prof)
+    integer(int64), intent(in) :: n, nr, nu, gs, gx0, gy0, ncx, ncy
+    integer(int64), intent(in) :: x1(n), y1(n), x2(n), y2(n), ucell(nu), ustart(nu + 1)
+    integer(int32), intent(in) :: rval(nr)
+    integer(int64), allocatable, intent(out) :: keys(:)
+    integer(int64), intent(out) :: nk, ncross, ninexact, npairs
+    real(real64), intent(out) :: prof(5)
+    integer(int64), allocatable :: e4(:,:), k1(:)
+    integer(int32), allocatable :: pu(:), cnt(:)
+    integer(int64) :: p, q, u, ea, eb, qe, own, key, m, j, nc, ni, np, ctr, c8
+    integer :: r, c
+    real(real64) :: t0, t1
+    t0 = omp_get_wtime()
+    allocate(e4(4, n), pu(nr), cnt(nr), k1(nr))
+    !$omp parallel do schedule(static)
+    do p = 1, n
+       e4(1, p) = x1(p); e4(2, p) = y1(p); e4(3, p) = x2(p); e4(4, p) = y2(p)
+    end do
+    !$omp end parallel do
+    nc = 0; ni = 0; np = 0; ctr = 0
+    prof = 0
+    !$omp target data map(to: e4, rval, ucell, ustart) map(alloc: pu, cnt, k1)
+    !$omp target teams distribute parallel do private(p)
+    do u = 1, nu
+       do p = ustart(u), ustart(u + 1) - 1
+          pu(p) = int(u, int32)
+       end do
+    end do
+    !$omp end target teams distribute parallel do
+    t1 = omp_get_wtime(); prof(1) = t1 - t0; t0 = t1
+    !$omp target teams distribute parallel do private(ea, eb, u, qe, own, q, r, key, c) &
+    !$omp& reduction(+:nc, ni, np)
+    do p = 1, nr
+       ea = rval(p); u = pu(p); own = ucell(u); qe = ustart(u + 1) - 1
+       c = 0
+       do q = p + 1, qe
+          eb = rval(q)
+          call cross_pair(e4(1, ea), e4(2, ea), e4(3, ea), e4(4, ea), &
+                          e4(1, eb), e4(2, eb), e4(3, eb), e4(4, eb), &
+                          gs, gx0, gy0, ncx, ncy, own, r, key)
+          if (r == 0) cycle
+          np = np + 1
+          if (r == 1) cycle
+          nc = nc + 1
+          if (r == 3) ni = ni + 1
+          c = c + 1
+          if (c == 1) k1(p) = key
+       end do
+       cnt(p) = c
+    end do
+    !$omp end target teams distribute parallel do
+    t1 = omp_get_wtime(); prof(2) = t1 - t0; t0 = t1
+    nk = nc
+    allocate(keys(max(nk, 1_int64)))
+    t1 = omp_get_wtime(); prof(3) = t1 - t0; t0 = t1
+    if (nk > 0) then
+       !$omp target data map(from: keys)
+       !$omp target teams distribute parallel do private(ea, eb, u, qe, own, q, r, key, m, j, c8) &
+       !$omp& map(tofrom: ctr)
+       do p = 1, nr
+          c8 = cnt(p)
+          if (c8 == 0) cycle
+          !$omp atomic capture
+          m = ctr
+          ctr = ctr + c8
+          !$omp end atomic
+          if (c8 == 1) then
+             keys(m + 1) = k1(p)
+          else
+             ea = rval(p); u = pu(p); own = ucell(u); qe = ustart(u + 1) - 1
+             j = 0
+             do q = p + 1, qe
+                eb = rval(q)
+                call cross_pair(e4(1, ea), e4(2, ea), e4(3, ea), e4(4, ea), &
+                                e4(1, eb), e4(2, eb), e4(3, eb), e4(4, eb), &
+                                gs, gx0, gy0, ncx, ncy, own, r, key)
+                ! (nvfortran 26.1 dropped these stores when written as
+                ! "if (j > 1) keys(m + j) = key": keep this form)
+                if (r < 2) cycle
+                j = j + 1
+                keys(m + j) = key
+             end do
+          end if
+       end do
+       !$omp end target teams distribute parallel do
+       t1 = omp_get_wtime(); prof(4) = t1 - t0; t0 = t1
+       !$omp end target data
+       t1 = omp_get_wtime(); prof(5) = t1 - t0; t0 = t1
+    end if
+    !$omp end target data
+    if (ctr /= nk .and. nk > 0) nk = -1                ! internal error: caller treats as mismatch
+    ncross = nc; ninexact = ni; npairs = np
+    deallocate(e4, pu, cnt, k1)
+  end subroutine trap_cross_gpu
+#endif
+
   !> Hobby snap rounding of the edge set E into fragments F.
   !> seam (optional, > 0): every crossing of an edge with a row y = k*seam is a hot pixel too,
   !>   so each edge is split at every seam row (plan D3, band-local snap rounding).
@@ -823,13 +1033,12 @@ contains
     integer(int64), allocatable :: hk(:), hpx(:), hpy(:), hck(:), hcell(:), hstart(:)
     integer(int64), allocatable :: hits(:), hoff(:), foff(:)
     integer(int32), allocatable :: rval(:), hval(:), dummy(:)
-    integer :: skind
+    integer :: skind, gpu_mode
     type(I64Buf), allocatable :: tb(:)
     integer :: nt, tid
-    integer(int64) :: fx, fy, rx, ry, den, hx, hy, k1, k2, lo, hi, mid
-    type(i128) :: xn, yn
+    integer(int64) :: hx, k1, k2, lo, hi, mid
     logical :: ok
-    real(real64) :: t0
+    real(real64) :: t0, tg(3)
 
     t0 = omp_get_wtime()
     nt = omp_get_max_threads()
@@ -884,8 +1093,11 @@ contains
        end do
     end do
     !$omp end parallel do
+    tg(1) = omp_get_wtime()
     call CompactSortPairs(rkey, rval, nr)
+    tg(2) = omp_get_wtime()
     call run_starts(rkey, nr, ucell, ustart, nu)
+    tg(3) = omp_get_wtime()
     deallocate(rkey, nreg)
     st%registrations = nr; st%cells = nu
     maxc = 0
@@ -893,43 +1105,86 @@ contains
        maxc = max(maxc, ustart(u + 1) - ustart(u))
     end do
     st%max_cell = maxc
-    st%t_grid = omp_get_wtime() - t0; t0 = omp_get_wtime()
+    st%t_grid = omp_get_wtime() - t0
+    if (trap_gpu_profile()) write(*, '(a,i0,a,i0,a,4(f0.4,a))') 'TRAP_PROFILE grid: edges=', E%n, &
+         ' registrations=', nr, ' t_count_fill=', tg(1) - t0, ' t_sort=', tg(2) - tg(1), &
+         ' t_runs=', tg(3) - tg(2), ' t_rest=', st%t_grid - (tg(3) - t0), ' s'
+    t0 = omp_get_wtime()
 
     ! ---- proper crossings: each found in the cell containing the exact crossing point
     allocate(tb(0:nt - 1))
     ncross = 0; ninexact = 0; npairs = 0
-    !$omp parallel default(shared) private(tid, u, p, q, ea, eb, skind, xn, yn, den, ok, fx, fy, rx, ry, hx, hy)
-    tid = omp_get_thread_num()
-    !$omp do schedule(dynamic, 64) reduction(+:ncross, ninexact, npairs)
-    do u = 1, nu
-       do p = ustart(u), ustart(u + 1) - 2
-          ea = rval(p)
-          do q = p + 1, ustart(u + 1) - 1
-             eb = rval(q)
-             if (max(E%x1(ea), E%x2(ea)) < min(E%x1(eb), E%x2(eb))) cycle
-             if (min(E%x1(ea), E%x2(ea)) > max(E%x1(eb), E%x2(eb))) cycle
-             if (E%y2(ea) < E%y1(eb) .or. E%y1(ea) > E%y2(eb)) cycle
-             npairs = npairs + 1
-             skind = seg_intersect_kind(E%x1(ea), E%y1(ea), E%x2(ea), E%y2(ea), &
-                                       E%x1(eb), E%y1(eb), E%x2(eb), E%y2(eb))
-             if (skind /= K_SEG_PROPER) cycle
-             call seg_intersection_rational(E%x1(ea), E%y1(ea), E%x2(ea), E%y2(ea), &
-                                            E%x1(eb), E%y1(eb), E%x2(eb), E%y2(eb), xn, yn, den, ok)
-             if (.not. ok) cycle
-             call i128_divmod(xn, den, fx, rx)
-             call i128_divmod(yn, den, fy, ry)
-             if (cell_y(g, fy)*g%ncx + cell_x(g, fx) /= ucell(u)) cycle
-             ncross = ncross + 1
-             if (rx /= 0 .or. ry /= 0) ninexact = ninexact + 1
-             hx = fx; hy = fy
-             if (rx >= den - rx) hx = hx + 1
-             if (ry >= den - ry) hy = hy + 1
-             call buf_push(tb(tid), (hy + KB)*K31 + (hx + KB))
+    gpu_mode = 0
+    if (nu > 0) gpu_mode = trap_gpu_mode(ustart, nu)
+    if (gpu_mode /= 1) then          ! CPU path (also the reference of the check mode)
+       !$omp parallel default(shared) private(tid, u, p, q, ea, eb, skind, hx)
+       tid = omp_get_thread_num()
+       !$omp do schedule(dynamic, 64) reduction(+:ncross, ninexact, npairs)
+       do u = 1, nu
+          do p = ustart(u), ustart(u + 1) - 2
+             ea = rval(p)
+             do q = p + 1, ustart(u + 1) - 1
+                eb = rval(q)
+                call cross_pair(E%x1(ea), E%y1(ea), E%x2(ea), E%y2(ea), &
+                                E%x1(eb), E%y1(eb), E%x2(eb), E%y2(eb), &
+                                g%s, g%gx0, g%gy0, g%ncx, g%ncy, ucell(u), skind, hx)
+                if (skind == 0) cycle
+                npairs = npairs + 1
+                if (skind == 1) cycle
+                ncross = ncross + 1
+                if (skind == 3) ninexact = ninexact + 1
+                call buf_push(tb(tid), hx)
+             end do
           end do
        end do
-    end do
-    !$omp end do
-    !$omp end parallel
+       !$omp end do
+       !$omp end parallel
+    end if
+#if defined(MAGPARSER_OFFLOAD)
+    if (gpu_mode /= 0) then          ! 1: GPU path, 2: GPU and CPU, compared
+       block
+         integer(int64), allocatable :: gk(:), ck(:)
+         integer(int64) :: gn, gc, gi, gp, cn
+         integer(int32), allocatable :: d1(:)
+         real(real64) :: prof(5)
+         call trap_cross_gpu(E%n, E%x1, E%y1, E%x2, E%y2, nr, rval, nu, ucell, ustart, &
+                             g%s, g%gx0, g%gy0, g%ncx, g%ncy, gk, gn, gc, gi, gp, prof)
+         if (trap_gpu_profile()) write(*, '(a,i0,a,i0,a,i0,a,5(f0.4,a))') &
+              'TRAP_GPU cross: nr=', nr, ' pairs=', gp, ' hot=', gn, ' t_h2d=', prof(1), &
+              ' t_count=', prof(2), ' t_alloc=', prof(3), ' t_fill=', prof(4), ' t_d2h=', prof(5), ' s'
+         if (gpu_mode == 1) then
+            if (gn < 0) error stop 'TrapSnapRound: GPU crossings slot count mismatch'
+            ncross = gc; ninexact = gi; npairs = gp
+            call move_alloc(gk, tb(0)%v); tb(0)%n = gn
+         else
+            cn = 0
+            do tid = 0, nt - 1
+               cn = cn + tb(tid)%n
+            end do
+            ok = (cn == gn .and. gc == ncross .and. gi == ninexact .and. gp == npairs)
+            if (ok .and. gn > 0) then
+               allocate(ck(cn), d1(cn))
+               j = 0
+               do tid = 0, nt - 1
+                  if (tb(tid)%n > 0) ck(j + 1:j + tb(tid)%n) = tb(tid)%v(1:tb(tid)%n)
+                  j = j + tb(tid)%n
+               end do
+               d1 = 0
+               call CompactSortPairs(ck, d1, cn)
+               d1 = 0
+               call CompactSortPairs(gk, d1, gn)
+               ok = all(ck(1:cn) == gk(1:gn))
+               if (.not. ok) write(*, '(a,i0,a,i0,a,i0)') 'TRAP_GPU_CHECK detail: differing=', &
+                    count(ck(1:cn) /= gk(1:gn)), ' gpu_zero=', count(gk(1:gn) == 0), &
+                    ' gpu_dup=', count(gk(2:gn) == gk(1:gn-1)) - count(ck(2:cn) == ck(1:cn-1))
+            end if
+            write(*, '(a,a,a,i0,a,i0,a,i0,a,i0,a,i0)') 'TRAP_GPU_CHECK: ', merge('PASS', 'FAIL', ok), &
+                 ' hot_cpu=', cn, ' hot_gpu=', gn, ' crossings=', ncross, '/', gc, ' pairs=', npairs
+            if (.not. ok) st%anomalies = st%anomalies + 1
+         end if
+       end block
+    end if
+#endif
     st%crossings = ncross; st%crossings_inexact = ninexact; st%pair_tests = npairs
     ! ---- seam pixels: edge crossings with the rows y = k*sg (strictly inside the edge), the
     ! exact point (x1 + (x2-x1)(y-y1)/(y2-y1), y) rounded half up like the crossings above

@@ -57,6 +57,24 @@
 
 Current GPU footprint: `gpu_morton.cu` (CUB/Thrust radix sort for `CompactSortPairs`), `trapezoid.f90` (`!$omp declare target` on all exact predicates). `TrapSnapRound`, `TrapSweepUnion`, `TrapPNum`, `TrapTopo`, `TrapMorph`, `TrapPred` currently execute on CPU OpenMP.
 
+**G1 step 1 (done, branch `feat/trap-gpu-snapround`): crossings phase on the GPU.** `trap_cross_gpu`
+(`trap_merge.f90`, OpenMP target, `MAGPARSER_OFFLOAD` builds only) runs the proper-crossing search of
+`TrapSnapRound`: one work item per cell registration (the edge against the later registrations of its
+cell), pass 1 counts and keeps the first key, pass 2 takes slots with an atomic counter and refills
+only items with 2+ crossings. The pair test `cross_pair` is shared by the CPU loop and the kernels
+(integer / i128 only). Switches: `MAGPARSER_TRAP_GPU=0|1` (force CPU / GPU), default GPU when the
+candidate pair count `sum k(k-1)/2 >= MAGPARSER_TRAP_GPU_MIN` (5e7) outside parallel regions;
+`MAGPARSER_TRAP_GPU_CHECK=1` runs both and prints `TRAP_GPU_CHECK: PASS|FAIL` (anomaly on FAIL);
+`MAGPARSER_TRAP_GPU_PROFILE=1` prints the kernel/transfer split and the `t_grid` split.
+Same commit: `i128_divmod` starts at bit 31 when the quotient fits 32 bits (exact; CPU t_cross
+2-2.8x faster). Measured on the GB10 (MW_R015 68/20 x 69/20, 34.3M edges, 508M pair tests, 87.9M
+crossings; best of 3, shared host): t_cross baseline CPU 5.03 s, new CPU 1.78 s, new GPU 1.67 s
+(pack+H2D 0.29, count 0.65, fill 0.51, D2H 0.15); Boolean t_total ~49 s either way. So after the
+CPU speed-up the 20 Grace cores and the GPU are about even on this phase: cells hold <= 54
+registrations (no load imbalance), the kernels are bound by 64-bit integer multiplies, and t_cross
+is ~3-5% of a Boolean. The GPU pays off only once grid build, crossings, hot-pixel sort and hits
+stay device-resident (no per-phase round trip).
+
 | Phase | Bottleneck on Large Layouts | GPU Kernel Design | Expected Speedup |
 |---|---|---|---|
 | **G1: Snap-Rounding Grid & Crossings** (`TrapSnapRound`) | `t_grid`, `t_cross`, `t_hits` (~55–70% of Boolean time) | 1. GPU edge->cell registration (2-pass count + CUB prefix sum + scatter).<br>2. GPU CUB radix sort `(cell_id, edge_id)` (`gpu_morton.cu`).<br>3. CUDA kernel (1 warp/cell, `__int128` exact orientation & rational crossing) emitting hot pixels.<br>4. GPU CUB sort + unique hot pixels.<br>5. GPU fragment split & identical-fragment winding reduction (`cub::DeviceReduce::ReduceByKey`). | 8–20x |

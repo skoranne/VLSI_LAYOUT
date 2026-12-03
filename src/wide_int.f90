@@ -167,14 +167,26 @@ contains
     integer(int64), intent(in) :: d
     integer(int64), intent(out) :: q, r
     type(i128) :: m
-    integer :: k
+    integer :: k, kstart
     integer(int64) :: bit, gap
     logical :: negative
     negative = x%hi < 0_int64
     m = x
     if (negative) m = i128_neg(x)
     q = 0_int64; r = 0_int64
-    do k = 123, 0, -1
+    ! Fast start when |x| >> 32 < d (quotient below 2**32, e.g. crossing coordinates): steps
+    ! 123..32 produce no quotient bit and leave r = |x| >> 32 (every prefix is below d), so
+    ! start there. Same exact result, 32 steps instead of 124.
+    ! (Plain * and / by powers of two, not shiftl/shiftr: nvfortran 26.1 types their results
+    ! as typeless and truncated the sum to 32 bits.) m%hi, m%lo >= 0, so / is a shift here.
+    kstart = 123
+    if (m%hi < 4294967296_int64) then                  ! m%hi < 2**32
+       gap = m%hi*1073741824_int64 + m%lo/4294967296_int64   ! |x| >> 32  (< 2**62 + 2**30)
+       if (gap < d) then
+          r = gap; kstart = 31
+       end if
+    end if
+    do k = kstart, 0, -1
        if (k >= 62) then
           bit = merge(1_int64, 0_int64, btest(m%hi, k - 62))
        else
