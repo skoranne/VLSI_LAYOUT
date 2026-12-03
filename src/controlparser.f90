@@ -2147,18 +2147,9 @@ contains
        case ('flush')
           call StartMarkTime("dbFlush")
           do i=1,size(design_dbs)
-             if( design_dbs(i)%design_direction == DESIGN_DIRECTION_OUTPUT .or. &
-                  ( temporary_layers == K_TEMPORARY_LAYER_DISK .and. &
-                  design_dbs(i)%design_direction == DESIGN_DIRECTION_MEMORY ) ) then
-                if( allocated( design_dbs(i)%layers ) ) then
-                   block
-                     integer :: jl
-                     do jl = 1, size( design_dbs(i)%layers )
-                        call LayerExpand( design_dbs(i)%layers(jl) )
-                     end do
-                   end block
-                end if
-             end if
+             !> No up-front expansion of every layer of the db: the writers (writeSingleLayer,
+             !> writeOASISDesign) expand one layer at a time and free it once written, so the
+             !> flush peak is one layer, not all output layers at once (1e9 boxes on MW4x4).
              if( design_dbs(i)%design_direction == DESIGN_DIRECTION_OUTPUT ) then
                 call writeMagicLayoutFile( design_dbs(i) )
              end if
