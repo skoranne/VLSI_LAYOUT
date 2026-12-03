@@ -1684,6 +1684,15 @@ contains
 
       deallocate( grids )
       deallocate( AinGrid )
+      !> Every frame has been filtered from the input: release it before the frame outputs are
+      !> concatenated (the only caller, MergeHealLayer, replaces the input by the output), so
+      !> the heal peak is frame outputs + output instead of input + frame outputs + output.
+      call LayerDeviceRelease( input_layer_A )
+      if( allocated( input_layer_A%layer_boxes ) ) deallocate( input_layer_A%layer_boxes )
+      if( allocated( input_layer_A%tree%tree_nodes ) ) deallocate( input_layer_A%tree%tree_nodes )
+      if( allocated( input_layer_A%pnumtable%arr ) ) deallocate( input_layer_A%pnumtable%arr )
+      input_layer_A%n_used = 0; input_layer_A%n_alloc = 0; input_layer_A%tree%root_index = 0
+      call ClearLayer( gridA )
       deallocate( start_time )
       deallocate( end_time )
       deallocate( elapsed_time )
