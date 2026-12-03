@@ -347,7 +347,7 @@ contains
     type(Box) :: boxA, boxB, root_mbr
     type(RTreeNode) :: currNode, childNode
     integer(kind=K_COORDINATE_KIND) :: rem_x1, rem_y1, rem_x2, rem_y2
-    integer :: nthreads, tid, alloc_status
+    integer :: nthreads, tid, alloc_status, sched_chunk
     logical :: has_tree, use_gpu_not, do_pre_out, heal_b
     ! GPU path (ComputeNOTGPU): its output plus the A boxes it hands back for CPU recompute
     type(Box), allocatable :: gpu_out(:)
@@ -440,6 +440,11 @@ contains
     end if
 
     nthreads = max(1, omp_get_max_threads())
+    !> The GPU fallback list holds only the heavy A boxes (too many fragments for the kernel's
+    !> fixed budget), often adjacent: chunks of 256 handed a few threads all the work (small
+    !> SDT FRAMENOT/SIZE: fallback took 2x the whole CPU NOT). Hand them out one at a time.
+    sched_chunk = 256
+    if (use_gpu_not) sched_chunk = 1
     allocate(buffers(nthreads))
     init_cap = max(K_INIT_BOX_COUNT, n_work / int(nthreads, kind=int64) + 1024_int64)
     do i = 1, nthreads
@@ -455,7 +460,7 @@ contains
     tid = omp_get_thread_num() + 1
     allocate(frag_a(K_INIT_FRAG_CAP), frag_b(K_INIT_FRAG_CAP))
 
-    !$omp do schedule(dynamic, 256)
+    !$omp do schedule(dynamic, sched_chunk)
     over_all_boxes: do ii = 1, n_work
        if (use_gpu_not) then
           i = fallback(ii)

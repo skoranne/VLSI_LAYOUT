@@ -50,6 +50,22 @@ else
    # NVIDIA compiler macros, which silently disabled offload under amdflang / gfortran).
    FCOMP_GPU := -mp=gpu -gpu=$(GPU_CC) -Minfo=accel,mp -DMAGPARSER_OFFLOAD
 endif
+# APU=1: unified-memory build for GB10 / Grace-Hopper (CPU and GPU share one memory pool).
+#   -gpu=mem:unified lets device code read host allocations in place, and -DMAGPARSER_APU adds
+#   `!$omp requires unified_shared_memory` (omp_requires.inc), so OpenMP `map` clauses stop
+#   copying, and disables the explicit residency registry (device_registry.f90), whose
+#   device copies would only duplicate layers in the same LPDDR5x. Default (APU=0) unchanged.
+#   Status (GB10, nvfortran 26.1): works and digests match, maps really are no-ops (check_small:
+#   560 B of map traffic vs 1.5 GB), but peak RSS is ~2x the default build (mem:unified puts
+#   Fortran allocations in CUDA managed memory), so SDT16_6x6 exceeds a 48 GB budget; and
+#   mem:unified:nomanagedalloc segfaults in libnvmalloc. Experimental: not faster yet.
+APU ?= 0
+ifeq ($(APU),1)
+ifneq ($(GPU),0)
+   FCOMP_GPU := -mp=gpu -gpu=$(GPU_CC),mem:unified -Minfo=accel,mp -DMAGPARSER_OFFLOAD -DMAGPARSER_APU
+   NVCCFLAGS += -DMAGPARSER_APU
+endif
+endif
 ifeq ($(DEBUG),1)
    FCFLAGS = $(CUDA_FLAG) -O0 -Mbounds -g -traceback -Mchkptr -Mpreprocess $(FCOMP_GPU) -fopenmp
 else

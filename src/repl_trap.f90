@@ -28,6 +28,7 @@ module ReplTrapModule
   use TrapMergeModule
   use WideIntModule
   implicit none
+#include "omp_requires.inc"
   private
 
   integer, parameter, public :: K_BAND_NOPS = 7

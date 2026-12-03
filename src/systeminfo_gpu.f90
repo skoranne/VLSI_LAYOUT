@@ -13,6 +13,7 @@ submodule(SystemInformationModule) OpenMPDeviceQuery
 
 #endif
   implicit none
+#include "omp_requires.inc"
 
 contains
 
