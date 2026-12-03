@@ -219,8 +219,8 @@ test_trapoverlap.exe: test_trapoverlap.o $(LIBRARY)
 test_trapmorph.exe: test_trapmorph.o $(LIBRARY) db/liblayoutdb.a
 	$(FORTRAN_COMPILER) $(FCFLAGS) test_trapmorph.o $(LIBRARY) -o $@ $(LDFLAGS) $(LDLIBS)
 
-test_trappred.exe: test_trappred.o $(LIBRARY) db/liblayoutdb.a
-	$(FORTRAN_COMPILER) $(FCFLAGS) test_trappred.o $(LIBRARY) -o $@ $(LDFLAGS) $(LDLIBS)
+test_trappred.exe: test_trappred.o $(LIBRARY) db/liblayoutdb.a omp_target_stubs.o
+	$(FORTRAN_COMPILER) $(FCFLAGS) test_trappred.o $(LIBRARY) omp_target_stubs.o -o $@ $(LDFLAGS) $(LDLIBS)
 
 test_trapstream.exe: test_trapstream.o $(LIBRARY) db/liblayoutdb.a
 	$(FORTRAN_COMPILER) $(FCFLAGS) test_trapstream.o $(LIBRARY) -o $@ $(LDFLAGS) $(LDLIBS)
