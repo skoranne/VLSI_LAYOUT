@@ -115,6 +115,7 @@ module DesignModule
      logical                :: is_compact = .false.
      integer(kind=c_int)    :: compact_state = 0  !> layerState bits valid after expand (HEAL)
      integer(kind=int64)    :: last_use = 0       !> op counter of the last use (LRU for the budget)
+     logical                :: frozen_skip = .false. !> entropy tier: freezing gained nothing, skip
      !> Shadow: after LayerExpand the cold form is kept (3-5 B/box) with the count and content
      !> hash of the expanded boxes. LayerCompact reuses it when the boxes are unchanged
      !> (same count and hash), so re-compacting an input layer costs nothing.

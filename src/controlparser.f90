@@ -41,6 +41,7 @@ module ControlModule
   use ArrayStmtModule, only: ArrayDeclToHier
   use TrapCompactModule, only: TrapColdBytes
   use CompactLayerModule, only: CompactLayer, CompactDecodeBlocks, CompactBytes, K_CL_BLOCK
+  use CompactEntropyModule, only: CompactFreeze, CompactThaw, CompactPayloadBytes
   use GeometryModule, only: Box
   use iso_fortran_env, only: int32, int64, real64
   implicit none
@@ -54,6 +55,8 @@ module ControlModule
   integer, parameter :: PARSE_OK = 0
   integer, parameter :: PARSE_ERR_SYNTAX = 1
   integer, parameter :: PARSE_ERR_UNKNOWN = 2
+  !> default at-rest entropy budget (GB of FOR payload kept computable); < 0 = tier off
+  real(kind=8), parameter :: K_ENTROPY_BUDGET_GB_DEFAULT = 2.0d0
 contains
 
   subroutine LoadDesignFileByExt(load_design, MAX_LAYERS, filter_ht, filter_prefix)
@@ -657,7 +660,7 @@ contains
     character(len=256) :: keyword
     integer :: unit, ios, pos, line_number, db_count, i
     logical :: compact_on, dag_gc_on, dag_has_flush, dag_has_tech
-    integer(kind=int64) :: compact_budget
+    integer(kind=int64) :: compact_budget, entropy_budget
     integer :: lhs_db_index, rhs1_db_index, rhs2_db_index
     integer :: lhs_layer_index, rhs1_layer_index, rhs2_layer_index    
     character(len=256) :: lhs_ctr_key, rhs1_ctr_key, rhs2_ctr_key
@@ -691,6 +694,7 @@ contains
     end interface
     compact_on = CompactLayersEnabled()
     compact_budget = compact_budget_bytes()
+    entropy_budget = entropy_budget_bytes()
     dag_gc_on = dag_gc_enabled()
     dag_has_flush = .false.
     dag_has_tech = .false.
@@ -797,6 +801,8 @@ contains
        if (len_trim(line) == 0) cycle
        call ResetPeakMemory()   !> the HWM printed by this line's StopMarkTime is its true peak
        if( compact_on ) call enforce_compact_budget( design_dbs, db_count, compact_budget, line_number-1 )
+       if( compact_on ) call enforce_entropy_budget( design_dbs, db_count, entropy_budget, line_number-1, &
+            line_reads_untracked( line ) )
        line = adjustl(line)       ! Remove leading whitespace
        if (len(line) == 0) cycle  ! Skip empty lines
 
@@ -3032,6 +3038,139 @@ contains
     end do
   end subroutine enforce_compact_budget
 
+  !> At-rest entropy budget (MAGPARSER_ENTROPY_BUDGET_GB): FOR payload bytes of compact layers
+  !> allowed to stay in the computable form; < 0 disables the entropy tier.
+  integer(kind=int64) function entropy_budget_bytes() result(nb)
+    character(len=32) :: ev
+    integer :: evlen, evstat, ios
+    real(kind=8) :: gb
+    gb = K_ENTROPY_BUDGET_GB_DEFAULT
+    call get_environment_variable( 'MAGPARSER_ENTROPY_BUDGET_GB', ev, evlen, evstat )
+    if( evstat == 0 .and. evlen > 0 ) then
+       read(ev, *, iostat=ios) gb
+       if( ios /= 0 ) gb = K_ENTROPY_BUDGET_GB_DEFAULT
+    end if
+    if( gb < 0.0d0 ) then
+       nb = -1
+    else
+       nb = int( gb * 1073741824.0d0, int64 )
+    end if
+  end function entropy_budget_bytes
+
+  !> True when a CTR line may read layers the DAG does not list for it (anything but var,
+  !> decl, comments and 'exec run', whose operands the DAG records): thaw everything first.
+  logical function line_reads_untracked( line ) result(t)
+    character(len=*), intent(in) :: line
+    character(len=64) :: kw, sub
+    integer :: ios
+    kw = ''; sub = ''
+    read(line, *, iostat=ios) kw, sub
+    if( ios /= 0 ) then
+       sub = ''
+       read(line, *, iostat=ios) kw
+    end if
+    t = .true.
+    if( len_trim(kw) == 0 ) then
+       t = .false.
+    else if( kw(1:1) == '#' .or. trim(kw) == 'var' .or. trim(kw) == 'decl' ) then
+       t = .false.
+    else if( trim(kw) == 'exec' .and. trim(sub) == 'run' ) then
+       t = .false.
+    end if
+  end function line_reads_untracked
+
+  logical function layer_frozen( L ) result(f)
+    type(Layer), intent(in) :: L
+    integer :: j
+    f = L%compact%frozen
+    if( allocated( L%cextra ) ) then
+       do j = 1, size( L%cextra )
+          f = f .or. L%cextra(j)%frozen
+       end do
+    end if
+  end function layer_frozen
+
+  subroutine layer_thaw( L )
+    type(Layer), intent(inout) :: L
+    integer :: j
+    if( .not. layer_frozen( L ) ) return
+    call CompactThaw( L%compact )
+    if( allocated( L%cextra ) ) then
+       do j = 1, size( L%cextra )
+          call CompactThaw( L%cextra(j) )
+       end do
+    end if
+  end subroutine layer_thaw
+
+  !> FOR payload bytes of a compact layer still in the computable form (all parts).
+  integer(kind=int64) function layer_plain_payload( L ) result(nb)
+    type(Layer), intent(in) :: L
+    integer :: j
+    nb = 0
+    if( .not. L%is_compact ) return
+    if( .not. L%compact%frozen ) nb = CompactPayloadBytes( L%compact )
+    if( allocated( L%cextra ) ) then
+       do j = 1, size( L%cextra )
+          if( .not. L%cextra(j)%frozen ) nb = nb + CompactPayloadBytes( L%cextra(j) )
+       end do
+    end if
+  end function layer_plain_payload
+
+  !> Entropy tier above the compact budget. (1) Thaw every frozen layer this line reads (all of
+  !> them when the line is not DAG-tracked). (2) While the computable payload of compact layers
+  !> exceeds the budget, freeze the layer whose next use is farthest (Belady; ties: least
+  !> recently used), never one read by this line. Freezing is lossless and the thaw restores
+  !> the payload bit for bit, so results do not depend on the budget.
+  subroutine enforce_entropy_budget( dbs, ndb, budget, cur_line, thaw_all )
+    type(Design), intent(inout), target :: dbs(:)
+    integer, intent(in) :: ndb, cur_line
+    integer(kind=int64), intent(in) :: budget
+    logical, intent(in) :: thaw_all
+    integer(kind=int64) :: total, oldest, pb
+    integer :: d, l, bd, bl, nu, far
+    do d = 1, min( ndb, size(dbs) )
+       if( .not. allocated( dbs(d)%layers ) ) cycle
+       do l = 1, size( dbs(d)%layers )
+          if( .not. layer_frozen( dbs(d)%layers(l) ) ) cycle
+          if( thaw_all ) then
+             call layer_thaw( dbs(d)%layers(l) )
+          else if( dag_next_use( dbs(d), l, cur_line ) == cur_line ) then
+             call layer_thaw( dbs(d)%layers(l) )
+          end if
+       end do
+    end do
+    if( budget < 0 ) return
+    do
+       total = 0; oldest = huge(oldest); bd = 0; bl = 0; far = -1
+       do d = 1, min( ndb, size(dbs) )
+          if( .not. allocated( dbs(d)%layers ) ) cycle
+          do l = 1, size( dbs(d)%layers )
+             pb = layer_plain_payload( dbs(d)%layers(l) )
+             if( pb <= 0 ) cycle
+             total = total + pb
+             if( pb < 1048576_int64 ) cycle                          !> not worth a page codec
+             if( dbs(d)%layers(l)%frozen_skip ) cycle                 !> froze nothing last time
+             nu = dag_next_use( dbs(d), l, cur_line )
+             if( nu == cur_line ) cycle
+             if( nu > far .or. ( nu == far .and. dbs(d)%layers(l)%last_use < oldest ) ) then
+                far = nu; oldest = dbs(d)%layers(l)%last_use; bd = d; bl = l
+             end if
+          end do
+       end do
+       if( total <= budget .or. bd == 0 ) exit
+       associate( L_ => dbs(bd)%layers(bl) )
+         pb = layer_plain_payload( L_ )
+         call CompactFreeze( L_%compact )
+         if( allocated( L_%cextra ) ) then
+            do l = 1, size( L_%cextra )
+               call CompactFreeze( L_%cextra(l) )
+            end do
+         end if
+         if( layer_plain_payload( L_ ) >= pb ) L_%frozen_skip = .true.   !> incompressible / hot
+       end associate
+    end do
+  end subroutine enforce_entropy_budget
+
   !> K_TOPO_* code of a box-level topological selector keyword, 0 for anything else.
   integer(kind=int64) function topo_select_code( op ) result(c)
     character(len=*), intent(in) :: op
@@ -3362,6 +3501,7 @@ contains
     call hash_get( last_use, trim(ctr_key), last_u, found )
     if( .not. found ) last_u = 0
     if( cur_line < last_u ) return
+    call layer_thaw( dbs(db_idx)%layers(layer_idx) )
     associate( L => dbs(db_idx)%layers(layer_idx) )
       if( dbs(db_idx)%design_direction == DESIGN_DIRECTION_OUTPUT ) then
          if( has_flush ) then
