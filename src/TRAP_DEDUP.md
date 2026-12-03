@@ -65,6 +65,8 @@ API:
 - `TrapDedupDecodeBand(V, ylo, yhi, clip, t, n)`: returns the trapezoids that meet the rows
   `ylo..yhi`, either whole or clipped exactly.
 - `TrapDedupBytes(S)`
+- Streaming (section 6): `TrapDedupStreamSetFrames`, `TrapDedupStreamSetSeam`, `TrapDedupStreamAppend`,
+  `TrapDedupStreamFinish`; `TrapDedupWrite` / `TrapDedupRead` (binary store file, both versions).
 
 ## 2. Tests and measurements
 
@@ -206,8 +208,8 @@ about 30 to 35 GB. That is below 1.2 B/trap by a factor of about 10 and fits in 
   encoder as it stands needs the whole set in memory and runs at about 1 M traps/s, which would
   be about 28 h on one CPU node for 1e11.
 
-Engineering gaps:
-1. **Streaming / band encoder.** Today the encoder needs the whole set in memory, about 100 B/trap
+Engineering gaps. The streaming encoder (section 6) addresses items 1 to 3.
+1. **Streaming / band encoder.** Before version 2 the encoder needs the whole set in memory, about 100 B/trap
    at peak. The cluster pass has to run per band (clusters crossing a band row get joined in a
    carry-over), with a global dictionary and placements appended per entry.
 2. **Encoder speed.** Encoding runs at about 1 M traps/s: a serial union-find, a serial dictionary
@@ -221,3 +223,55 @@ Engineering gaps:
    placement for scattered rotated standard cells, close to the entropy of unstructured points. A
    second-level grouping of clusters that always co-occur (cell instances) would cut the
    placements.
+
+## 6. Streaming band encoder (version 2)
+
+`TrapDedupStreamAppend(Z, t, n, ylo)` takes one band at a time, in increasing `ylo`. With global
+seams no cluster crosses a band row. The memory is the dictionary plus the open pattern records plus
+one band.
+- **Global dictionary.** Each cluster is serialised canonically: varint, with zigzag fields relative
+  to its anchor. It is hashed, then compared byte-exactly against an arena. New entries are sealed
+  into TrapCold chunks every 4 M trapezoids.
+- **Per-band clustering.** Edge discovery runs in parallel per row chunk. Then come a serial
+  union-find and a parallel stable LSD radix sort (`rsort_pairs`). The thrust host sort it replaces
+  took 7.5 of the 8.9 s per band.
+- **Placements across bands.** `TrapDedupStreamSetFrames` gives the array offsets and the instance
+  footprint. A cluster in instance k gets the base `anchor - P_k`.
+  - Open records are hashed on `(u, bx, by)`. The look-up runs in parallel and the inserts
+    serially.
+  - Members arrive in increasing k, and the gaps are recorded.
+  - A min-heap on the close row emits each record once no later member can appear.
+  - A record with one member is emitted as a single.
+  - Placements outside every frame become per-band AP runs or singles.
+- **Records.** They are kept in zstd chunks of 32 MB raw. `TrapDedupOpen` builds a row-sorted
+  index, grouped by pattern and by the bit-length of the extent, so `TrapDedupDecodeBand`
+  binary-searches only the records whose rows can meet the query.
+- **Files.** `TrapDedupWrite` / `TrapDedupRead` (magic `TDDP`) store either version.
+- **TRAPCENSUS `-store FILE|mem`.**
+  - It appends each band's per-op result.
+  - On ifx the ops are encoded concurrently with nested OpenMP. nvomp 26.1 segfaults in a nested
+    fork, so on nvf they run one after another.
+  - At the end it decodes every band and checks count, exact area2, hsum and hxor against that
+    band's census line (`STOREVERIFY`).
+
+Measured on 2026-12-02:
+
+| case | traps | B/trap | encode | band decode | peak RSS |
+|---|---|---|---|---|---|
+| SDT16 2x2 15°, G=65536, all 40 bands, 7 ops (x86, 16 threads) | 2.20e8 | 0.507 (NOT 0.394, AND 0.387, BNOTA 0.273) | 6.7 Mtps, all ops | 13–51 Mtps | 4.1 GB, whole run with census |
+| same set, NOT only: v1 whole-set / v2 stream (x86) | 1.83e7 | 0.382 / 0.413 | 0.27 / 1.22 Mtps | 14.9 / 11.4 Mtps | v1 test 10.5 GB |
+| MW4x4 16x16 15°, G=65536, band 2080 only, 3 ops (GB10, nvf) | 7.84e7 | 1.11 | 3.8 Mtps | 37–66 Mtps | 26.9 GB (25.7 GB is the census alone) |
+
+- `STOREVERIFY` passed everywhere: 40 bands × 7 ops on SDT, and 3 ops on MW.
+- In one MW band no pattern can close, so every record is a single.
+- v2 is 8% larger than v1 on the same set, because it has one frame pattern and no cross-band run
+  records.
+
+**Extrapolation to 1e11 trapezoids per op. These are estimates, not measurements.**
+- Store: the v1 phase model of section 5 gives 0.114 B/trap at K = 256. Adding about 8% for v2
+  gives about 0.12 B/trap, or about 12 GB.
+- Encoder state: an open record costs about 72 B (measured: 1.5 GB for 20.7 M). The open records
+  are bounded by the clusters of one instance, about 1e8, so about 7 GB.
+- Time: about 7 h on the GB10 at 3.8 Mtps with the ops serial, or about 4 h on x86 at 7 Mtps.
+- Not run: a MW band range long enough for patterns to close. One instance pitch is about 260 bands
+  at G = 65536, and the census takes about 100 s per band.

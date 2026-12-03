@@ -4,6 +4,15 @@
 !
 !   TRAPCENSUS.exe LIB.oas CELL|- COLS ROWS GAP ROT LA/DA LB/DB [-G seam] [-m band_rows]
 !                  [-o bands.jsonl] [-bands b0:b1] [-flat array.oas] [-tmp dir] [-mirror]
+!                  [-memo] [-patterns] [-store FILE|mem]
+!
+! -store materialises the census: every band's per-op result (global seams, no memo) is appended
+! to a streaming content-deduplicated store per op (TrapDedupStream*, TRAP_DEDUP.md), with the
+! array instances as the pattern frames. At the end each store is finished (with FILE also written
+! to FILE.<op> and read back), its bytes and B/trap are reported, and every band is decoded from
+! the store and its count, exact twice-area and seam-cut digest are recomputed and compared with
+! the band's census values (STOREVERIFY PASS|FAIL). With -store, bands already in the jsonl are
+! run again (the store needs their trapezoids).
 !
 ! The array is the one `decl arraydesign d = LIB.oas CELL c COLS .. ROWS .. GAP .. ROT ..` builds.
 ! For the layer pair (A, B) every band of band_rows seam rows runs BandRunOne (OR, AND, NOT, XOR,
@@ -21,6 +30,7 @@ program trapcensus
   use TrapezoidModule
   use TrapMergeModule
   use ReplTrapModule
+  use TrapDedupModule
   implicit none
   character(len=1024) :: lib, cell, arg, outj, flatp, tmpd
   integer(int64) :: cols, rows, gap, seam, mrows, b0, b1, nb, b, lo, hi, H, ymin, ymax, done_n
@@ -31,7 +41,14 @@ program trapcensus
   type(BandResult) :: R, Tot
   character(len=512) :: msg
   logical, allocatable :: done(:)
-  logical :: ex, ok, memo = .false., patterns = .false.
+  logical :: ex, ok, memo = .false., patterns = .false., store = .false.
+  character(len=1024) :: storep
+  type(TrapDedupStream) :: Zs(K_BAND_NOPS)
+  type(TrapList) :: keep(K_BAND_NOPS)
+  type(BandResult), allocatable :: Rb(:)
+  type(Trapezoid) :: dummy1(1)
+  logical :: sop(K_BAND_NOPS)
+  real(real64) :: tenc
 
   nargs = command_argument_count()
   if (nargs < 8) then
@@ -59,6 +76,7 @@ program trapcensus
      case ('-mirror'); mirror = 1
      case ('-memo'); memo = .true.
      case ('-patterns'); patterns = .true.
+     case ('-store'); i = i + 1; call get_command_argument(i, storep); store = .true.
      case ('-bands')
         i = i + 1; call get_command_argument(i, arg)
         k = index(arg, ':'); read(arg(1:k - 1), *) b0; read(arg(k + 1:), *) b1
@@ -68,6 +86,9 @@ program trapcensus
      i = i + 1
   end do
   if (len_trim(outj) == 0) outj = trim(tmpd)//'/trapcensus_bands.jsonl'
+  if (store .and. memo) then
+     write(*, '(a)') 'TRAPCENSUS ERROR -store needs the global-seam census (not -memo)'; stop 2
+  end if
 
   t0 = omp_get_wtime()
   call ReplLoad(lib, cell, cols, rows, 0_int64, 0_int64, gap, angle, mirror, 2, lays, dts, seam, &
@@ -110,11 +131,18 @@ program trapcensus
      end do
      close(u)
   end if
+  if (store) call store_init()
   open(newunit=u, file=trim(outj), position='append', action='write')
   tall = omp_get_wtime()
+  tenc = 0
   do b = max(0_int64, b0), min(nb - 1, b1)
-     if (done(b)) cycle
-     call BandRunOne(D, 1, 2, b, lo + b*H, lo + (b + 1)*H, R)
+     if (done(b) .and. .not. store) cycle
+     if (store) then
+        call BandRunOne(D, 1, 2, b, lo + b*H, lo + (b + 1)*H, R, keep)
+        call store_band(b, lo + b*H, R)
+     else
+        call BandRunOne(D, 1, 2, b, lo + b*H, lo + (b + 1)*H, R)
+     end if
      write(u, '(a)') trim(BandResultLine(R))
      flush(u)
      write(*, '(a,i0,a,i0,a,i0,a,i0,a,i0,a,i0,a,f0.2,a)') 'TRAPCENSUS band ', b, '/', nb, ' inst=', R%ninst, &
@@ -135,9 +163,155 @@ program trapcensus
        ' status=', Tot%status, ' anomalies=', Tot%anomalies
   status = Tot%status
   if (done_n == nb .and. len_trim(flatp) > 0 .and. .not. memo .and. .not. patterns) call flat_check(status)
+  if (store) call store_finish(status)
   if (status /= 0) stop 1
 
 contains
+
+  ! ------------------------------------------------------------------ -store
+
+  subroutine store_init()
+    real(real64) :: qx(4), qy(4)
+    integer :: kk
+    if (patterns) then
+       sop = .false.; sop([2, 3, 5]) = .true.
+    else
+       sop = .true.
+    end if
+    call ReplFootprint(D, qx, qy)
+    do kk = 1, K_BAND_NOPS
+       if (sop(kk)) call TrapDedupStreamSetFrames(Zs(kk), D%ninst, D%ox, D%oy, qx, qy)
+       if (sop(kk)) call TrapDedupStreamSetSeam(Zs(kk), seam)
+    end do
+    allocate(Rb(0:nb - 1))
+    Rb(:)%band = -1
+    write(*, '(a,a,a,i0,a)') 'STORE mode=', trim(storep), ' frames=', D%ninst, ' (array instances = pattern members)'
+  end subroutine store_init
+
+  subroutine store_band(bb, blo, Rr)
+    integer(int64), intent(in) :: bb, blo
+    type(BandResult), intent(in) :: Rr
+    integer :: kk, st
+    real(real64) :: t1
+    integer(int64) :: mem
+    Rb(bb) = Rr
+    t1 = omp_get_wtime()
+    mem = 0
+    call ReplStoreAppend(Zs, keep, sop, blo, st)
+    if (st /= 0) then
+       write(*, '(a,i0)') 'STORE ERROR append status=', st; stop 1
+    end if
+    do kk = 1, K_BAND_NOPS
+       if (sop(kk)) mem = mem + TrapDedupStreamMem(Zs(kk))
+    end do
+    t1 = omp_get_wtime() - t1; tenc = tenc + t1
+    write(*, '(a,i0,a,i0,a,f0.3,a,f0.3,a,f0.3,a,f0.1,a,3(f0.2,a))') 'STORE band ', bb, ' traps=', &
+         sum(Rr%n, mask=sop), ' enc_s=', t1, ' enc_Mtps=', sum(Rr%n, mask=sop) / max(t1, 1e-9_real64) / 1e6, &
+         ' encoder_GB=', mem / 1e9, ' rss_GB=', rss_gb('VmRSS:'), ' cum_cluster/dict/place_s=', &
+         sum(Zs(:)%t_cluster), '/', sum(Zs(:)%t_dict), '/', sum(Zs(:)%t_place), ''
+  end subroutine store_band
+
+  !> /proc/self/status value (kB) of key, in GB.
+  real(real64) function rss_gb(key)
+    character(len=*), intent(in) :: key
+    character(len=256) :: line
+    integer :: uu, ist
+    integer(int64) :: kb
+    rss_gb = 0
+    open(newunit=uu, file='/proc/self/status', action='read', status='old', iostat=ist)
+    if (ist /= 0) return
+    do
+       read(uu, '(a)', iostat=ist) line
+       if (ist /= 0) exit
+       if (index(line, key) == 1) then
+          read(line(len(key) + 1:), *, iostat=ist) kb
+          if (ist == 0) rss_gb = kb / 1e6
+          exit
+       end if
+    end do
+    close(uu)
+  end function rss_gb
+
+  subroutine store_finish(stt)
+    integer, intent(inout) :: stt
+    type(TrapDedup) :: S, S2
+    type(TrapDedupView) :: V
+    type(Trapezoid), allocatable :: tt(:)
+    integer(int64) :: nn, bb, hs, hx, ntot, btot, nbad, nver, by_, nall
+    type(i128) :: a2
+    integer :: kk, st
+    logical :: isint, okb
+    real(real64) :: t1, tfin, topen, tdec, tchk, tc(4)
+    character(len=1100) :: fn
+    ntot = 0; btot = 0; nall = 0
+    do kk = 1, K_BAND_NOPS
+       if (.not. sop(kk)) cycle
+       write(*, '(a,a,a,a)') 'STORE stream op=', trim(BAND_OPNAME(kk)), ' ', trim(TrapDedupStreamStatsLine(Zs(kk)))
+       t1 = omp_get_wtime()
+       call TrapDedupStreamFinish(Zs(kk), S, st)
+       tfin = omp_get_wtime() - t1
+       if (st /= 0) then
+          write(*, '(a,a)') 'STORE ERROR finish op=', trim(BAND_OPNAME(kk)); stt = max(stt, 6); cycle
+       end if
+       tc(1) = S%t_cluster; tc(2) = S%t_dict; tc(3) = S%t_place; tc(4) = S%t_total
+       if (trim(storep) /= 'mem') then             ! file round trip: the verified store is the one read back
+          fn = trim(storep)//'.'//trim(BAND_OPNAME(kk))
+          call TrapDedupWrite(S, trim(fn), st)
+          call TrapDedupRelease(S)
+          if (st == 0) call TrapDedupRead(trim(fn), S, st)
+          if (st /= 0) then
+             write(*, '(a,a)') 'STORE ERROR file I/O ', trim(fn); stt = max(stt, 6); cycle
+          end if
+       end if
+       t1 = omp_get_wtime()
+       S%t_cluster = tc(1); S%t_dict = tc(2); S%t_place = tc(3); S%t_total = tc(4)
+       call TrapDedupOpen(S, V, st)
+       topen = omp_get_wtime() - t1
+       if (st /= 0) then
+          write(*, '(a,a)') 'STORE ERROR open op=', trim(BAND_OPNAME(kk)); stt = max(stt, 6); cycle
+       end if
+       nbad = 0; nver = 0; tdec = 0; tchk = 0; nn = 0
+       do bb = 0, nb - 1
+          if (Rb(bb)%band < 0) cycle
+          t1 = omp_get_wtime()
+          call TrapDedupDecodeBand(V, Rb(bb)%lo, Rb(bb)%hi, .false., tt, nn)
+          tdec = tdec + (omp_get_wtime() - t1)
+          t1 = omp_get_wtime()
+          a2 = i128_from_int64(0_int64); hs = 0; hx = 0
+          if (nn > 0) then
+             call trap_area2(tt, nn, a2, isint)
+             call TrapCutDigest(tt, nn, seam, hs, hx)
+          end if
+          tchk = tchk + (omp_get_wtime() - t1)
+          okb = nn == Rb(bb)%n(kk) .and. i128_cmp(a2, Rb(bb)%a2(kk)) == 0 .and. hs == Rb(bb)%hsum(kk) .and. &
+                hx == Rb(bb)%hxor(kk)
+          nver = nver + nn
+          if (.not. okb) then
+             nbad = nbad + 1
+             write(*, '(a,a,a,i0,a,i0,a,i0)') 'STOREVERIFY FAIL op=', trim(BAND_OPNAME(kk)), ' band=', bb, &
+                  ' decoded_n=', nn, ' census_n=', Rb(bb)%n(kk)
+          end if
+       end do
+       by_ = TrapDedupBytes(S)
+       write(*, '(a,a,a,i0,a,i0,a,f0.4,a,f0.1,a,f0.1,a,f0.1,a,f0.2,a,f0.2,a,f0.2)') 'STORE op=', trim(BAND_OPNAME(kk)), &
+            ' n=', S%n, ' bytes=', by_, ' B/trap=', real(by_, real64) / max(1_int64, S%n), &
+            ' enc_Mtps=', S%n / max(S%t_total, 1e-9_real64) / 1e6, &
+            ' dec_Mtps=', nver / max(tdec, 1e-9_real64) / 1e6, ' open_Mtps=', S%n / max(topen, 1e-9_real64) / 1e6, &
+            ' finish_s=', tfin, ' open_s=', topen, ' check_s=', tchk
+       write(*, '(a,a,a,a)') 'STORE stats op=', trim(BAND_OPNAME(kk)), ' ', trim(TrapDedupStatsLine(S))
+       write(*, '(a,a,a,f0.2,a,f0.2,a,f0.2)') 'STORE times op=', trim(BAND_OPNAME(kk)), ' cluster_s=', S%t_cluster, &
+            ' dict_s=', S%t_dict, ' place_s=', S%t_place
+       write(*, '(a,a,a,a,a,i0,a,i0)') 'STOREVERIFY op=', trim(BAND_OPNAME(kk)), ' ', &
+            trim(merge('PASS', 'FAIL', nbad == 0 .and. nver == S%n)), ' bad_bands=', nbad, ' decoded=', nver
+       if (nbad /= 0 .or. nver /= S%n) stt = max(stt, 7)
+       ntot = ntot + S%n; btot = btot + by_
+       nall = nall + 1
+       call TrapDedupViewRelease(V); call TrapDedupRelease(S)
+    end do
+    write(*, '(a,i0,a,i0,a,i0,a,f0.4,a,f0.2,a,f0.2,a,f0.2)') 'STORE total ops=', nall, ' n=', ntot, ' bytes=', btot, &
+         ' B/trap=', real(btot, real64) / max(1_int64, ntot), ' enc_Mtps=', ntot / max(tenc, 1e-9_real64) / 1e6, &
+         ' peak_rss_GB=', rss_gb('VmHWM:'), ' sweep_s=', tall - tenc
+  end subroutine store_finish
 
   subroutine parse_ld(s, l, d)
     character(len=*), intent(in) :: s

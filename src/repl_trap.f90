@@ -27,6 +27,7 @@ module ReplTrapModule
   use TrapezoidModule
   use TrapMergeModule
   use WideIntModule
+  use TrapDedupModule, only: TrapDedupStream, TrapDedupStreamAppend
   implicit none
 #include "omp_requires.inc"
   private
@@ -79,7 +80,7 @@ module ReplTrapModule
   end type BandResult
 
   public :: ReplLoad, ReplExtract, BandRunOne, BandResultAdd, BandResultLine, ReplRelease
-  public :: ReplTotalRange, TrapCutDigest, BandResultParse, ReplMemoize
+  public :: ReplTotalRange, TrapCutDigest, BandResultParse, ReplMemoize, ReplFootprint, ReplStoreAppend
 
   interface
      function ldb_polys_load2(path, nlibs, libs, nsel, layers, dts, win, err, errsz) result(h) &
@@ -392,11 +393,14 @@ contains
   end subroutine TrapCutDigest
 
   !> Run the band program on rows lo..hi (multiples of the seam) for layers ka, kb.
-  subroutine BandRunOne(D, ka, kb, band, lo, hi, R)
+  !> keep (optional): the per-op band results, keep(k) for op slot k (unswept ops: n = 0), for
+  !> TRAPCENSUS -store.
+  subroutine BandRunOne(D, ka, kb, band, lo, hi, R, keep)
     type(ReplDesign), intent(in) :: D
     integer, intent(in) :: ka, kb
     integer(int64), intent(in) :: band, lo, hi
     type(BandResult), intent(out) :: R
+    type(TrapList), intent(inout), optional :: keep(K_BAND_NOPS)
     integer(int64) :: npA, npB, nia, nib, i
     integer(int64), allocatable :: poA(:), xA(:), yA(:), poB(:), xB(:), yB(:)
     type(TrapList) :: res(K_BAND_NOPS)
@@ -411,6 +415,12 @@ contains
     do k = 1, K_BAND_NOPS
        R%a2(k) = i128_from_int64(0_int64)
     end do
+    if (present(keep)) then
+       do k = 1, K_BAND_NOPS
+          keep(k)%n = 0
+          if (allocated(keep(k)%t)) deallocate(keep(k)%t)
+       end do
+    end if
     call ReplExtract(D, ka, lo - 1, hi + 1, npA, poA, xA, yA, nia)
     call ReplExtract(D, kb, lo - 1, hi + 1, npB, poB, xB, yB, nib)
     R%ninst = max(nia, nib)
@@ -444,6 +454,10 @@ contains
           else
              call TrapCutDigest(res(i)%t, res(i)%n, D%seam, R%hsum(k), R%hxor(k))
           end if
+       end if
+       if (present(keep)) then
+          keep(k)%n = res(i)%n
+          if (allocated(res(i)%t)) call move_alloc(res(i)%t, keep(k)%t)
        end if
        if (allocated(res(i)%t)) deallocate(res(i)%t)
     end do
@@ -592,6 +606,67 @@ contains
     allocate(D%ox(1), D%oy(1)); D%ox = 0; D%oy = 0; D%ninst = 1
     call ReplTotalRange(D, D%ymin, D%ymax)
   end subroutine ReplMemoize
+
+  !> The instance footprint: the cell bbox (mirrored, rotated as the leaf), relative to an
+  !> instance offset; a convex quad.
+  subroutine ReplFootprint(D, qx, qy)
+    type(ReplDesign), intent(in) :: D
+    real(real64), intent(out) :: qx(4), qy(4)
+    real(real64) :: cs, sn, dd
+    integer :: k
+    real(real64), parameter :: PI = 3.14159265358979323846_real64
+    cs = cos(D%angle * PI / 180); sn = sin(D%angle * PI / 180)
+    qx = real([D%cext(1), D%cext(3), D%cext(3), D%cext(1)], real64)
+    qy = real([D%cext(2), D%cext(2), D%cext(4), D%cext(4)], real64)
+    if (D%mirror /= 0) qy = -qy
+    do k = 1, 4
+       dd = cs*qx(k) - sn*qy(k); qy(k) = sn*qx(k) + cs*qy(k); qx(k) = dd
+    end do
+  end subroutine ReplFootprint
+
+  !> TRAPCENSUS -store: append the band results keep(k) of the selected ops to their streams
+  !> Zs(k), the ops concurrently (each with its share of the threads; nested parallelism), since
+  !> every op's encoder has serial phases. status = the first non-zero append status.
+  subroutine ReplStoreAppend(Zs, keep, sel, blo, status)
+    type(TrapDedupStream), intent(inout) :: Zs(K_BAND_NOPS)
+    type(TrapList), intent(inout) :: keep(K_BAND_NOPS)
+    logical, intent(in) :: sel(K_BAND_NOPS)
+    integer(int64), intent(in) :: blo
+    integer, intent(out) :: status
+    integer :: idx(K_BAND_NOPS), nsel, j, k, st, nth, inner, lev, nout
+    type(Trapezoid) :: dummy(1)
+    nsel = 0
+    do k = 1, K_BAND_NOPS
+       if (sel(k)) then
+          nsel = nsel + 1; idx(nsel) = k
+       end if
+    end do
+    status = 0
+    nth = omp_get_max_threads()
+    lev = omp_get_max_active_levels()
+#if defined(__NVCOMPILER)
+    nout = 1                     ! nvomp 26.1 segfaults in nested __kmpc_fork_call: ops one after another
+#else
+    nout = min(nth, nsel)
+    call omp_set_max_active_levels(max(2, lev))
+#endif
+    inner = max(1, nth / max(1, nout))
+    !$omp parallel do num_threads(nout) if(nout > 1) schedule(dynamic, 1) private(k, st) reduction(max:status)
+    do j = 1, nsel
+       k = idx(j)
+       call omp_set_num_threads(inner)
+       if (keep(k)%n > 0) then
+          call TrapDedupStreamAppend(Zs(k), keep(k)%t, keep(k)%n, blo, st)
+       else
+          call TrapDedupStreamAppend(Zs(k), dummy, 0_int64, blo, st)
+       end if
+       status = max(status, st)
+       if (allocated(keep(k)%t)) deallocate(keep(k)%t)
+    end do
+    !$omp end parallel do
+    call omp_set_max_active_levels(lev)
+    call omp_set_num_threads(nth)
+  end subroutine ReplStoreAppend
 
   logical function band_profile()
     character(len=8) :: v
