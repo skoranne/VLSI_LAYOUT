@@ -87,6 +87,7 @@ contains
     integer(int64) :: kp, np, ip, k0, k1, k, i0, i1, cnt, i, r, nb, tot
     integer(int64) :: kt(K_GB_LANES)
     integer(int8), allocatable, target :: raw(:)
+    integer(int8), allocatable :: tmp(:)
     integer(c_size_t) :: zr
     type(Bytes), allocatable, target :: pg(:)
     integer(int64), allocatable :: rawsz(:)
@@ -101,7 +102,7 @@ contains
     np = (cl%nblk + kp - 1) / kp
     allocate(pg(np), rawsz(np))
     bad = .false.
-    !$omp parallel do private(k0, k1, k, i0, i1, cnt, i, r, raw, kt, zr, nb) schedule(dynamic, 1) reduction(.or.:bad)
+    !$omp parallel do private(k0, k1, k, i0, i1, cnt, i, r, raw, tmp, kt, zr, nb) schedule(dynamic, 1) reduction(.or.:bad)
     do ip = 1, np
        k0 = (ip - 1) * kp + 1
        k1 = min(cl%nblk, ip * kp)
@@ -125,7 +126,9 @@ contains
        if (zstd_iserr(zr) /= 0) then
           bad = .true.
        else
-          pg(ip)%b = pg(ip)%b(1:int(zr, int64))           ! shrink to the compressed size
+          allocate(tmp(int(zr, int64)))                   ! shrink to the compressed size
+          tmp = pg(ip)%b(1:int(zr, int64))                 ! (explicit copy: no self-assignment)
+          call move_alloc(tmp, pg(ip)%b)
        end if
        deallocate(raw)
     end do
