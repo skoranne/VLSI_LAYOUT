@@ -685,12 +685,13 @@ contains
     logical, intent(out) :: ok
     integer(int64), parameter :: K_SEL_HALO = 2
     integer(int64), allocatable :: edges(:)
-    integer(int64) :: ntot, nb, k, lo, hi, ymin, ymax, nin_max, nsum, ninp
+    integer(int64) :: ntot, nb, k, lo, hi, ymin, ymax, nin_max, nsum, ninp, cap, nbox, i
     type(Layer) :: tA, tB, tC, tOut
     type(CompactLayer), allocatable :: parts(:)
+    type(Box), allocatable :: outB(:)
     integer :: st, np, ip, nparts_out
     real(real64) :: tp
-    logical :: is_edge
+    logical :: is_edge, boxmode
     ok = .false.
     is_edge = topo_op >= K_TOPO_INSIDE_EDGE .and. topo_op <= K_TOPO_NOT_COINCIDENT_OUTSIDE_EDGE
     tp = PhaseBegin('band.select')
@@ -699,7 +700,16 @@ contains
     nb = max(1_int64, (ntot + band_target() - 1) / band_target())
     call TilePlan(A, B, nb, edges)
     allocate(parts(nb))
-    np = 0; nin_max = 0; nsum = 0; ninp = 0
+    np = 0; nin_max = 0; nsum = 0; ninp = 0; nbox = 0
+    ! Output form. Compact parts when the output is a set; but edge selectors emit coincident
+    ! edges of abutting boxes more than once (the unbanded output is a multiset, which the
+    ! de-duplicating compact code cannot hold), so they -- and any selector whose band output
+    ! turns out to hold duplicates -- assemble a Box array instead: capacity |A| (a selector
+    ! keeps a subset of A) or 4|A| (edges), filled band by band.
+    boxmode = is_edge
+    cap = LayerBoxCount(A)
+    if (is_edge) cap = 4 * cap
+    if (boxmode) allocate(outB(max(1_int64, cap)))
     do k = 1, nb
        lo = edges(k - 1); hi = edges(k)
        if (k == 1) lo = -huge(0_int64)
@@ -715,23 +725,53 @@ contains
        call CalculateTopologicalSelect(tA, tB, tC, topo_op)
        call ClearLayer(tA)
        call ClearLayer(tB)
-       if (tC%n_used > 0) then
+       if (tC%n_used > 0 .and. .not. boxmode) then
           np = np + 1
           call CompactEncode(tC%layer_boxes(1:tC%n_used), tC%n_used, parts(np), st)
           if (st /= 0 .or. parts(np)%n /= tC%n_used) then     ! not encodable / duplicates
-             call ClearLayer(tC)
+             call CompactRelease(parts(np))
+             np = np - 1
+             boxmode = .true.                                  ! switch: decode the parts so far
+             allocate(outB(max(1_int64, cap)))
              do ip = 1, np
+                call CompactDecodeColdInto(parts(ip), outB(nbox + 1:))
+                nbox = nbox + parts(ip)%n
                 call CompactRelease(parts(ip))
              end do
-             call PhaseEnd('band.select', tp, 0_int64)
-             write(*,'(A)') 'INFO: banded select fell back to the unbanded op (duplicate or unencodable output)'
-             return
+             np = 0; nsum = 0
+          else
+             call CompactPack(parts(np))
+             nsum = nsum + parts(np)%n
           end if
-          call CompactPack(parts(np))
-          nsum = nsum + parts(np)%n
+       end if
+       if (tC%n_used > 0 .and. boxmode) then
+          if (nbox + tC%n_used > cap) error stop 'BandedSelect: output exceeds its bound'
+          !$omp parallel do schedule(static)
+          do i = 1, tC%n_used
+             outB(nbox + i) = tC%layer_boxes(i)
+          end do
+          nbox = nbox + tC%n_used
        end if
        call ClearLayer(tC)
     end do
+    if (boxmode) then
+       ! the unbanded op leaves a plain (expanded) layer marked HEAL, duplicates included
+       call ClearLayer(C)
+       if (nbox > 0) then
+          call move_alloc(outB, C%layer_boxes)
+          C%n_used = nbox
+          C%n_alloc = size(C%layer_boxes, kind=int64)
+          C%layerState = LAYER_STATE_HEAL
+       else
+          if (allocated(outB)) deallocate(outB)
+          call LayerMark(C, LAYER_STATE_HEAL)
+       end if
+       ok = .true.
+       write(*,'(A,I0,A,I0,A,I0)') 'INFO: banded select (box output) bands=', nb, ' max_band_inputs=', &
+            nin_max, ' output_boxes=', nbox
+       call PhaseEnd('band.select', tp, nbox)
+       return
+    end if
     ! commit into a scratch layer first: C may be A or B, and a merge that drops cross-band
     ! duplicates must leave C untouched for the unbanded fallback
     nparts_out = TileCommit(parts, np, tOut, K_BAND_INTERACT, .true.)
