@@ -1,0 +1,734 @@
+% ch10_group_compression.tex -- Group theory, entropy coding and computing on compressed geometry.
+% Needs: amsmath, amssymb, amsthm (theorem, definition), booktabs, tikz (arrows.meta, positioning,
+% fit, calc, decorations.pathreplacing), xcolor palette navy/slate/tealaccent/amberaccent/crimson.
+\chapter[Group Theory and Compressed Geometry]{Group Theory, Entropy Coding and Computing on Compressed Geometry}
+\label{ch:groupcomp}
+
+A verification engine should need memory proportional to the \emph{information} in a layout,
+not to the number of rectangles it happens to be written in. This chapter explains how
+\texttt{MAGPARSER} gets there. The tools are three old ideas:
+\begin{itemize}
+  \item \textbf{group theory}, to name the repetition that real layouts are made of;
+  \item \textbf{run-length coding}, to write down the repetition;
+  \item \textbf{entropy coding}, to squeeze what is left.
+\end{itemize}
+It also explains how the engine \emph{computes} on the compressed form instead of decompressing
+it, and why the data structures that make this possible are the same ones that fully homomorphic
+encryption (FHE) will need later.
+
+The chapter is written for a reader who knows what a box and a Boolean are, but has not met
+group actions since a first algebra course. Every definition is followed by the layout object it
+describes, and every theorem by the line of code that relies on it.
+
+\section{The problem in one table}
+\label{sec:gc_problem}
+
+The 4$\times$4 Microwatt array (\texttt{MW4x4}) is a sky130 die stepped 16 times. Flattened, it is
+about $1.1\times10^{9}$ rectangles in 19\,GB of 16-byte boxes.
+Table~\ref{tab:gc_mem_before} shows what the engine held in memory while it ran the 113-operation
+self-test \texttt{MW\_4x4\_SELFTEST} before the work described here.
+
+\begin{table}[htbp]
+\centering
+\caption{Resident memory of \texttt{MW\_4x4\_SELFTEST} before this work (end-of-operation values;
+the true in-operation peaks were higher, above 60\,GB).}
+\label{tab:gc_mem_before}
+\small
+\begin{tabular}{@{}lrr@{}}
+\toprule
+\textbf{Point in the run} & \textbf{RSS (GB)} & \textbf{VM (GB)} \\
+\midrule
+After reading the design (all layers expanded) & 9.0 & 62.0 \\
+After polygon numbering and healing & 12.8 & 65.1 \\
+After compaction of the input (\emph{the whole design}) & \textbf{4.0} & 55.9 \\
+After the Boolean block (8 ops) & 10.0 & 62.3 \\
+After the morphology and frame-NOT block & 18.4 & 71.1 \\
+After the box-level selectors & 23.7 & 77.0 \\
+After the edge selectors (\texttt{NOT\_OUTSIDE\_EDGE}, \dots) & \textbf{35.8} & \textbf{89.0} \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+The design fits in 4\,GB once compressed, but the engine needed nine times that to work on it.
+The extra memory has three sources:
+\begin{itemize}
+  \item whole layers decompressed for one operation and then kept in case they were needed again;
+  \item operation temporaries that the memory budget did not count;
+  \item operations that expanded a whole layer although they only ever look at one neighbourhood
+        at a time.
+\end{itemize}
+The rest of the chapter removes those sources. It also shows that even the 4\,GB is far more
+than the information content: measured on the raw input, the true figure is about
+$0.07$--$0.2$ bytes per box (Section~\ref{sec:gc_measure}).
+
+\section{Groups acting on layouts}
+\label{sec:gc_groups}
+
+\subsection{The translation group}
+
+\begin{definition}[Translation group]
+$T=\mathbb{Z}^2$ under addition. A translation $t=(t_x,t_y)\in T$ acts on a box
+$b=(x_1,y_1,x_2,y_2)$ by
+$t\cdot b=(x_1+t_x,\,y_1+t_y,\,x_2+t_x,\,y_2+t_y)$, and on a set of boxes element by element.
+\end{definition}
+
+This is a \emph{group action}: $0\cdot b=b$ and $s\cdot(t\cdot b)=(s+t)\cdot b$.
+Two notions follow immediately.
+
+\begin{definition}[Orbit, stabiliser]
+The \emph{orbit} of $b$ under a subgroup $H\le T$ is $H\cdot b=\{h\cdot b: h\in H\}$.
+The \emph{stabiliser} is $H_b=\{h: h\cdot b=b\}$. For a single box the stabiliser of any
+translation group is trivial, so $|H\cdot b|=|H|$ (orbit--stabiliser theorem).
+\end{definition}
+
+The orbit--stabiliser theorem is what makes a dictionary work: if a layer is a union of
+$H$-orbits, storing one representative per orbit stores $1/|H|$ of the boxes, and nothing is lost,
+because every other box is $h\cdot r$ for a representative $r$ and a known $h$.
+
+\paragraph{The lattice of an array.}
+A die stepped $n_x\times n_y$ times with pitch $(p_x,p_y)$ is the finite set
+\[
+  \Lambda=\{(i\,p_x,\;j\,p_y):0\le i<n_x,\;0\le j<n_y\}\subset T .
+\]
+$\Lambda$ is not a subgroup; it is a window of the lattice subgroup
+$L=p_x\mathbb{Z}\times p_y\mathbb{Z}$. For counting it behaves like one: a layer made only of
+complete copies is
+\[
+  A=\bigsqcup_{r\in R}\Lambda\cdot r,\qquad |A|=|\Lambda|\cdot|R| .
+\]
+For \texttt{MW4x4}, $|\Lambda|=16$ and $(p_x,p_y)=(3\,010\,000,\;3\,600\,000)$\,dbu. The engine does
+not read the pitch from the file: it recovers it from the data as the most frequent difference vector between boxes of
+the same shape (\texttt{compress/orbit.py}). On every measured layer, every box lies in a complete
+16-element orbit.
+
+\begin{figure}[htbp]
+\centering
+\begin{tikzpicture}[scale=0.62, every node/.style={font=\scriptsize\sffamily}]
+  % lattice of 4x4 copies
+  \foreach \i in {0,1,2,3} {
+    \foreach \j in {0,1,2,3} {
+      \pgfmathsetmacro{\x}{\i*3.2}
+      \pgfmathsetmacro{\y}{\j*2.4}
+      \draw[slate!60, thin] (\x,\y) rectangle ++(2.8,2.0);
+      % representative cell content (same in every copy)
+      \fill[navy!25, draw=navy] (\x+0.3,\y+0.3) rectangle ++(0.9,0.4);
+      \fill[tealaccent!30, draw=tealaccent] (\x+1.5,\y+0.3) rectangle ++(0.4,1.3);
+      \fill[amberaccent!30, draw=amberaccent] (\x+0.3,\y+1.1) rectangle ++(1.0,0.5);
+    }
+  }
+  % highlight representative copy
+  \draw[crimson, very thick] (0,0) rectangle (2.8,2.0);
+  \node[crimson, anchor=north west] at (0,-0.1) {representatives $R$};
+  % lattice vectors
+  \draw[-{Stealth[length=2mm]}, very thick, crimson] (0.75,0.5) -- (3.95,0.5) node[midway, below] {$p_x$};
+  \draw[-{Stealth[length=2mm]}, very thick, crimson] (0.75,0.5) -- (0.75,2.9) node[pos=0.75, left] {$p_y$};
+  % orbit of one box
+  \foreach \i in {0,1,2,3} {
+    \foreach \j in {0,1,2,3} {
+      \pgfmathsetmacro{\x}{\i*3.2+1.7}
+      \pgfmathsetmacro{\y}{\j*2.4+0.95}
+      \fill[tealaccent] (\x,\y) circle (0.07);
+    }
+  }
+  \node[tealaccent, anchor=west, align=left] at (13.0,4.4) {orbit $\Lambda\cdot r$ of one box:\\16 boxes, 1 stored};
+  \draw[tealaccent, -{Stealth[length=2mm]}] (13.0,4.4) -- (11.0,3.4);
+\end{tikzpicture}
+\caption{A $4\times4$ array is a union of orbits of the lattice window $\Lambda$. Store the
+representatives $R$ (one copy) and the lattice ($p_x,p_y,n_x,n_y$); every other box is a
+translate.}
+\label{fig:gc_orbits}
+\end{figure}
+
+\subsection{The point group $D_4$}
+
+Standard cells are placed in eight orientations. In sky130 the rows alternate N and FS. The
+orientations form the dihedral group
+\[
+  D_4=\langle\rho,\mu\mid\rho^4=\mu^2=1,\ \mu\rho\mu=\rho^{-1}\rangle,\qquad |D_4|=8,
+\]
+where $\rho$ is the quarter turn $(x,y)\mapsto(-y,x)$ and $\mu$ the mirror $(x,y)\mapsto(x,-y)$.
+Every orientation-preserving placement of a Manhattan cell is an element of the
+\emph{wallpaper-like} group $T\rtimes D_4$. A box maps to a box under $D_4$: the rotations swap the width and
+height, and the mirrors keep them. So a dictionary quotiented by $T\rtimes D_4$ instead of
+$T$ alone stores each cell once instead of once per orientation, a further factor of up to 8 on
+cell-heavy layers. That step is designed (Section~\ref{sec:gc_path}) but not yet implemented.
+
+\subsection{Equivariance: why operations commute with symmetry}
+
+Compression by symmetry is only useful if operations can be done on the representatives. The
+property that allows it is equivariance.
+
+\begin{definition}[Equivariant operation]
+An operation $\mathrm{op}$ on layers is \emph{$G$-equivariant} if
+$\mathrm{op}(g\cdot A,\,g\cdot B)=g\cdot\mathrm{op}(A,B)$ for every $g\in G$.
+\end{definition}
+
+\begin{theorem}[Booleans and selectors are equivariant]
+\label{thm:gc_equiv}
+Let $g$ be any isometry of $\mathbb{Z}^2$ that maps boxes to boxes (an element of
+$T\rtimes D_4$). Then, as point sets:
+\begin{enumerate}
+  \item every region Boolean ($\cup,\cap,\setminus,\triangle$) is $g$-equivariant;
+  \item every box-level selector (\texttt{INTERACT}, \texttt{INSIDE}, \texttt{TOUCH}, \dots) is
+        $g$-equivariant, element by element;
+  \item \texttt{GROW}/\texttt{SHRINK} with amounts $(e,n,w,s)$ are $T$-equivariant, and under
+        $\delta\in D_4$ they map to \texttt{GROW}/\texttt{SHRINK} with the amounts permuted by
+        $\delta$;
+  \item edge selectors are $T$-equivariant and permute their edge labels under $D_4$.
+\end{enumerate}
+\end{theorem}
+\begin{proof}
+(1) $g$ is a bijection of the plane, and bijections commute with union, intersection and
+difference: $g(A\cap B)=gA\cap gB$, and so on.
+(2) A selector keeps a box $a\in A$ when a predicate $P(a,B)$ holds. Each predicate (overlap,
+containment, touching) is defined from incidences of point sets, which isometries preserve:
+$P(ga,gB)=P(a,B)$.
+(3) The Minkowski sum with a box $K$ satisfies $g(A\oplus K)=gA\oplus g_0K$, where $g_0$ is the
+linear part of $g$. For a translation $g_0=1$; for $\delta\in D_4$, $\delta K$ is the box with
+the amounts permuted.
+(4) Same as (2), with the four edge predicates permuted by $\delta$.
+\end{proof}
+
+\paragraph{The subtle part: decompositions.}
+Theorem~\ref{thm:gc_equiv} is about \emph{point sets}. The engine stores \emph{box
+decompositions}, and the regression digests (count, area, coordinate hash) see the decomposition.
+A computation is equivariant \emph{at the decomposition level} only if every place where it cuts
+a box is placed equivariantly. Two places in today's engine are not:
+\begin{itemize}
+  \item the frame grid of the load-time heal and of the frame-function Booleans puts its lines
+        relative to the layer's bounding box, not to a lattice anchored at the origin;
+  \item banded operations put band seams at quantiles of the box count.
+\end{itemize}
+The 16 copies of such an output are equal as regions but not as box lists. This is why the
+orbit execution of Section~\ref{sec:gc_orbitexec} \emph{proves} each copy equal before using it,
+and falls back when the proof fails. Section~\ref{sec:gc_path} gives the fix.
+
+\section{A hierarchy of encodings}
+\label{sec:gc_encodings}
+
+Figure~\ref{fig:gc_stack} shows the representations the engine uses, from the 16-byte box at
+the bottom to the orbit dictionary at the top. Each level removes one kind of redundancy.
+
+\begin{figure}[htbp]
+\centering
+\begin{tikzpicture}[node distance=0.35cm, every node/.style={font=\small\sffamily}]
+  \node[datanode, minimum width=11.5cm] (box) {\textbf{Box}: $(x_1,y_1,x_2,y_2)$ int32 \hfill 16 B/box};
+  \node[datanode, minimum width=11.5cm, above=of box] (cmp) {\textbf{Compact}: shape quotient + Morton key + 128-key FOR blocks \hfill 4--5.6 B/box};
+  \node[datanode, minimum width=11.5cm, above=of cmp] (ent) {\textbf{Entropy tier}: zstd(varint($\Delta$)) of whole pages, at rest only \hfill 1.1--3 B/box};
+  \node[stage, minimum width=11.5cm, above=of ent] (orb) {\textbf{Orbit dictionary}: representatives + lattice + placement runs \hfill 0.07--0.3 B/box};
+  \draw[flow] (box.east) to[bend right=35] node[right, font=\scriptsize] {$\div T$ (shapes)} (cmp.east);
+  \draw[flow] (cmp.east) to[bend right=35] node[right, font=\scriptsize] {entropy} (ent.east);
+  \draw[flow] (ent.east) to[bend right=35] node[right, font=\scriptsize] {$\div\Lambda$ (copies)} (orb.east);
+\end{tikzpicture}
+\caption{The encoding stack. Ratios are measured on the \texttt{MW4x4} input layers
+(Table~\ref{tab:gc_bpb}). Operations run on the compact block form; the entropy tier is never
+computed on (Section~\ref{sec:gc_fhe}).}
+\label{fig:gc_stack}
+\end{figure}
+
+\subsection{The compact code is already a group quotient}
+
+\texttt{compact\_layer.f90} writes a box $b$ as a pair (shape, position):
+\[
+  b=\tau(c_b)\cdot s_b,\qquad s_b=\text{prototype with centre at }0,\quad
+  c_b=\text{centre}(b)\in\tfrac12\mathbb{Z}^2 .
+\]
+The shape table is the quotient of the box set by $T$: two boxes have the same shape exactly
+when they lie in the same $T$-orbit of prototypes. A real layer has $10^4$--$10^5$ shapes and
+$10^7$--$10^8$ boxes, so the shape index costs a few bits per box and the position carries
+the rest.
+
+The position is written as a \emph{Morton key}: the bits of $q_x=c_x/g$ and $q_y=c_y/g$ (grid
+$g$) are interleaved, $x$ in the even bits and $y$ in the odd bits, and the shape id is appended
+in the low $s$ bits. Sorting by key orders boxes along a Z-order curve, so boxes that are close in
+the plane are close in the list. The sorted keys are cut into blocks of 128. Each block stores:
+\begin{itemize}
+  \item its first key (the \emph{frame of reference}, FOR);
+  \item the bit width $w$ of its largest delta;
+  \item the 127 deltas in $w$ bits each;
+  \item its bounding box (MBR), which turns the block list into a spatial index for free.
+\end{itemize}
+
+\subsection{Entropy coding}
+
+The FOR code uses a fixed width per block, so it is cheap to decode but wastes bits whenever one
+large gap sets the width for 127 small ones. An entropy coder spends bits in proportion to
+$-\log_2 p$ of each delta instead. The engine keeps the two apart
+(Section~\ref{sec:gc_fhe}). Hot layers stay in FOR form. Cold layers are frozen into pages of
+256 blocks, written as $\mathrm{zstd}(\mathrm{varint}(\Delta))$, and kept under a second budget
+\texttt{MAGPARSER\_ENTROPY\_BUDGET\_GB} (\texttt{compact\_entropy.f90}). The block headers (count,
+base key, width, MBR) stay resident when a layer is frozen, so band planning, extents and box counts
+never thaw anything.
+
+\subsection{Run-length coding is coding by cyclic subgroups}
+
+An OASIS \texttt{REPETITION} and the engine's run records describe arithmetic progressions
+\[
+  \{b+k\,(p_x,p_y):0\le k<n\}=\{0,\dots,n-1\}\cdot(p_x,p_y)\cdot b ,
+\]
+which is the orbit of $b$ under a window of the cyclic subgroup generated by $(p_x,p_y)$.
+Run-length coding is therefore the special case of orbit coding in which the group is cyclic. A
+2-D array is the product of two cyclic windows, and an irregular but repeated placement list is
+a \emph{pattern}: a finite set $P\subset T$ that recurs for many representatives. Both
+appear in the trapezoid store below.
+
+\section{Exact orbit coding of any-angle trapezoids}
+\label{sec:gc_trapdedup}
+
+The any-angle engine stores a region as canonical horizontal trapezoids
+(Chapter~\ref{ch:trapezoid}). A side is the lattice line through $(a_x,\,y_1-k)$ with primitive
+direction $(d_x,d_y)$, stored as $(a_x,k,d_x,d_y)$. Coding these by translation requires one fact.
+
+\begin{theorem}[Integer translation normalises a trapezoid exactly]
+\label{thm:gc_trapnorm}
+Let $\theta$ be a canonical trapezoid with rows $y_1<y_2$ and sides
+$(a^\ell_x,k^\ell,d^\ell_x,d^\ell_y)$ and $(a^r_x,k^r,d^r_x,d^r_y)$. For $t=(t_x,t_y)\in\mathbb{Z}^2$,
+the canonical encoding of $t\cdot\theta$ is
+\[
+  (y_1+t_y,\;y_2+t_y,\;a^\ell_x+t_x,\;a^r_x+t_x),\quad k,\ d_x,\ d_y\ \text{unchanged.}
+\]
+\end{theorem}
+\begin{proof}
+The lattice points of the side are $(a_x+j d_x,\;y_1-k+j d_y)$, $j\in\mathbb{Z}$. Translating
+maps them bijectively onto $(a_x+t_x+j d_x,\;(y_1+t_y)-k+j d_y)$, which are the lattice points of
+the translated line. The canonical anchor is the highest lattice point at or below the lower row.
+For the translate that row is $y_1+t_y$, and the same $j=0$ point is still the highest one at or below it,
+so the offset $k$ is unchanged. The direction is a property of the line and does not change.
+Every quantity is an integer, so normalising and denormalising round-trip exactly.
+\end{proof}
+
+\texttt{trap\_dedup.f90} uses Theorem~\ref{thm:gc_trapnorm} to build an exact dictionary:
+\begin{enumerate}
+  \item The trapezoids are split into \emph{clusters}, the connected components of the
+        ``touches on a shared row'' relation. This relation is defined from floors and ceilings of
+        integer hulls, which commute with integer shifts. So a translated copy of a region splits into
+        translated copies of the same clusters.
+  \item Each cluster is translated so that its first trapezoid's anchor is at the origin, hashed,
+        and compared field by field on a hash hit. Each distinct normalised cluster is stored once.
+  \item Each occurrence is a placement $(u,t_x,t_y)$. The placements of an entry $u$ are covered by:
+        \begin{itemize}
+          \item \emph{pattern records}, a translate of a recurring placement set $P$ minus a short
+                ``missing'' list;
+          \item \emph{run records}, a cyclic-subgroup window;
+          \item \emph{singles}.
+        \end{itemize}
+\end{enumerate}
+
+\paragraph{Where symmetry breaks: seam phase.}
+Snap rounding in bands of height $G$ places a hot pixel wherever an edge crosses a seam row
+$y=kG$. A cluster that straddles a seam is rounded according to its phase $o_y\bmod G$. In a
+rotated array every copy has its own phase, so these clusters are different in every copy and
+cannot be shared. Their fraction is $f\approx\bar h/G$, where $\bar h$ is the mean cluster height,
+which gives a cost model
+\[
+  \text{B/trap}\;\approx\;f\,(c_{\text{cold}}+c_{\text{rec}})\;+\;
+  \frac{c_{\text{dict}}+c_{\text{rec,leaf}}}{K\,n_{\text{leaf}}},
+\]
+where $K$ is the number of copies. The first term is the symmetry the snap grid breaks; the second is the
+symmetry kept, amortised over $K$ copies. Measured with $G=65536$, $f\approx1\%$ and the store
+falls from about 10\,B/trap (\texttt{TrapCold}) to 0.1--0.5\,B/trap on arrays
+(Table~\ref{tab:gc_trap}).
+
+\begin{table}[htbp]
+\centering
+\caption{Orbit-coded trapezoid store (\texttt{TrapDedup}), exact round trip on every row.
+Raw trapezoids are 40\,B. ``once'' is the fraction in clusters placed only once (the broken
+symmetry).}
+\label{tab:gc_trap}
+\small
+\begin{tabular}{@{}lrrrr@{}}
+\toprule
+\textbf{Case} & \textbf{Traps} & \textbf{TrapCold B/t} & \textbf{Orbit B/t} & \textbf{once} \\
+\midrule
+synthetic, 60 shapes scattered (no array) & 6\,016 & 10.61 & 4.89 & 30\% \\
+synthetic $7\times6$ jittered array & 6\,720 & 5.95 & 0.31 & 0 \\
+SDT16 $2\times2$, $15^\circ$ NOT, global seams & 17.0M & 9.84 & 0.38 & 1.04\% \\
+SDT16 $2\times2$, $30^\circ$ NOT, global seams & 17.0M & 9.55 & 0.32 & 0.61\% \\
+SDT16 $16\times16$, $15^\circ$, $K=64$ & 17.7M & 8.91 & 0.149 & 1.06\% \\
+MW4x4 $16\times16$, $15^\circ$, $K=16$ & 27.5M & 9.53 & 0.208 & 0.97\% \\
+SDT16 $2\times2$, all 40 bands, 7 ops, streamed & 220M & -- & 0.51 & -- \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+A flat design with no arrays stays near 1\,B/trap, because each occurrence still needs a
+placement record of about 3\,B. Symmetry pays when there is a group to quotient by.
+
+\section{Computing on the quotient}
+\label{sec:gc_compute}
+
+Storing less is half of the goal. The other half is to never \emph{expand} more than a
+neighbourhood while computing. The engine uses three exactness classes, and every compressed
+operation belongs to one of them.
+
+\begin{description}
+  \item[E1 (exact by construction).] The output is the same multiset of boxes as the
+        unbanded operation, so the digests are bit-identical.
+  \item[E2 (exact as a region).] The area is equal and the XOR is zero, but band seams split boxes
+        differently. These are the existing banded Booleans and morphology.
+  \item[E3 (metadata only).] The answer comes from block headers without decoding: extents, counts,
+        \texttt{ASSERT\_ZERO}, an empty operand of \texttt{*}.
+\end{description}
+
+\subsection{Owner-band selection}
+
+\begin{theorem}[Owner-band selectors are exact]
+\label{thm:gc_ownerband}
+Let a selector decide each box $a\in A$ from the boxes of $B$ within distance $1$ of $a$ (edge
+selectors probe one unit across an edge). Partition $A$ into bands by the row of $y_1$:
+$A_k=\{a: e_{k-1}\le y_1(a)<e_k\}$. Give band $k$ the boxes of $B$ that meet
+$[\min y_1(A_k)-2,\;\max y_2(A_k)+2]$. Then
+$\bigsqcup_k \mathrm{sel}(A_k,B_k)=\mathrm{sel}(A,B)$ as multisets.
+\end{theorem}
+\begin{proof}
+Each $a$ lies in exactly one $A_k$. Every box of $B$ that can influence $a$ lies within distance 1 of $a$,
+and so inside the window of $B_k$. Hence $\mathrm{sel}(\{a\},B_k)=\mathrm{sel}(\{a\},B)$, and the
+selector keeps or emits whole boxes without cutting them. Summing over $a$ gives the claim.
+\end{proof}
+
+\texttt{BandedSelect} (\texttt{band\_exec.f90}) implements Theorem~\ref{thm:gc_ownerband} for
+all box-level selectors and the eight edge selectors. Those were the operations that drove the
+memory peak in Table~\ref{tab:gc_mem_before}. The theorem needs one more condition in
+code: the compact form removes duplicate boxes. If a band or the final merge would drop a
+duplicate, the band result is discarded and the unbanded operation runs, so results never change.
+
+\begin{figure}[htbp]
+\centering
+\begin{tikzpicture}[scale=0.8, every node/.style={font=\scriptsize\sffamily}]
+  \fill[navy!5] (0,2) rectangle (12,4);
+  \draw[slate, dashed] (0,2) -- (12,2) node[right] {$e_{k-1}$};
+  \draw[slate, dashed] (0,4) -- (12,4) node[right] {$e_k$};
+  \node[navy, anchor=west] at (0.1,3.75) {band $k$ owns $a$ with $y_1\in[e_{k-1},e_k)$};
+  % A boxes
+  \fill[navy!30, draw=navy] (1,2.4) rectangle (2.5,3.2);
+  \fill[navy!30, draw=navy] (4,3.3) rectangle (5.2,4.9) ;
+  \node[navy] at (4.6,4.6) {$a$};
+  \fill[navy!10, draw=navy, dashed] (7,1.2) rectangle (8.5,2.6);
+  \node[navy] at (7.75,1.5) {owned by $k{-}1$};
+  % B boxes
+  \fill[amberaccent!35, draw=amberaccent] (2.4,2.9) rectangle (3.6,3.6);
+  \fill[amberaccent!35, draw=amberaccent] (5.2,4.5) rectangle (6.4,5.2);
+  \fill[amberaccent!35, draw=amberaccent] (9,0.5) rectangle (10,1.4);
+  % B window
+  \draw[amberaccent, thick, decorate, decoration={brace, amplitude=5pt, mirror}] (12.6,1.6) -- (12.6,5.3)
+     node[midway, right=6pt, align=left] {$B_k$ window:\\ rows of owned $A$\\ $\pm 2$ units};
+  \node[amberaccent] at (9.5,0.2) {not in $B_k$};
+\end{tikzpicture}
+\caption{Owner-band selection. Each $A$ box is decided once, in the band that holds its bottom
+row, against every $B$ box that can influence it. No box is cut, so the output equals the
+unbanded output box for box.}
+\label{fig:gc_ownerband}
+\end{figure}
+
+\subsection{Orbit execution}
+\label{sec:gc_orbitexec}
+
+\begin{theorem}[Computing once per orbit]
+\label{thm:gc_orbit}
+Suppose $A=\bigsqcup_{c}(A_1+t_c)$ and $B=\bigsqcup_c(B_1+t_c)$ for translations $t_c$. Suppose also that
+distinct copies $c\ne c'$ are more than $2\rho$ apart, where $\rho$ is the selector's reach
+($\rho=2$ units for the box and edge selectors). Then
+\[
+  \mathrm{sel}(A,B)=\bigsqcup_c\bigl(\mathrm{sel}(A_1,B_1)+t_c\bigr).
+\]
+\end{theorem}
+\begin{proof}
+By the separation, the boxes of $B$ within reach of a box of $A_1+t_c$ all lie in $B_1+t_c$.
+So $\mathrm{sel}(A,B)\cap(\text{copy }c)=\mathrm{sel}(A_1+t_c,B_1+t_c)$, which is
+$\mathrm{sel}(A_1,B_1)+t_c$ by Theorem~\ref{thm:gc_equiv}(2).
+\end{proof}
+
+\texttt{OrbitSelect} (\texttt{band\_exec.f90}, opt-in) works as follows:
+\begin{enumerate}
+  \item It finds the copies as cells separated by empty gaps in the padded coverage of $A\cup B$.
+  \item It \emph{proves} $A_c=A_1+t_c$ and $B_c=B_1+t_c$ by comparing compact codes.
+  \item It runs the unchanged kernel once, on the representative.
+  \item It emits $C_1+t_c$ for each cell.
+\end{enumerate}
+If a premise fails, it falls back to the banded operation, so a wrong answer is never produced.
+On an array of $K$ copies, the work and the working set both shrink by a factor of $K$.
+
+\subsection{Translation without decoding}
+
+A translation of a compact layer can be applied to the keys themselves. With the $x$ bits in
+the mask $m_x=\texttt{0x5555\ldots}$ and the $y$ bits in $m_y=\texttt{0xAAAA\ldots}$ (shifted above
+the shape bits), adding $\Delta q_x$ to the interleaved $x$ field is a \emph{dilated-integer
+addition}:
+\[
+  k_x' = \bigl((k\wedge m_x)\vee\neg m_x\bigr) + \mathrm{spread}(\Delta q_x)\;\wedge\;m_x ,
+\]
+and likewise for $y$, with subtraction for negative offsets. Setting the non-field bits to one
+makes carries ripple across them. \texttt{gb\_translate\_keys} does this with a fixed operation
+count per key, so no box is ever materialised. Only the sort order changes, and the merge
+network of Section~\ref{sec:gc_fhe} restores it.
+
+\section{Two layers, one interface, ready for encryption}
+\label{sec:gc_fhe}
+
+``Homomorphic'' has two meanings here. Today it means computing on the encoding:
+\[
+  \mathrm{op}\bigl(\mathrm{enc}(A),\mathrm{enc}(B)\bigr)=\mathrm{enc}\bigl(\mathrm{op}(A,B)\bigr),
+\]
+the commutative square of Figure~\ref{fig:gc_square}. Tomorrow it may mean \emph{fully
+homomorphic encryption}: the same square, with $\mathrm{enc}$ an encryption under a lattice
+scheme such as BFV, BGV or TFHE. The engine is laid out so that the second meaning needs a new
+backend module and no new data structures.
+
+\begin{figure}[htbp]
+\centering
+\begin{tikzpicture}[node distance=1.2cm and 3.2cm, every node/.style={font=\small}]
+  \node (AB) {$(A,B)$};
+  \node[right=of AB] (C) {$\mathrm{op}(A,B)$};
+  \node[below=of AB] (eAB) {$(\mathrm{enc}A,\mathrm{enc}B)$};
+  \node[below=of C] (eC) {$\mathrm{enc}(\mathrm{op}(A,B))$};
+  \draw[flow] (AB) -- node[above] {op on boxes} (C);
+  \draw[flow] (AB) -- node[left] {enc} (eAB);
+  \draw[flow] (C) -- node[right] {enc} (eC);
+  \draw[flow, crimson] (eAB) -- node[below] {$\widehat{\mathrm{op}}$ on blocks} (eC);
+\end{tikzpicture}
+\caption{The homomorphism square. The engine implements the bottom arrow $\widehat{\mathrm{op}}$
+on fixed-width blocks. With $\mathrm{enc}$ = compact code it saves memory; with
+$\mathrm{enc}$ = FHE encryption it would also keep the geometry secret.}
+\label{fig:gc_square}
+\end{figure}
+
+\subsection{Why entropy coding and computing must be separate layers}
+
+An entropy code is variable-length: where one box ends depends on the values of all the boxes before it.
+No arithmetic can be done on it without decoding, and under encryption the code lengths
+would leak the data. Lattice FHE schemes, on the other hand, compute on fixed-size vectors of
+integer \emph{slots}, applying one operation to all slots at once (SIMD). The engine therefore keeps
+two layers (Figure~\ref{fig:gc_layers}).
+
+\begin{figure}[htbp]
+\centering
+\begin{tikzpicture}[node distance=0.5cm, every node/.style={font=\small\sffamily}]
+  \node[stage, minimum width=5.2cm, minimum height=1.3cm, align=center] (a)
+    {\textbf{(a) Computable block form}\\ \texttt{geom\_backend.f90}\\ 128 fixed-width integer lanes + header};
+  \node[datanode, minimum width=5.2cm, minimum height=1.3cm, right=1.6cm of a, align=center] (b)
+    {\textbf{(b) At-rest entropy form}\\ \texttt{compact\_entropy.f90}\\ zstd(varint $\Delta$) pages of blocks};
+  \node[warnnode, minimum width=5.2cm, below=1.0cm of a, align=center] (f)
+    {\textbf{future: FHE backend}\\ one ciphertext of 128 slots per block};
+  \node[stage, minimum width=5.2cm, above=0.9cm of a, align=center] (ops)
+    {banded / orbit operations, digests, flush};
+  \draw[flow] (ops) -- node[right, font=\scriptsize] {only (a)} (a);
+  \draw[dflow] (a) -- node[above, font=\scriptsize] {freeze} (b);
+  \draw[dflow] (b.south west) ++(0,0.1) -- ++(-1.6,0) node[below, font=\scriptsize, pos=0.5] {thaw};
+  \draw[flow, crimson, dashed] (a) -- node[right, font=\scriptsize, align=left] {same headers,\\ scheme tag $\neq0$} (f);
+\end{tikzpicture}
+\caption{The two layers. Operations read only the block form. The entropy tier is storage.
+An FHE backend replaces the block payload and keeps every header and container.}
+\label{fig:gc_layers}
+\end{figure}
+
+\begin{table}[htbp]
+\centering
+\caption{Block format of a \texttt{CompactLayer}. The headers are public metadata; the
+payload is what a scheme encrypts.}
+\label{tab:gc_block}
+\small
+\begin{tabular}{@{}lll@{}}
+\toprule
+\textbf{Field} & \textbf{Type} & \textbf{Meaning} \\
+\midrule
+\texttt{scheme} & int32 per store & 0 plain; 1 \texttt{fhe\_bfv}, 2 \texttt{fhe\_bgv}, 3 \texttt{fhe\_tfhe} reserved \\
+\texttt{n}, \texttt{nblk} & int64 & keys, blocks (128 keys per block, the last one shorter) \\
+\texttt{blk\_base(k)} & int64 & first key of block $k$ (frame of reference) \\
+\texttt{blk\_width(k)} & int8 & delta width in bits \\
+\texttt{blk\_bitoff(k)} & int64 & payload offset \\
+\texttt{blk\_mbr(k)} & Box & block bounding box (spatial index) \\
+payload & bits / ciphertext & plain: 127 deltas of \texttt{width} bits; FHE: one 128-slot ciphertext \\
+at rest & \texttt{zbuf}, \texttt{zoff}, \texttt{zraw} & entropy pages of whole blocks when frozen \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+The scheme tag is carried in three places:
+\begin{itemize}
+  \item \texttt{CompactLayer\%scheme};
+  \item \texttt{TrapDedup\%scheme}, which covers the dictionary geometry;
+  \item the CLW1 wire header, in flag bits 8--15. Old readers saw zero there, and the Julia
+        reader \texttt{CompactWire.jl} refuses any other value.
+\end{itemize}
+A binary without a scheme's backend stops with a message (\texttt{gb\_require\_plain}) instead of
+reading ciphertext as keys.
+
+\begin{table}[htbp]
+\centering
+\caption{The block backend interface (\texttt{GeomBackendModule}); the plain backend is
+implemented. ``Oblivious'' means no control flow depends on coordinate values.}
+\label{tab:gc_backend}
+\small
+\begin{tabular}{@{}lll@{}}
+\toprule
+\textbf{Operation} & \textbf{Meaning} & \textbf{Oblivious} \\
+\midrule
+\texttt{gb\_encode\_block} & sorted keys $\to$ delta lanes, width & yes: fixed 128-lane loop, masks \\
+\texttt{gb\_decode\_block} & block $\to$ keys & yes: fixed-length prefix sum \\
+\texttt{gb\_pack/unpack\_payload} & lanes $\leftrightarrow$ FOR bits & yes: double shift + mask \\
+\texttt{gb\_add}, \texttt{gb\_sub} & lane-wise & yes \\
+\texttt{gb\_lt\_mask}, \texttt{gb\_select}, \texttt{gb\_min/max} & compare to masks, select & yes \\
+\texttt{gb\_translate\_keys} & dilated-integer key translation & yes \\
+\texttt{gb\_merge\_sorted} & two sorted blocks $\to$ 256 sorted lanes & yes: bitonic network \\
+\texttt{gb\_require\_plain} & scheme dispatch (\texttt{select case}) & n/a \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+Dispatch is an integer \texttt{select case} on the tag, not a polymorphic \texttt{class(\dots)},
+which keeps the OpenMP hot paths free of the \texttt{ifx} polymorphism hazard
+(Chapter~\ref{ch:fortran_vs_cpp}). The branch-free unpack costs about 8\% on that kernel alone,
+which is a small part of a full box decode.
+
+\subsection{What is still data-dependent}
+
+FHE cannot branch on a secret. Table~\ref{tab:gc_datadep} lists the steps whose control flow
+depends on the geometry today, and what an encrypted version would use instead.
+
+\begin{table}[htbp]
+\centering
+\caption{Data-dependent steps and their oblivious replacements.}
+\label{tab:gc_datadep}
+\small
+\begin{tabular}{@{}p{3.6cm}p{4.2cm}p{6.2cm}@{}}
+\toprule
+\textbf{Step} & \textbf{Where} & \textbf{FHE replacement} \\
+\midrule
+sorting keys & \texttt{CompactEncode}, merges & sorting networks ($O(n\log^2 n)$ compare-exchanges); \texttt{gb\_merge\_sorted} is the building block \\
+duplicate removal, compaction & \texttt{dedup\_sorted}, selector outputs & fixed-size blocks with a validity-mask lane; compact only after decryption \\
+variable FOR width & \texttt{blk\_width} & fixed width equal to the slot width \\
+block culling by MBR & \texttt{TileExtract}, kernels & MBRs public, or a full scan \\
+band planning by quantiles & \texttt{TilePlan} & public header metadata, or a fixed band grid \\
+sweep / PNum event order & frame functions, \texttt{pnummerge.f90} & oblivious event sort, padding to fixed event counts \\
+output size & all operations & pad to whole blocks with a validity mask \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\paragraph{Where the group structure sits.}
+Orbit coding stays a structural layer \emph{above} the blocks: a dictionary of representatives,
+which are blocks of the computable form, plus placement runs. In an encrypted store the
+representatives' geometry is encrypted block by block. By default the lattice stays public:
+it is the array structure of the die, and keeping it public lets a translation be applied as
+plaintext--ciphertext addition. It can be encrypted too, at the price of applying every placement
+to every representative under a mask.
+
+\paragraph{FHE readiness checklist.}
+\begin{enumerate}
+  \item Add one backend module per scheme behind the \texttt{gb\_*} names and turn
+        \texttt{gb\_require\_plain} into a \texttt{select case}; callers do not change.
+  \item Store one ciphertext handle per block in place of the packed bit range; the header arrays
+        and \texttt{blk\_bitoff} indexing stay.
+  \item Add a ciphertext payload form to CLW1 (the scheme field already exists) and to
+        \texttt{CompactWire.jl}.
+  \item Keep the entropy tier as a serialiser. Ciphertexts do not compress, so for them it only moves
+        blocks to disk.
+  \item Replace the steps of Table~\ref{tab:gc_datadep}, starting with sorting and the fixed width.
+  \item Encrypt the \texttt{TrapDedup} dictionary trapezoids; placement records stay public.
+\end{enumerate}
+
+\section{Measurements}
+\label{sec:gc_measure}
+
+\begin{table}[htbp]
+\centering
+\caption{Bytes per box of the \texttt{MW4x4} input layers under each representation (duplicate
+boxes removed). ``orbit'' quotients by the $4\times4$ lattice: one dictionary box per orbit plus
+a membership mask; every box lies in a full 16-element orbit.}
+\label{tab:gc_bpb}
+\small
+\begin{tabular}{@{}lrrrrrr@{}}
+\toprule
+\textbf{Layer} & \textbf{Boxes} & \textbf{Box} & \textbf{Compact} & \textbf{+entropy} & \textbf{Orbit (FOR)} & \textbf{Orbit+entropy} \\
+\midrule
+diff & 38.9M & 16 & 4.21 & 1.57 & 0.263 & 0.106 \\
+poly & 121.2M & 16 & 4.03 & 1.12 & 0.252 & 0.069 \\
+li1 & 205.5M & 16 & 4.19 & 1.41 & 0.262 & 0.087 \\
+met1 & 111.4M & 16 & 4.58 & 2.08 & 0.286 & 0.131 \\
+met2 & 30.0M & 16 & 4.79 & 2.99 & 0.300 & 0.200 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{figure}[htbp]
+\centering
+\begin{tikzpicture}[x=1.1cm, y=1.1cm, every node/.style={font=\scriptsize\sffamily}]
+  % log10 axis: 0.05 .. 20 B/box ; y = log10(v) + 1.5
+  \draw[->, slate] (0,0) -- (0,4.0) node[above] {B/box (log)};
+  \foreach \v/\l in {0.05/0.05, 0.1/0.1, 1/1, 10/10} {
+    \pgfmathsetmacro{\yy}{log10(\v)+1.4}
+    \draw[slate] (-0.08,\yy) -- (0.08,\yy) node[left=4pt] {\l};
+    \draw[slate!20] (0.1,\yy) -- (10.5,\yy);
+  }
+  % poly values
+  \foreach \i/\v/\c/\n in {1/16/slate/Box, 3/4.03/navy/Compact, 5/1.12/tealaccent/+entropy, 7/0.252/amberaccent/Orbit, 9/0.069/crimson/Orbit+entropy} {
+    \pgfmathsetmacro{\yy}{log10(\v)+1.4}
+    \fill[\c!60, draw=\c] (\i-0.6,0) rectangle (\i+0.6,\yy);
+    \node[above] at (\i,\yy) {\v};
+    \node[below] at (\i,0) {\n};
+  }
+\end{tikzpicture}
+\caption{The poly layer of \texttt{MW4x4} (121M boxes) under each encoding. Each rung of the
+ladder removes a different redundancy: shapes ($\div T$), statistical ($-\log p$), copies
+($\div\Lambda$). Together: 232$\times$ smaller than boxes, 58$\times$ smaller than the compact code.}
+\label{fig:gc_ladder}
+\end{figure}
+
+Three readings of Table~\ref{tab:gc_bpb}:
+\begin{itemize}
+  \item The orbit factor is exactly the group order, $16$, because every box lies in a full orbit.
+        It is a property of the design: an array.
+  \item The entropy factor, $1.6$--$3.6\times$, is generic: it applies to any layer.
+  \item The two multiply, because they remove independent redundancies.
+\end{itemize}
+
+\paragraph{Healing destroys symmetry.}
+After the load-time heal the same layers compact to $5.3$--$5.6$\,B/box. The grid falls from 5
+to 1 unit and there are 2--30 times more shapes. The heal's frame grid cuts boxes at lines
+placed relative to the layer's bounding box. These lines are off the manufacturing grid and fall
+at a different place in each copy, so the cut pieces are no longer translates of each other. This
+one design choice costs about 1\,B/box and removes the 16-fold orbit structure from every
+downstream layer. It is the first item in Section~\ref{sec:gc_path}.
+
+\paragraph{Memory and time.}
+On the \texttt{SMALL\_SDT} self-test (113 digests, identical in every mode), freezing every
+layer not read by the current line lowers the peak from 450 to 387\,MB. The 32 freezes and 21
+thaws cost 0.58\,s of 22\,s. Freeze runs at 40--52\,ns/key and thaw at 36--42\,ns/key on one
+thread, and both are parallel over pages. Including resident headers, the entropy tier takes the
+SMALL\_SDT layers from 3.8--4.8 to 2.5--4.0\,B/box.
+
+The large \texttt{MW4x4} run is still being repeated with every change in place: streamed load,
+the honest next-use budget, banded selectors and edge selectors, and the entropy tier. Its
+before/after peak table will be added here when that validation finishes.
+
+\section{The path to full compressed-domain computation}
+\label{sec:gc_path}
+
+\begin{enumerate}
+  \item \textbf{Done.} No operation on \texttt{MW4x4}'s large layers expands a whole layer:
+        \begin{itemize}
+          \item the selectors and edge selectors run band by band (E1);
+          \item load and flush hold one layer at a time;
+          \item the budget evicts the layer needed furthest in the future, losslessly;
+          \item digests stream over blocks;
+          \item cold layers are entropy-coded;
+          \item every block carries a scheme tag.
+        \end{itemize}
+  \item \textbf{Lattice-aligned cutting.} Place frame-grid lines and band seams at multiples of
+        a fixed pitch anchored at the origin, and sample band quantiles the same way whether a
+        layer is compact or expanded. Every operation then becomes equivariant at the
+        decomposition level (Theorem~\ref{thm:gc_equiv} for box lists, not only regions), and the
+        16-fold orbit structure survives the heal. This changes decompositions, hence digests, once,
+        and needs the user's sign-off.
+  \item \textbf{Orbit Booleans.} Extend Theorem~\ref{thm:gc_orbit} from selectors to Booleans and
+        morphology. The copies are separated by more than the halo in the interior. Seam zones
+        within a halo of another copy are computed directly, and the representative's result is
+        clipped to the interior.
+  \item \textbf{$D_4$ dictionary.} Quotient the shape table and the trapezoid dictionary by
+        $T\rtimes D_4$. A mirror of a Morton key is a negation of one interleaved field; a quarter turn
+        swaps the fields and then negates one.
+  \item \textbf{Digests from the quotient.} Count and area are additive over orbits. The coordinate
+        hashes need the translated boxes, so decode the dictionary once per placement block, never
+        the whole layer.
+  \item \textbf{FHE.} Follow the checklist of Section~\ref{sec:gc_fhe}.
+\end{enumerate}
