@@ -1385,6 +1385,10 @@ contains
       integer(kind=int64), allocatable :: grid_layer_counts(:,:,:)
       integer,parameter :: A_IN_GRID=1, B_IN_GRID=2, TRACKER_GRID=3, TEMP_LAYER_GRID=4, OUTPUT_LAYER_GRID=5
       type(CGArgument) :: local_arg
+      !> see CalculateFrameFunction1: ifx needs a (firstprivate) procedure pointer in the workers
+      procedure(LayerKernel), pointer :: kernel_ptr
+      integer :: cell
+      real(kind=real64) :: tp
       if (profiling_enabled) t_start = get_cpu_time()
       number_tree_nodes = CalculateTotalNodes( max( input_layer_A%n_used, input_layer_B%n_used ), K_LEAF_CAPACITY )
       !> max(1,..): an empty input gives 0 nodes -> K_GRID 0 -> CreateGrid error stop
@@ -1420,9 +1424,19 @@ contains
               '|', ' Comp B', '|', ' A AND COMP B', '|', ' REAL TIME', '|'
          write(*,'(A85)') '+----------------------------------------------------------------------------------+'
       end if
-      ! Process grid cells sequentially to limit peak memory on large designs.
-      do rows = 1, K_GRID
-         do cols = 1, K_GRID
+      !> Grid cells run in parallel, one cell per thread at a time (schedule(dynamic,1)): every
+      !> cell's AinGrid/BinGrid is cleared before the thread takes the next one, so at most
+      !> nthreads cells' intermediates are alive (the earlier task version also kept every
+      !> BinGrid, which OOM'd MW4x4_FLAT, commit 7960d43). Each cell's result depends only on
+      !> its own inputs and the cells are concatenated in (rows, cols) order below, so the
+      !> output is the same as the serial loop's.
+      kernel_ptr => kernel
+      tp = PhaseBegin('frame2.cells')
+      !$omp parallel do default(shared) schedule(dynamic,1) firstprivate(kernel_ptr) &
+      !$omp private(cell, rows, cols, local_arg)
+      do cell = 1, K_GRID*K_GRID
+            rows = (cell-1)/K_GRID + 1
+            cols = mod(cell-1, K_GRID) + 1
             call system_clock(count=start_tick(rows,cols))
             call cpu_time(start_time(rows,cols))
             grids(rows,cols) = gridA%layer_boxes( (rows-1)*K_GRID+cols ) !> this does Layer = Box
@@ -1443,22 +1457,25 @@ contains
             local_arg%C => outputGrid(rows,cols)
             local_arg%control_opcode = control_opcode
             local_arg%control_parameter = control_parameter
-            call kernel( local_arg )
+            call kernel_ptr( local_arg )
             grid_layer_counts(rows,cols,OUTPUT_LAYER_GRID) = outputGrid(rows,cols)%n_used
             call cpu_time(end_time(rows,cols))
             call system_clock(count=end_tick(rows,cols))
             elapsed_time(rows,cols) = real(end_tick(rows,cols) - start_tick(rows,cols), kind=real64) / real(clock_rate, kind=real64)
             if( debug_verbosity > 1 ) then
+               !$omp critical(print_lock)
                write(*,'(A,I3,A,I3,A,I12,A,I12,A,I12,A,F10.3,A)') '|',rows,'|',cols,'|',&
                   grid_layer_counts(rows,cols,A_IN_GRID),'|',&
                   grid_layer_counts(rows,cols,B_IN_GRID),'|',&
                   grid_layer_counts(rows,cols,OUTPUT_LAYER_GRID),&
                   '|',elapsed_time(rows,cols), '|'
+               !$omp end critical(print_lock)
             end if
             if( allocated( AinGrid(rows,cols)%layer_boxes )) call ClearLayer( AinGrid( rows, cols ) )
             if( allocated( BinGrid(rows,cols)%layer_boxes )) call ClearLayer( BinGrid( rows, cols ) )
-         end do
       end do
+      !$omp end parallel do
+      call PhaseEnd('frame2.cells', tp, int( K_GRID, int64 )**2 )
       if( debug_verbosity > 1 ) then
          write(*,'(A85)') '+-----------------------------------------------------------------------------------+'
       end if
@@ -1495,9 +1512,11 @@ contains
       output_layer%n_used = total_count
       !output_layer%layerState = ior( output_layer%layerState, LAYER_STATE_HEAL )    !> correct by construction in each GRID
       !> to merge something we have to construct its RTree
+      tp = PhaseBegin('frame2.merge')
       call BuildTree( output_layer )
       call MergeHealLayer( output_layer )
       call PreprocessLayer( output_layer )
+      call PhaseEnd('frame2.merge', tp, output_layer%n_used)
       if( debug_verbosity > 2 ) write(*,*) '|FRAME| = ', output_layer%n_used
       if (profiling_enabled) call RecordTime("CalculateFrameFunction2", get_cpu_time() - t_start)
    end subroutine CalculateFrameFunction2

@@ -45,7 +45,7 @@ compressed_spatial_index.o: commonmodule.o geometry.o morton.o box_codec.o snapp
 layout_files.o: geometry.o
 layoutdb_loader.o: layoutdb_f_api.o design.o geometry.o commonmodule.o hashtable.o compressed_spatial_index.o
 systeminfo_gpu.o: systeminfo.o
-interaction.o: gpu_morton_sort.o utilities.o device_registry.o
+interaction.o: gpu_morton_sort.o utilities.o device_registry.o profiler.o not_kernel_pass.inc
 RLEMerge.o: gpu_morton_sort.o interaction.o
 event_sorter_apif.o: commonmodule.o event_sorter.o polygon_fracture.o device_registry.o
 

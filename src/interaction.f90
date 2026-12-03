@@ -14,6 +14,7 @@ module RTreeBuilderGPU
   use RTreeBuilder
   use MortonSortOMT, only: thrust_exclusive_scan_i64
   use DeviceRegistryModule, only: DevicePrepare
+  use ProfilerModule, only: PhaseBegin, PhaseEnd
   implicit none
 #include "omp_requires.inc"
   private
@@ -34,6 +35,17 @@ module RTreeBuilderGPU
   !> A box of A whose remainder needs more fragments (or a deeper DFS) is flagged and
   !> recomputed on the CPU, so the cap only trades GPU coverage for register/local pressure.
   integer(kind=int32), parameter, public :: K_GPU_NOT_FRAGS = 32_int32
+  !> Budgets of the optional second NOT pass (MAGPARSER_NOT_GPU_BIG=64|256, default off), which
+  !> only sees the boxes the first pass flagged. 256: 8 KB of fragments + 4 KB of stack per
+  !> thread in local memory (stack = the CPU loop's K_DFS_STACK); 64: 2 KB + the normal stack.
+  !> Measured on GB10 / SDT16_6x6 (2026-12-02): neither is faster end to end than handing the
+  !> flagged boxes to the CPU. They are the heavy tail (hundreds of fragments, long DFS), and
+  !> one GPU thread per such box is slower than a CPU core: with 256 the SIZE step went from
+  !> ~32 s to ~74 s; with 64 the CPU fallback fell 30.7 -> 22.9 s but GPU NOT time rose
+  !> 21.7 -> 38.1 s. Kept as an opt-in for experiments; results are identical either way.
+  integer(kind=int32), parameter, public :: K_GPU_NOT_FRAGS_BIG = 256_int32
+  integer(kind=int32), parameter, public :: K_GPU_DFS_STACK_BIG = 1024_int32
+  integer(kind=int32), parameter, public :: K_GPU_NOT_FRAGS_MID = 64_int32
 
 
 contains
@@ -1057,7 +1069,11 @@ contains
   !> on both paths.  Two passes over one kernel body (NotKernelPass): count, Thrust exclusive
   !> scan of the counts on the device, fill.  Boxes whose remainder needs more than
   !> K_GPU_NOT_FRAGS fragments or whose DFS exceeds K_GPU_DFS_STACK are not dropped: they are
-  !> returned in Fallback(1:NumFallback) for the caller to recompute on the CPU.
+  !> returned in Fallback(1:NumFallback) for the caller to recompute on the CPU.  Opt-in
+  !> (MAGPARSER_NOT_GPU_BIG=64|256, off by default, see K_GPU_NOT_FRAGS_BIG): those boxes first
+  !> get a second GPU pass with a larger budget (NotKernelPassMid / NotKernelPassBig, same body,
+  !> run over the flagged boxes only) and only what overflows that goes to the CPU; OutBoxes
+  !> then holds the pass-1 fragments followed by the pass-1b ones.
   !> Status /= 0 means the GPU path failed as a whole (allocation / scan) -> CPU path.
   subroutine ComputeNOTGPU(TreeNodes, NumNodes, SortedBoxesB, NumBoxesB, RootIndex, &
        BoxesA, NumBoxesA, OutBoxes, OutCount, Fallback, NumFallback, Status)
@@ -1071,12 +1087,16 @@ contains
     integer(kind=int64), intent(out) :: NumFallback
     integer(kind=int32), intent(out) :: Status
 
-    integer(kind=int64), allocatable, target :: Counts(:), Offsets(:)
-    integer(kind=int8), allocatable :: Flags(:)
+    integer(kind=int64), allocatable, target :: Counts(:), Offsets(:), Counts2(:), Offsets2(:)
+    integer(kind=int8), allocatable :: Flags(:), Flags2(:)
+    integer(kind=int64), allocatable :: Flagged(:), FlagPos(:)
     type(Box) :: Dummy(1)
-    integer(kind=int64) :: I, K
-    integer :: alloc_status
+    integer(kind=int64) :: I, K, NumFlagged, OutCount1, OutCount2
+    integer :: alloc_status, nthr, tid
     integer(c_int32_t) :: scan_rc
+    logical :: big
+    integer :: bigmode
+    real(kind=real64) :: tp
 
     OutCount = 0_int64
     NumFallback = 0_int64
@@ -1092,200 +1112,198 @@ contains
        allocate(OutBoxes(0), Fallback(0))
        return
     end if
-    call first_touch_i8(Flags, NumBoxesA)
+    bigmode = not_gpu_big_mode()
+    big = bigmode > 0
+    OutCount1 = 0_int64
+    OutCount2 = 0_int64
+    NumFlagged = 0_int64
 
+    tp = PhaseBegin('not.gpu.map')
+    call first_touch_i8(Flags, NumBoxesA)
     call prep_nodes(TreeNodes, NumNodes); call prep_boxes(SortedBoxesB, NumBoxesB); call prep_boxes(BoxesA, NumBoxesA)
     call prep_i64(Counts, NumBoxesA); call prep_i64(Offsets, NumBoxesA); call prep_i8(Flags, NumBoxesA)
     !$omp target data map(to: TreeNodes(1:NumNodes), SortedBoxesB(1:NumBoxesB), BoxesA(1:NumBoxesA)) &
     !$omp map(alloc: Counts(1:NumBoxesA), Offsets(1:NumBoxesA), Flags(1:NumBoxesA))
+    call PhaseEnd('not.gpu.map', tp, NumBoxesA)
 
+    tp = PhaseBegin('not.gpu.count')
     call NotKernelPass(1, TreeNodes, NumNodes, SortedBoxesB, NumBoxesB, RootIndex, BoxesA, NumBoxesA, &
-         Counts, Offsets, Flags, Dummy, 1_int64)
+         Counts, Offsets, Flags, Dummy, 1_int64, 0_int64)
     !$omp target update from(Flags(1:NumBoxesA))
+    call PhaseEnd('not.gpu.count', tp, NumBoxesA)
 
+    tp = PhaseBegin('not.gpu.scan')
     !$omp target data use_device_addr(Counts, Offsets)
-    scan_rc = thrust_exclusive_scan_i64(c_loc(Counts(1)), c_loc(Offsets(1)), NumBoxesA, OutCount)
+    scan_rc = thrust_exclusive_scan_i64(c_loc(Counts(1)), c_loc(Offsets(1)), NumBoxesA, OutCount1)
     !$omp end target data
-    if (scan_rc /= 0_c_int32_t) then
-       Status = 3_int32
-       OutCount = 0_int64
-       allocate(OutBoxes(0))
+    if (scan_rc /= 0_c_int32_t) Status = 3_int32
+    !> the boxes pass 1 could not finish, in index order (parallel stream compaction of Flags;
+    !> both loops use the same static schedule, so each thread fills the slots it counted)
+    nthr = 1
+    !$ nthr = omp_get_max_threads()
+    allocate(FlagPos(0:nthr))
+    FlagPos = 0_int64
+    !$omp parallel default(shared) private(tid, I, K) num_threads(nthr) if(NumBoxesA > 1048576_int64)
+    tid = 0
+    !$ tid = omp_get_thread_num()
+    K = 0_int64
+    !$omp do schedule(static)
+    do I = 1, NumBoxesA
+       if (Flags(I) /= 0_int8) K = K + 1_int64
+    end do
+    !$omp end do
+    FlagPos(tid + 1) = K
+    !$omp barrier
+    !$omp single
+    do I = 1, nthr
+       FlagPos(I) = FlagPos(I) + FlagPos(I - 1)
+    end do
+    NumFlagged = FlagPos(nthr)
+    allocate(Flagged(max(NumFlagged, 1_int64)))
+    !$omp end single
+    K = FlagPos(tid)
+    !$omp do schedule(static)
+    do I = 1, NumBoxesA
+       if (Flags(I) /= 0_int8) then
+          K = K + 1_int64
+          Flagged(K) = I
+       end if
+    end do
+    !$omp end do
+    !$omp end parallel
+    deallocate(FlagPos)
+    call PhaseEnd('not.gpu.scan', tp, NumFlagged)
+
+    if (Status == 0_int32 .and. big .and. NumFlagged > 0_int64) then
+       !> pass 1b (opt-in): only the flagged boxes, with the larger budget
+       tp = PhaseBegin('not.gpu.big')
+       allocate(Counts2(NumFlagged), Offsets2(NumFlagged), Flags2(NumFlagged), stat=alloc_status)
+       if (alloc_status /= 0) then
+          big = .false.
+       else
+          call first_touch_i8(Flags2, NumFlagged)
+          call prep_i64(Flagged, NumFlagged); call prep_i64(Counts2, NumFlagged)
+          call prep_i64(Offsets2, NumFlagged); call prep_i8(Flags2, NumFlagged)
+          !$omp target enter data map(to: Flagged(1:NumFlagged)) &
+          !$omp map(alloc: Counts2(1:NumFlagged), Offsets2(1:NumFlagged), Flags2(1:NumFlagged))
+          if (bigmode == 64) then
+             call NotKernelPassMid(1, TreeNodes, NumNodes, SortedBoxesB, NumBoxesB, RootIndex, BoxesA, NumBoxesA, &
+                  Flagged, NumFlagged, Counts2, Offsets2, Flags2, Dummy, 1_int64, 0_int64)
+          else
+          call NotKernelPassBig(1, TreeNodes, NumNodes, SortedBoxesB, NumBoxesB, RootIndex, BoxesA, NumBoxesA, &
+               Flagged, NumFlagged, Counts2, Offsets2, Flags2, Dummy, 1_int64, 0_int64)
+          end if
+          !$omp target update from(Flags2(1:NumFlagged))
+          !$omp target data use_device_addr(Counts2, Offsets2)
+          scan_rc = thrust_exclusive_scan_i64(c_loc(Counts2(1)), c_loc(Offsets2(1)), NumFlagged, OutCount2)
+          !$omp end target data
+          if (scan_rc /= 0_c_int32_t) Status = 3_int32
+       end if
+       call PhaseEnd('not.gpu.big', tp, NumFlagged)
     else
+       big = .false.
+    end if
+
+    if (Status == 0_int32) then
+       OutCount = OutCount1 + OutCount2
        allocate(OutBoxes(max(OutCount, 1_int64)), stat=alloc_status)
        if (alloc_status /= 0) then
           Status = 4_int32
-          OutCount = 0_int64
-          allocate(OutBoxes(0))
        else if (OutCount > 0_int64) then
+          tp = PhaseBegin('not.gpu.fill')
           call first_touch_boxes(OutBoxes, OutCount)
           call prep_boxes(OutBoxes, OutCount)
           !$omp target data map(from: OutBoxes(1:OutCount))
-          call NotKernelPass(2, TreeNodes, NumNodes, SortedBoxesB, NumBoxesB, RootIndex, BoxesA, NumBoxesA, &
-               Counts, Offsets, Flags, OutBoxes, OutCount)
+          if (OutCount1 > 0_int64) &
+               call NotKernelPass(2, TreeNodes, NumNodes, SortedBoxesB, NumBoxesB, RootIndex, BoxesA, NumBoxesA, &
+               Counts, Offsets, Flags, OutBoxes, OutCount, 0_int64)
+          if (big .and. OutCount2 > 0_int64 .and. bigmode == 64) &
+               call NotKernelPassMid(2, TreeNodes, NumNodes, SortedBoxesB, NumBoxesB, RootIndex, BoxesA, NumBoxesA, &
+               Flagged, NumFlagged, Counts2, Offsets2, Flags2, OutBoxes, OutCount, OutCount1)
+          if (big .and. OutCount2 > 0_int64 .and. bigmode /= 64) &
+               call NotKernelPassBig(2, TreeNodes, NumNodes, SortedBoxesB, NumBoxesB, RootIndex, BoxesA, NumBoxesA, &
+               Flagged, NumFlagged, Counts2, Offsets2, Flags2, OutBoxes, OutCount, OutCount1)
           !$omp end target data
+          call PhaseEnd('not.gpu.fill', tp, OutCount)
        end if
+    end if
+    if (big) then
+       !$omp target exit data map(delete: Flagged(1:NumFlagged), Counts2(1:NumFlagged), &
+       !$omp Offsets2(1:NumFlagged), Flags2(1:NumFlagged))
     end if
     !$omp end target data
 
     if (Status == 0_int32) then
-       NumFallback = count(Flags /= 0_int8, kind=int64)
-       allocate(Fallback(NumFallback))
-       if (NumFallback > 0) then
+       if (big) then
+          !> only the boxes that overflowed the large budget too go to the CPU
+          NumFallback = count(Flags2(1:NumFlagged) /= 0_int8, kind=int64)
+          allocate(Fallback(NumFallback))
           K = 0
-          do I = 1, NumBoxesA
-             if (Flags(I) /= 0_int8) then
+          do I = 1, NumFlagged
+             if (Flags2(I) /= 0_int8) then
                 K = K + 1
-                Fallback(K) = I
+                Fallback(K) = Flagged(I)
              end if
           end do
+       else
+          NumFallback = NumFlagged
+          allocate(Fallback(NumFallback))
+          if (NumFallback > 0_int64) Fallback(1:NumFallback) = Flagged(1:NumFallback)
        end if
     else
-       allocate(Fallback(0))
+       if (allocated(OutBoxes)) deallocate(OutBoxes)
+       allocate(OutBoxes(0), Fallback(0))
+       OutCount = 0_int64
+       NumFallback = 0_int64
     end if
-    deallocate(Counts, Offsets, Flags)
+    if (allocated(Counts2)) deallocate(Counts2, Offsets2, Flags2)
+    deallocate(Counts, Offsets, Flags, Flagged)
   end subroutine ComputeNOTGPU
 
-  !> Kernel body shared by both NOT passes.  Mode 1: Counts(I) = #fragments (Flags(I)=1 and
-  !> Counts(I)=0 on fragment/stack overflow).  Mode 2: write fragments at Offsets(I)+1...
-  !> All arrays are already present on the device (enclosing target data in ComputeNOTGPU).
-  subroutine NotKernelPass(Mode, TreeNodes, NumNodes, SortedBoxesB, NumBoxesB, RootIndex, &
-       BoxesA, NumBoxesA, Counts, Offsets, Flags, OutBoxes, OutCap)
-    integer, intent(in) :: Mode
-    integer(kind=int64), intent(in) :: NumNodes, NumBoxesB, NumBoxesA, RootIndex, OutCap
-    type(RTreeNode), intent(in)     :: TreeNodes(NumNodes)
-    type(Box), intent(in)           :: SortedBoxesB(NumBoxesB)
-    type(Box), intent(in)           :: BoxesA(NumBoxesA)
-    integer(kind=int64), intent(inout) :: Counts(NumBoxesA), Offsets(NumBoxesA)
-    integer(kind=int8), intent(inout)  :: Flags(NumBoxesA)
-    type(Box), intent(inout)        :: OutBoxes(OutCap)
+  !> MAGPARSER_NOT_GPU_BIG: 0 = no second NOT pass, 64 = mid budget, 256 = large budget.
+  integer function not_gpu_big_mode() result(mode)
+    logical, save :: initialized = .false.
+    integer, save :: cached = 0
+    character(len=8) :: ev
+    integer :: evlen, evstat
+    if (.not. initialized) then
+       call get_environment_variable('MAGPARSER_NOT_GPU_BIG', ev, evlen, evstat)
+       cached = 0
+       if (evstat == 0 .and. evlen > 0) then
+          if (ev(1:2) == '64') cached = 64
+          if (ev(1:3) == '256') cached = 256
+       end if
+       initialized = .true.
+    end if
+    mode = cached
+  end function not_gpu_big_mode
 
-    integer(kind=int64) :: I, J, ChildIdx, CurrNode, CEnd, W
-    integer(kind=int32) :: Stack(K_GPU_DFS_STACK), StackPtr
-    integer(kind=K_COORDINATE_KIND) :: FX1(K_GPU_NOT_FRAGS,2), FY1(K_GPU_NOT_FRAGS,2), &
-         FX2(K_GPU_NOT_FRAGS,2), FY2(K_GPU_NOT_FRAGS,2)
-    integer(kind=K_COORDINATE_KIND) :: rx1, ry1, rx2, ry2, fx1s, fy1s, fx2s, fy2s, ix1, iy1, ix2, iy2
-    integer(kind=int32) :: nf, nn, sb, db, idx
-    logical :: ovf, done
-    type(Box) :: QBox, NodeMbr, TargetBox
-
-    !$omp target teams distribute parallel do &
-    !$omp private(I,J,ChildIdx,CurrNode,CEnd,W,Stack,StackPtr,FX1,FY1,FX2,FY2, &
-    !$omp         rx1,ry1,rx2,ry2,fx1s,fy1s,fx2s,fy2s,ix1,iy1,ix2,iy2,nf,nn,sb,db,idx,ovf,done, &
-    !$omp         QBox,NodeMbr,TargetBox)
-    do I = 1, NumBoxesA
-       if (Mode == 2) then
-          if (Flags(I) /= 0_int8 .or. Counts(I) == 0_int64) cycle
-       end if
-       QBox = BoxesA(I)
-       ovf = .false.
-       nf = 1_int32
-       sb = 1_int32
-       FX1(1,1) = QBox%X1; FY1(1,1) = QBox%Y1; FX2(1,1) = QBox%X2; FY2(1,1) = QBox%Y2
-       NodeMbr = TreeNodes(RootIndex)%Mbr
-       !> same quick-accept test as the CPU path (boxes merely touching B's root MBR are kept)
-       if (.not. (QBox%X1 >= NodeMbr%X2 .or. QBox%X2 <= NodeMbr%X1 .or. &
-                  QBox%Y1 >= NodeMbr%Y2 .or. QBox%Y2 <= NodeMbr%Y1)) then
-          rx1 = QBox%X1; ry1 = QBox%Y1; rx2 = QBox%X2; ry2 = QBox%Y2
-          StackPtr = 1_int32
-          Stack(1) = int(RootIndex, kind=int32)
-          done = .false.
-          do while (StackPtr > 0_int32 .and. .not. done)
-             CurrNode = int(Stack(StackPtr), kind=int64)
-             StackPtr = StackPtr - 1_int32
-             if (TreeNodes(CurrNode)%IsLeaf) then
-                CEnd = min(TreeNodes(CurrNode)%ChildStart + int(TreeNodes(CurrNode)%NumChildren, kind=int64) - 1_int64, &
-                     NumBoxesB)
-                do J = TreeNodes(CurrNode)%ChildStart, CEnd
-                   TargetBox = SortedBoxesB(J)
-                   if (rx1 < TargetBox%X2 .and. rx2 > TargetBox%X1 .and. &
-                       ry1 < TargetBox%Y2 .and. ry2 > TargetBox%Y1) then
-                      db = 3_int32 - sb
-                      nn = 0_int32
-                      do idx = 1_int32, nf
-                         fx1s = FX1(idx,sb); fy1s = FY1(idx,sb); fx2s = FX2(idx,sb); fy2s = FY2(idx,sb)
-                         if (fx1s >= TargetBox%X2 .or. fx2s <= TargetBox%X1 .or. &
-                             fy1s >= TargetBox%Y2 .or. fy2s <= TargetBox%Y1) then
-                            if (nn >= K_GPU_NOT_FRAGS) then
-                               ovf = .true.; exit
-                            end if
-                            nn = nn + 1_int32
-                            FX1(nn,db) = fx1s; FY1(nn,db) = fy1s; FX2(nn,db) = fx2s; FY2(nn,db) = fy2s
-                         else
-                            if (nn + 4_int32 > K_GPU_NOT_FRAGS) then
-                               ovf = .true.; exit
-                            end if
-                            ix1 = max(fx1s, TargetBox%X1); iy1 = max(fy1s, TargetBox%Y1)
-                            ix2 = min(fx2s, TargetBox%X2); iy2 = min(fy2s, TargetBox%Y2)
-                            if (fx1s < ix1) then
-                               nn = nn + 1_int32
-                               FX1(nn,db) = fx1s; FY1(nn,db) = fy1s; FX2(nn,db) = ix1; FY2(nn,db) = fy2s
-                            end if
-                            if (fx2s > ix2) then
-                               nn = nn + 1_int32
-                               FX1(nn,db) = ix2; FY1(nn,db) = fy1s; FX2(nn,db) = fx2s; FY2(nn,db) = fy2s
-                            end if
-                            if (fy1s < iy1) then
-                               nn = nn + 1_int32
-                               FX1(nn,db) = ix1; FY1(nn,db) = fy1s; FX2(nn,db) = ix2; FY2(nn,db) = iy1
-                            end if
-                            if (fy2s > iy2) then
-                               nn = nn + 1_int32
-                               FX1(nn,db) = ix1; FY1(nn,db) = iy2; FX2(nn,db) = ix2; FY2(nn,db) = fy2s
-                            end if
-                         end if
-                      end do
-                      if (ovf) then
-                         done = .true.; exit
-                      end if
-                      nf = nn
-                      sb = db
-                      if (nf == 0_int32) then
-                         done = .true.; exit
-                      end if
-                      rx1 = FX1(1,sb); ry1 = FY1(1,sb); rx2 = FX2(1,sb); ry2 = FY2(1,sb)
-                      do idx = 2_int32, nf
-                         if (FX1(idx,sb) < rx1) rx1 = FX1(idx,sb)
-                         if (FY1(idx,sb) < ry1) ry1 = FY1(idx,sb)
-                         if (FX2(idx,sb) > rx2) rx2 = FX2(idx,sb)
-                         if (FY2(idx,sb) > ry2) ry2 = FY2(idx,sb)
-                      end do
-                   end if
-                end do
-             else
-                CEnd = TreeNodes(CurrNode)%ChildStart + int(TreeNodes(CurrNode)%NumChildren, kind=int64) - 1_int64
-                do ChildIdx = TreeNodes(CurrNode)%ChildStart, CEnd
-                   NodeMbr = TreeNodes(ChildIdx)%Mbr
-                   if (rx1 < NodeMbr%X2 .and. rx2 > NodeMbr%X1 .and. &
-                       ry1 < NodeMbr%Y2 .and. ry2 > NodeMbr%Y1) then
-                      if (StackPtr >= K_GPU_DFS_STACK) then
-                         ovf = .true.; done = .true.; exit
-                      end if
-                      StackPtr = StackPtr + 1_int32
-                      Stack(StackPtr) = int(ChildIdx, kind=int32)
-                   end if
-                end do
-             end if
-          end do
-       end if
-       if (Mode == 1) then
-          if (ovf) then
-             Flags(I) = 1_int8
-             Counts(I) = 0_int64
-          else
-             Flags(I) = 0_int8
-             Counts(I) = int(nf, kind=int64)
-          end if
-       else
-          W = Offsets(I)
-          do idx = 1_int32, nf
-             if (W + idx <= OutCap) then
-                OutBoxes(W + idx)%X1 = FX1(idx,sb); OutBoxes(W + idx)%Y1 = FY1(idx,sb)
-                OutBoxes(W + idx)%X2 = FX2(idx,sb); OutBoxes(W + idx)%Y2 = FY2(idx,sb)
-             end if
-          end do
-       end if
-    end do
-  end subroutine NotKernelPass
+  !> Instances of the GPU NOT kernel, body in not_kernel_pass.inc (pass 1; opt-in pass 1b).
+#define NOTK_NAME NotKernelPass
+#define NOTK_FRAGS K_GPU_NOT_FRAGS
+#define NOTK_STACK K_GPU_DFS_STACK
+#include "not_kernel_pass.inc"
+#undef NOTK_NAME
+#undef NOTK_FRAGS
+#undef NOTK_STACK
+#define NOTK_NAME NotKernelPassBig
+#define NOTK_FRAGS K_GPU_NOT_FRAGS_BIG
+#define NOTK_STACK K_GPU_DFS_STACK_BIG
+#define NOTK_INDIRECT
+#include "not_kernel_pass.inc"
+#undef NOTK_NAME
+#undef NOTK_FRAGS
+#undef NOTK_STACK
+#undef NOTK_INDIRECT
+#define NOTK_NAME NotKernelPassMid
+#define NOTK_FRAGS K_GPU_NOT_FRAGS_MID
+#define NOTK_STACK K_GPU_DFS_STACK
+#define NOTK_INDIRECT
+#include "not_kernel_pass.inc"
+#undef NOTK_NAME
+#undef NOTK_FRAGS
+#undef NOTK_STACK
+#undef NOTK_INDIRECT
 
   !> Single-pass GPU topological selection for all 10 K_TOPO_* predicates.
   !> Produces int8 KeepMask(1:NumBoxesA) with zero atomics and exact CPU parity.
