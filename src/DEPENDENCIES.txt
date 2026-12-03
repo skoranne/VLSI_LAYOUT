@@ -1,4 +1,4 @@
-LIB_OBJS = commonmodule.o wide_int.o exact_predicates.o trapezoid.o trap_compact.o trap_arena.o trap_merge.o rict.o trap_band_stream.o trap_pnum.o trap_topo.o trap_morph.o trap_pred.o nurbs_curve.o nurbs_bool.o nurbs_gpu.o device_registry.o compact_layer.o measure.o systeminfo.o systeminfo_macos.o hashtable.o geometry.o design.o band_exec.o anyangle_ops.o array_stmt.o \
+LIB_OBJS = commonmodule.o wide_int.o exact_predicates.o trapezoid.o trap_compact.o trap_arena.o trap_merge.o rict.o trap_band_stream.o trap_pnum.o trap_topo.o trap_morph.o trap_pred.o nurbs_curve.o nurbs_bool.o nurbs_gpu.o device_registry.o geom_backend.o compact_layer.o compact_entropy.o measure.o systeminfo.o systeminfo_macos.o hashtable.o geometry.o design.o band_exec.o anyangle_ops.o array_stmt.o \
            controlparser.o hdfdata.o datastructures.o \
            rtree.o pnum_cc.o pnum_cc_gpu.o box_not_native.o box_not_gpu.o kernel_dump.o pnummerge.o magparser.o contour.o version_mod.o morton.o \
 	   polygon_fracture.o boxmerge.o kldata.o design_impl.o design_boolean_impl.o design_topo_impl.o design_device_impl.o gpu_morton_sort.o\
@@ -40,7 +40,7 @@ device_registry.o: gpu_morton.o
 diskdesign_impl.o: design.o serialization.o box_codec.o snappy_apif.o utilities.o
 magparser.o: prop_oasis.o polygon_fracture.o design.o morton.o kldata.o diskdesign_impl.o
 mainmagparser.o: magparser.o controlparser.o rpc_server.o
-controlparser.o: compact_layer.o magparser.o anyangle_ops.o array_stmt.o fascl.o prop_oasis.o design.o band_exec.o layoutdb_loader.o trs_optimizer.o fascl_connect.o tech_stacks.o measure.o
+controlparser.o: compact_layer.o compact_entropy.o magparser.o anyangle_ops.o array_stmt.o fascl.o prop_oasis.o design.o band_exec.o layoutdb_loader.o trs_optimizer.o fascl_connect.o tech_stacks.o measure.o
 compressed_spatial_index.o: commonmodule.o geometry.o morton.o box_codec.o snappy_apif.o compact_layer.o
 layout_files.o: geometry.o
 layoutdb_loader.o: layoutdb_f_api.o design.o geometry.o commonmodule.o hashtable.o compressed_spatial_index.o
@@ -49,13 +49,16 @@ interaction.o: gpu_morton_sort.o utilities.o device_registry.o
 RLEMerge.o: gpu_morton_sort.o interaction.o
 event_sorter_apif.o: commonmodule.o event_sorter.o polygon_fracture.o device_registry.o
 
-compact_layer.o: commonmodule.o geometry.o profiler.o
+geom_backend.o:
+compact_layer.o: commonmodule.o geometry.o profiler.o geom_backend.o
+compact_entropy.o: compact_layer.o geom_backend.o profiler.o
 test_compact_layer.o: compact_layer.o kldata.o geometry.o
+test_geom_backend.o: geom_backend.o compact_layer.o compact_entropy.o kldata.o geometry.o
 test_viewer_index.o: compressed_spatial_index.o layoutdb_loader.o geometry.o commonmodule.o
 band_exec.o: design.o compact_layer.o geometry.o commonmodule.o profiler.o
 
 # cluster RPC server (cluster/mp)
-compact_wire.o: compact_layer.o geometry.o commonmodule.o
+compact_wire.o: compact_layer.o geom_backend.o geometry.o commonmodule.o
 rpc_server.o: compact_wire.o compact_layer.o design.o version_mod.o rpc_socket.o band_exec.o
 test_compact_wire.o: compact_wire.o compact_layer.o geometry.o
 property_table.o: geometry.o datastructures.o compact_layer.o
@@ -105,5 +108,5 @@ trap_compact.o: trapezoid.o
 rict.o: trap_merge.o trapezoid.o exact_predicates.o
 rictcmp_main.o: rict.o trap_merge.o trapezoid.o wide_int.o
 pnum_cc.o: device_registry.o
-trap_dedup.o: trapezoid.o trap_compact.o compact_layer.o
+trap_dedup.o: trapezoid.o trap_compact.o compact_layer.o geom_backend.o
 test_trap_dedup.o: trap_dedup.o trapezoid.o trap_compact.o trap_merge.o repl_trap.o wide_int.o

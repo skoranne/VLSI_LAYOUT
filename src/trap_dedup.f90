@@ -50,6 +50,7 @@ module TrapDedupModule
                              trap_sort
   use TrapCompactModule
   use CompactLayerModule, only: CompactSortPairs
+  use GeomBackendModule, only: K_SCHEME_PLAIN, gb_require_plain
   implicit none
   private
 
@@ -68,6 +69,9 @@ module TrapDedupModule
      integer(int64) :: nut = 0          !< trapezoids in the dictionary
      integer(int64) :: npat = 0, nrec = 0
      integer :: cm(K_NCOL) = 1          !< record field -> stream map (colmap at encode time)
+     !> block scheme of the dictionary geometry (GeomBackendModule; 0 plain, FHE ids reserved).
+     !> The placement records (lattice / runs) are structure, kept in the clear by default.
+     integer(int32) :: scheme = K_SCHEME_PLAIN
      type(TrapCold) :: dict
      integer(int64) :: rawsz = 0, rawpat = 0, rawrec = 0
      integer(int8), allocatable :: zsz(:), zpat(:), zrec(:)
@@ -895,6 +899,7 @@ contains
     integer(int64), allocatable :: tnr(:), tlen(:), cp(:, :)
     integer :: st, ic, cm(K_NCOL)
     status = 0
+    if (S%scheme /= K_SCHEME_PLAIN) call gb_require_plain(S%scheme, 'TrapDedupOpen')
     cm = S%cm
     call TrapDedupViewRelease(V)
     V%nu = S%nu; V%n = S%n
