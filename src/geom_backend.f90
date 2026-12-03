@@ -202,7 +202,10 @@ contains
   pure subroutine gb_lt_mask(a, b, m)
     type(GeomBlock), intent(in) :: a, b
     type(GeomBlock), intent(inout) :: m
-    m%lanes = shifta(a%lanes - b%lanes, 63)
+    integer(int64) :: i
+    do i = 1, K_GB_LANES                    ! sign bit of the difference -> 0 / -1, no branch
+       m%lanes(i) = -iand(shiftr(a%lanes(i) - b%lanes(i), 63), 1_int64)
+    end do
     m%count = max(a%count, b%count); m%scheme = a%scheme
   end subroutine gb_lt_mask
 
