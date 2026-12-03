@@ -1808,6 +1808,37 @@ contains
                            end if
                         end if
                      end if
+                     !> every other box-level selector (NOT_INTERACT, CUT, ..., the *_EDGE ops):
+                     !> owner-band execution on the compact layers, exact (see BandedSelect)
+                     if( .not. banded_done .and. .not. aa_any .and. associated( rhs1_layer ) .and. &
+                         associated( rhs2_layer ) .and. associated( lhs_layer ) ) then
+                        if( topo_select_code( primary_operator ) > 0 ) then
+                           if( BandedEligible( rhs1_layer, rhs2_layer ) .and. LayerIsHealed( rhs1_layer ) ) then
+                              call touch_layers( lhs_layer, rhs1_layer, rhs2_layer )
+                              call BandedSelect( rhs1_layer, rhs2_layer, lhs_layer, &
+                                   topo_select_code( primary_operator ), banded_done )
+                           end if
+                        end if
+                     end if
+                     !> ASSERT_ZERO only needs the box count: never expand a compact operand for it
+                     if( .not. banded_done .and. primary_operator == 'ASSERT_ZERO' .and. &
+                         associated( rhs1_layer ) ) then
+                        if( rhs1_layer%is_compact ) then
+                           if( .not. is_nothing_ref( rhs2_source_name ) ) &
+                                error stop "ASSERT_ZERO must use nothing as second layer"
+                           if( associated( lhs_layer ) ) then
+                              call LayerDropCompact( lhs_layer )
+                              call touch_layers( lhs_layer, rhs1_layer, rhs2_layer )
+                           end if
+                           if( LayerBoxCount( rhs1_layer ) > 0 ) then
+                              write(*,'(A,I5,A)') &
+                                   '************ ASSERT_ZERO fail on layer. Line: ', line_number-1, &
+                                   ' **********************'
+                              if( abort_on_assert_zero > 1 ) error stop "ERROR: ASSERT_ZERO variable > 1"
+                           end if
+                           banded_done = .true.
+                        end if
+                     end if
                      if( associated( rhs1_layer ) .and. associated( lhs_layer ) .and. &
                          ( primary_operator == 'GROW' .or. primary_operator == 'SHRINK' .or. &
                            primary_operator == 'SIZE' ) ) then
@@ -2958,6 +2989,46 @@ contains
        if( .not. dbs(bd)%layers(bl)%is_compact ) dbs(bd)%layers(bl)%last_use = huge(oldest)  !> not encodable: skip
     end do
   end subroutine enforce_compact_budget
+
+  !> K_TOPO_* code of a box-level topological selector keyword, 0 for anything else.
+  integer(kind=int64) function topo_select_code( op ) result(c)
+    character(len=*), intent(in) :: op
+    select case( trim(op) )
+    case('INTERACT');                    c = K_TOPO_INTERACT
+    case('NOT_INTERACT');                c = K_TOPO_NOT_INTERACT
+    case('CUT');                         c = K_TOPO_CUT
+    case('NOT_CUT');                     c = K_TOPO_NOT_CUT
+    case('TOUCH');                       c = K_TOPO_TOUCH
+    case('NOT_TOUCH');                   c = K_TOPO_NOT_TOUCH
+    case('INSIDE');                      c = K_TOPO_INSIDE
+    case('NOT_INSIDE');                  c = K_TOPO_NOT_INSIDE
+    case('OUTSIDE');                     c = K_TOPO_OUTSIDE
+    case('NOT_OUTSIDE');                 c = K_TOPO_NOT_OUTSIDE
+    case('INSIDE_EDGE');                 c = K_TOPO_INSIDE_EDGE
+    case('NOT_INSIDE_EDGE');             c = K_TOPO_NOT_INSIDE_EDGE
+    case('OUTSIDE_EDGE');                c = K_TOPO_OUTSIDE_EDGE
+    case('NOT_OUTSIDE_EDGE');            c = K_TOPO_NOT_OUTSIDE_EDGE
+    case('COINCIDENT_INSIDE_EDGE');      c = K_TOPO_COINCIDENT_INSIDE_EDGE
+    case('NOT_COINCIDENT_INSIDE_EDGE');  c = K_TOPO_NOT_COINCIDENT_INSIDE_EDGE
+    case('COINCIDENT_OUTSIDE_EDGE');     c = K_TOPO_COINCIDENT_OUTSIDE_EDGE
+    case('NOT_COINCIDENT_OUTSIDE_EDGE'); c = K_TOPO_NOT_COINCIDENT_OUTSIDE_EDGE
+    case('EQUAL');                       c = K_TOPO_EQUAL
+    case('NOT_EQUAL');                   c = K_TOPO_NOT_EQUAL
+    case('DISJOINT');                    c = K_TOPO_DISJOINT
+    case('NOT_DISJOINT');                c = K_TOPO_NOT_DISJOINT
+    case('MEET');                        c = K_TOPO_MEET
+    case('NOT_MEET');                    c = K_TOPO_NOT_MEET
+    case('OVERLAPS');                    c = K_TOPO_OVERLAPS
+    case('NOT_OVERLAPS');                c = K_TOPO_NOT_OVERLAPS
+    case('COVERS');                      c = K_TOPO_COVERS
+    case('NOT_COVERS');                  c = K_TOPO_NOT_COVERS
+    case('COVEREDBY');                   c = K_TOPO_COVEREDBY
+    case('NOT_COVEREDBY');               c = K_TOPO_NOT_COVEREDBY
+    case('CONTAINS');                    c = K_TOPO_CONTAINS
+    case('NOT_CONTAINS');                c = K_TOPO_NOT_CONTAINS
+    case default;                        c = 0
+    end select
+  end function topo_select_code
 
   logical function mem_report_on()
     character(len=8) :: ev
