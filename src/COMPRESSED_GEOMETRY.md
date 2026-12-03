@@ -42,7 +42,7 @@ Three exactness classes:
 | `INTERACT` (A healed) | `BandedRun`, whole A boxes, de-duplicated at merge | E1 | before |
 | every selector, when A and B are unions of translated copies (arrayed dies, repeated macros) | `OrbitSelect`: cells cut at empty gaps, copies proven to be exact translates, the kernel runs on one copy, the result is replicated | E1 | this branch |
 | every other selector: `NOT_INTERACT CUT NOT_CUT TOUCH NOT_TOUCH INSIDE NOT_INSIDE OUTSIDE NOT_OUTSIDE EQUAL NOT_EQUAL DISJOINT NOT_DISJOINT MEET NOT_MEET OVERLAPS NOT_OVERLAPS COVERS NOT_COVERS COVEREDBY NOT_COVEREDBY CONTAINS NOT_CONTAINS` | `BandedSelect`: A boxes partitioned by owner band (band holding y1), each decided once against the B boxes within 2 units | E1 | this branch |
-| the 8 edge selectors `INSIDE_EDGE ... NOT_COINCIDENT_OUTSIDE_EDGE` | `BandedSelect` (bands planned for the 4x edge output) | E1 | this branch |
+| the 8 edge selectors `INSIDE_EDGE ... NOT_COINCIDENT_OUTSIDE_EDGE` | `BandedSelect`, output assembled as one `Box` array (the shared edge of two abutting boxes is emitted once per box, so the result is a multiset the de-duplicating code cannot hold; the unbanded op leaves the same multiset) | E1 | this branch |
 | `ASSERT_ZERO` | box count of the code | E3 | this branch |
 | `A * B` with an empty operand | count, no decode | E3 | this branch |
 | `LAYER_DIGEST` (n, area, hsum, hxor) | block-streamed decode, nothing materialised | E1 | this branch |
@@ -189,3 +189,112 @@ compact code and destroys the translation-orbit structure that the raw data has 
 orbit execution). A lattice-aligned frame grid (lines at multiples of a pitch that is a multiple
 of the layer grid, anchored at 0) would keep both; it changes decompositions, hence digests, so
 it is left as the first step of the plan rather than done here.
+
+## 6. Block backend and FHE readiness
+
+Real FHE (BFV/BGV/TFHE, e.g. through OpenFHE) is a future requirement. Nothing is encrypted
+today; the code is arranged so that a scheme drops into the same stores without restructuring.
+
+### Two layers, kept apart
+
+| layer | module | form | who uses it |
+|---|---|---|---|
+| (a) computable block form | `geom_backend.f90` (`GeomBackendModule`) | `GeomBlock`: 128 fixed-width integer lanes + header (scheme, count, width, base); in the store: FOR payload per block, header arrays resident | every compressed-domain op: block decode/encode in `CompactPack`/`CompactUnpack`/`CompactDecodeBlocks` (and through them banded/orbit ops, digests, flush), lane arithmetic, key translation, merge network |
+| (b) at-rest entropy form | `compact_entropy.f90` (`CompactEntropyModule`) | pages of whole blocks (default 256 blocks = 32 768 keys), `zstd(varint(deltas))`, `zoff`/`zraw` page index | storage only: `CompactFreeze`/`CompactThaw`, driven by the entropy tier in `controlparser.f90` |
+
+Ops take (a), never (b): the decoders stop if handed a frozen layer, and the line loop thaws
+every layer a line reads before it runs. Freezing keeps the header (count, base, bit offset,
+width, MBR, shape table) resident, so band planning, extents and counts never thaw anything
+and the band seams do not depend on whether a layer is frozen.
+
+### Block format and scheme tag
+
+Per block k of a `CompactLayer` (header arrays are public metadata):
+
+| field | type | meaning |
+|---|---|---|
+| `scheme` | int32 (per store) | 0 plain; 1 `fhe_bfv`, 2 `fhe_bgv`, 3 `fhe_tfhe` reserved |
+| `n`, `nblk` | int64 | keys, blocks (`count` of block k = 128 except the last) |
+| `blk_base(k)` | int64 | first key of the block |
+| `blk_width(k)` | int8 | delta width in bits |
+| `blk_bitoff(k)` | int64 | offset of the block's payload |
+| `blk_mbr(k)` | Box | block MBR (spatial index) |
+| payload | `packed(:)` bits / ciphertext | plain: `count-1` deltas of `width` bits; FHE: one ciphertext of 128 slots |
+| at rest | `zbuf`, `zoff(np+1)`, `zraw(np)`, `zpage`, `npacked` | entropy pages of whole blocks when `frozen` |
+
+The scheme id is carried by `CompactLayer%scheme`, `TrapDedup%scheme` (dictionary geometry)
+and the CLW1 wire header (flags bits 8..15; old readers saw 0 there, and `CompactWire.jl`
+refuses non-zero). An encrypted store therefore sits in the same `Layer`, multi-part
+(`cextra`), band and wire containers. A binary without a scheme's backend stops with a
+message (`gb_require_plain`) instead of misreading ciphertext as keys.
+
+### Backend interface (plain backend implemented)
+
+| op | signature | data-oblivious? |
+|---|---|---|
+| `gb_encode_block` | sorted keys(1:cnt) -> block (delta lanes, width) | yes: fixed 128-lane loop, masked lanes |
+| `gb_decode_block` | block -> keys(1:128) | yes: fixed-length prefix sum |
+| `gb_pack_payload` / `gb_unpack_payload` | block <-> FOR bits at an offset | yes: trip count = public count; double shift + width mask instead of a branch |
+| `gb_add`, `gb_sub` | lane-wise | yes |
+| `gb_lt_mask`, `gb_select`, `gb_min`, `gb_max` | compare to 0/-1 masks, select by mask | yes |
+| `gb_translate_keys` | Morton keys + (dqx, dqy) by dilated-integer addition | yes (lane-wise); result is unsorted |
+| `gb_merge_sorted` | two sorted 128-lane blocks -> 256 sorted lanes | yes: bitonic network, fixed compare-exchange pattern |
+| `gb_require_plain`, `gb_scheme_name` | scheme dispatch | n/a |
+
+Dispatch is an integer `select case` on the scheme tag, not `class(...)`, to keep OpenMP hot
+paths free of polymorphism.
+
+### Inherently data-dependent steps and what FHE would need
+
+| step | where | FHE replacement |
+|---|---|---|
+| sorting keys | `CompactEncode` (thrust/radix sort), re-sort after translation, `CompactMergeParts` | sorting networks (bitonic / odd-even merge, O(n log^2 n) compare-exchanges); `gb_merge_sorted` is the building block |
+| duplicate removal, compaction of selected boxes | `dedup_sorted`, selector outputs | keep fixed-size blocks with a validity-mask lane; oblivious compaction only at decryption |
+| variable delta width (FOR) | `blk_width` leaks the gap distribution | fixed width per scheme (the slot width) |
+| block skipping by MBR, R-tree descent | `TileExtract`, `extract_owned`, kernels | MBRs public (default) or a full scan of all blocks |
+| band planning by y quantiles | `TilePlan` | public header metadata, or a fixed grid of bands |
+| sweep-line / PNum event order, Boolean merges | `CalculateFrameFunction*`, `pnummerge.f90`, Boost | oblivious sort of events + padding to fixed event counts; region ops as lane-wise min/max on interval endpoints |
+| output size of selectors / Booleans | all ops | pad to whole blocks, validity mask |
+
+A plain integer slot of BFV/BGV holds values mod t; 62-bit keys exceed common t, so an FHE
+backend would encrypt (qx, qy, shape id) lanes separately (or split keys into limbs) and use
+TFHE radix integers or BGV with a 32+ bit plaintext modulus for compare/select.
+
+### Orbit (group) layer above the blocks
+
+Orbit encoding stays structural: a dictionary of orbit representatives (blocks of the
+computable form) plus placement runs (lattice vectors, RLE / arithmetic progressions, as in
+`TrapDedup` and `OrbitSelect`). In an encrypted version the representatives' geometry is
+encrypted block by block; the placement lattice is kept public by default (it is the array
+structure of the design, and keeping it public lets translation be applied as plaintext-
+ciphertext addition with `gb_translate_keys` semantics), and can be encrypted at the cost of
+data-oblivious replication (every placement applied to every representative, masked).
+
+### FHE-readiness checklist (what slides in where)
+
+1. Add a backend module per scheme behind the `gb_*` interface (same names, scheme-tagged
+   blocks); extend `gb_require_plain` into a `select case` dispatch. No caller changes.
+2. Payload: store one ciphertext handle per block in place of the `packed` bit range (the
+   header arrays and `blk_bitoff` indexing stay); `CompactBytes` counts ciphertext bytes.
+3. Wire/spill: CLW1 already carries the scheme in its header; add a payload form for
+   ciphertext blocks. `CompactWire.jl` needs the matching reader.
+4. Entropy layer: unchanged in role; for ciphertexts it serialises blocks (ciphertexts do
+   not compress, so the tier would only move them to disk).
+5. Replace the data-dependent steps in the table above, starting with sorting (network
+   merge exists) and fixed-width FOR.
+6. `TrapDedup`: encrypt dictionary trapezoids; placement records stay in the clear (policy
+   above).
+
+### Measurements (backend and entropy tier)
+
+`test_geom_backend.exe` (x86 rhel8-A, SMALL_SDT layers, 1 thread): branch-free payload unpack
+4.4 to 5.5 ms vs 4.0 to 5.1 ms for the previous branching unpack on 1.7M to 2.1M keys (about
++8 % on that kernel alone, which is a small part of a Box decode). Freeze 40 to 52 ns/key,
+thaw 36 to 42 ns/key single-threaded; both run in parallel over pages. Bytes per box including
+the resident headers: poly 3.81 -> 2.49, li1 3.99 -> 3.20, met1 4.50 -> 3.35, diff 3.85 ->
+2.87, met2 4.81 -> 3.99. A random synthetic layer does not compress and is left unfrozen.
+
+SMALL_SDT selftest (113 digests, identical in every mode): entropy budget 0 (freeze everything
+not read by the current line) vs off: peak RSS 450 -> 387 MB, 32 freezes and 21 thaws costing
+0.58 s of 22 s. With forced banding (MAGPARSER_BAND_BOXES=300000): 545 -> 489 MB, digests equal
+to the banded baseline.
