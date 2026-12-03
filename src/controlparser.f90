@@ -1823,6 +1823,18 @@ contains
                            banded_done = .true.
                         end if
                      end if
+                     !> box-level selectors on arrayed data: run on one copy of the translation
+                     !> orbit and replicate (exact, see OrbitSelect); falls through otherwise
+                     if( .not. banded_done .and. .not. aa_any .and. associated( rhs1_layer ) .and. &
+                         associated( rhs2_layer ) .and. associated( lhs_layer ) ) then
+                        if( topo_select_code( primary_operator ) > 0 ) then
+                           if( LayerIsHealed( rhs1_layer ) ) then
+                              call touch_layers( lhs_layer, rhs1_layer, rhs2_layer )
+                              call OrbitSelect( rhs1_layer, rhs2_layer, lhs_layer, &
+                                   topo_select_code( primary_operator ), banded_done )
+                           end if
+                        end if
+                     end if
                      if( associated( rhs1_layer ) .and. associated( rhs2_layer ) .and. &
                          associated( lhs_layer ) .and. primary_operator == 'INTERACT' ) then
                         if( BandedEligible( rhs1_layer, rhs2_layer ) ) then

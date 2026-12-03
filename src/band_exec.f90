@@ -37,7 +37,7 @@ module BandExecModule
   use ProfilerModule, only: PhaseBegin, PhaseEnd
   implicit none
   private
-  public :: BandedEligible, BandedRun, LayerBoxCount, BandSetTarget, BandedSelect
+  public :: BandedEligible, BandedRun, LayerBoxCount, BandSetTarget, BandedSelect, OrbitSelect
   public :: TilePlan, TileExtract, TileApply, TileClip, TileCommit, TileOpCode
   public :: K_BAND_OR, K_BAND_AND, K_BAND_NOT, K_BAND_FRAMENOT, K_BAND_BOOSTNOT, K_BAND_XOR, &
        K_BAND_GROW, K_BAND_SIZE, K_BAND_INTERACT, K_BAND_SHRINK, LayerIsHealed
@@ -757,6 +757,479 @@ contains
          ' parts=', nparts_out, ' output_boxes=', LayerBoxCount(C)
     call PhaseEnd('band.select', tp, LayerBoxCount(C))
   end subroutine BandedSelect
+
+
+  !=========================================================================== orbit execution
+  !> Translation-orbit execution of a box-level selector, C = A <topo_op> B.
+  !>
+  !> Arrayed designs (a die stepped nx x ny times, a repeated macro) are unions of translates:
+  !> A = U_c (A_0 + t_c), B = U_c (B_0 + t_c). Every selector is translation-equivariant and
+  !> decides each A box from the B boxes within 2 units of it, so if the copies are more than
+  !> 4 units apart, C = U_c (C_0 + t_c) with C_0 = A_0 <topo_op> B_0: the kernel runs on one
+  !> copy (1/ncell of the data) and the result is replicated, with exactly the unbanded multiset.
+  !>
+  !> 1. cells: x and y coverage histograms of A u B with every box padded by 2 units; empty bins
+  !>    are gaps no box comes within 2 units of. Gaps at least half as long as the longest one
+  !>    are cut lines, so cells are separated by > 4 units.
+  !> 2. t_c = (min x1, min y1) of cell c minus that of cell 1 (over A u B).
+  !> 3. proof of the orbit structure, exact: the compact code of (A_c - t_c) must equal the code
+  !>    of A_1 for every c (same for B). The code is a deterministic, lossless function of the box
+  !>    set, so equal codes mean equal sets; duplicates are rejected (no multiset ambiguity).
+  !> 4. C_1 is computed by the unchanged CalculateTopologicalSelect; each translate C_1 + t_c is
+  !>    encoded as one compact part. Copies cannot share an output box (cells are apart).
+  !> Anything else (one cell, unequal cells, duplicates) returns ok = .false. with C untouched.
+  recursive subroutine OrbitSelect(A, B, C, topo_op, ok)
+    type(Layer), intent(inout), target :: A, B, C
+    integer(int64), intent(in) :: topo_op
+    logical, intent(out) :: ok
+    integer(int64), parameter :: NBIN = 4194304_int64, PAD = 2
+    integer(int64) :: xlo, xhi, ylo, yhi, x2lo, x2hi, y2lo, y2hi, wx, wy, nsum, i
+    integer(int64), allocatable :: covx(:), covy(:), cutx(:), cuty(:)
+    integer(int64), allocatable :: mnx(:), mny(:), cntA(:), cntB(:), tx(:), ty(:)
+    integer :: ncx, ncy, ncell, ic, st, np, nparts_out
+    type(Layer) :: tA, tB, tC, tT, tOut
+    type(CompactLayer) :: refA, refB, enc
+    type(CompactLayer), allocatable :: parts(:)
+    real(real64) :: tp
+    character(len=48) :: why
+    ok = .false.
+    if (.not. orbit_enabled()) return
+    if (LayerBoxCount(A) + LayerBoxCount(B) < orbit_min_boxes()) return
+    if (LayerBoxCount(A) == 0 .or. LayerBoxCount(B) == 0) return
+    tp = PhaseBegin('orbit.select')
+    why = ''
+    call layer_bounds(A, xlo, xhi, ylo, yhi)
+    call layer_bounds(B, x2lo, x2hi, y2lo, y2hi)
+    xlo = min(xlo, x2lo) - PAD; xhi = max(xhi, x2hi) + PAD
+    ylo = min(ylo, y2lo) - PAD; yhi = max(yhi, y2hi) + PAD
+    wx = (xhi - xlo) / NBIN + 1; wy = (yhi - ylo) / NBIN + 1
+    allocate(covx(0:NBIN + 1), covy(0:NBIN + 1))
+    covx = 0; covy = 0
+    call orbit_scan(A, 1, xlo, wx, ylo, wy, covx, covy)
+    call orbit_scan(B, 1, xlo, wx, ylo, wy, covx, covy)
+    call gap_cuts(covx, NBIN, xlo, wx, cutx)
+    call gap_cuts(covy, NBIN, ylo, wy, cuty)
+    deallocate(covx, covy)
+    ncx = size(cutx) + 1; ncy = size(cuty) + 1; ncell = ncx * ncy
+    if (ncell < 2 .or. ncell > 4096) then
+       why = 'one cell'
+       goto 900
+    end if
+    allocate(mnx(ncell), mny(ncell), cntA(ncell), cntB(ncell), tx(ncell), ty(ncell))
+    mnx = huge(0_int64); mny = huge(0_int64); cntA = 0; cntB = 0
+    call orbit_stats(A, cutx, cuty, mnx, mny, cntA)
+    call orbit_stats(B, cutx, cuty, mnx, mny, cntB)
+    if (cntA(1) == 0 .or. any(cntA /= cntA(1)) .or. any(cntB /= cntB(1))) then
+       why = 'cells differ in box count'
+       goto 900
+    end if
+    tx = mnx - mnx(1); ty = mny - mny(1)
+    ! cell 1 operands and their codes
+    call extract_cell(A, cutx, cuty, 1, 0_int64, 0_int64, tA)
+    call extract_cell(B, cutx, cuty, 1, 0_int64, 0_int64, tB)
+    call CompactEncode(tA%layer_boxes(1:tA%n_used), tA%n_used, refA, st)
+    if (st /= 0 .or. refA%n /= tA%n_used) then
+       why = 'A cell not encodable or has duplicates'
+       goto 800
+    end if
+    call CompactEncode(tB%layer_boxes(1:tB%n_used), tB%n_used, refB, st)
+    if (st /= 0 .or. refB%n /= tB%n_used) then
+       why = 'B cell not encodable or has duplicates'
+       goto 800
+    end if
+    do ic = 2, ncell
+       call extract_cell(A, cutx, cuty, ic, tx(ic), ty(ic), tT)
+       call CompactEncode(tT%layer_boxes(1:tT%n_used), tT%n_used, enc, st)
+       call ClearLayer(tT)
+       if (st /= 0 .or. .not. same_code(enc, refA)) then
+          why = 'A cells are not translates'
+          goto 800
+       end if
+       call extract_cell(B, cutx, cuty, ic, tx(ic), ty(ic), tT)
+       call CompactEncode(tT%layer_boxes(1:tT%n_used), tT%n_used, enc, st)
+       call ClearLayer(tT)
+       if (st /= 0 .or. .not. same_code(enc, refB)) then
+          why = 'B cells are not translates'
+          goto 800
+       end if
+    end do
+    call CompactRelease(enc); call CompactRelease(refA); call CompactRelease(refB)
+    ! one copy of the work
+    call CalculateTopologicalSelect(tA, tB, tC, topo_op)
+    call ClearLayer(tA); call ClearLayer(tB)
+    allocate(parts(ncell))
+    np = 0; nsum = 0
+    if (tC%n_used > 0) then
+       allocate(tT%layer_boxes(tC%n_used))
+       do ic = 1, ncell
+          !$omp parallel do schedule(static)
+          do i = 1, tC%n_used
+             tT%layer_boxes(i)%x1 = int(tC%layer_boxes(i)%x1 + tx(ic), K_COORDINATE_KIND)
+             tT%layer_boxes(i)%x2 = int(tC%layer_boxes(i)%x2 + tx(ic), K_COORDINATE_KIND)
+             tT%layer_boxes(i)%y1 = int(tC%layer_boxes(i)%y1 + ty(ic), K_COORDINATE_KIND)
+             tT%layer_boxes(i)%y2 = int(tC%layer_boxes(i)%y2 + ty(ic), K_COORDINATE_KIND)
+          end do
+          np = np + 1
+          call CompactEncode(tT%layer_boxes(1:tC%n_used), tC%n_used, parts(np), st)
+          if (st /= 0 .or. parts(np)%n /= tC%n_used) then
+             call ClearLayer(tT); call ClearLayer(tC)
+             do st = 1, np
+                call CompactRelease(parts(st))
+             end do
+             why = 'output has duplicates'
+             goto 900
+          end if
+          call CompactPack(parts(np))
+          nsum = nsum + parts(np)%n
+       end do
+       call ClearLayer(tT)
+    end if
+    call ClearLayer(tC)
+    nparts_out = TileCommit(parts, np, tOut, K_BAND_INTERACT, .true.)
+    if (np > 0 .and. LayerBoxCount(tOut) /= nsum) then
+       call ClearLayer(tOut)
+       why = 'output has duplicates'
+       goto 900
+    end if
+    call ClearLayer(C)
+    if (np > 0) then
+       call CompactMove(tOut%compact, C%compact)
+       if (allocated(tOut%cextra)) call move_parts(tOut, C)
+       C%is_compact = .true.
+       C%compact_state = LAYER_STATE_HEAL       ! as CalculateTopologicalSelect marks its output
+       C%layerState = LAYER_STATE_NONE
+       tOut%is_compact = .false.
+    else
+       call LayerMark(C, LAYER_STATE_HEAL)
+    end if
+    ok = .true.
+    write(*,'(A,I0,A,I0,A,I0,A,I0,A,I0,A,I0)') 'INFO: orbit select cells=', ncx, 'x', ncy, &
+         ' boxes_per_cell A=', cntA(1), ' B=', cntB(1), ' parts=', nparts_out, ' output_boxes=', LayerBoxCount(C)
+    call PhaseEnd('orbit.select', tp, LayerBoxCount(C))
+    return
+800 continue
+    call CompactRelease(enc); call CompactRelease(refA); call CompactRelease(refB)
+    call ClearLayer(tA); call ClearLayer(tB)
+900 continue
+    write(*,'(A,A)') 'INFO: orbit select not applicable: ', trim(why)
+    call PhaseEnd('orbit.select', tp, 0_int64)
+  end subroutine OrbitSelect
+
+  logical function orbit_enabled()
+    character(len=8) :: v
+    integer :: l, st
+    !> off by default (MAGPARSER_ORBIT=1 enables): the premise only holds when every upstream op
+    !> decomposed the copies identically, which the bbox-relative frame grids (load-time heal,
+    !> CalculateFrameFunction*) and banded ops do not guarantee; a failed proof costs two scans
+    orbit_enabled = .false.
+    call get_environment_variable('MAGPARSER_ORBIT', v, length=l, status=st)
+    if (st == 0 .and. l > 0) orbit_enabled = v(1:1) == '1'
+  end function orbit_enabled
+
+  !> MAGPARSER_ORBIT_MIN_BOXES (default 4M): |A| + |B| below this run the usual paths.
+  integer(int64) function orbit_min_boxes()
+    character(len=32) :: v
+    integer :: l, st, ios
+    orbit_min_boxes = 4000000_int64
+    call get_environment_variable('MAGPARSER_ORBIT_MIN_BOXES', v, length=l, status=st)
+    if (st == 0 .and. l > 0) then
+       read(v, *, iostat=ios) orbit_min_boxes
+       if (ios /= 0) orbit_min_boxes = 4000000_int64
+    end if
+  end function orbit_min_boxes
+
+  subroutine layer_bounds(L, xlo, xhi, ylo, yhi)
+    type(Layer), intent(in), target :: L
+    integer(int64), intent(out) :: xlo, xhi, ylo, yhi
+    type(CompactLayer), pointer :: cp
+    integer(int64) :: k
+    integer :: ip
+    xlo = huge(0_int64); ylo = huge(0_int64); xhi = -huge(0_int64); yhi = -huge(0_int64)
+    if (L%is_compact) then
+       do ip = 1, n_parts(L)
+          cp => part_of(L, ip)
+          do k = 1, cp%nblk
+             xlo = min(xlo, int(cp%blk_mbr(k)%x1, int64)); xhi = max(xhi, int(cp%blk_mbr(k)%x2, int64))
+             ylo = min(ylo, int(cp%blk_mbr(k)%y1, int64)); yhi = max(yhi, int(cp%blk_mbr(k)%y2, int64))
+          end do
+       end do
+    else
+       !$omp parallel do reduction(min:xlo,ylo) reduction(max:xhi,yhi) schedule(static)
+       do k = 1, L%n_used
+          xlo = min(xlo, int(L%layer_boxes(k)%x1, int64)); xhi = max(xhi, int(L%layer_boxes(k)%x2, int64))
+          ylo = min(ylo, int(L%layer_boxes(k)%y1, int64)); yhi = max(yhi, int(L%layer_boxes(k)%y2, int64))
+       end do
+    end if
+  end subroutine layer_bounds
+
+  !> Visit every box of L (compact blocks decoded one at a time, in parallel).
+  !> mode 1: add the padded x / y extent of each box to the difference arrays covx / covy.
+  subroutine orbit_scan(L, mode, xlo, wx, ylo, wy, covx, covy)
+    type(Layer), intent(in), target :: L
+    integer, intent(in) :: mode
+    integer(int64), intent(in) :: xlo, wx, ylo, wy
+    integer(int64), intent(inout) :: covx(0:), covy(0:)
+    type(CompactLayer), pointer :: cp
+    type(Box) :: buf(K_CL_BLOCK)
+    integer(int64) :: k, i, nout
+    integer :: ip
+    if (L%is_compact) then
+       do ip = 1, n_parts(L)
+          cp => part_of(L, ip)
+          !$omp parallel do private(buf, nout, i) schedule(dynamic, 256)
+          do k = 1, cp%nblk
+             call CompactDecodeBlocks(cp, k, k, buf, nout)
+             do i = 1, nout
+                call cov_add(buf(i), xlo, wx, ylo, wy, covx, covy)
+             end do
+          end do
+       end do
+    else
+       !$omp parallel do schedule(static)
+       do i = 1, L%n_used
+          call cov_add(L%layer_boxes(i), xlo, wx, ylo, wy, covx, covy)
+       end do
+    end if
+    if (mode < 0) return
+  end subroutine orbit_scan
+
+  subroutine cov_add(b, xlo, wx, ylo, wy, covx, covy)
+    type(Box), intent(in) :: b
+    integer(int64), intent(in) :: xlo, wx, ylo, wy
+    integer(int64), intent(inout) :: covx(0:), covy(0:)
+    integer(int64), parameter :: PAD = 2
+    integer(int64) :: b0, b1
+    b0 = (int(b%x1, int64) - PAD - xlo) / wx; b1 = (int(b%x2, int64) + PAD - xlo) / wx + 1
+    !$omp atomic update
+    covx(b0) = covx(b0) + 1
+    !$omp atomic update
+    covx(b1) = covx(b1) - 1
+    b0 = (int(b%y1, int64) - PAD - ylo) / wy; b1 = (int(b%y2, int64) + PAD - ylo) / wy + 1
+    !$omp atomic update
+    covy(b0) = covy(b0) + 1
+    !$omp atomic update
+    covy(b1) = covy(b1) - 1
+  end subroutine cov_add
+
+  !> Cut lines from a coverage difference array: the middle of every run of empty bins whose
+  !> length is at least half of the longest interior run (runs touching either end ignored).
+  subroutine gap_cuts(cov, nbin, lo, w, cuts)
+    integer(int64), intent(inout) :: cov(0:)
+    integer(int64), intent(in) :: nbin, lo, w
+    integer(int64), allocatable, intent(out) :: cuts(:)
+    integer(int64) :: k, run0, rmax, first, last, n, pass
+    do k = 1, nbin + 1
+       cov(k) = cov(k) + cov(k - 1)
+    end do
+    first = -1; last = -1
+    do k = 0, nbin
+       if (cov(k) > 0) then
+          if (first < 0) first = k
+          last = k
+       end if
+    end do
+    rmax = 0; n = 0
+    allocate(cuts(0))
+    if (first < 0) return
+    ! pass 1: longest interior run of empty bins; pass 2: count; pass 3: record the cuts
+    do pass = 1, 3
+       if (pass == 3) then
+          deallocate(cuts)
+          allocate(cuts(n))
+       end if
+       n = 0; run0 = -1
+       do k = first, last
+          if (cov(k) == 0) then
+             if (run0 < 0) run0 = k
+          else if (run0 >= 0) then
+             if (pass == 1) then
+                rmax = max(rmax, k - run0)
+             else if (2 * (k - run0) >= rmax .and. k - run0 >= 3) then
+                n = n + 1
+                if (pass == 3) cuts(n) = lo + (run0 + (k - run0) / 2) * w   ! start of an empty bin
+             end if
+             run0 = -1
+          end if
+       end do
+    end do
+  end subroutine gap_cuts
+
+  pure integer function cell_of(b, cutx, cuty)
+    type(Box), intent(in) :: b
+    integer(int64), intent(in) :: cutx(:), cuty(:)
+    integer :: ix, iy
+    ix = 1 + count(cutx < int(b%x1, int64))
+    iy = 1 + count(cuty < int(b%y1, int64))
+    cell_of = (iy - 1) * (size(cutx) + 1) + ix
+  end function cell_of
+
+  !> Per cell: min x1, min y1 (folded into mnx / mny) and box count of L.
+  subroutine orbit_stats(L, cutx, cuty, mnx, mny, cnt)
+    type(Layer), intent(in), target :: L
+    integer(int64), intent(in) :: cutx(:), cuty(:)
+    integer(int64), intent(inout) :: mnx(:), mny(:), cnt(:)
+    type(CompactLayer), pointer :: cp
+    type(Box) :: buf(K_CL_BLOCK)
+    integer(int64), allocatable :: lx(:), ly(:), lc(:)
+    integer(int64) :: k, i, nout
+    integer :: ip, c, nc
+    nc = size(mnx)
+    !$omp parallel private(lx, ly, lc, buf, nout, i, c, ip, cp, k)
+    allocate(lx(nc), ly(nc), lc(nc))
+    lx = huge(0_int64); ly = huge(0_int64); lc = 0
+    if (L%is_compact) then
+       do ip = 1, n_parts(L)
+          cp => part_of(L, ip)
+          !$omp do schedule(dynamic, 256)
+          do k = 1, cp%nblk
+             call CompactDecodeBlocks(cp, k, k, buf, nout)
+             do i = 1, nout
+                c = cell_of(buf(i), cutx, cuty)
+                lx(c) = min(lx(c), int(buf(i)%x1, int64)); ly(c) = min(ly(c), int(buf(i)%y1, int64))
+                lc(c) = lc(c) + 1
+             end do
+          end do
+          !$omp end do
+       end do
+    else
+       !$omp do schedule(static)
+       do i = 1, L%n_used
+          c = cell_of(L%layer_boxes(i), cutx, cuty)
+          lx(c) = min(lx(c), int(L%layer_boxes(i)%x1, int64)); ly(c) = min(ly(c), int(L%layer_boxes(i)%y1, int64))
+          lc(c) = lc(c) + 1
+       end do
+       !$omp end do
+    end if
+    !$omp critical (orbit_stats_merge)
+    mnx = min(mnx, lx); mny = min(mny, ly); cnt = cnt + lc
+    !$omp end critical (orbit_stats_merge)
+    deallocate(lx, ly, lc)
+    !$omp end parallel
+  end subroutine orbit_stats
+
+  !> Boxes of L in cell c, translated by (-dx, -dy), into T (HEAL carried from L).
+  subroutine extract_cell(L, cutx, cuty, c, dx, dy, T)
+    type(Layer), intent(in), target :: L
+    integer(int64), intent(in) :: cutx(:), cuty(:), dx, dy
+    integer, intent(in) :: c
+    type(Layer), intent(inout) :: T
+    type(CompactLayer), pointer :: cp
+    integer(int64) :: k, i, j, nout, cxlo, cxhi, cylo, cyhi, nsel, nkeep
+    integer(int64), allocatable :: sel(:), cnt(:), base(:)
+    integer, allocatable :: selp(:)
+    type(Box), allocatable :: tmp(:)
+    integer :: ip, ix, iy
+    logical :: healed
+    call ClearLayer(T)
+    ix = mod(c - 1, size(cutx) + 1) + 1; iy = (c - 1) / (size(cutx) + 1) + 1
+    cxlo = -huge(0_int64); cxhi = huge(0_int64); cylo = -huge(0_int64); cyhi = huge(0_int64)
+    if (ix > 1) cxlo = cutx(ix - 1)
+    if (ix <= size(cutx)) cxhi = cutx(ix)
+    if (iy > 1) cylo = cuty(iy - 1)
+    if (iy <= size(cuty)) cyhi = cuty(iy)
+    if (L%is_compact) then
+       nsel = 0
+       do ip = 1, n_parts(L)
+          cp => part_of(L, ip)
+          do k = 1, cp%nblk
+             if (blk_off_cell(cp%blk_mbr(k), cxlo, cxhi, cylo, cyhi)) cycle
+             nsel = nsel + 1
+          end do
+       end do
+       allocate(sel(max(1_int64, nsel)), selp(max(1_int64, nsel)))
+       nsel = 0
+       do ip = 1, n_parts(L)
+          cp => part_of(L, ip)
+          do k = 1, cp%nblk
+             if (blk_off_cell(cp%blk_mbr(k), cxlo, cxhi, cylo, cyhi)) cycle
+             nsel = nsel + 1
+             sel(nsel) = k; selp(nsel) = ip
+          end do
+       end do
+       allocate(tmp(max(1_int64, nsel * K_CL_BLOCK)), cnt(max(1_int64, nsel)), base(max(1_int64, nsel)))
+       !$omp parallel do private(i, nout, nkeep, cp) schedule(dynamic, 64)
+       do k = 1, nsel
+          cp => part_of(L, selp(k))
+          call CompactDecodeBlocks(cp, sel(k), sel(k), tmp((k - 1) * K_CL_BLOCK + 1:k * K_CL_BLOCK), nout)
+          nkeep = 0
+          do i = 1, nout
+             if (cell_of(tmp((k - 1) * K_CL_BLOCK + i), cutx, cuty) /= c) cycle
+             nkeep = nkeep + 1
+             tmp((k - 1) * K_CL_BLOCK + nkeep) = tmp((k - 1) * K_CL_BLOCK + i)
+          end do
+          cnt(k) = nkeep
+       end do
+       j = 0
+       do k = 1, nsel
+          base(k) = j
+          j = j + cnt(k)
+       end do
+       allocate(T%layer_boxes(max(1_int64, j)))
+       !$omp parallel do private(i) schedule(dynamic, 64)
+       do k = 1, nsel
+          do i = 1, cnt(k)
+             T%layer_boxes(base(k) + i) = shifted(tmp((k - 1) * K_CL_BLOCK + i), dx, dy)
+          end do
+       end do
+       T%n_used = j
+       healed = iand(L%compact_state, LAYER_STATE_HEAL) /= 0
+    else
+       j = 0
+       !$omp parallel do reduction(+:j) schedule(static)
+       do i = 1, L%n_used
+          if (cell_of(L%layer_boxes(i), cutx, cuty) == c) j = j + 1
+       end do
+       allocate(T%layer_boxes(max(1_int64, j)))
+       j = 0
+       do i = 1, L%n_used
+          if (cell_of(L%layer_boxes(i), cutx, cuty) /= c) cycle
+          j = j + 1
+          T%layer_boxes(j) = shifted(L%layer_boxes(i), dx, dy)
+       end do
+       T%n_used = j
+       healed = LayerHas(L, LAYER_STATE_HEAL)
+    end if
+    T%n_alloc = size(T%layer_boxes, kind=int64)
+    T%layerState = LAYER_STATE_NONE
+    if (healed .and. T%n_used > 0) T%layerState = ior(T%layerState, LAYER_STATE_HEAL)
+  end subroutine extract_cell
+
+  pure logical function blk_off_cell(m, cxlo, cxhi, cylo, cyhi)
+    type(Box), intent(in) :: m
+    integer(int64), intent(in) :: cxlo, cxhi, cylo, cyhi
+    ! a box belongs to the cell holding its (x1, y1); the block can hold one iff its MBR's
+    ! x1 range [m%x1, m%x2] meets [cxlo, cxhi) and likewise in y
+    blk_off_cell = int(m%x2, int64) < cxlo .or. int(m%x1, int64) >= cxhi .or. &
+                   int(m%y2, int64) < cylo .or. int(m%y1, int64) >= cyhi
+  end function blk_off_cell
+
+  pure type(Box) function shifted(b, dx, dy)
+    type(Box), intent(in) :: b
+    integer(int64), intent(in) :: dx, dy
+    shifted = b
+    shifted%x1 = int(int(b%x1, int64) - dx, K_COORDINATE_KIND)
+    shifted%x2 = int(int(b%x2, int64) - dx, K_COORDINATE_KIND)
+    shifted%y1 = int(int(b%y1, int64) - dy, K_COORDINATE_KIND)
+    shifted%y2 = int(int(b%y2, int64) - dy, K_COORDINATE_KIND)
+  end function shifted
+
+  !> Equal compact codes <=> equal box sets (the code is a deterministic lossless function of
+  !> the set; a false "different" only costs the fallback).
+  logical function same_code(p, q)
+    type(CompactLayer), intent(in) :: p, q
+    same_code = .false.
+    if (p%n /= q%n .or. p%n_input /= q%n_input .or. p%ox /= q%ox .or. p%oy /= q%oy) return
+    if (p%grid /= q%grid .or. p%cbits /= q%cbits .or. p%sbits /= q%sbits) return
+    if (p%wide .neqv. q%wide) return
+    if (.not. (allocated(p%keys) .and. allocated(q%keys))) return
+    if (size(p%shape_w) /= size(q%shape_w)) return
+    if (any(p%shape_w /= q%shape_w) .or. any(p%shape_h /= q%shape_h)) return
+    if (any(p%keys(1:p%n) /= q%keys(1:q%n))) return
+    if (p%wide) then
+       if (any(p%sid(1:p%n) /= q%sid(1:q%n))) return
+    end if
+    same_code = .true.
+  end function same_code
 
   subroutine move_parts(S, D)
     type(Layer), intent(inout) :: S, D
