@@ -82,12 +82,33 @@ contains
 
   !> Reset the kernel's peak-RSS counter (VmHWM) to the current RSS (Linux >= 4.0:
   !> write "5" to /proc/self/clear_refs). Silently does nothing where unsupported.
+  !> (C stdio: a Fortran OPEN of the proc file silently fails with some runtimes.)
   subroutine ResetPeakMemory()
-    integer :: u, ios
-    open(newunit=u, file='/proc/self/clear_refs', status='old', action='write', iostat=ios)
-    if (ios /= 0) return
-    write(u, '(A)', iostat=ios) '5'
-    close(u, iostat=ios)
+    use, intrinsic :: iso_c_binding, only: c_ptr, c_char, c_int, c_null_char, c_associated
+    interface
+       function c_fopen(path, mode) bind(C, name="fopen") result(f)
+         import :: c_ptr, c_char
+         character(kind=c_char), intent(in) :: path(*), mode(*)
+         type(c_ptr) :: f
+       end function c_fopen
+       function c_fputs(str, f) bind(C, name="fputs") result(rc)
+         import :: c_ptr, c_char, c_int
+         character(kind=c_char), intent(in) :: str(*)
+         type(c_ptr), value :: f
+         integer(c_int) :: rc
+       end function c_fputs
+       function c_fclose(f) bind(C, name="fclose") result(rc)
+         import :: c_ptr, c_int
+         type(c_ptr), value :: f
+         integer(c_int) :: rc
+       end function c_fclose
+    end interface
+    type(c_ptr) :: f
+    integer(c_int) :: rc
+    f = c_fopen('/proc/self/clear_refs' // c_null_char, 'w' // c_null_char)
+    if (.not. c_associated(f)) return
+    rc = c_fputs('5' // c_null_char, f)
+    rc = c_fclose(f)
   end subroutine ResetPeakMemory
 
   !> Peak resident set (VmHWM, kB) since process start or the last ResetPeakMemory; -1 if unknown.
