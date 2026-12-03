@@ -105,3 +105,5 @@ trap_compact.o: trapezoid.o
 rict.o: trap_merge.o trapezoid.o exact_predicates.o
 rictcmp_main.o: rict.o trap_merge.o trapezoid.o wide_int.o
 pnum_cc.o: device_registry.o
+trap_dedup.o: trapezoid.o trap_compact.o compact_layer.o
+test_trap_dedup.o: trap_dedup.o trapezoid.o trap_compact.o trap_merge.o repl_trap.o wide_int.o
