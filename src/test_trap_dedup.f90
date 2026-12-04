@@ -100,21 +100,30 @@ contains
     same_sets = bad == 0
   end function same_sets
 
-  !> Round trip + band partition checks; prints one RESULT line. Returns failures.
-  integer function check_store(tag, t, n, nbands_check) result(nf)
+  !> Round trip + band partition checks of the whole-set encoder (ver 1) and of the streaming band
+  !> encoder (ver 2, bands of the set by y1, and bands of the set clipped at the band rows), with
+  !> the array frames when given; prints RESULT / STATS lines. Returns failures.
+  !> Checks: decode == input (bit exact, as multisets); stream decode == whole-set decode; the
+  !> store file round trip; whole and clipped band decodes of both stores == the input selected /
+  !> clipped (the band index gives exactly the brute-force answer).
+  integer function check_store(tag, t, n, nbands_check, fox, foy, qx, qy) result(nf)
     character(len=*), intent(in) :: tag
     type(Trapezoid), intent(inout) :: t(:)
     integer(int64), intent(in) :: n
     integer, intent(in) :: nbands_check
-    type(TrapDedup) :: S
-    type(TrapDedupView) :: V
+    integer(int64), intent(in), optional :: fox(:), foy(:)
+    real(real64), intent(in), optional :: qx(4), qy(4)
+    type(TrapDedup) :: S, S2, S3
     type(TrapCold) :: C
-    type(Trapezoid), allocatable :: a(:), b(:), d(:), e(:)
-    integer(int64) :: nd, ymin, ymax, lo, hi, k, nb, nsel, i, nacc, ne
+    type(Trapezoid), allocatable :: d(:), d2(:), tc(:)
+    integer(int64) :: nd, nd2, ntc, nfr
     integer :: st, ib
-    real(real64) :: t0, tenc, tdec, tcold, tband
+    real(real64) :: t0, tenc, tdec, tcold, tenc2, tdec2, tband
     logical :: ok
+    character(len=256) :: fn
     nf = 0
+    nfr = 0
+    if (present(fox)) nfr = size(fox, kind=int64)
     t0 = omp_get_wtime()
     call TrapDedupEncode(t, n, S, st)
     tenc = omp_get_wtime() - t0
@@ -128,73 +137,201 @@ contains
     call TrapColdEncode(t, n, C, ib)
     tcold = omp_get_wtime() - t0
     ok = st == 0
-    if (ok) ok = same_sets(t, n, d, nd)          ! sorts t in place (canonical order)
-    deallocate(d)
+    if (ok) ok = same_sets(t, n, d, nd)          ! sorts t and d in place (canonical order)
     if (.not. ok) then
        write(*, '(a,a,a,i0,a,i0,a,i0)') 'FAIL ', tag, ' round trip: n=', n, ' decoded=', nd, ' status=', st
        nf = nf + 1
     end if
-    ! band partition: trapezoids with y1 in [lo, hi) of decode_band == the same subset of the input;
-    ! clipped bands == input clipped
     tband = 0
-    if (n > 0 .and. nbands_check > 0) then
-       call TrapDedupOpen(S, V, st)
-       ymin = minval(t(1:n)%y1); ymax = maxval(t(1:n)%y2)
-       nb = nbands_check
-       nacc = 0
-       do k = 0, nb - 1
-          lo = ymin + ((ymax - ymin) * k) / nb; hi = ymin + ((ymax - ymin) * (k + 1)) / nb
-          if (k == nb - 1) hi = ymax + 1
-          t0 = omp_get_wtime()
-          call TrapDedupDecodeBand(V, lo, hi, .false., b, nd)
-          tband = tband + (omp_get_wtime() - t0)
-          ! whole trapezoids meeting the band, restricted to those starting in it
-          nsel = 0
-          do i = 1, nd
-             if (b(i)%y1 >= lo .and. b(i)%y1 < hi) then
-                nsel = nsel + 1; b(nsel) = b(i)
-             end if
-          end do
-          ne = 0
-          allocate(e(max(1_int64, n)))
-          do i = 1, n
-             if (t(i)%y1 >= lo .and. t(i)%y1 < hi) then
-                ne = ne + 1; e(ne) = t(i)
-             end if
-          end do
-          nacc = nacc + nsel
-          if (.not. same_sets(e, ne, b, nsel)) then
-             write(*, '(a,a,a,i0)') 'FAIL ', tag, ' band (whole) ', k; nf = nf + 1
-          end if
-          ! clipped
-          call TrapDedupDecodeBand(V, lo, hi, .true., b, nd)
-          ne = 0
-          do i = 1, n
-             if (t(i)%y1 < hi .and. t(i)%y2 > lo) then
-                ne = ne + 1; call trap_clip_y(t(i), lo, hi, e(ne), st)
-             end if
-          end do
-          if (.not. same_sets(e, ne, b, nd)) then
-             write(*, '(a,a,a,i0)') 'FAIL ', tag, ' band (clipped) ', k; nf = nf + 1
-          end if
-          deallocate(e)
-       end do
-       if (nacc /= n) then
-          write(*, '(a,a,a)') 'FAIL ', tag, ' band partition count'; nf = nf + 1
-       end if
-       call TrapDedupViewRelease(V)
+    nf = nf + band_checks(tag//' v1', S, t, n, nbands_check, tband)
+    ! ---- streaming encoder, bands by y1 (t is canonical, so each band is a contiguous slice)
+    t0 = omp_get_wtime()
+    if (nfr > 0) then
+       call stream_encode(t, n, .false., S2, st, fox, foy, qx, qy)
+    else
+       call stream_encode(t, n, .false., S2, st)
     end if
-    write(*, '(a,a,a,i0,a,f0.3,a,f0.3,a,i0,a,f0.3,a,f0.3,a,f0.1,a,f0.1,a,f0.1,a,a)') 'RESULT ', tag, ' n=', n, &
-         ' cold_Bpt=', real(TrapColdBytes(C), real64) / max(1_int64, n), &
-         ' dedup_Bpt=', real(TrapDedupBytes(S), real64) / max(1_int64, n), ' dedup_B=', TrapDedupBytes(S), &
-         ' enc_s=', tenc, ' dec_s=', tdec, ' enc_Mtps=', n / max(tenc, 1e-9_real64) / 1e6, &
-         ' dec_Mtps=', n / max(tdec, 1e-9_real64) / 1e6, ' cold_enc_Mtps=', n / max(tcold, 1e-9_real64) / 1e6, &
-         ' roundtrip=', trim(merge('PASS', 'FAIL', nf == 0))
+    tenc2 = omp_get_wtime() - t0
+    if (st /= 0) then
+       write(*, '(a,a,a,i0)') 'FAIL ', tag, ' stream encode status ', st; nf = nf + 1
+    end if
+    t0 = omp_get_wtime()
+    call TrapDedupDecode(S2, d2, nd2, st)
+    tdec2 = omp_get_wtime() - t0
+    ok = st == 0
+    if (ok) ok = same_sets(t, n, d2, nd2)
+    if (.not. ok) then
+       write(*, '(a,a,a,i0,a,i0)') 'FAIL ', tag, ' stream round trip: n=', n, ' decoded=', nd2; nf = nf + 1
+    end if
+    if (.not. same_sets(d, nd, d2, nd2)) then
+       write(*, '(a,a,a)') 'FAIL ', tag, ' stream decode /= whole-set decode'; nf = nf + 1
+    end if
+    nf = nf + band_checks(tag//' v2', S2, t, n, nbands_check, t0)
+    ! store file round trip
+    fn = 'test_trap_dedup_store.bin'
+    call TrapDedupWrite(S2, trim(fn), st)
+    if (st == 0) call TrapDedupRead(trim(fn), S3, st)
+    if (st == 0) call TrapDedupDecode(S3, d2, nd2, st)
+    if (st /= 0 .or. TrapDedupBytes(S3) /= TrapDedupBytes(S2)) then
+       write(*, '(a,a,a)') 'FAIL ', tag, ' store file round trip'; nf = nf + 1
+    else if (.not. same_sets(t, n, d2, nd2)) then
+       write(*, '(a,a,a)') 'FAIL ', tag, ' store file decode'; nf = nf + 1
+    end if
+    open(newunit=ib, file=trim(fn), status='old', iostat=st)
+    if (st == 0) close(ib, status='delete')
+    write(*, '(a,a,a,i0,a,f0.3,a,f0.3,a,f0.3,a,i0,a,f0.3,a,f0.3,a,f0.1,a,f0.1,a,f0.1,a,f0.1,a,f0.1,a,a)') 'RESULT ', &
+         tag, ' n=', n, ' cold_Bpt=', real(TrapColdBytes(C), real64) / max(1_int64, n), &
+         ' dedup_Bpt=', real(TrapDedupBytes(S), real64) / max(1_int64, n), &
+         ' stream_Bpt=', real(TrapDedupBytes(S2), real64) / max(1_int64, n), ' dedup_B=', TrapDedupBytes(S), &
+         ' enc_s=', tenc, ' stream_enc_s=', tenc2, ' enc_Mtps=', n / max(tenc, 1e-9_real64) / 1e6, &
+         ' stream_enc_Mtps=', n / max(tenc2, 1e-9_real64) / 1e6, &
+         ' dec_Mtps=', n / max(tdec, 1e-9_real64) / 1e6, ' stream_dec_Mtps=', n / max(tdec2, 1e-9_real64) / 1e6, &
+         ' cold_enc_Mtps=', n / max(tcold, 1e-9_real64) / 1e6, ' roundtrip=', trim(merge('PASS', 'FAIL', nf == 0))
     write(*, '(a,a,a,a)') 'STATS  ', tag, ' ', trim(TrapDedupStatsLine(S))
-    write(*, '(a,a,a,f0.3,a,f0.3,a,f0.3)') 'TIMES  ', tag, ' cluster_s=', S%t_cluster, ' dict_s=', S%t_dict, &
-         ' place_s=', S%t_place
-    call TrapDedupRelease(S); call TrapColdRelease(C)
+    write(*, '(a,a,a,a)') 'STATS2 ', tag, ' ', trim(TrapDedupStatsLine(S2))
+    write(*, '(a,a,a,f0.3,a,f0.3,a,f0.3,a,f0.3,a,f0.3,a,f0.3)') 'TIMES  ', tag, ' cluster_s=', S%t_cluster, &
+         ' dict_s=', S%t_dict, ' place_s=', S%t_place, ' stream_cluster_s=', S2%t_cluster, &
+         ' stream_dict_s=', S2%t_dict, ' stream_place_s=', S2%t_place
+    call TrapDedupRelease(S); call TrapDedupRelease(S2); call TrapDedupRelease(S3)
+    ! ---- streaming encoder on the set clipped at the band rows (the TRAPCENSUS -store input)
+    if (n > 0) then
+       if (nfr > 0) then
+          call stream_encode(t, n, .true., S2, st, fox, foy, qx, qy, tc, ntc)
+       else
+          call stream_encode(t, n, .true., S2, st, tcut=tc, ncut=ntc)
+       end if
+       call TrapDedupDecode(S2, d2, nd2, st)
+       call TrapDedupEncode(tc, ntc, S, ib)
+       call TrapDedupDecode(S, d, nd, ib)
+       ok = st == 0 .and. ib == 0
+       if (ok) ok = same_sets(tc, ntc, d2, nd2)
+       if (ok) ok = same_sets(d, nd, d2, nd2)
+       if (.not. ok) then
+          write(*, '(a,a,a,i0,a,i0)') 'FAIL ', tag, ' clipped-band stream: n=', ntc, ' decoded=', nd2; nf = nf + 1
+       end if
+       nf = nf + band_checks(tag//' v2cut', S2, tc, ntc, nbands_check, t0)
+       write(*, '(a,a,a,i0,a,f0.3,a,f0.3,a,a)') 'RESULT ', tag, '_cut n=', ntc, &
+            ' dedup_Bpt=', real(TrapDedupBytes(S), real64) / max(1_int64, ntc), &
+            ' stream_Bpt=', real(TrapDedupBytes(S2), real64) / max(1_int64, ntc), ' roundtrip=', &
+            trim(merge('PASS', 'FAIL', nf == 0))
+       call TrapDedupRelease(S); call TrapDedupRelease(S2)
+    end if
+    call TrapColdRelease(C)
   end function check_store
+
+  !> Stream-encode t(1:n) (canonical order) in K_SBANDS bands of equal row height: by y1 (cut =
+  !> .false.) or clipped at the band rows (cut = .true.; the clipped set is returned in tcut).
+  subroutine stream_encode(t, n, cut, S, status, fox, foy, qx, qy, tcut, ncut)
+    type(Trapezoid), intent(in) :: t(:)
+    integer(int64), intent(in) :: n
+    logical, intent(in) :: cut
+    type(TrapDedup), intent(inout) :: S
+    integer, intent(out) :: status
+    integer(int64), intent(in), optional :: fox(:), foy(:)
+    real(real64), intent(in), optional :: qx(4), qy(4)
+    type(Trapezoid), allocatable, intent(inout), optional :: tcut(:)
+    integer(int64), intent(out), optional :: ncut
+    integer, parameter :: K_SBANDS = 7
+    type(TrapDedupStream) :: Z
+    type(Trapezoid), allocatable :: w(:)
+    integer(int64) :: ymin, ymax, lo, hi, k, i, i0, m, nc
+    integer :: st
+    status = 0
+    if (present(fox)) call TrapDedupStreamSetFrames(Z, size(fox, kind=int64), fox, foy, qx, qy)
+    if (cut) then
+       allocate(tcut(max(1_int64, K_SBANDS * n))); nc = 0
+    end if
+    if (n > 0) then
+       ymin = minval(t(1:n)%y1); ymax = maxval(t(1:n)%y2)
+       i0 = 1
+       allocate(w(max(1_int64, n)))
+       do k = 0, K_SBANDS - 1
+          lo = ymin + ((ymax - ymin) * k) / K_SBANDS; hi = ymin + ((ymax - ymin) * (k + 1)) / K_SBANDS
+          if (k == K_SBANDS - 1) hi = ymax + 1
+          m = 0
+          if (cut) then
+             do i = 1, n
+                if (t(i)%y1 < hi .and. t(i)%y2 > lo) then
+                   m = m + 1; call trap_clip_y(t(i), lo, hi, w(m), st)
+                end if
+             end do
+             tcut(nc + 1:nc + m) = w(1:m); nc = nc + m
+          else
+             do while (i0 <= n)
+                if (t(i0)%y1 >= hi) exit
+                m = m + 1; w(m) = t(i0); i0 = i0 + 1
+             end do
+          end if
+          call TrapDedupStreamAppend(Z, w, m, lo, st)
+          if (st /= 0) status = st
+       end do
+    end if
+    if (cut) ncut = nc
+    call TrapDedupStreamFinish(Z, S, st)
+    if (st /= 0) status = st
+  end subroutine stream_encode
+
+  !> Whole and clipped band decodes of S over a band partition == the input (t canonical).
+  integer function band_checks(tag, S, t, n, nbands_check, tband) result(nf)
+    character(len=*), intent(in) :: tag
+    type(TrapDedup), intent(in) :: S
+    type(Trapezoid), intent(inout) :: t(:)
+    integer(int64), intent(in) :: n
+    integer, intent(in) :: nbands_check
+    real(real64), intent(inout) :: tband
+    type(TrapDedupView) :: V
+    type(Trapezoid), allocatable :: b(:), e(:)
+    integer(int64) :: nd, ymin, ymax, lo, hi, k, nb, nsel, i, nacc, ne
+    integer :: st
+    real(real64) :: t0
+    nf = 0
+    if (n <= 0 .or. nbands_check <= 0) return
+    call TrapDedupOpen(S, V, st)
+    if (st /= 0) then
+       write(*, '(a,a,a)') 'FAIL ', tag, ' open'; nf = 1; return
+    end if
+    ymin = minval(t(1:n)%y1); ymax = maxval(t(1:n)%y2)
+    nb = nbands_check
+    nacc = 0
+    allocate(e(max(1_int64, n)))
+    do k = 0, nb - 1
+       lo = ymin + ((ymax - ymin) * k) / nb; hi = ymin + ((ymax - ymin) * (k + 1)) / nb
+       if (k == nb - 1) hi = ymax + 1
+       t0 = omp_get_wtime()
+       call TrapDedupDecodeBand(V, lo, hi, .false., b, nd)
+       tband = tband + (omp_get_wtime() - t0)
+       ! whole trapezoids meeting the band == the input's (brute force), and those starting in it
+       ne = 0
+       do i = 1, n
+          if (t(i)%y1 < hi .and. t(i)%y2 > lo) then
+             ne = ne + 1; e(ne) = t(i)
+          end if
+       end do
+       if (.not. same_sets(e, ne, b, nd)) then
+          write(*, '(a,a,a,i0,a,i0,a,i0)') 'FAIL ', tag, ' band (whole) ', k, ' got ', nd, ' want ', ne; nf = nf + 1
+       end if
+       nsel = 0
+       do i = 1, nd
+          if (b(i)%y1 >= lo .and. b(i)%y1 < hi) nsel = nsel + 1
+       end do
+       nacc = nacc + nsel
+       ! clipped
+       call TrapDedupDecodeBand(V, lo, hi, .true., b, nd)
+       ne = 0
+       do i = 1, n
+          if (t(i)%y1 < hi .and. t(i)%y2 > lo) then
+             ne = ne + 1; call trap_clip_y(t(i), lo, hi, e(ne), st)
+          end if
+       end do
+       if (.not. same_sets(e, ne, b, nd)) then
+          write(*, '(a,a,a,i0)') 'FAIL ', tag, ' band (clipped) ', k; nf = nf + 1
+       end if
+    end do
+    if (nacc /= n) then
+       write(*, '(a,a,a)') 'FAIL ', tag, ' band partition count'; nf = nf + 1
+    end if
+    call TrapDedupViewRelease(V)
+  end function band_checks
 
   ! ------------------------------------------------------------------ synthetic
 
@@ -202,6 +339,9 @@ contains
     integer, intent(inout) :: nf
     type(Trapezoid), allocatable :: t(:)
     integer(int64) :: n
+    integer(int64), allocatable :: fx(:), fy(:)
+    real(real64), parameter :: QX(4) = [-100.0_real64, 4100.0_real64, 4100.0_real64, -100.0_real64]
+    real(real64), parameter :: QY(4) = [-100.0_real64, -100.0_real64, 4100.0_real64, 4100.0_real64]
     ! empty and single
     allocate(t(1)); n = 0
     nf = nf + check_store('empty', t, n, 0)
@@ -216,10 +356,39 @@ contains
     call synth_layout(t, n, 2, 0_int64);  nf = nf + check_store('array_irregular', t, n, 4)
     call synth_layout(t, n, 2, 4096_int64); nf = nf + check_store('array_irregular_seam4096', t, n, 4)
     call synth_layout(t, n, 3, 0_int64);  nf = nf + check_store('flat_random', t, n, 4)
+    ! the same arrays with their instance frames (streaming pattern records across bands)
+    call synth_frames(1, fx, fy)
+    call synth_layout(t, n, 1, 0_int64);  nf = nf + check_store('array_regular_frames', t, n, 4, fx, fy, QX, QY)
+    call synth_frames(2, fx, fy)
+    call synth_layout(t, n, 2, 0_int64);  nf = nf + check_store('array_irregular_frames', t, n, 4, fx, fy, QX, QY)
+    call synth_layout(t, n, 2, 4096_int64)
+    nf = nf + check_store('array_irregular_seam4096_frames', t, n, 5, fx, fy, QX, QY)
+    ! wrong frames (shifted by half a pitch): compression only, decode must stay exact
+    call synth_layout(t, n, 2, 0_int64)
+    nf = nf + check_store('array_irregular_badframes', t, n, 3, fx + 2250, fy + 2150, QX, QY)
     ! near the coordinate limits (normalisation overflow fallback)
     call far_traps(t, n)
     nf = nf + check_store('far_coords', t, n, 2)
   end subroutine synth_suite
+
+  !> Instance offsets of synth_layout kinds 1 and 2 (same formula).
+  subroutine synth_frames(kind, fx, fy)
+    integer, intent(in) :: kind
+    integer(int64), allocatable, intent(inout) :: fx(:), fy(:)
+    integer(int64) :: i, j, ni, nj, k
+    ni = merge(6, 7, kind == 1); nj = merge(5, 6, kind == 1)
+    if (allocated(fx)) deallocate(fx, fy)
+    allocate(fx(ni * nj), fy(ni * nj))
+    k = 0
+    do i = 0, ni - 1
+       do j = 0, nj - 1
+          k = k + 1; fx(k) = i * 4500_int64; fy(k) = j * 4300_int64
+          if (kind == 2) then
+             fx(k) = fx(k) + mod(i * 37 + j * 11, 23); fy(k) = fy(k) + mod(i * 13 + j * 29, 31)
+          end if
+       end do
+    end do
+  end subroutine synth_frames
 
   subroutine handmade(t, n)
     type(Trapezoid), allocatable, intent(inout) :: t(:)
@@ -340,7 +509,7 @@ contains
     character(len=1024) :: lib, cell, arg, mode, tmpd, opn
     integer(int64) :: cols, rows, gap, seam, mrows, r0, r1, kk, lo, hi, H, ymin, ymax, i, n, cap, b, nleaf
     integer(int64) :: xpitch, j, xmin
-    real(real64) :: angle, t0
+    real(real64) :: angle, t0, qx(4), qy(4)
     integer(c_int) :: lays(2), dts(2)
     integer :: nargs, status, k, op_
     type(ReplDesign) :: D
@@ -495,7 +664,12 @@ contains
        !$omp end parallel do
        call move_alloc(grow, t); n = nleaf * kk
     end if
-    nf = nf + check_store(trim(mode)//'_'//trim(opn), t, n, 3)
+    call ReplFootprint(D, qx, qy)
+    if (trim(mode) == 'memo') then
+       nf = nf + check_store(trim(mode)//'_'//trim(opn), t, n, 3, rx, ry, qx, qy)
+    else
+       nf = nf + check_store(trim(mode)//'_'//trim(opn), t, n, 3, D%ox(1:D%ninst), D%oy(1:D%ninst), qx, qy)
+    end if
   end subroutine real_run
 
   subroutine band_op(D, op_, lo, hi, seam, t, n, status)

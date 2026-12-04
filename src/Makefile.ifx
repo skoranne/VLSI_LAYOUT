@@ -240,8 +240,8 @@ TRAPBOOL.exe: trapbool_main.o $(LIBRARY) db/liblayoutdb.a
 RICTCMP.exe: rictcmp_main.o $(LIBRARY) db/liblayoutdb.a
 	$(FORTRAN_COMPILER) $(FCFLAGS) rictcmp_main.o $(LIBRARY) -o $@ $(LDFLAGS) $(LDLIBS)
 
-TRAPCENSUS.exe: trapcensus_main.o repl_trap.o $(LIBRARY) db/liblayoutdb.a
-	$(FORTRAN_COMPILER) $(FCFLAGS) trapcensus_main.o repl_trap.o $(LIBRARY) -o $@ $(LDFLAGS) $(LDLIBS)
+TRAPCENSUS.exe: trapcensus_main.o repl_trap.o trap_dedup.o $(LIBRARY) db/liblayoutdb.a
+	$(FORTRAN_COMPILER) $(FCFLAGS) trapcensus_main.o repl_trap.o trap_dedup.o $(LIBRARY) -o $@ $(LDFLAGS) $(LDLIBS)
 
 # Content-deduplicated trapezoid store (TRAP_DEDUP.md): unit test + real-data measurement driver
 test_trap_dedup.exe: test_trap_dedup.o trap_dedup.o repl_trap.o $(LIBRARY) db/liblayoutdb.a omp_target_stubs.o

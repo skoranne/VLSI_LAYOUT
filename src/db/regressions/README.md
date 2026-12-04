@@ -152,8 +152,11 @@ all bands.
 
 ```
 TRAPCENSUS.exe LIB.oas CELL|- COLS ROWS GAP ROT LA/DA LB/DB [-G seam] [-m band_rows] [-o bands.jsonl]
-               [-bands b0:b1] [-flat array.oas] [-memo] [-patterns] [-tmp dir] [-mirror]
+               [-bands b0:b1] [-flat array.oas] [-memo] [-patterns] [-tmp dir] [-mirror] [-store FILE|mem]
 ```
+- `-store FILE|mem`: materialises the global-seam census in a streaming deduplicated store per op
+  (`src/TRAP_DEDUP.md` section 6) and re-verifies every band from the store (`STOREVERIFY PASS|FAIL`:
+  count, exact twice-area and seam-cut digest against the band's census values). Not with `-memo`.
 - `-flat`: also flattens the written array and checks that the one-pass seam result equals the census exactly (FLATCHECK).
 - `-memo`: exact replication. It first checks that the instances are pairwise disjoint (a separating-axis test with a 4 dbu margin). It then runs the bands on the leaf only. Each result is multiplied by the instance count for counts and areas, and hashed once per translated copy for the digests. Seams are relative to each instance, so the result differs from a global-seam run by about 1e-8 relative area.
 - `-patterns`: sweeps only AND, NOT and B NOT A, and derives the areas of OR, XOR, A and B from them (2.3x faster).
