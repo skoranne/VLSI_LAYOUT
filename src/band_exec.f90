@@ -685,13 +685,13 @@ contains
     logical, intent(out) :: ok
     integer(int64), parameter :: K_SEL_HALO = 2
     integer(int64), allocatable :: edges(:)
-    integer(int64) :: ntot, nb, k, lo, hi, ymin, ymax, nin_max, nsum, ninp, cap, nbox, i
+    integer(int64) :: ntot, nb, k, lo, hi, ymin, ymax, nin_max, nsum, ninp, cap, nbox, i, nmb
     type(Layer) :: tA, tB, tC, tOut
-    type(CompactLayer), allocatable :: parts(:)
+    type(CompactLayer), allocatable :: parts(:), mp(:)
     type(Box), allocatable :: outB(:)
-    integer :: st, np, ip, nparts_out
+    integer :: st, np, ip, nparts_out, nmp
     real(real64) :: tp
-    logical :: is_edge, boxmode
+    logical :: is_edge, boxmode, mmode
     ok = .false.
     is_edge = topo_op >= K_TOPO_INSIDE_EDGE .and. topo_op <= K_TOPO_NOT_COINCIDENT_OUTSIDE_EDGE
     tp = PhaseBegin('band.select')
@@ -700,13 +700,20 @@ contains
     nb = max(1_int64, (ntot + band_target() - 1) / band_target())
     call TilePlan(A, B, nb, edges)
     allocate(parts(nb))
-    np = 0; nin_max = 0; nsum = 0; ninp = 0; nbox = 0
-    ! Output form. Compact parts when the output is a set; but edge selectors emit coincident
-    ! edges of abutting boxes more than once (the unbanded output is a multiset, which the
-    ! de-duplicating compact code cannot hold), so they -- and any selector whose band output
-    ! turns out to hold duplicates -- assemble a Box array instead: capacity |A| (a selector
-    ! keeps a subset of A) or 4|A| (edges), filled band by band.
-    boxmode = is_edge
+    np = 0; nin_max = 0; nsum = 0; ninp = 0; nbox = 0; nmp = 0
+    ! Output form.
+    !  set mode     : one compact part per band, merged at the end (the output is a set).
+    !  multiset mode: edge selectors emit the shared edge of two abutting boxes once per box, so
+    !                 their output (like the unbanded op's) is a multiset, which one de-duplicating
+    !                 compact code cannot hold. Each band's output is split into sets by
+    !                 multiplicity (level 1 = distinct boxes, level 2 = second copies, ...) and
+    !                 every level is kept as its own compact part; the parts are never merged, so
+    !                 the layer (concatenation of parts) is the output multiset, at compact size.
+    !                 A set-mode op whose band output turns out to hold duplicates switches here.
+    !  box mode     : fallback when a part cannot be encoded (coordinates beyond the key range):
+    !                 one Box array, capacity |A| (selectors keep a subset of A) or 4|A| (edges).
+    mmode = is_edge .and. multiset_parts_enabled()
+    boxmode = is_edge .and. .not. mmode
     cap = LayerBoxCount(A)
     if (is_edge) cap = 4 * cap
     if (boxmode) allocate(outB(max(1_int64, cap)))
@@ -725,13 +732,13 @@ contains
        call CalculateTopologicalSelect(tA, tB, tC, topo_op)
        call ClearLayer(tA)
        call ClearLayer(tB)
-       if (tC%n_used > 0 .and. .not. boxmode) then
+       if (tC%n_used > 0 .and. .not. (boxmode .or. mmode)) then
           np = np + 1
           call CompactEncode(tC%layer_boxes(1:tC%n_used), tC%n_used, parts(np), st)
-          if (st /= 0 .or. parts(np)%n /= tC%n_used) then     ! not encodable / duplicates
+          if (st /= 0) then                                    ! not encodable: box mode
              call CompactRelease(parts(np))
              np = np - 1
-             boxmode = .true.                                  ! switch: decode the parts so far
+             boxmode = .true.
              allocate(outB(max(1_int64, cap)))
              do ip = 1, np
                 call CompactDecodeColdInto(parts(ip), outB(nbox + 1:))
@@ -739,9 +746,30 @@ contains
                 call CompactRelease(parts(ip))
              end do
              np = 0; nsum = 0
+          else if (parts(np)%n /= tC%n_used) then              ! duplicates: multiset mode
+             call CompactRelease(parts(np))
+             np = np - 1
+             mmode = .true.
+             do ip = 1, np
+                call mp_push(mp, nmp, parts(ip))
+             end do
+             np = 0; nsum = 0
           else
              call CompactPack(parts(np))
              nsum = nsum + parts(np)%n
+          end if
+       end if
+       if (tC%n_used > 0 .and. mmode) then
+          call push_multiset(tC%layer_boxes, tC%n_used, mp, nmp, st)
+          if (st /= 0) then                                    ! not encodable: box mode
+             mmode = .false.; boxmode = .true.
+             allocate(outB(max(1_int64, cap)))
+             do ip = 1, nmp
+                call CompactDecodeColdInto(mp(ip), outB(nbox + 1:))
+                nbox = nbox + mp(ip)%n
+                call CompactRelease(mp(ip))
+             end do
+             nmp = 0
           end if
        end if
        if (tC%n_used > 0 .and. boxmode) then
@@ -754,6 +782,31 @@ contains
        end if
        call ClearLayer(tC)
     end do
+    if (mmode) then
+       ! multiset as compact parts, marked HEAL like the unbanded op's output
+       call ClearLayer(C)
+       nmb = 0
+       if (nmp > 0) then
+          call CompactMove(mp(1), C%compact)
+          if (nmp > 1) then
+             allocate(C%cextra(nmp - 1))
+             do ip = 2, nmp
+                call CompactMove(mp(ip), C%cextra(ip - 1))
+             end do
+          end if
+          C%is_compact = .true.
+          C%compact_state = LAYER_STATE_HEAL
+          C%layerState = LAYER_STATE_NONE
+          nmb = LayerBoxCount(C)
+       else
+          call LayerMark(C, LAYER_STATE_HEAL)
+       end if
+       ok = .true.
+       write(*,'(A,I0,A,I0,A,I0,A,I0)') 'INFO: banded select (multiset parts) bands=', nb, ' max_band_inputs=', &
+            nin_max, ' parts=', nmp, ' output_boxes=', nmb
+       call PhaseEnd('band.select', tp, nmb)
+       return
+    end if
     if (boxmode) then
        ! the unbanded op leaves a plain (expanded) layer marked HEAL, duplicates included
        call ClearLayer(C)
@@ -797,6 +850,99 @@ contains
          ' parts=', nparts_out, ' output_boxes=', LayerBoxCount(C)
     call PhaseEnd('band.select', tp, LayerBoxCount(C))
   end subroutine BandedSelect
+
+  !> MAGPARSER_SELECT_MULTISET=0 restores the Box-array output of multiset (edge) selectors.
+  logical function multiset_parts_enabled()
+    character(len=8) :: v
+    integer :: l, st
+    multiset_parts_enabled = .true.
+    call get_environment_variable('MAGPARSER_SELECT_MULTISET', v, length=l, status=st)
+    if (st == 0 .and. l > 0) multiset_parts_enabled = v(1:1) /= '0'
+  end function multiset_parts_enabled
+
+  subroutine mp_push(mp, nmp, part)
+    type(CompactLayer), allocatable, intent(inout) :: mp(:)
+    integer, intent(inout) :: nmp
+    type(CompactLayer), intent(inout) :: part
+    type(CompactLayer), allocatable :: grown(:)
+    integer :: ip
+    if (.not. allocated(mp)) allocate(mp(16))
+    if (nmp == size(mp)) then
+       allocate(grown(2 * size(mp)))
+       do ip = 1, nmp
+          call CompactMove(mp(ip), grown(ip))
+       end do
+       call move_alloc(grown, mp)
+    end if
+    nmp = nmp + 1
+    call CompactMove(part, mp(nmp))
+  end subroutine mp_push
+
+  !> Append the multiset bx(1:n) to the part list as sets by multiplicity: encode (the code keeps
+  !> each distinct box once), then sort the keys and carry every repeated occurrence to the next
+  !> level, until a level has no duplicates. st /= 0: some level could not be encoded (the parts
+  !> already pushed for bx stay in the list; the caller folds everything back into Boxes, and
+  !> then needs all of bx, so on failure the levels of bx are removed again).
+  subroutine push_multiset(bx, n, mp, nmp, st)
+    type(Box), intent(in) :: bx(:)
+    integer(int64), intent(in) :: n
+    type(CompactLayer), allocatable, intent(inout) :: mp(:)
+    integer, intent(inout) :: nmp
+    integer, intent(out) :: st
+    type(Box), allocatable :: work(:), rest(:)
+    integer(int64), allocatable :: keys(:)
+    integer(int32), allocatable :: idx(:)
+    type(CompactLayer) :: P
+    integer(int64) :: m, j, r
+    integer :: nmp0, ip
+    nmp0 = nmp
+    st = 0
+    allocate(work(n))
+    !$omp parallel do schedule(static)
+    do j = 1, n
+       work(j) = bx(j)
+    end do
+    m = n
+    do while (m > 0)
+       call CompactEncode(work(1:m), m, P, st)
+       if (st /= 0) then
+          call CompactRelease(P)
+          do ip = nmp0 + 1, nmp
+             call CompactRelease(mp(ip))
+          end do
+          nmp = nmp0
+          return
+       end if
+       if (P%n == m) then
+          call CompactPack(P)
+          call mp_push(mp, nmp, P)
+          exit
+       end if
+       allocate(keys(m), idx(m))
+       !$omp parallel do schedule(static)
+       do j = 1, m
+          keys(j) = CompactKeyOf(P, work(j))
+          idx(j) = int(j, int32)
+       end do
+       call CompactSortPairs(keys, idx, m)
+       call CompactPack(P)
+       call mp_push(mp, nmp, P)
+       r = 0
+       do j = 2, m
+          if (keys(j) == keys(j - 1)) r = r + 1
+       end do
+       allocate(rest(r))
+       r = 0
+       do j = 2, m
+          if (keys(j) /= keys(j - 1)) cycle
+          r = r + 1
+          rest(r) = work(idx(j))
+       end do
+       deallocate(keys, idx)
+       call move_alloc(rest, work)
+       m = r
+    end do
+  end subroutine push_multiset
 
 
   !=========================================================================== orbit execution
