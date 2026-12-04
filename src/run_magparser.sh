@@ -24,15 +24,15 @@ export OMP_PROC_BIND="${OMP_PROC_BIND:-TRUE}"
 export OMP_PLACES="${OMP_PLACES:-cores}"
 # Enable parallel execution by default when OpenMP is available.
 if [[ -z "${OMP_NUM_THREADS:-}" ]]; then
-  if command -v sysctl >/dev/null 2>&1; then
-    OMP_NUM_THREADS="$(sysctl -n hw.ncpu 2>/dev/null || echo 1)"
-  elif command -v nproc >/dev/null 2>&1; then
-    OMP_NUM_THREADS="$(nproc 2>/dev/null || echo 1)"
-  elif command -v getconf >/dev/null 2>&1; then
-    OMP_NUM_THREADS="$(getconf _NPROCESSORS_ONLN 2>/dev/null || echo 1)"
-  else
-    OMP_NUM_THREADS=1
-  fi
+  # Take the first probe that prints a positive integer. "sysctl -n hw.ncpu" exists only on
+  # macOS/BSD; on Linux the sysctl binary is present but fails, and the old
+  # "sysctl ... || echo 1" silently ran every Linux job on one thread.
+  OMP_NUM_THREADS=""
+  for probe in "nproc" "getconf _NPROCESSORS_ONLN" "sysctl -n hw.ncpu"; do
+    n="$($probe 2>/dev/null || true)"
+    if [[ "$n" =~ ^[1-9][0-9]*$ ]]; then OMP_NUM_THREADS="$n"; break; fi
+  done
+  OMP_NUM_THREADS="${OMP_NUM_THREADS:-1}"
   export OMP_NUM_THREADS
 fi
 
