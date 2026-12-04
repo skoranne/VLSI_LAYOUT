@@ -1,0 +1,117 @@
+% Stand-alone build of the group-theory / compressed-geometry chapter (for review).
+%   cd <repo root> && pdflatex -output-directory=docs/anyangle docs/anyangle/group_compression_standalone.tex   (run twice)
+% In the book it is \input{docs/anyangle/ch10_group_compression} from ANYANGLE_ENGINE_GUIDE.tex.
+\documentclass[11pt,letterpaper,oneside]{report}
+
+\usepackage[margin=1in]{geometry}
+\usepackage[T1]{fontenc}
+\usepackage[utf8]{inputenc}
+\usepackage{lmodern}
+\usepackage{microtype}
+\usepackage{amsmath,amssymb,amsthm}
+\usepackage{booktabs}
+\usepackage{longtable}
+\usepackage{array}
+\usepackage{xcolor}
+\usepackage{graphicx}
+\usepackage{fancyhdr}
+\usepackage{listings}
+\usepackage{tikz}
+\usetikzlibrary{arrows.meta,positioning,shapes.geometric,shapes.multipart,fit,calc,backgrounds,decorations.pathreplacing,patterns}
+\usepackage[hidelinks,bookmarks=true,bookmarksopen=true]{hyperref}
+
+% --- Color palette ---
+\definecolor{navy}{RGB}{20,45,90}
+\definecolor{slate}{RGB}{65,85,115}
+\definecolor{tealaccent}{RGB}{15,115,120}
+\definecolor{amberaccent}{RGB}{185,110,15}
+\definecolor{crimson}{RGB}{165,35,45}
+\definecolor{codebg}{RGB}{247,248,250}
+\definecolor{codeborder}{RGB}{210,216,224}
+\definecolor{kwcolor}{RGB}{15,65,155}
+\definecolor{cmtcolor}{RGB}{85,115,85}
+\definecolor{strcolor}{RGB}{155,45,35}
+
+% --- Header / Footer ---
+\pagestyle{fancy}
+\fancyhf{}
+\fancyhead[L]{\small\color{slate}\nouppercase{\leftmark}}
+\fancyhead[R]{\small\color{slate}MAGPARSER Any-Angle Geometry Engine}
+\fancyfoot[C]{\small\color{slate}\thepage}
+\renewcommand{\headrulewidth}{0.4pt}
+
+% --- Listings configuration ---
+\lstdefinestyle{fortranstyle}{
+  language=[90]Fortran,
+  basicstyle=\ttfamily\footnotesize,
+  backgroundcolor=\color{codebg},
+  frame=single,
+  rulecolor=\color{codeborder},
+  keywordstyle=\color{kwcolor}\bfseries,
+  commentstyle=\color{cmtcolor}\itshape,
+  stringstyle=\color{strcolor},
+  numbers=left,
+  numberstyle=\tiny\color{slate},
+  numbersep=6pt,
+  breaklines=true,
+  breakatwhitespace=true,
+  showstringspaces=false,
+  tabsize=2,
+  captionpos=b,
+  morekeywords={int8,int32,int64,real64,c_ptr,c_int32_t,c_int64_t,c_double,bind,value,import,omp,pure,elemental,allocatable,intent,associate,block,error,stop,move_alloc,contiguous}
+}
+
+\lstdefinestyle{cppstyle}{
+  language=C++,
+  basicstyle=\ttfamily\footnotesize,
+  backgroundcolor=\color{codebg},
+  frame=single,
+  rulecolor=\color{codeborder},
+  keywordstyle=\color{kwcolor}\bfseries,
+  commentstyle=\color{cmtcolor}\itshape,
+  stringstyle=\color{strcolor},
+  numbers=left,
+  numberstyle=\tiny\color{slate},
+  numbersep=6pt,
+  breaklines=true,
+  breakatwhitespace=true,
+  showstringspaces=false,
+  tabsize=2,
+  captionpos=b,
+  morekeywords={int8_t,int32_t,int64_t,uint64_t,size_t,override,constexpr,auto,nullptr}
+}
+
+\lstdefinestyle{ctrstyle}{
+  basicstyle=\ttfamily\footnotesize,
+  backgroundcolor=\color{codebg},
+  frame=single,
+  rulecolor=\color{codeborder},
+  commentstyle=\color{cmtcolor}\itshape,
+  morecomment=[l]{\#},
+  numbers=left,
+  numberstyle=\tiny\color{slate},
+  numbersep=6pt,
+  breaklines=true,
+  showstringspaces=false,
+  captionpos=b
+}
+
+\lstset{style=fortranstyle}
+
+% --- Theorems / Invariants ---
+\newtheorem{invariant}{Invariant}[chapter]
+\newtheorem{theorem}{Theorem}[chapter]
+\newtheorem{definition}{Definition}[chapter]
+
+% --- TikZ common styles ---
+\tikzset{
+  stage/.style={rectangle, rounded corners=3pt, draw=navy, fill=blue!6, thick, minimum width=2.8cm, minimum height=0.85cm, align=center, font=\small\sffamily},
+  datanode/.style={rectangle, draw=tealaccent, fill=teal!7, thick, minimum width=2.5cm, minimum height=0.75cm, align=center, font=\small\sffamily},
+  warnnode/.style={rectangle, rounded corners=3pt, draw=crimson, fill=red!6, thick, minimum width=2.8cm, minimum height=0.8cm, align=center, font=\small\sffamily},
+  flow/.style={-{Stealth[length=2.4mm]}, thick, color=navy},
+  dflow/.style={-{Stealth[length=2.2mm]}, thick, dashed, color=slate}
+}
+
+\begin{document}
+\input{docs/anyangle/ch10_group_compression}
+\end{document}
