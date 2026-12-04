@@ -1047,4 +1047,587 @@ extern "C" void gpu_pool_trim(int64_t keep_bytes)
     if (g_mempool)
         cudaMemPoolTrimTo(g_mempool, (size_t)(keep_bytes > 0 ? keep_bytes : 0));
 }
+
+// ============================================================================
+// Any-angle snap rounding (trap_merge.f90 TrapSnapRound, GPU chain, ANYANGLE_PLAN G1):
+// device-pointer primitives on OpenMP-mapped arrays (use_device_addr). No host round trip:
+// every routine works in place on device memory and returns only scalars (except
+// trap_gpu_compact_d2h, which delivers the final fragments). Integer-only, so the results are
+// bit-identical to the CPU path. The sorts are stable LSD radix sorts, so (key, value) pairs
+// whose values enter in ascending order come out in lexicographic order, exactly as
+// CompactSortPairs orders them. Return 0 on success; nonzero = CUDA error / out of memory
+// (the Fortran caller then falls back to the CPU path).
+// Keys: hot pixel / vertex (y + 2^30) * 2^31 + (x + 2^30) < 2^62; registrations: cell id.
+// ============================================================================
+#include <cub/cub.cuh>
+namespace trapgpu
+{
+    const int64_t KB = 1073741824LL, K31 = 2147483648LL;
+    // device temporary from the cached allocator, released on scope exit (stream ordered)
+    struct Tmp
+    {
+        char *p = nullptr;
+        size_t n = 0;
+        void *get(size_t b)
+        {
+            if (b == 0)
+                b = 1;
+            if (b > n)
+            {
+                if (p)
+                    g_alloc.deallocate(p, n);
+                p = nullptr;
+                n = 0;
+                p = g_alloc.allocate((std::ptrdiff_t)b);
+                n = b;
+            }
+            return p;
+        }
+        ~Tmp()
+        {
+            if (p)
+                g_alloc.deallocate(p, n);
+        }
+    };
+    inline unsigned nblk(int64_t n)
+    {
+        int64_t b = (n + 255) / 256;
+        if (b < 1)
+            b = 1;
+        if (b > 65535 * 16)
+            b = 65535 * 16;
+        return (unsigned)b;
+    }
+#define TG_FOR(i, n) for (int64_t i = (int64_t)blockIdx.x * blockDim.x + threadIdx.x; i < (n); i += (int64_t)gridDim.x * blockDim.x)
+#define TG_CK(x)                    \
+    do                              \
+    {                               \
+        if ((x) != cudaSuccess)     \
+            throw std::bad_alloc(); \
+    } while (0)
+
+    template <class V>
+    void sort_pairs(uint64_t *k, V *v, int64_t n, int endbit, cudaStream_t s)
+    {
+        if (n <= 1)
+            return;
+        if (n > INT32_MAX)
+            throw std::bad_alloc();
+        Tmp tk, tv, tt;
+        cub::DoubleBuffer<uint64_t> dk(k, (uint64_t *)tk.get((size_t)n * 8));
+        cub::DoubleBuffer<V> dv(v, (V *)tv.get((size_t)n * sizeof(V)));
+        size_t tb = 0;
+        TG_CK(cub::DeviceRadixSort::SortPairs(nullptr, tb, dk, dv, (int)n, 0, endbit, s));
+        TG_CK(cub::DeviceRadixSort::SortPairs(tt.get(tb), tb, dk, dv, (int)n, 0, endbit, s));
+        if (dk.Current() != k)
+            TG_CK(cudaMemcpyAsync(k, dk.Current(), (size_t)n * 8, cudaMemcpyDeviceToDevice, s));
+        if (dv.Current() != v)
+            TG_CK(cudaMemcpyAsync(v, dv.Current(), (size_t)n * sizeof(V), cudaMemcpyDeviceToDevice, s));
+        TG_CK(cudaStreamSynchronize(s));
+    }
+    void sort_keys(uint64_t *k, int64_t n, int endbit, cudaStream_t s)
+    {
+        if (n <= 1)
+            return;
+        if (n > INT32_MAX)
+            throw std::bad_alloc();
+        Tmp tk, tt;
+        cub::DoubleBuffer<uint64_t> dk(k, (uint64_t *)tk.get((size_t)n * 8));
+        size_t tb = 0;
+        TG_CK(cub::DeviceRadixSort::SortKeys(nullptr, tb, dk, (int)n, 0, endbit, s));
+        TG_CK(cub::DeviceRadixSort::SortKeys(tt.get(tb), tb, dk, (int)n, 0, endbit, s));
+        if (dk.Current() != k)
+            TG_CK(cudaMemcpyAsync(k, dk.Current(), (size_t)n * 8, cudaMemcpyDeviceToDevice, s));
+        TG_CK(cudaStreamSynchronize(s));
+    }
+    // out[0..n) = exclusive prefix sum of in[0..n); returns the total (synchronises)
+    int64_t excl_scan(const int64_t *in, int64_t *out, int64_t n, cudaStream_t s)
+    {
+        if (n <= 0)
+            return 0;
+        if (n > INT32_MAX)
+            throw std::bad_alloc();
+        Tmp tt;
+        size_t tb = 0;
+        TG_CK(cub::DeviceScan::ExclusiveSum(nullptr, tb, in, out, (int)n, s));
+        int64_t last[2] = {0, 0};
+        TG_CK(cudaMemcpyAsync(&last[0], in + (n - 1), 8, cudaMemcpyDeviceToHost, s));
+        TG_CK(cub::DeviceScan::ExclusiveSum(tt.get(tb), tb, in, out, (int)n, s));
+        TG_CK(cudaMemcpyAsync(&last[1], out + (n - 1), 8, cudaMemcpyDeviceToHost, s));
+        TG_CK(cudaStreamSynchronize(s));
+        return last[0] + last[1];
+    }
+    int bits_for(uint64_t maxkey)
+    {
+        int b = 1;
+        while (b < 64 && (maxkey >> b) != 0)
+            ++b;
+        return b;
+    }
+
+    __global__ void k_head(const uint64_t *k, int64_t n, int64_t *f)
+    {
+        TG_FOR(i, n) { f[i] = (i == 0 || k[i] != k[i - 1]) ? 1 : 0; }
+    }
+    // hot pixels: first of each run of equal keys and (band mode) its row in wlo..whi
+    __global__ void k_head_win(const uint64_t *k, int64_t n, int win, int64_t wlo, int64_t whi, int64_t *f)
+    {
+        TG_FOR(i, n)
+        {
+            int64_t h = (i == 0 || k[i] != k[i - 1]) ? 1 : 0;
+            if (win)
+            {
+                int64_t row = (int64_t)k[i] / K31 - KB;
+                if (row < wlo || row > whi)
+                    h = 0;
+            }
+            f[i] = h;
+        }
+    }
+    __global__ void k_scatter_keys(const uint64_t *k, const int64_t *f, const int64_t *pos, int64_t n, uint64_t *out)
+    {
+        TG_FOR(i, n)
+        {
+            if (f[i])
+                out[pos[i]] = k[i];
+        }
+    }
+    // run starts (1-based positions, as run_starts in trap_merge.f90)
+    __global__ void k_runs(const uint64_t *k, const int64_t *f, const int64_t *pos, int64_t n, uint64_t *ukey,
+                           int64_t *ustart)
+    {
+        TG_FOR(i, n)
+        {
+            if (f[i])
+            {
+                ukey[pos[i]] = k[i];
+                ustart[pos[i]] = i + 1;
+            }
+        }
+    }
+    __global__ void k_maxrun(const int64_t *ustart, int64_t nu, unsigned long long *mx)
+    {
+        TG_FOR(i, nu) { atomicMax(mx, (unsigned long long)(ustart[i + 1] - ustart[i])); }
+    }
+    __global__ void k_hot_decode(const uint64_t *hk, int64_t n, int64_t gs, int64_t gx0, int64_t gy0, int64_t ncx,
+                                 int64_t ncy, int64_t *hpx, int64_t *hpy, uint64_t *hck, int32_t *hval)
+    {
+        TG_FOR(i, n)
+        {
+            int64_t k = (int64_t)hk[i];
+            int64_t y = k / K31 - KB, x = k % K31 - KB;
+            int64_t cx = (x - gx0) / gs, cy = (y - gy0) / gs; // cell_x / cell_y (truncating)
+            cx = cx < 0 ? 0 : (cx > ncx - 1 ? ncx - 1 : cx);
+            cy = cy < 0 ? 0 : (cy > ncy - 1 ? ncy - 1 : cy);
+            hpx[i] = x;
+            hpy[i] = y;
+            hck[i] = (uint64_t)(cy * ncx + cx);
+            hval[i] = (int32_t)(i + 1);
+        }
+    }
+    // runs of a sorted key array: ukey[0..nu), ustart[0..nu] (1-based, ustart[nu] = n+1)
+    void runs(const uint64_t *k, int64_t n, uint64_t *ukey, int64_t *ustart, int64_t *nu, int64_t *maxrun,
+              cudaStream_t s)
+    {
+        *nu = 0;
+        if (maxrun)
+            *maxrun = 0;
+        int64_t one = 1;
+        if (n <= 0)
+        {
+            TG_CK(cudaMemcpyAsync(ustart, &one, 8, cudaMemcpyHostToDevice, s));
+            TG_CK(cudaStreamSynchronize(s));
+            return;
+        }
+        Tmp tf, tp, tm;
+        int64_t *f = (int64_t *)tf.get((size_t)n * 8), *pos = (int64_t *)tp.get((size_t)n * 8);
+        k_head<<<nblk(n), 256, 0, s>>>(k, n, f);
+        int64_t m = excl_scan(f, pos, n, s);
+        k_runs<<<nblk(n), 256, 0, s>>>(k, f, pos, n, ukey, ustart);
+        int64_t endv = n + 1;
+        TG_CK(cudaMemcpyAsync(ustart + m, &endv, 8, cudaMemcpyHostToDevice, s));
+        if (maxrun)
+        {
+            unsigned long long *mx = (unsigned long long *)tm.get(8), h = 0;
+            TG_CK(cudaMemsetAsync(mx, 0, 8, s));
+            k_maxrun<<<nblk(m), 256, 0, s>>>(ustart, m, mx);
+            TG_CK(cudaMemcpyAsync(&h, mx, 8, cudaMemcpyDeviceToHost, s));
+            TG_CK(cudaStreamSynchronize(s));
+            *maxrun = (int64_t)h;
+        }
+        TG_CK(cudaGetLastError());
+        TG_CK(cudaStreamSynchronize(s));
+        *nu = m;
+    }
+
+    // ---- fragments
+    __device__ inline int64_t lower_bound_u64(const uint64_t *a, int64_t n, uint64_t v)
+    {
+        int64_t lo = 0, hi = n;
+        while (lo < hi)
+        {
+            int64_t mid = lo + (hi - lo) / 2;
+            if (a[mid] < v)
+                lo = mid + 1;
+            else
+                hi = mid;
+        }
+        return lo;
+    }
+    // hits sorted by edge*2^31 + pixel: hoff[i] = first hit of edge i+1 (0-based position),
+    // fcnt[i] = fragment count of edge i+1 (chain points - 1; band mode drops vertices outside)
+    __global__ void k_frag_count(int64_t n, const int64_t *y1, const int64_t *y2, const uint64_t *hits, int64_t nh,
+                                 int64_t wlo, int64_t whi, int64_t *hoff, int64_t *fcnt)
+    {
+        TG_FOR(i, n)
+        {
+            int64_t a = lower_bound_u64(hits, nh, (uint64_t)((i + 1) * K31));
+            int64_t b = lower_bound_u64(hits, nh, (uint64_t)((i + 2) * K31));
+            int64_t npt = (b - a) + ((y1[i] >= wlo && y1[i] <= whi) ? 1 : 0) + ((y2[i] >= wlo && y2[i] <= whi) ? 1 : 0);
+            hoff[i] = a;
+            fcnt[i] = npt - 1 > 0 ? npt - 1 : 0;
+            if (i == n - 1)
+                hoff[n] = nh;
+        }
+    }
+    struct FragOut
+    {
+        int64_t *x1, *y1, *x2, *y2, *w;
+    };
+    __device__ inline void emit(FragOut G, int64_t nf, int64_t px, int64_t py, int64_t qx, int64_t qy, int64_t w)
+    {
+        if (py == qy)
+        {
+            G.x1[nf] = px < qx ? px : qx;
+            G.x2[nf] = px < qx ? qx : px;
+            G.y1[nf] = py;
+            G.y2[nf] = py;
+            G.w[nf] = 0;
+        }
+        else
+        {
+            G.x1[nf] = px;
+            G.y1[nf] = py;
+            G.x2[nf] = qx;
+            G.y2[nf] = qy;
+            G.w[nf] = (qy < py) ? 0 : w;
+        }
+    }
+    // the chain of edge i+1: [start vertex] + hit pixel centres in order along the edge (sorted
+    // by (y, x); equal-y runs reversed when x2 < x1) + [end vertex]; one fragment per link
+    __global__ void k_frag_fill(int64_t n, const int64_t *x1, const int64_t *y1, const int64_t *x2,
+                                const int64_t *y2, const int64_t *w, const uint64_t *hits, const int64_t *hpx,
+                                const int64_t *hpy, int64_t wlo, int64_t whi, const int64_t *hoff,
+                                const int64_t *foff, FragOut G)
+    {
+        TG_FOR(i, n)
+        {
+            int64_t a = hoff[i], b = hoff[i + 1], base = foff[i], j = 0;
+            int64_t px = 0, py = 0;
+            bool have = false;
+            const int64_t we = w[i];
+            auto push = [&](int64_t qx, int64_t qy)
+            {
+                if (have)
+                {
+                    emit(G, base + j, px, py, qx, qy, we);
+                    ++j;
+                }
+                px = qx;
+                py = qy;
+                have = true;
+            };
+            if (y1[i] >= wlo && y1[i] <= whi)
+                push(x1[i], y1[i]);
+            const bool rev = x2[i] < x1[i];
+            int64_t c = a;
+            while (c < b)
+            {
+                int64_t hc = (int64_t)(hits[c] % (uint64_t)K31) - 1;
+                int64_t yc = hpy[hc], r = c;
+                while (r + 1 < b && hpy[(int64_t)(hits[r + 1] % (uint64_t)K31) - 1] == yc)
+                    ++r;
+                if (rev)
+                {
+                    for (int64_t q = r; q >= c; --q)
+                    {
+                        int64_t h = (int64_t)(hits[q] % (uint64_t)K31) - 1;
+                        push(hpx[h], hpy[h]);
+                    }
+                }
+                else
+                {
+                    for (int64_t q = c; q <= r; ++q)
+                    {
+                        int64_t h = (int64_t)(hits[q] % (uint64_t)K31) - 1;
+                        push(hpx[h], hpy[h]);
+                    }
+                }
+                c = r + 1;
+            }
+            if (y2[i] >= wlo && y2[i] <= whi)
+                push(x2[i], y2[i]);
+        }
+    }
+    __device__ inline uint64_t pkey(int64_t x, int64_t y) { return (uint64_t)((y + KB) * K31 + (x + KB)); }
+    __global__ void k_key2(int64_t n, FragOut G, uint64_t *k, uint32_t *idx)
+    {
+        TG_FOR(i, n)
+        {
+            k[i] = pkey(G.x2[i], G.y2[i]);
+            idx[i] = (uint32_t)i;
+        }
+    }
+    __global__ void k_key1_by(int64_t n, FragOut G, const uint32_t *idx, uint64_t *k)
+    {
+        TG_FOR(i, n) { k[i] = pkey(G.x1[idx[i]], G.y1[idx[i]]); }
+    }
+    __device__ inline uint64_t mix64(uint64_t z)
+    {
+        z += 0x9E3779B97F4A7C15ULL;
+        z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
+        z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
+        return z ^ (z >> 31);
+    }
+    __global__ void k_hash(int64_t n, FragOut G, uint64_t *k, uint32_t *idx)
+    {
+        TG_FOR(i, n)
+        {
+            k[i] = mix64(mix64(pkey(G.x1[i], G.y1[i])) ^ pkey(G.x2[i], G.y2[i]));
+            idx[i] = (uint32_t)i;
+        }
+    }
+    // heads of runs of equal hashes; *coll != 0 when a run holds two different fragments
+    __global__ void k_hash_head(int64_t n, FragOut G, const uint32_t *idx, const uint64_t *k, int64_t *f,
+                                unsigned long long *coll)
+    {
+        TG_FOR(i, n)
+        {
+            int64_t h = 1;
+            if (i > 0 && k[i] == k[i - 1])
+            {
+                int64_t a = idx[i], b = idx[i - 1];
+                h = 0;
+                if (G.x1[a] != G.x1[b] || G.y1[a] != G.y1[b] || G.x2[a] != G.x2[b] || G.y2[a] != G.y2[b])
+                    atomicAdd(coll, 1ULL);
+            }
+            f[i] = h;
+        }
+    }
+    // head of a group of identical fragments (sorted by (start, end, index))
+    __global__ void k_grp_head(int64_t n, FragOut G, const uint32_t *idx, const uint64_t *k1, int64_t *f)
+    {
+        TG_FOR(i, n)
+        {
+            int64_t h = 1;
+            if (i > 0 && k1[i] == k1[i - 1])
+            {
+                int64_t a = idx[i], b = idx[i - 1];
+                if (G.x2[a] == G.x2[b] && G.y2[a] == G.y2[b])
+                    h = 0;
+            }
+            f[i] = h;
+        }
+    }
+    // group id = exclusive scan of heads + head - 1; windings summed (mod 2^64, exact)
+    __global__ void k_grp_sum(int64_t n, FragOut G, const uint32_t *idx, const int64_t *f, const int64_t *ex,
+                              unsigned long long *wsum)
+    {
+        TG_FOR(i, n)
+        {
+            int64_t g = ex[i] + f[i] - 1;
+            atomicAdd(&wsum[g], (unsigned long long)G.w[idx[i]]);
+        }
+    }
+    // survivor = group head (lowest index), with the group sum; dropped when non-horizontal
+    // with total winding 0 (merge_identical)
+    __global__ void k_grp_keep(int64_t n, FragOut G, const uint32_t *idx, const int64_t *f, const int64_t *ex,
+                               const unsigned long long *wsum, int64_t *keep)
+    {
+        TG_FOR(i, n)
+        {
+            int64_t a = idx[i];
+            int64_t kp = 0;
+            if (f[i])
+            {
+                int64_t s = (int64_t)wsum[ex[i]];
+                G.w[a] = s;
+                kp = (G.y1[a] != G.y2[a] && s == 0) ? 0 : 1;
+            }
+            keep[a] = kp;
+        }
+    }
+    __global__ void k_compact(int64_t n, const int64_t *src, const int64_t *keep, const int64_t *pos, int64_t *dst)
+    {
+        TG_FOR(i, n)
+        {
+            if (keep[i])
+                dst[pos[i]] = src[i];
+        }
+    }
+    template <class F>
+    int32_t guarded(F &&f)
+    {
+        std::lock_guard<std::mutex> lk(g_mutex);
+        cudaStream_t s = stream();
+        int32_t rc = 0;
+        try
+        {
+            f(s);
+            if (cudaGetLastError() != cudaSuccess)
+                rc = 2;
+            if (cudaStreamSynchronize(s) != cudaSuccess)
+                rc = 3;
+        }
+        catch (...)
+        {
+            cudaStreamSynchronize(s);
+            cudaGetLastError();
+            rc = 1;
+        }
+        end_call();
+        return rc;
+    }
+} // namespace trapgpu
+
+extern "C"
+{
+    // In-place stable radix sort of (key, int32 value) pairs on device arrays (low endbit bits).
+    int32_t trap_gpu_sort_u64_i32(uint64_t *d_k, int32_t *d_v, int64_t n, int32_t endbit)
+    {
+        return trapgpu::guarded([&](cudaStream_t s)
+                                { trapgpu::sort_pairs(d_k, d_v, n, endbit, s); });
+    }
+    int32_t trap_gpu_sort_u64(uint64_t *d_k, int64_t n, int32_t endbit)
+    {
+        return trapgpu::guarded([&](cudaStream_t s)
+                                { trapgpu::sort_keys(d_k, n, endbit, s); });
+    }
+    // device exclusive scan; *h_total = sum
+    int32_t trap_gpu_scan_i64(const int64_t *d_in, int64_t *d_out, int64_t n, int64_t *h_total)
+    {
+        return trapgpu::guarded([&](cudaStream_t s)
+                                { *h_total = trapgpu::excl_scan(d_in, d_out, n, s); });
+    }
+    // runs of the sorted d_k[0..n): ukey[0..nu), ustart[0..nu] (1-based), longest run
+    int32_t trap_gpu_runs(const uint64_t *d_k, int64_t n, uint64_t *d_ukey, int64_t *d_ustart, int64_t *h_nu,
+                          int64_t *h_maxrun)
+    {
+        return trapgpu::guarded([&](cudaStream_t s)
+                                { trapgpu::runs(d_k, n, d_ukey, d_ustart, h_nu, h_maxrun, s); });
+    }
+    // hot pixel keys d_hk[0..n0): sort, unique, keep rows wlo..whi when windowed; the nhot
+    // survivors (ascending) are left in d_hk[0..nhot)
+    int32_t trap_gpu_hot_unique(uint64_t *d_hk, int64_t n0, int32_t windowed, int64_t wlo, int64_t whi,
+                                int64_t *h_nhot)
+    {
+        using namespace trapgpu;
+        return guarded([&](cudaStream_t s)
+                       {
+            *h_nhot = 0;
+            if (n0 <= 0) return;
+            sort_keys(d_hk, n0, 62, s);
+            Tmp tf, tp, to;
+            int64_t *f = (int64_t *)tf.get((size_t)n0 * 8), *pos = (int64_t *)tp.get((size_t)n0 * 8);
+            k_head_win<<<nblk(n0), 256, 0, s>>>(d_hk, n0, windowed, wlo, whi, f);
+            int64_t m = excl_scan(f, pos, n0, s);
+            uint64_t *o = (uint64_t *)to.get((size_t)(m > 0 ? m : 1) * 8);
+            k_scatter_keys<<<nblk(n0), 256, 0, s>>>(d_hk, f, pos, n0, o);
+            if (m > 0) TG_CK(cudaMemcpyAsync(d_hk, o, (size_t)m * 8, cudaMemcpyDeviceToDevice, s));
+            TG_CK(cudaStreamSynchronize(s));
+            *h_nhot = m; });
+    }
+    // hot pixels d_hk[0..nhot) -> coordinates, cell keys sorted with the pixel index (1-based)
+    // and the cell runs (hcell, hstart 1-based, nhu)
+    int32_t trap_gpu_hot_cells(const uint64_t *d_hk, int64_t nhot, int64_t gs, int64_t gx0, int64_t gy0,
+                               int64_t ncx, int64_t ncy, int64_t *d_hpx, int64_t *d_hpy, uint64_t *d_hck,
+                               int32_t *d_hval, uint64_t *d_hcell, int64_t *d_hstart, int64_t *h_nhu)
+    {
+        using namespace trapgpu;
+        return guarded([&](cudaStream_t s)
+                       {
+            *h_nhu = 0;
+            if (nhot > 0) k_hot_decode<<<nblk(nhot), 256, 0, s>>>(d_hk, nhot, gs, gx0, gy0, ncx, ncy, d_hpx, d_hpy, d_hck, d_hval);
+            sort_pairs(d_hck, d_hval, nhot, bits_for((uint64_t)(ncx * ncy)), s);
+            runs(d_hck, nhot, d_hcell, d_hstart, h_nhu, nullptr, s); });
+    }
+    // fragment counts: hoff[0..n] (0-based first hit of each edge), foff[0..n] = exclusive scan
+    // of the per-edge fragment counts, *h_nf = total
+    int32_t trap_gpu_frag_count(int64_t n, const int64_t *d_y1, const int64_t *d_y2, const uint64_t *d_hits,
+                                int64_t nh, int64_t wlo, int64_t whi, int64_t *d_hoff, int64_t *d_foff, int64_t *h_nf)
+    {
+        using namespace trapgpu;
+        return guarded([&](cudaStream_t s)
+                       {
+            *h_nf = 0;
+            if (n <= 0) return;
+            Tmp tc;
+            int64_t *fc = (int64_t *)tc.get((size_t)(n + 1) * 8);
+            k_frag_count<<<nblk(n), 256, 0, s>>>(n, d_y1, d_y2, d_hits, nh, wlo, whi, d_hoff, fc);
+            TG_CK(cudaMemsetAsync(fc + n, 0, 8, s));
+            *h_nf = excl_scan(fc, d_foff, n + 1, s); });
+    }
+    // fragments G[0..nf) (written here) and the merge of identical ones (merge_identical): the
+    // survivor of each group (its lowest index) gets the group's winding sum in G.w;
+    // keep[0..nf] flags, pos[0..nf] their exclusive scan, *h_m = kept (original order).
+    int32_t trap_gpu_frag_fill(int64_t n, const int64_t *x1, const int64_t *y1, const int64_t *x2, const int64_t *y2,
+                               const int64_t *w, const uint64_t *d_hits, const int64_t *d_hpx, const int64_t *d_hpy,
+                               int64_t wlo, int64_t whi, const int64_t *d_hoff, const int64_t *d_foff, int64_t nf,
+                               int64_t *gx1, int64_t *gy1, int64_t *gx2, int64_t *gy2, int64_t *gw, int64_t *d_keep,
+                               int64_t *d_pos, int64_t *h_m)
+    {
+        using namespace trapgpu;
+        return guarded([&](cudaStream_t s)
+                       {
+            *h_m = 0;
+            if (nf <= 0) return;
+            if (nf > INT32_MAX) throw std::bad_alloc();
+            FragOut G{gx1, gy1, gx2, gy2, gw};
+            k_frag_fill<<<nblk(n), 256, 0, s>>>(n, x1, y1, x2, y2, w, d_hits, d_hpx, d_hpy, wlo, whi, d_hoff, d_foff, G);
+            Tmp tk, ti, tf, te, tw;
+            uint64_t *k = (uint64_t *)tk.get((size_t)nf * 8);
+            uint32_t *idx = (uint32_t *)ti.get((size_t)nf * 4);
+            int64_t *f = (int64_t *)tf.get((size_t)nf * 8), *ex = (int64_t *)te.get((size_t)nf * 8);
+            // one sort by a 64-bit hash of the fragment; identical fragments are then adjacent
+            // unless two different fragments share a hash (checked exactly: then the exact
+            // two-pass lexicographic sort is used instead)
+            unsigned long long *coll = (unsigned long long *)tw.get(8), hcoll = 0;
+            k_hash<<<nblk(nf), 256, 0, s>>>(nf, G, k, idx);
+            sort_pairs(k, idx, nf, 64, s);
+            TG_CK(cudaMemsetAsync(coll, 0, 8, s));
+            k_hash_head<<<nblk(nf), 256, 0, s>>>(nf, G, idx, k, f, coll);
+            TG_CK(cudaMemcpyAsync(&hcoll, coll, 8, cudaMemcpyDeviceToHost, s));
+            TG_CK(cudaStreamSynchronize(s));
+            const char *lex = std::getenv("MAGPARSER_TRAP_GPU_LEXSORT"); // testing: force the exact path
+            if (hcoll != 0 || (lex && lex[0] == '1'))
+            {
+                k_key2<<<nblk(nf), 256, 0, s>>>(nf, G, k, idx);
+                sort_pairs(k, idx, nf, 62, s);
+                k_key1_by<<<nblk(nf), 256, 0, s>>>(nf, G, idx, k);
+                sort_pairs(k, idx, nf, 62, s);
+                k_grp_head<<<nblk(nf), 256, 0, s>>>(nf, G, idx, k, f);
+            }
+            int64_t ng = excl_scan(f, ex, nf, s);
+            unsigned long long *wsum = (unsigned long long *)tw.get((size_t)(ng > 0 ? ng : 1) * 8);
+            TG_CK(cudaMemsetAsync(wsum, 0, (size_t)(ng > 0 ? ng : 1) * 8, s));
+            k_grp_sum<<<nblk(nf), 256, 0, s>>>(nf, G, idx, f, ex, wsum);
+            k_grp_keep<<<nblk(nf), 256, 0, s>>>(nf, G, idx, f, ex, wsum, d_keep);
+            TG_CK(cudaMemsetAsync(d_keep + nf, 0, 8, s));
+            *h_m = excl_scan(d_keep, d_pos, nf + 1, s); });
+    }
+    // compact d_src[0..n) by keep/pos into a device temporary and copy the m survivors to h_dst
+    int32_t trap_gpu_compact_d2h(const int64_t *d_src, const int64_t *d_keep, const int64_t *d_pos, int64_t n,
+                                 int64_t m, int64_t *h_dst)
+    {
+        using namespace trapgpu;
+        return guarded([&](cudaStream_t s)
+                       {
+            if (m <= 0) return;
+            Tmp to;
+            int64_t *o = (int64_t *)to.get((size_t)m * 8);
+            k_compact<<<nblk(n), 256, 0, s>>>(n, d_src, d_keep, d_pos, o);
+            TG_CK(cudaMemcpyAsync(h_dst, o, (size_t)m * 8, cudaMemcpyDeviceToHost, s));
+            TG_CK(cudaStreamSynchronize(s)); });
+    }
+}
 #endif
