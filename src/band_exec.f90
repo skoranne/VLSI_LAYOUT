@@ -897,6 +897,22 @@ contains
     integer :: nmp0, ip
     nmp0 = nmp
     st = 0
+    ! one encode and sort for all levels (fails over to the loop below only for wide layouts)
+    block
+      type(CompactLayer), allocatable :: lv(:)
+      integer :: nlev, L
+      call CompactEncodeLevels(bx(1:n), n, lv, nlev, st)
+      if (st == 0) then
+         do L = 1, nlev
+            call CompactPack(lv(L))
+            call mp_push(mp, nmp, lv(L))
+         end do
+         return
+      end if
+      if (allocated(lv)) deallocate(lv)
+      if (st /= 4) return
+      st = 0
+    end block
     allocate(work(n))
     !$omp parallel do schedule(static)
     do j = 1, n

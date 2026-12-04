@@ -38,7 +38,7 @@ module CompactLayerModule
   public :: CompactLayer, CompactEncode, CompactDecode, CompactPack, CompactUnpack, &
        CompactRelease, CompactBytes, CompactPrintStats, CompactKeyOf, K_CL_BLOCK, &
        CompactDecodeBlocks, CompactMove, CompactDecodeCold, BoxSetHash, CompactMergeParts, CompactSortU64, CompactDecodeColdInto, &
-       CompactSortPairs
+       CompactSortPairs, CompactEncodeLevels
 
   integer(kind=int64), parameter :: K_CL_BLOCK = 128_int64
 
@@ -225,11 +225,14 @@ contains
   !> Build the hot form (sorted, de-duplicated keys) and the per-block MBR index.
   !> status: 0 ok, 1 empty, 2 coordinate/shape range too large for 62-bit keys,
   !>         3 invalid (inverted) box.
-  subroutine CompactEncode(boxes, n, cl, status)
+  subroutine CompactEncode(boxes, n, cl, status, keep_dups)
     type(Box), intent(in) :: boxes(:)
     integer(kind=int64), intent(in) :: n
     type(CompactLayer), intent(inout) :: cl
     integer, intent(out) :: status
+    !> keep_dups: leave the sorted keys with their repeats and build no block index
+    !> (cl%n = n); only for CompactEncodeLevels, which splits them by multiplicity.
+    logical, intent(in), optional :: keep_dups
     integer(kind=int64) :: i, j, ox, oy, g, qmax, wh, nshape
     integer(kind=int64), allocatable :: whk(:)
     integer :: lo, hi, mid
@@ -362,12 +365,102 @@ contains
        call sort_u64(cl%keys, n)
     end if
     call PhaseEnd('cl.sort', tp, n)
+    if (present(keep_dups)) then
+       if (keep_dups) then
+          cl%n = n
+          return
+       end if
+    end if
     tp = PhaseBegin('cl.dedup_mbr')
     ! exact duplicates (identical boxes) carry no information for region operations
     call dedup_sorted(cl, n)
     call build_block_mbrs(cl)
     call PhaseEnd('cl.dedup_mbr', tp, cl%n)
   end subroutine CompactEncode
+
+  !> Encode the multiset boxes(1:n) as sets by multiplicity: lv(1) holds every distinct box,
+  !> lv(2) the second copies, ... (nlev levels, each a valid de-duplicated compact layer). One
+  !> key computation and one sort serve all levels: the levels share the origin, grid and shape
+  !> table of the whole input and take the r-th member of each run of equal keys as level r.
+  !> status as CompactEncode; additionally 4 = wide layout (shape ids in a separate stream,
+  !> where equal keys need not be adjacent per shape), which the caller handles another way.
+  subroutine CompactEncodeLevels(boxes, n, lv, nlev, status)
+    type(Box), intent(in) :: boxes(:)
+    integer(kind=int64), intent(in) :: n
+    type(CompactLayer), allocatable, intent(inout) :: lv(:)
+    integer, intent(out) :: nlev
+    integer, intent(out) :: status
+    type(CompactLayer) :: full
+    integer(kind=int64), allocatable :: allk(:), cnt(:), pos(:)
+    integer(kind=int64) :: i, run
+    integer :: L
+    real(kind=real64) :: tp
+    nlev = 0
+    if (allocated(lv)) deallocate(lv)
+    call CompactEncode(boxes, n, full, status, keep_dups=.true.)
+    if (status /= 0) then
+       call CompactRelease(full)
+       return
+    end if
+    if (full%wide) then
+       call CompactRelease(full)
+       status = 4
+       return
+    end if
+    tp = PhaseBegin('cl.levels')
+    call move_alloc(full%keys, allk)
+    ! level count = longest run of equal keys
+    run = 1; nlev = 1
+    do i = 2, n
+       if (allk(i) == allk(i - 1)) then
+          run = run + 1
+          nlev = max(nlev, int(run))
+       else
+          run = 1
+       end if
+    end do
+    allocate(cnt(nlev), pos(nlev))
+    cnt = 0; run = 0
+    do i = 1, n
+       if (i > 1) then
+          if (allk(i) == allk(i - 1)) then
+             run = run + 1
+          else
+             run = 1
+          end if
+       else
+          run = 1
+       end if
+       cnt(run) = cnt(run) + 1
+    end do
+    allocate(lv(nlev))
+    full%n = 0; full%n_input = 0
+    do L = 1, nlev
+       lv(L) = full                       ! parameters and shape table only (keys moved out)
+       allocate(lv(L)%keys(cnt(L)))
+       lv(L)%n = cnt(L); lv(L)%n_input = cnt(L)
+    end do
+    pos = 0; run = 0
+    do i = 1, n
+       if (i > 1) then
+          if (allk(i) == allk(i - 1)) then
+             run = run + 1
+          else
+             run = 1
+          end if
+       else
+          run = 1
+       end if
+       pos(run) = pos(run) + 1
+       lv(run)%keys(pos(run)) = allk(i)
+    end do
+    deallocate(allk)
+    call CompactRelease(full)
+    do L = 1, nlev
+       call build_block_mbrs(lv(L))
+    end do
+    call PhaseEnd('cl.levels', tp, n)
+  end subroutine CompactEncodeLevels
 
   !> Drop repeated (key[, sid]) entries of the sorted hot form; sets cl%n.
   subroutine dedup_sorted(cl, n)
