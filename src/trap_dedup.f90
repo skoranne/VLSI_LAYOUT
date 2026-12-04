@@ -50,6 +50,7 @@ module TrapDedupModule
                              trap_sort
   use TrapCompactModule
   use CompactLayerModule, only: CompactSortPairs
+  use GeomBackendModule, only: K_SCHEME_PLAIN, gb_require_plain
   implicit none
   private
 
@@ -81,6 +82,9 @@ module TrapDedupModule
      integer(int64) :: nut = 0          !< trapezoids in the dictionary
      integer(int64) :: npat = 0, nrec = 0
      integer :: cm(K_NCOL) = 1          !< record field -> stream map (colmap at encode time)
+     !> block scheme of the dictionary geometry (GeomBackendModule; 0 plain, FHE ids reserved).
+     !> The placement records (lattice / runs) are structure, kept in the clear by default.
+     integer(int32) :: scheme = K_SCHEME_PLAIN
      type(TrapCold) :: dict
      integer(int64) :: rawsz = 0, rawpat = 0, rawrec = 0
      integer(int8), allocatable :: zsz(:), zpat(:), zrec(:)
@@ -1170,6 +1174,7 @@ contains
     integer(int64) :: pos, k, j, m, q, x, y
     integer :: st
     status = 0
+    if (S%scheme /= K_SCHEME_PLAIN) call gb_require_plain(S%scheme, 'TrapDedupOpen')
     call TrapDedupViewRelease(V)
     V%nu = S%nu; V%n = S%n
     if (S%n == 0) return
@@ -1650,7 +1655,10 @@ contains
     if (ios /= 0) then
        status = 1; return
     end if
-    write(u, iostat=ios) 'TDDP', S%ver, S%n, S%nclu, S%nu, S%nut, S%npat, S%nrec, S%cm, S%rawsz, S%rawpat, &
+    !> 'TDDS' = TDDP layout preceded by the int32 block scheme of the dictionary geometry
+    !> (GeomBackendModule: 0 plain, FHE ids reserved); readers also accept the older 'TDDP'.
+    write(u, iostat=ios) 'TDDS', S%scheme
+    write(u, iostat=ios) S%ver, S%n, S%nclu, S%nu, S%nut, S%npat, S%nrec, S%cm, S%rawsz, S%rawpat, &
          S%rawrec, S%nrec_pat, S%nrec_run, S%nrec_one, S%nmiss, S%npl_pat, S%npl_run, S%nu_single, S%nut_single
     call wcold(S%dict)
     call wbytes(S%zsz); call wbytes(S%zpat); call wbytes(S%zrec)
@@ -1701,9 +1709,15 @@ contains
     if (ios /= 0) then
        status = 1; return
     end if
-    read(u, iostat=ios) mg, S%ver, S%n, S%nclu, S%nu, S%nut, S%npat, S%nrec, S%cm, S%rawsz, S%rawpat, &
+    read(u, iostat=ios) mg
+    if (ios /= 0 .or. (mg /= 'TDDP' .and. mg /= 'TDDS')) then
+       status = 1; close(u); return
+    end if
+    S%scheme = K_SCHEME_PLAIN
+    if (mg == 'TDDS') read(u, iostat=ios) S%scheme
+    read(u, iostat=ios) S%ver, S%n, S%nclu, S%nu, S%nut, S%npat, S%nrec, S%cm, S%rawsz, S%rawpat, &
          S%rawrec, S%nrec_pat, S%nrec_run, S%nrec_one, S%nmiss, S%npl_pat, S%npl_run, S%nu_single, S%nut_single
-    if (ios /= 0 .or. mg /= 'TDDP') then
+    if (ios /= 0) then
        status = 1; close(u); return
     end if
     call rcold(S%dict)

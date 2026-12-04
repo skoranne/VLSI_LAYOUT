@@ -102,6 +102,10 @@ module MagicVLSILayoutParser
   end interface
 
   integer :: MAX_N = 10
+  !> Streamed load (compact mode): KLBIN layers of an input MAG are not read by the parser but
+  !> one at a time by PostProcessDesign, which loads, checks/heals, measures and compacts each
+  !> layer before reading the next, so the load peak is one layer instead of the whole design.
+  logical, allocatable, save :: klbin_deferred(:)
   integer, parameter :: M = 16                ! max entries per node
   integer, parameter :: MAX_CHILD = M         ! internal nodes have ≤ M children
 contains
@@ -157,6 +161,7 @@ contains
     ! For each layer (from 1 to MAX_LAYERS), array of Box objects
     ! The allocation occurs at initialization time, making subsequent box insertions
     ! into layers very fast as they simply require array indexing rather than memory allocation
+    call ResetPeakMemory()
     call StartMarkTime("ReadDB")
     write (*,*) '+-----------------------------------------------------------------+'
     allocate(load_design%layers(MAX_LAYERS))
@@ -262,7 +267,15 @@ contains
             if( load_design%design_direction == DESIGN_DIRECTION_INPUT ) then
                if( allocated( resolved_layer%layer_boxes ) ) deallocate( resolved_layer%layer_boxes )
                !call LoadKLBin( section_name, resolved_layer%layer_boxes )
-               call RestoreSnapToLayer( resolved_layer, section_name )
+               if( stream_load_enabled() ) then
+                  if( .not. allocated( klbin_deferred ) ) then
+                     allocate( klbin_deferred( size(layers) ) )
+                     klbin_deferred = .false.
+                  end if
+                  klbin_deferred( layer_id ) = .true.     !> read later by PostProcessDesign
+               else
+                  call RestoreSnapToLayer( resolved_layer, section_name )
+               end if
                !resolved_layer%n_used = size( resolved_layer%layer_boxes )
                !resolved_layer%n_alloc = resolved_layer%n_used
                !write(*,'(A,A8,A30)') 'Input  Request KLBIN: ', layerNames(layer_id), ' => ', section_name
@@ -344,7 +357,8 @@ contains
     integer(kind=8) :: start_tick, end_tick, clock_rate
     real(kind=8) :: elapsed_time, elapsed_time2
     integer(kind=8) :: num_roots, num_rects
-    integer :: i, j, env_len, env_status, nL
+    integer :: i, j, env_len, env_status, nL, grp, ngroups, i0, i1
+    logical :: defer
 
     if( load_design%design_direction /= DESIGN_DIRECTION_INPUT ) return
     layers => load_design%layers
@@ -364,10 +378,31 @@ contains
     end do
     call system_clock(count_rate=clock_rate)
 
+    !> Streamed load: one group per layer (load, tree, PNum/heal, extent/area, compact) so that
+    !> only one layer is ever expanded; otherwise one group holding all layers (as before).
+    defer = .false.
+    if( allocated( klbin_deferred ) ) defer = CompactLayersEnabled()
+    ngroups = 1
+    if( defer ) ngroups = nL
+    group_loop: do grp = 1, ngroups
+    i0 = 1; i1 = nL
+    if( defer ) then
+       i0 = grp; i1 = grp
+       if( grp <= size( klbin_deferred ) ) then
+          if( klbin_deferred(grp) .and. allocated( layers(grp)%fileName ) ) then
+             call ResetPeakMemory()
+             call StartMarkTime("StreamLoad")
+             call RestoreSnapToLayer( layers(grp), layers(grp)%fileName )
+             call StopMarkTime("StreamLoad")
+          end if
+       end if
+    end if
+
+    call ResetPeakMemory()
     call StartMarkTime("SortBuildRTree")
     call cpu_time(t1)
     call system_clock(count=start_tick)
-    do i = 1, nL
+    do i = i0, i1
        associate( resolved_layer => layers(i) )
          call BuildTree( resolved_layer )
        end associate
@@ -381,7 +416,7 @@ contains
     write (*,*) '+--------------------------------------------------+'
     write(*,'(A8,A12,A30)') 'Layer','Total','RTree CPU and REAL time'
     write (*,*) '+--------------------------------------------------+'
-    tree_check_loop: do i = 1, nL
+    tree_check_loop: do i = i0, i1
        associate( resolved_layer => layers(i) )
          if( resolved_layer%n_used == 0 ) cycle
          call system_clock(count=start_tick)
@@ -402,11 +437,12 @@ contains
     end do tree_check_loop
     write (*,*) '+--------------------------------------------------+'
     call StopMarkTime("TreeCheckLoop")
+    call ResetPeakMemory()
     call StartMarkTime("PNumLoop")
     write (*,*) '+-----------------------------------------------------------------------------+'
     write(*,'(A8,3(A12),A5,A30)') 'Layer','Polygons','Rects','Total','ST','RTree CPU and REAL time'
     write (*,*) '+-----------------------------------------------------------------------------+'
-    pnum_loop: do i = 1, nL
+    pnum_loop: do i = i0, i1
        block
          integer(kind=int64), allocatable :: area_overlap_roots(:)
          associate( resolved_layer => layers(i) )
@@ -463,7 +499,7 @@ contains
     call StopMarkTime("PNumLoop")
 
     call StartMarkTime("ExtentLoop")
-    do i = 1, nL
+    do i = i0, i1
        associate( resolved_layer => layers(i) )
          if( resolved_layer%is_compact ) then
             if( resolved_layer%compact%nblk > 0 ) then
@@ -508,10 +544,18 @@ contains
          end if
        end associate
     end do
+    call StopMarkTime("ExtentLoop")
+    if( defer ) then
+       call ResetPeakMemory()
+       call StartMarkTime("CompactLayer")
+       call LayerCompact( layers(grp) )
+       call StopMarkTime("CompactLayer")
+    end if
+    end do group_loop
+    if( allocated( klbin_deferred ) ) deallocate( klbin_deferred )
     if( .not. DESIGN_EXTENT%is_valid() .and. .not. use_filter ) then
        error stop 'Design EXTENT is not valid'
     end if
-    call StopMarkTime("ExtentLoop")
 
     write (*,*) '+-----------------------------------------------------------------+'
     write (*,*) '+                Layer Areas and Perimeters                       +'
@@ -541,6 +585,7 @@ contains
     write (*,*) '+-----------------------------------------------------------------+'
     write(*,*) ''
     if( CompactLayersEnabled() ) then
+       call ResetPeakMemory()
        call StartMarkTime("CompactLoad")
        do i = 1, nL
           call LayerCompact( layers(i) )
@@ -548,6 +593,17 @@ contains
        call StopMarkTime("CompactLoad")
     end if
   end subroutine PostProcessDesign
+
+  !> MAGPARSER_STREAM_LOAD=0 reads every KLBIN layer up front (the old load); default on in
+  !> compact mode.
+  logical function stream_load_enabled()
+    character(len=8) :: ev
+    integer :: evlen, evstat
+    stream_load_enabled = CompactLayersEnabled()
+    if( .not. stream_load_enabled ) return
+    call get_environment_variable( 'MAGPARSER_STREAM_LOAD', ev, evlen, evstat )
+    if( evstat == 0 .and. evlen > 0 ) stream_load_enabled = ( ev(1:1) /= '0' )
+  end function stream_load_enabled
 
   subroutine ResizeLayer(boxes, newSize)
     type(Box), allocatable, intent(inout) :: boxes(:)

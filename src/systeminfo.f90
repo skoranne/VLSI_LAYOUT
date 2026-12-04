@@ -19,7 +19,8 @@ module SystemInformationModule
   integer(kind=8)    :: full_start_tick
   integer(kind=8)    :: start_tick, end_tick, clock_rate
   real               :: full_start_time, t1, t2
-  public:: InitSystem, StartMarkTime, StopMarkTime, PrintFullInformation, ReadProcessMemoryUsage
+  public:: InitSystem, StartMarkTime, StopMarkTime, PrintFullInformation, ReadProcessMemoryUsage, &
+       ResetPeakMemory, ReadPeakMemory
 
   interface
      module subroutine PrintGPUInfo()
@@ -72,10 +73,64 @@ contains
     call system_clock(count=end_tick)
     elapsed_time = real(end_tick - start_tick, kind=8) / real(clock_rate, kind=8)
     full_elapsed_time = real(end_tick - full_start_tick, kind=8) / real(clock_rate, kind=8)
-    write(*,'(A20, F10.2, A,F10.2,A,F8.2,A,I12,A,I12)') checkpointName, t2 - t1, &
+    !> HWM: peak resident set (kB) since the last ResetPeakMemory (the start of the CTR line
+    !> or load phase), i.e. the true in-op peak, not just the end-of-op RSS. -1 if unknown.
+    write(*,'(A20, F10.2, A,F10.2,A,F8.2,A,I12,A,I12,A,I12)') checkpointName, t2 - t1, &
          ' CPU seconds.', elapsed_time, ' REAL seconds. FULL TIME: ', &
-         full_elapsed_time, ' MEM: VM ', virtual_memory_used, ' RSS: ', rss_used
+         full_elapsed_time, ' MEM: VM ', virtual_memory_used, ' RSS: ', rss_used, ' HWM: ', ReadPeakMemory()
   end subroutine StopMarkTime
+
+  !> Reset the kernel's peak-RSS counter (VmHWM) to the current RSS (Linux >= 4.0:
+  !> write "5" to /proc/self/clear_refs). Silently does nothing where unsupported.
+  !> (C stdio: a Fortran OPEN of the proc file silently fails with some runtimes.)
+  subroutine ResetPeakMemory()
+    use, intrinsic :: iso_c_binding, only: c_ptr, c_char, c_int, c_null_char, c_associated
+    interface
+       function c_fopen(path, mode) bind(C, name="fopen") result(f)
+         import :: c_ptr, c_char
+         character(kind=c_char), intent(in) :: path(*), mode(*)
+         type(c_ptr) :: f
+       end function c_fopen
+       function c_fputs(str, f) bind(C, name="fputs") result(rc)
+         import :: c_ptr, c_char, c_int
+         character(kind=c_char), intent(in) :: str(*)
+         type(c_ptr), value :: f
+         integer(c_int) :: rc
+       end function c_fputs
+       function c_fclose(f) bind(C, name="fclose") result(rc)
+         import :: c_ptr, c_int
+         type(c_ptr), value :: f
+         integer(c_int) :: rc
+       end function c_fclose
+    end interface
+    type(c_ptr) :: f
+    integer(c_int) :: rc
+    f = c_fopen('/proc/self/clear_refs' // c_null_char, 'w' // c_null_char)
+    if (.not. c_associated(f)) return
+    rc = c_fputs('5' // c_null_char, f)
+    rc = c_fclose(f)
+  end subroutine ResetPeakMemory
+
+  !> Peak resident set (VmHWM, kB) since process start or the last ResetPeakMemory; -1 if unknown.
+  integer(kind=8) function ReadPeakMemory() result(hwm)
+    integer :: u, ios, pos
+    character(len=64) :: ln
+    character(len=10) :: unit_str
+    hwm = -1
+    open(newunit=u, file='/proc/self/status', status='old', action='read', iostat=ios)
+    if (ios /= 0) return
+    do
+       read(u, '(A)', iostat=ios) ln
+       if (ios /= 0) exit
+       pos = index(ln, 'VmHWM:')
+       if (pos > 0) then
+          read(ln(pos+6:), *, iostat=ios) hwm, unit_str
+          if (ios /= 0) hwm = -1
+          exit
+       end if
+    end do
+    close(u)
+  end function ReadPeakMemory
 
   subroutine PrintFullInformation()
     print *, "========================================================="

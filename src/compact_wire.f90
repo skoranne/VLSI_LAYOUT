@@ -6,6 +6,9 @@
 !  All fields little-endian (the RPC server refuses to start on big-endian hosts).
 !  Header, 96 bytes:
 !     0 'CLW1'            4 int32 version (1)    8 int32 form   12 int32 flags (bit0 = wide)
+!       flags bits 8..15 = block scheme (GeomBackendModule: 0 plain; 1..3 reserved for FHE
+!       BFV/BGV/TFHE). Old readers see scheme 0 as before; a reader without the scheme's
+!       backend refuses the payload.
 !    16 int64 n          24 int64 n_input       32 int64 ox    40 int64 oy    48 int64 grid
 !    56 int32 cbits      60 int32 sbits         64 int64 nshape               72 int64 nblk
 !    80 int64 npacked (cold: words in packed)   88 int64 nsidpack (cold wide: words in sidpack)
@@ -23,6 +26,7 @@ module CompactWireModule
   use CommonModule, only: K_COORDINATE_KIND
   use GeometryModule, only: Box
   use CompactLayerModule, only: CompactLayer, CompactRelease, K_CL_BLOCK
+  use GeomBackendModule, only: gb_scheme_known
   implicit none
   private
   public :: CompactToWire, BoxesToWire, CompactFromWire, K_CLW_HEADER, &
@@ -88,7 +92,8 @@ contains
     integer(int64), intent(in) :: nshape, nblk, npacked, nsid
     integer(int64) :: p
     buf(1:4) = MAGIC; p = 4
-    call put32(buf, p, 1_int32); call put32(buf, p, form); call put32(buf, p, merge(1_int32, 0_int32, wide))
+    call put32(buf, p, 1_int32); call put32(buf, p, form)
+    call put32(buf, p, ior(merge(1_int32, 0_int32, wide), shiftl(iand(cl%scheme, 255_int32), 8)))
     call put64(buf, p, cl%n); call put64(buf, p, cl%n_input); call put64(buf, p, cl%ox)
     call put64(buf, p, cl%oy); call put64(buf, p, cl%grid)
     call put32(buf, p, cl%cbits); call put32(buf, p, cl%sbits)
@@ -105,6 +110,7 @@ contains
     nshape = 0
     if (allocated(cl%shape_w)) nshape = size(cl%shape_w, kind=int64)
     cold = allocated(cl%blk_base) .or. .not. allocated(cl%keys)
+    if (cl%frozen) error stop 'CompactToWire: thaw the layer first (entropy pages are not sent)'
     if (cl%n <= 0) then                                     ! empty layer
        allocate(buf(K_CLW_HEADER)); buf = 0
        block
@@ -182,6 +188,8 @@ contains
     cl%grid = get64(buf, p); cl%cbits = get32(buf, p); cl%sbits = get32(buf, p)
     nshape = get64(buf, p); nblk = get64(buf, p); npacked = get64(buf, p); nsid = get64(buf, p)
     cl%wide = btest(flags, 0)
+    cl%scheme = ibits(flags, 8, 8)
+    if (.not. gb_scheme_known(cl%scheme)) return
     if (cl%n < 0 .or. nshape < 0 .or. nblk < 0 .or. npacked < 0 .or. nsid < 0) return
 
     if (form == K_CLW_RAW) then

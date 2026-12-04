@@ -40,12 +40,23 @@ module ControlModule
   use AnyAngleOpsModule
   use ArrayStmtModule, only: ArrayDeclToHier
   use TrapCompactModule, only: TrapColdBytes
+  use CompactLayerModule, only: CompactLayer, CompactDecodeBlocks, CompactBytes, K_CL_BLOCK
+  use CompactEntropyModule, only: CompactFreeze, CompactThaw, CompactPayloadBytes
+  use GeometryModule, only: Box
   use iso_fortran_env, only: int32, int64, real64
   implicit none
+  !> Every operand use in the CTR (db:layer key, line), from dag_liveness_scan: the budget
+  !> enforcer evicts the expanded layer whose next use is farthest (Belady), never one the
+  !> current line reads.
+  integer, save :: n_dag_uses = 0
+  character(len=128), allocatable, save :: dag_use_key(:)
+  integer, allocatable, save :: dag_use_line(:)
   public :: ParseControlFile, GetLayerFromDBName
   integer, parameter :: PARSE_OK = 0
   integer, parameter :: PARSE_ERR_SYNTAX = 1
   integer, parameter :: PARSE_ERR_UNKNOWN = 2
+  !> default at-rest entropy budget (GB of FOR payload kept computable); < 0 = tier off
+  real(kind=8), parameter :: K_ENTROPY_BUDGET_GB_DEFAULT = 2.0d0
 contains
 
   subroutine LoadDesignFileByExt(load_design, MAX_LAYERS, filter_ht, filter_prefix)
@@ -374,7 +385,11 @@ contains
     end if
     n = lyr%n_used
     hsum = 0; hxor = 0; area = 0
-    if( n > 0 .and. allocated( lyr%layer_boxes ) ) then
+    if( lyr%is_compact ) then
+       !> compact (possibly multi-part) layer: digest the decoded boxes block by block, so the
+       !> digest describes the geometry whatever its representation (it used to print n=0)
+       call compact_digest( lyr, n, area, hsum, hxor )
+    else if( n > 0 .and. allocated( lyr%layer_boxes ) ) then
        do i = 1, n
           associate( b => lyr%layer_boxes(i) )
             area = area + int(b%x2 - b%x1, int64) * int(b%y2 - b%y1, int64)
@@ -392,6 +407,53 @@ contains
     write(*,'(A,I0,A,A,A,I0,A,I0,A,I0,A,I0)') 'LAYER_DIGEST line=', line_no, ' layer=', lname, &
          ' n=', n, ' area=', area, ' hsum=', hsum, ' hxor=', hxor
   end subroutine PrintLayerDigest
+
+  !> PrintLayerDigest of a compact layer (all parts), without expanding it: blocks are decoded
+  !> one at a time per thread. Same per-box hash and the same (n, area, hsum mod 2**48, hxor).
+  subroutine compact_digest( lyr, n, area, hsum, hxor )
+    type(Layer), intent(in), target :: lyr
+    integer(kind=int64), intent(out) :: n, area, hsum, hxor
+    integer(kind=int64), parameter :: M32 = int(z'FFFFFFFF', int64), M48 = int(z'FFFFFFFFFFFF', int64)
+    integer :: ip, np
+    integer(kind=int64) :: k, i, nout, h, bs, ba, bx
+    type(CompactLayer), pointer :: cp
+    type(Box) :: buf(K_CL_BLOCK)
+    n = 0; area = 0; hsum = 0; hxor = 0
+    np = 1
+    if( allocated( lyr%cextra ) ) np = 1 + size( lyr%cextra )
+    do ip = 1, np
+       if( ip == 1 ) then
+          cp => lyr%compact
+       else
+          cp => lyr%cextra(ip-1)
+       end if
+       n = n + cp%n
+       bs = 0; ba = 0; bx = 0
+       !$omp parallel do private(k, i, nout, h, buf) reduction(+:ba) reduction(+:bs) reduction(ieor:bx) &
+       !$omp   schedule(dynamic, 256)
+       do k = 1, cp%nblk
+          call CompactDecodeBlocks( cp, k, k, buf, nout )
+          do i = 1, nout
+             associate( b => buf(i) )
+               ba = ba + int(b%x2 - b%x1, int64) * int(b%y2 - b%y1, int64)
+               h = iand( int(b%x1, int64) * 73856093_int64, M32 )
+               h = iand( ieor( h, int(b%y1, int64) * 19349663_int64 ) * 83492791_int64, M32 )
+               h = iand( ieor( h, int(b%x2, int64) * 2654435761_int64 ) * 40503_int64, M32 )
+               h = iand( ieor( h, int(b%y2, int64) * 2246822519_int64 ), M32 )
+               h = iand( ieor( h, ishft( h, -15 ) ) * 668265263_int64, M32 )
+               h = ieor( h, ishft( h, -13 ) )
+             end associate
+             bs = bs + h            !> < 2**32 per box: no int64 overflow below 2**31 boxes
+             bx = ieor( bx, h )
+          end do
+          bs = iand( bs, M48 )      !> keep the private partial sum small (sum is mod 2**48)
+       end do
+       !$omp end parallel do
+       area = area + ba
+       hsum = iand( hsum + iand( bs, M48 ), M48 )
+       hxor = ieor( hxor, bx )
+    end do
+  end subroutine compact_digest
 
   !> `exec measure` of one db:layer reference: heal (PreprocessLayer) when needed, then print
   !> MEASURE line=<n> layer=<ref> boxes= polygons= holes= vertices= area= perimeter= time=
@@ -598,7 +660,7 @@ contains
     character(len=256) :: keyword
     integer :: unit, ios, pos, line_number, db_count, i
     logical :: compact_on, dag_gc_on, dag_has_flush, dag_has_tech
-    integer(kind=int64) :: compact_budget
+    integer(kind=int64) :: compact_budget, entropy_budget
     integer :: lhs_db_index, rhs1_db_index, rhs2_db_index
     integer :: lhs_layer_index, rhs1_layer_index, rhs2_layer_index    
     character(len=256) :: lhs_ctr_key, rhs1_ctr_key, rhs2_ctr_key
@@ -632,6 +694,7 @@ contains
     end interface
     compact_on = CompactLayersEnabled()
     compact_budget = compact_budget_bytes()
+    entropy_budget = entropy_budget_bytes()
     dag_gc_on = dag_gc_enabled()
     dag_has_flush = .false.
     dag_has_tech = .false.
@@ -736,7 +799,10 @@ contains
        line_number = line_number+1
        ! Check if line is empty or contains only spaces
        if (len_trim(line) == 0) cycle
-       if( compact_on ) call enforce_compact_budget( design_dbs, db_count, compact_budget )
+       call ResetPeakMemory()   !> the HWM printed by this line's StopMarkTime is its true peak
+       if( compact_on ) call enforce_compact_budget( design_dbs, db_count, compact_budget, line_number-1 )
+       if( compact_on ) call enforce_entropy_budget( design_dbs, db_count, entropy_budget, line_number-1, &
+            line_reads_untracked( line ) )
        line = adjustl(line)       ! Remove leading whitespace
        if (len(line) == 0) cycle  ! Skip empty lines
 
@@ -1441,6 +1507,25 @@ contains
                       banded_done = .true.
                    end if
                 end if
+                !> A * B with an empty operand: CalculateAND heals both operands (no-op when they
+                !> are healed) and returns an empty, healed result. Do exactly that without first
+                !> expanding the other, possibly huge, compact operand (e.g. 486M edge boxes).
+                if( .not. banded_done .and. operator_char == '*' ) then
+                   if( .not. rhs1_layer%is_compact .and. rhs1_layer%n_used == 0 ) &
+                        call RestoreSnapToLayer( rhs1_layer, rhs1_layer%fileName )
+                   if( .not. rhs2_layer%is_compact .and. rhs2_layer%n_used == 0 ) &
+                        call RestoreSnapToLayer( rhs2_layer, rhs2_layer%fileName )
+                   if( ( LayerBoxCount( rhs1_layer ) == 0 .or. LayerBoxCount( rhs2_layer ) == 0 ) .and. &
+                       LayerIsHealed( rhs1_layer ) .and. LayerIsHealed( rhs2_layer ) ) then
+                      call StartMarkTime("AND")
+                      call LayerDropCompact( lhs_layer )
+                      call touch_layers( lhs_layer, rhs1_layer, rhs2_layer )
+                      call ClearLayer( lhs_layer )
+                      lhs_layer%layerState = ior( lhs_layer%layerState, LAYER_STATE_HEAL )
+                      call StopMarkTime("AND")
+                      banded_done = .true.
+                   end if
+                end if
                 if( .not. banded_done ) then
                 call LayerExpand( rhs1_layer )
                 call LayerExpand( rhs2_layer )
@@ -1744,6 +1829,18 @@ contains
                            banded_done = .true.
                         end if
                      end if
+                     !> box-level selectors on arrayed data: run on one copy of the translation
+                     !> orbit and replicate (exact, see OrbitSelect); falls through otherwise
+                     if( .not. banded_done .and. .not. aa_any .and. associated( rhs1_layer ) .and. &
+                         associated( rhs2_layer ) .and. associated( lhs_layer ) ) then
+                        if( topo_select_code( primary_operator ) > 0 ) then
+                           if( LayerIsHealed( rhs1_layer ) ) then
+                              call touch_layers( lhs_layer, rhs1_layer, rhs2_layer )
+                              call OrbitSelect( rhs1_layer, rhs2_layer, lhs_layer, &
+                                   topo_select_code( primary_operator ), banded_done )
+                           end if
+                        end if
+                     end if
                      if( associated( rhs1_layer ) .and. associated( rhs2_layer ) .and. &
                          associated( lhs_layer ) .and. primary_operator == 'INTERACT' ) then
                         if( BandedEligible( rhs1_layer, rhs2_layer ) ) then
@@ -1752,6 +1849,37 @@ contains
                               call BandedRun( rhs1_layer, rhs2_layer, lhs_layer, K_BAND_INTERACT, 0_int64 )
                               banded_done = .true.
                            end if
+                        end if
+                     end if
+                     !> every other box-level selector (NOT_INTERACT, CUT, ..., the *_EDGE ops):
+                     !> owner-band execution on the compact layers, exact (see BandedSelect)
+                     if( .not. banded_done .and. .not. aa_any .and. associated( rhs1_layer ) .and. &
+                         associated( rhs2_layer ) .and. associated( lhs_layer ) ) then
+                        if( topo_select_code( primary_operator ) > 0 ) then
+                           if( BandedEligible( rhs1_layer, rhs2_layer ) .and. LayerIsHealed( rhs1_layer ) ) then
+                              call touch_layers( lhs_layer, rhs1_layer, rhs2_layer )
+                              call BandedSelect( rhs1_layer, rhs2_layer, lhs_layer, &
+                                   topo_select_code( primary_operator ), banded_done )
+                           end if
+                        end if
+                     end if
+                     !> ASSERT_ZERO only needs the box count: never expand a compact operand for it
+                     if( .not. banded_done .and. primary_operator == 'ASSERT_ZERO' .and. &
+                         associated( rhs1_layer ) ) then
+                        if( rhs1_layer%is_compact ) then
+                           if( .not. is_nothing_ref( rhs2_source_name ) ) &
+                                error stop "ASSERT_ZERO must use nothing as second layer"
+                           if( associated( lhs_layer ) ) then
+                              call LayerDropCompact( lhs_layer )
+                              call touch_layers( lhs_layer, rhs1_layer, rhs2_layer )
+                           end if
+                           if( LayerBoxCount( rhs1_layer ) > 0 ) then
+                              write(*,'(A,I5,A)') &
+                                   '************ ASSERT_ZERO fail on layer. Line: ', line_number-1, &
+                                   ' **********************'
+                              if( abort_on_assert_zero > 1 ) error stop "ERROR: ASSERT_ZERO variable > 1"
+                           end if
+                           banded_done = .true.
                         end if
                      end if
                      if( associated( rhs1_layer ) .and. associated( lhs_layer ) .and. &
@@ -2037,18 +2165,9 @@ contains
        case ('flush')
           call StartMarkTime("dbFlush")
           do i=1,size(design_dbs)
-             if( design_dbs(i)%design_direction == DESIGN_DIRECTION_OUTPUT .or. &
-                  ( temporary_layers == K_TEMPORARY_LAYER_DISK .and. &
-                  design_dbs(i)%design_direction == DESIGN_DIRECTION_MEMORY ) ) then
-                if( allocated( design_dbs(i)%layers ) ) then
-                   block
-                     integer :: jl
-                     do jl = 1, size( design_dbs(i)%layers )
-                        call LayerExpand( design_dbs(i)%layers(jl) )
-                     end do
-                   end block
-                end if
-             end if
+             !> No up-front expansion of every layer of the db: the writers (writeSingleLayer,
+             !> writeOASISDesign) expand one layer at a time and free it once written, so the
+             !> flush peak is one layer, not all output layers at once (1e9 boxes on MW4x4).
              if( design_dbs(i)%design_direction == DESIGN_DIRECTION_OUTPUT ) then
                 call writeMagicLayoutFile( design_dbs(i) )
              end if
@@ -2855,6 +2974,12 @@ contains
     character(len=32) :: ev
     integer :: evlen, evstat, ios
     real(kind=8) :: gb
+    !> Default 16 GB. A smaller budget (e.g. 2) cuts the expanded working set further, but it is
+    !> not decomposition-neutral: a banded op plans its bands from the operands' current form
+    !> (every 128th box of an expanded layer, block MBRs of a compact one), so compacting an
+    !> operand that would otherwise have stayed expanded moves the band seams. The region is
+    !> the same (equal area, XOR = 0) but the box count and digest of that op's output change
+    !> (sdt16oas study, lines 22-23). The default therefore keeps the historical budget.
     gb = 16.0d0
     call get_environment_variable( 'MAGPARSER_COMPACT_BUDGET_GB', ev, evlen, evstat )
     if( evstat == 0 .and. evlen > 0 ) then
@@ -2864,31 +2989,35 @@ contains
     nb = int( gb * 1073741824.0d0, int64 )
   end function compact_budget_bytes
 
-  !> Compact least-recently-used expanded layers until the expanded working set fits
-  !> the budget. Layers used by the op on the previous line are compacted last.
-  subroutine enforce_compact_budget( dbs, ndb, budget )
+  !> Compact expanded layers until the expanded working set (boxes + R-tree + PNum table of
+  !> every Box layer, warm trapezoids) fits the budget. Victim: the layer whose next use in the
+  !> CTR is farthest away (Belady's rule; ties: least recently used); layers read by the
+  !> current line are never evicted (they would be re-expanded at once). A layer whose compact
+  !> encoding would drop duplicate boxes is never compacted here: compaction must be lossless.
+  subroutine enforce_compact_budget( dbs, ndb, budget, cur_line )
     type(Design), intent(inout), target :: dbs(:)
-    integer, intent(in) :: ndb
+    integer, intent(in) :: ndb, cur_line
     integer(kind=int64), intent(in) :: budget
     integer(kind=int64) :: total, oldest
-    integer :: d, l, bd, bl
+    integer :: d, l, bd, bl, nu, far
     do
-       total = 0; oldest = huge(oldest); bd = 0; bl = 0
+       total = 0; oldest = huge(oldest); bd = 0; bl = 0; far = -1
        do d = 1, min( ndb, size(dbs) )
           if( .not. allocated( dbs(d)%layers ) ) cycle
           do l = 1, size( dbs(d)%layers )
              associate( L_ => dbs(d)%layers(l) )
                if( L_%n_traps >= 65536_int64 .and. .not. L_%is_tcold ) then   !> warm trapezoid layer
                   total = total + TrapLayerExpandedBytes( L_ )
-                  if( L_%last_use < oldest ) then
-                     oldest = L_%last_use; bd = d; bl = l
-                  end if
+               else if( L_%is_compact .or. L_%n_used < 65536_int64 ) then
                   cycle
+               else
+                  total = total + LayerExpandedBytes( L_ )
                end if
-               if( L_%is_compact .or. L_%n_used < 65536_int64 ) cycle
-               total = total + LayerExpandedBytes( L_ )
-               if( L_%last_use < oldest ) then
-                  oldest = L_%last_use; bd = d; bl = l
+               if( L_%last_use == huge(oldest) ) cycle                     !> not encodable
+               nu = dag_next_use( dbs(d), l, cur_line )
+               if( nu == cur_line ) cycle                                  !> read by this line
+               if( nu > far .or. ( nu == far .and. L_%last_use < oldest ) ) then
+                  far = nu; oldest = L_%last_use; bd = d; bl = l
                end if
              end associate
           end do
@@ -2900,10 +3029,187 @@ contains
           if( .not. dbs(bd)%layers(bl)%is_tcold ) dbs(bd)%layers(bl)%last_use = huge(oldest)
           cycle
        end if
-       call LayerCompact( dbs(bd)%layers(bl) )
-       if( .not. dbs(bd)%layers(bl)%is_compact ) dbs(bd)%layers(bl)%last_use = huge(oldest)  !> not encodable: skip
+       call LayerCompact( dbs(bd)%layers(bl), lossless=.true. )
+       if( .not. dbs(bd)%layers(bl)%is_compact ) then
+          dbs(bd)%layers(bl)%last_use = huge(oldest)   !> not encodable (or has duplicates): skip
+          write(*,'(A,A,A,A)') 'INFO: budget: layer ', trim(dbs(bd)%designName), ':', &
+               trim(dbs(bd)%layerNames(bl))//' kept expanded (no lossless compact form)'
+       end if
     end do
   end subroutine enforce_compact_budget
+
+  !> At-rest entropy budget (MAGPARSER_ENTROPY_BUDGET_GB): FOR payload bytes of compact layers
+  !> allowed to stay in the computable form; < 0 disables the entropy tier.
+  integer(kind=int64) function entropy_budget_bytes() result(nb)
+    character(len=32) :: ev
+    integer :: evlen, evstat, ios
+    real(kind=8) :: gb
+    gb = K_ENTROPY_BUDGET_GB_DEFAULT
+    call get_environment_variable( 'MAGPARSER_ENTROPY_BUDGET_GB', ev, evlen, evstat )
+    if( evstat == 0 .and. evlen > 0 ) then
+       read(ev, *, iostat=ios) gb
+       if( ios /= 0 ) gb = K_ENTROPY_BUDGET_GB_DEFAULT
+    end if
+    if( gb < 0.0d0 ) then
+       nb = -1
+    else
+       nb = int( gb * 1073741824.0d0, int64 )
+    end if
+  end function entropy_budget_bytes
+
+  !> True when a CTR line may read layers the DAG does not list for it (anything but var,
+  !> decl, comments and 'exec run', whose operands the DAG records): thaw everything first.
+  logical function line_reads_untracked( line ) result(t)
+    character(len=*), intent(in) :: line
+    character(len=64) :: kw, sub
+    integer :: ios
+    kw = ''; sub = ''
+    read(line, *, iostat=ios) kw, sub
+    if( ios /= 0 ) then
+       sub = ''
+       read(line, *, iostat=ios) kw
+    end if
+    t = .true.
+    if( len_trim(kw) == 0 ) then
+       t = .false.
+    else if( kw(1:1) == '#' .or. trim(kw) == 'var' .or. trim(kw) == 'decl' ) then
+       t = .false.
+    else if( trim(kw) == 'exec' .and. trim(sub) == 'run' ) then
+       t = .false.
+    end if
+  end function line_reads_untracked
+
+  logical function layer_frozen( L ) result(f)
+    type(Layer), intent(in) :: L
+    integer :: j
+    f = L%compact%frozen
+    if( allocated( L%cextra ) ) then
+       do j = 1, size( L%cextra )
+          f = f .or. L%cextra(j)%frozen
+       end do
+    end if
+  end function layer_frozen
+
+  subroutine layer_thaw( L )
+    type(Layer), intent(inout) :: L
+    integer :: j
+    if( .not. layer_frozen( L ) ) return
+    call CompactThaw( L%compact )
+    if( allocated( L%cextra ) ) then
+       do j = 1, size( L%cextra )
+          call CompactThaw( L%cextra(j) )
+       end do
+    end if
+  end subroutine layer_thaw
+
+  !> FOR payload bytes of a compact layer still in the computable form (all parts).
+  integer(kind=int64) function layer_plain_payload( L ) result(nb)
+    type(Layer), intent(in) :: L
+    integer :: j
+    nb = 0
+    if( .not. L%is_compact ) return
+    if( .not. L%compact%frozen ) nb = CompactPayloadBytes( L%compact )
+    if( allocated( L%cextra ) ) then
+       do j = 1, size( L%cextra )
+          if( .not. L%cextra(j)%frozen ) nb = nb + CompactPayloadBytes( L%cextra(j) )
+       end do
+    end if
+  end function layer_plain_payload
+
+  !> Entropy tier above the compact budget. (1) Thaw every frozen layer this line reads (all of
+  !> them when the line is not DAG-tracked). (2) While the computable payload of compact layers
+  !> exceeds the budget, freeze the layer whose next use is farthest (Belady; ties: least
+  !> recently used), never one read by this line. Freezing is lossless and the thaw restores
+  !> the payload bit for bit, so results do not depend on the budget.
+  subroutine enforce_entropy_budget( dbs, ndb, budget, cur_line, thaw_all )
+    type(Design), intent(inout), target :: dbs(:)
+    integer, intent(in) :: ndb, cur_line
+    integer(kind=int64), intent(in) :: budget
+    logical, intent(in) :: thaw_all
+    integer(kind=int64) :: total, oldest, pb
+    integer :: d, l, bd, bl, nu, far
+    do d = 1, min( ndb, size(dbs) )
+       if( .not. allocated( dbs(d)%layers ) ) cycle
+       do l = 1, size( dbs(d)%layers )
+          if( .not. layer_frozen( dbs(d)%layers(l) ) ) cycle
+          if( thaw_all ) then
+             call layer_thaw( dbs(d)%layers(l) )
+          else if( dag_next_use( dbs(d), l, cur_line ) == cur_line ) then
+             call layer_thaw( dbs(d)%layers(l) )
+          end if
+       end do
+    end do
+    if( budget < 0 ) return
+    do
+       total = 0; oldest = huge(oldest); bd = 0; bl = 0; far = -1
+       do d = 1, min( ndb, size(dbs) )
+          if( .not. allocated( dbs(d)%layers ) ) cycle
+          do l = 1, size( dbs(d)%layers )
+             pb = layer_plain_payload( dbs(d)%layers(l) )
+             if( pb <= 0 ) cycle
+             total = total + pb
+             if( pb < 1048576_int64 ) cycle                          !> not worth a page codec
+             if( dbs(d)%layers(l)%frozen_skip ) cycle                 !> froze nothing last time
+             nu = dag_next_use( dbs(d), l, cur_line )
+             if( nu == cur_line ) cycle
+             if( nu > far .or. ( nu == far .and. dbs(d)%layers(l)%last_use < oldest ) ) then
+                far = nu; oldest = dbs(d)%layers(l)%last_use; bd = d; bl = l
+             end if
+          end do
+       end do
+       if( total <= budget .or. bd == 0 ) exit
+       associate( L_ => dbs(bd)%layers(bl) )
+         pb = layer_plain_payload( L_ )
+         call CompactFreeze( L_%compact )
+         if( allocated( L_%cextra ) ) then
+            do l = 1, size( L_%cextra )
+               call CompactFreeze( L_%cextra(l) )
+            end do
+         end if
+         if( layer_plain_payload( L_ ) >= pb ) L_%frozen_skip = .true.   !> incompressible / hot
+       end associate
+    end do
+  end subroutine enforce_entropy_budget
+
+  !> K_TOPO_* code of a box-level topological selector keyword, 0 for anything else.
+  integer(kind=int64) function topo_select_code( op ) result(c)
+    character(len=*), intent(in) :: op
+    select case( trim(op) )
+    case('INTERACT');                    c = K_TOPO_INTERACT
+    case('NOT_INTERACT');                c = K_TOPO_NOT_INTERACT
+    case('CUT');                         c = K_TOPO_CUT
+    case('NOT_CUT');                     c = K_TOPO_NOT_CUT
+    case('TOUCH');                       c = K_TOPO_TOUCH
+    case('NOT_TOUCH');                   c = K_TOPO_NOT_TOUCH
+    case('INSIDE');                      c = K_TOPO_INSIDE
+    case('NOT_INSIDE');                  c = K_TOPO_NOT_INSIDE
+    case('OUTSIDE');                     c = K_TOPO_OUTSIDE
+    case('NOT_OUTSIDE');                 c = K_TOPO_NOT_OUTSIDE
+    case('INSIDE_EDGE');                 c = K_TOPO_INSIDE_EDGE
+    case('NOT_INSIDE_EDGE');             c = K_TOPO_NOT_INSIDE_EDGE
+    case('OUTSIDE_EDGE');                c = K_TOPO_OUTSIDE_EDGE
+    case('NOT_OUTSIDE_EDGE');            c = K_TOPO_NOT_OUTSIDE_EDGE
+    case('COINCIDENT_INSIDE_EDGE');      c = K_TOPO_COINCIDENT_INSIDE_EDGE
+    case('NOT_COINCIDENT_INSIDE_EDGE');  c = K_TOPO_NOT_COINCIDENT_INSIDE_EDGE
+    case('COINCIDENT_OUTSIDE_EDGE');     c = K_TOPO_COINCIDENT_OUTSIDE_EDGE
+    case('NOT_COINCIDENT_OUTSIDE_EDGE'); c = K_TOPO_NOT_COINCIDENT_OUTSIDE_EDGE
+    case('EQUAL');                       c = K_TOPO_EQUAL
+    case('NOT_EQUAL');                   c = K_TOPO_NOT_EQUAL
+    case('DISJOINT');                    c = K_TOPO_DISJOINT
+    case('NOT_DISJOINT');                c = K_TOPO_NOT_DISJOINT
+    case('MEET');                        c = K_TOPO_MEET
+    case('NOT_MEET');                    c = K_TOPO_NOT_MEET
+    case('OVERLAPS');                    c = K_TOPO_OVERLAPS
+    case('NOT_OVERLAPS');                c = K_TOPO_NOT_OVERLAPS
+    case('COVERS');                      c = K_TOPO_COVERS
+    case('NOT_COVERS');                  c = K_TOPO_NOT_COVERS
+    case('COVEREDBY');                   c = K_TOPO_COVEREDBY
+    case('NOT_COVEREDBY');               c = K_TOPO_NOT_COVEREDBY
+    case('CONTAINS');                    c = K_TOPO_CONTAINS
+    case('NOT_CONTAINS');                c = K_TOPO_NOT_CONTAINS
+    case default;                        c = 0
+    end select
+  end function topo_select_code
 
   logical function mem_report_on()
     character(len=8) :: ev
@@ -2923,9 +3229,9 @@ contains
     type(Design), intent(in), target :: dbs(:)
     integer, intent(in) :: ndb
     integer(kind=int64), intent(in) :: budget_total
-    integer(kind=int64) :: tw, tc, rw, bx, nl
-    integer :: d, l
-    tw = 0; tc = 0; rw = 0; bx = 0; nl = 0
+    integer(kind=int64) :: tw, tc, rw, bx, nl, cb, vm, rss
+    integer :: d, l, ip
+    tw = 0; tc = 0; rw = 0; bx = 0; nl = 0; cb = 0
     do d = 1, min( ndb, size(dbs) )
        if( .not. allocated( dbs(d)%layers ) ) cycle
        do l = 1, size( dbs(d)%layers )
@@ -2934,12 +3240,20 @@ contains
             if( L_%is_tcold ) tc = tc + TrapColdBytes( L_%tcold )
             if( allocated( L_%raw_x ) ) rw = rw + 8_int64 * size( L_%raw_x, kind=int64 )
             bx = bx + LayerExpandedBytes( L_ )
-            if( allocated( L_%traps ) .or. L_%is_tcold .or. L_%n_used > 0 ) nl = nl + 1
+            if( L_%is_compact .or. L_%compact_shadow ) cb = cb + CompactBytes( L_%compact )
+            if( allocated( L_%cextra ) ) then
+               do ip = 1, size( L_%cextra )
+                  cb = cb + CompactBytes( L_%cextra(ip) )
+               end do
+            end if
+            if( allocated( L_%traps ) .or. L_%is_tcold .or. L_%n_used > 0 .or. L_%is_compact ) nl = nl + 1
           end associate
        end do
     end do
-    write(*,'(A,I0,A,5(F0.2,A),I0)') 'MEMREPORT layers=', nl, ' traps_warm=', tw/1.0d9, ' GB cold=', tc/1.0d9, &
-         ' GB raw=', rw/1.0d9, ' GB boxes=', bx/1.0d9, ' GB counted=', budget_total/1.0d9, ' GB', 0
+    call ReadProcessMemoryUsage( vm, rss )
+    write(*,'(A,I0,A,7(F0.2,A))') 'MEMREPORT layers=', nl, ' traps_warm=', tw/1.0d9, ' GB cold=', tc/1.0d9, &
+         ' GB raw=', rw/1.0d9, ' GB boxes=', bx/1.0d9, ' GB compact=', cb/1.0d9, ' GB counted=', budget_total/1.0d9, &
+         ' GB rss=', rss*1024.0d0/1.0d9, ' GB'
   end subroutine mem_report
 
   !> True for the dummy operand of unary ops: `nothing` or `<db>:nothing` (any db name,
@@ -2976,6 +3290,47 @@ contains
     end if
   end function layer_has_output_ext
 
+  subroutine dag_note_use( key, line_no )
+    character(len=*), intent(in) :: key
+    integer, intent(in) :: line_no
+    character(len=128), allocatable :: k2(:)
+    integer, allocatable :: l2(:)
+    if( .not. allocated( dag_use_key ) ) then
+       allocate( dag_use_key(256), dag_use_line(256) )
+       n_dag_uses = 0
+    end if
+    if( n_dag_uses == size( dag_use_key ) ) then
+       allocate( k2( 2*n_dag_uses ), l2( 2*n_dag_uses ) )
+       k2(1:n_dag_uses) = dag_use_key(1:n_dag_uses)
+       l2(1:n_dag_uses) = dag_use_line(1:n_dag_uses)
+       call move_alloc( k2, dag_use_key )
+       call move_alloc( l2, dag_use_line )
+    end if
+    n_dag_uses = n_dag_uses + 1
+    dag_use_key(n_dag_uses) = key
+    dag_use_line(n_dag_uses) = line_no
+  end subroutine dag_note_use
+
+  !> First CTR line >= cur_line reading layer l of design d (huge if none). Memory/output
+  !> layers are named MTL_<ctr name> internally, so both spellings are tried.
+  integer function dag_next_use( dsg, l, cur_line ) result(nu)
+    type(Design), intent(in) :: dsg
+    integer, intent(in) :: l, cur_line
+    character(len=128) :: k1, k2
+    integer :: i
+    nu = huge(nu)
+    if( .not. allocated( dag_use_key ) .or. .not. allocated( dsg%designName ) ) return
+    k1 = trim(dsg%designName)//':'//trim(dsg%layerNames(l))
+    k2 = k1
+    if( len_trim( dsg%layerNames(l) ) > 4 ) then
+       if( dsg%layerNames(l)(1:4) == 'MTL_' ) k2 = trim(dsg%designName)//':'//trim(dsg%layerNames(l)(5:))
+    end if
+    do i = 1, n_dag_uses
+       if( dag_use_line(i) < cur_line .or. dag_use_line(i) >= nu ) cycle
+       if( dag_use_key(i) == k1 .or. dag_use_key(i) == k2 ) nu = dag_use_line(i)
+    end do
+  end function dag_next_use
+
   subroutine dag_record_ref( tok, line_no, last_use, db_refs )
     character(len=*), intent(in) :: tok
     integer, intent(in) :: line_no
@@ -2992,6 +3347,7 @@ contains
     db_part = tok(1:c-1)
     lyr_part = trim(tok(c+1:))
     if( lyr_part == 'nothing' ) return
+    call dag_note_use( trim(tok), line_no )
     call hash_get( last_use, trim(tok), prev, found )
     if( .not. found .or. line_no > prev ) then
        call hash_put( last_use, trim(tok), line_no, ins )
@@ -3051,6 +3407,7 @@ contains
     character(len=4096) :: raw, line, rest
     character(len=256) :: kw, sub, t1, t2, t3
     logical :: ins
+    n_dag_uses = 0
     call hash_create( last_use, 1024 )
     call hash_create( db_refs, 64 )
     call hash_create( whole_db, 64 )
@@ -3144,6 +3501,7 @@ contains
     call hash_get( last_use, trim(ctr_key), last_u, found )
     if( .not. found ) last_u = 0
     if( cur_line < last_u ) return
+    call layer_thaw( dbs(db_idx)%layers(layer_idx) )
     associate( L => dbs(db_idx)%layers(layer_idx) )
       if( dbs(db_idx)%design_direction == DESIGN_DIRECTION_OUTPUT ) then
          if( has_flush ) then

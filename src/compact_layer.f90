@@ -29,6 +29,8 @@ module CompactLayerModule
   use CommonModule, only: K_COORDINATE_KIND
   use GeometryModule, only: Box
   use ProfilerModule, only: PhaseBegin, PhaseEnd
+  use GeomBackendModule, only: K_SCHEME_PLAIN, K_GB_LANES, GeomBlock, gb_encode_block, &
+       gb_pack_payload, gb_unpack_payload, gb_put_bits, gb_require_plain
   use omp_lib
   implicit none
   private
@@ -62,6 +64,17 @@ module CompactLayerModule
      logical :: wide = .false.
      integer(kind=int32), allocatable :: sid(:)
      integer(kind=int64), allocatable :: sidpack(:)
+     !> computable-form scheme of the block payloads (GeomBackendModule: 0 = plain; the FHE
+     !> ids are reserved). Headers (blk_base, blk_bitoff, blk_width, blk_mbr, n) are public.
+     integer(kind=int32) :: scheme = K_SCHEME_PLAIN
+     !> at-rest entropy form (compact_entropy.f90): when frozen, packed(:) is released and the
+     !> payload lives in zbuf as zstd pages of varint deltas; ops must thaw first.
+     logical :: frozen = .false.
+     integer(kind=int64) :: zpage = 0                    !< blocks per entropy page
+     integer(kind=int64) :: npacked = 0                  !< size(packed) to restore
+     integer(kind=int64), allocatable :: zoff(:)         !< npages+1, 0-based byte offsets
+     integer(kind=int64), allocatable :: zraw(:)         !< raw (varint) bytes per page
+     integer(kind=int8),  allocatable :: zbuf(:)
   end type CompactLayer
 
   interface
@@ -455,24 +468,23 @@ contains
   !> Hot -> cold: per block, base key + fixed-width deltas. Drops the hot keys.
   subroutine CompactPack(cl)
     type(CompactLayer), intent(inout) :: cl
-    integer(kind=int64) :: k, i, i0, i1, d, dmax, nbits, pos, word, off
-    integer(kind=int32) :: w
+    integer(kind=int64) :: k, i, i0, i1, nbits, pos
+    type(GeomBlock) :: blk
     if (.not. allocated(cl%keys)) return
     if (allocated(cl%blk_base)) deallocate(cl%blk_base)
     if (allocated(cl%blk_bitoff)) deallocate(cl%blk_bitoff)
     if (allocated(cl%blk_width)) deallocate(cl%blk_width)
     if (allocated(cl%packed)) deallocate(cl%packed)
+    call gb_require_plain(cl%scheme, 'CompactPack')
     allocate(cl%blk_base(cl%nblk), cl%blk_bitoff(cl%nblk + 1), cl%blk_width(cl%nblk))
-    !$omp parallel do private(i, i0, i1, dmax) schedule(static)
+    ! per block: keys -> computable block (delta lanes, width) through the backend
+    !$omp parallel do private(i0, i1, blk) schedule(static)
     do k = 1, cl%nblk
        i0 = (k - 1) * K_CL_BLOCK + 1
        i1 = min(cl%n, k * K_CL_BLOCK)
-       cl%blk_base(k) = cl%keys(i0)
-       dmax = 0
-       do i = i0 + 1, i1
-          dmax = max(dmax, cl%keys(i) - cl%keys(i - 1))
-       end do
-       cl%blk_width(k) = int(bit_length(dmax), int8)
+       call gb_encode_block(cl%keys(i0:i1), i1 - i0 + 1, blk)
+       cl%blk_base(k) = blk%base
+       cl%blk_width(k) = int(blk%width, int8)
     end do
     cl%blk_bitoff(1) = 0
     do k = 1, cl%nblk
@@ -485,20 +497,12 @@ contains
     cl%packed = 0
     ! blocks start at arbitrary bit offsets, so neighbouring blocks may share a word:
     ! write each block's first and last (shared) words atomically, interior words directly.
-    !$omp parallel do private(i, i0, i1, d, w, pos, word, off) schedule(static)
+    !$omp parallel do private(i0, i1, blk) schedule(static)
     do k = 1, cl%nblk
        i0 = (k - 1) * K_CL_BLOCK + 1
        i1 = min(cl%n, k * K_CL_BLOCK)
-       w = int(cl%blk_width(k), int32)
-       if (w == 0) cycle
-       pos = cl%blk_bitoff(k)
-       do i = i0 + 1, i1
-          d = cl%keys(i) - cl%keys(i - 1)
-          word = pos / 64 + 1
-          off = mod(pos, 64_int64)
-          call put_bits(cl%packed, word, off, d, w)
-          pos = pos + w
-       end do
+       call gb_encode_block(cl%keys(i0:i1), i1 - i0 + 1, blk)
+       call gb_pack_payload(blk, cl%packed, cl%blk_bitoff(k))
     end do
     deallocate(cl%keys)
     if (cl%wide) then
@@ -509,58 +513,29 @@ contains
           !$omp parallel do private(pos) schedule(static)
           do i = 1, cl%n
              pos = (i - 1) * cl%sbits
-             call put_bits(cl%sidpack, pos / 64 + 1, mod(pos, 64_int64), int(cl%sid(i), int64), cl%sbits)
+             call gb_put_bits(cl%sidpack, pos / 64 + 1, mod(pos, 64_int64), int(cl%sid(i), int64), cl%sbits)
           end do
        end if
        deallocate(cl%sid)
     end if
   end subroutine CompactPack
 
-  subroutine put_bits(buf, word, off, v, w)
-    integer(kind=int64), intent(inout) :: buf(:)
-    integer(kind=int64), intent(in) :: word, off, v
-    integer(kind=int32), intent(in) :: w
-    integer(kind=int64) :: lo, hi
-    lo = shiftl(v, int(off))
-    !$omp atomic update
-    buf(word) = ior(buf(word), lo)
-    if (off + w > 64) then
-       hi = shiftr(v, int(64 - off))
-       !$omp atomic update
-       buf(word + 1) = ior(buf(word + 1), hi)
-    end if
-  end subroutine put_bits
-
   !> Cold -> hot (keeps the cold form unless drop_cold).
   subroutine CompactUnpack(cl, drop_cold)
     type(CompactLayer), intent(inout) :: cl
     logical, intent(in), optional :: drop_cold
-    integer(kind=int64) :: k, i, i0, i1, pos, word, off, v, mask
-    integer(kind=int32) :: w
+    integer(kind=int64) :: k, i, i0, i1
     if (allocated(cl%keys)) return
+    if (cl%frozen) error stop "CompactUnpack: layer is in the at-rest entropy form (thaw first)"
     if (.not. allocated(cl%blk_base)) error stop "CompactUnpack: no cold form"
+    call gb_require_plain(cl%scheme, 'CompactUnpack')
     allocate(cl%keys(cl%n))
-    !$omp parallel do private(i, i0, i1, w, pos, word, off, v, mask) schedule(static)
+    !$omp parallel do private(i0, i1) schedule(static)
     do k = 1, cl%nblk
        i0 = (k - 1) * K_CL_BLOCK + 1
        i1 = min(cl%n, k * K_CL_BLOCK)
-       w = int(cl%blk_width(k), int32)
-       cl%keys(i0) = cl%blk_base(k)
-       mask = shiftl(1_int64, w) - 1_int64
-       pos = cl%blk_bitoff(k)
-       do i = i0 + 1, i1
-          if (w == 0) then
-             v = 0
-          else
-             word = pos / 64 + 1
-             off = mod(pos, 64_int64)
-             v = shiftr(cl%packed(word), int(off))
-             if (off + w > 64) v = ior(v, shiftl(cl%packed(word + 1), int(64 - off)))
-             v = iand(v, mask)
-          end if
-          cl%keys(i) = cl%keys(i - 1) + v
-          pos = pos + w
-       end do
+       call gb_unpack_payload(cl%packed, cl%blk_bitoff(k), int(cl%blk_width(k), int32), &
+            cl%blk_base(k), i1 - i0 + 1, cl%keys(i0:i1))
     end do
     if (cl%wide) then
        allocate(cl%sid(cl%n))
@@ -585,10 +560,12 @@ contains
     integer(kind=int64), intent(in) :: kb0, kb1
     type(Box), intent(inout) :: boxes(:)
     integer(kind=int64), intent(out) :: nout
-    integer(kind=int64) :: k, i, i0, i1, pos, word, off, v, mask, key, smask
-    integer(kind=int32) :: w
+    integer(kind=int64) :: k, i, i0, i1, smask
+    integer(kind=int64) :: kt(K_GB_LANES)
     nout = 0
     if (kb0 > kb1 .or. kb0 < 1 .or. kb1 > cl%nblk) return
+    if (cl%frozen) error stop "CompactDecodeBlocks: layer is in the at-rest entropy form (thaw first)"
+    if (cl%scheme /= K_SCHEME_PLAIN) call gb_require_plain(cl%scheme, 'CompactDecodeBlocks')
     smask = shiftl(1_int64, cl%sbits) - 1_int64
     if (allocated(cl%keys)) then
        i0 = (kb0 - 1) * K_CL_BLOCK + 1
@@ -602,26 +579,11 @@ contains
     do k = kb0, kb1
        i0 = (k - 1) * K_CL_BLOCK + 1
        i1 = min(cl%n, k * K_CL_BLOCK)
-       w = int(cl%blk_width(k), int32)
-       mask = shiftl(1_int64, w) - 1_int64
-       pos = cl%blk_bitoff(k)
-       key = cl%blk_base(k)
-       nout = nout + 1
-       call decode_at(cl, key, i0, boxes(nout))
-       do i = i0 + 1, i1
-          if (w == 0) then
-             v = 0
-          else
-             word = pos / 64 + 1
-             off = mod(pos, 64_int64)
-             v = shiftr(cl%packed(word), int(off))
-             if (off + w > 64) v = ior(v, shiftl(cl%packed(word + 1), int(64 - off)))
-             v = iand(v, mask)
-          end if
-          key = key + v
-          pos = pos + w
+       call gb_unpack_payload(cl%packed, cl%blk_bitoff(k), int(cl%blk_width(k), int32), &
+            cl%blk_base(k), i1 - i0 + 1, kt)
+       do i = i0, i1
           nout = nout + 1
-          call decode_at(cl, key, i, boxes(nout))
+          call decode_at(cl, kt(i - i0 + 1), i, boxes(nout))
        end do
     end do
   end subroutine CompactDecodeBlocks
@@ -857,6 +819,10 @@ contains
     dst%wide = src%wide
     if (allocated(src%sid)) call move_alloc(src%sid, dst%sid)
     if (allocated(src%sidpack)) call move_alloc(src%sidpack, dst%sidpack)
+    dst%scheme = src%scheme; dst%frozen = src%frozen; dst%zpage = src%zpage; dst%npacked = src%npacked
+    if (allocated(src%zoff)) call move_alloc(src%zoff, dst%zoff)
+    if (allocated(src%zraw)) call move_alloc(src%zraw, dst%zraw)
+    if (allocated(src%zbuf)) call move_alloc(src%zbuf, dst%zbuf)
     call CompactRelease(src)
   end subroutine CompactMove
 
@@ -872,7 +838,11 @@ contains
     if (allocated(cl%blk_mbr)) deallocate(cl%blk_mbr)
     if (allocated(cl%sid)) deallocate(cl%sid)
     if (allocated(cl%sidpack)) deallocate(cl%sidpack)
+    if (allocated(cl%zoff)) deallocate(cl%zoff)
+    if (allocated(cl%zraw)) deallocate(cl%zraw)
+    if (allocated(cl%zbuf)) deallocate(cl%zbuf)
     cl%n = 0; cl%n_input = 0; cl%nblk = 0; cl%grid = 1; cl%cbits = 0; cl%sbits = 0; cl%wide = .false.
+    cl%scheme = K_SCHEME_PLAIN; cl%frozen = .false.; cl%zpage = 0; cl%npacked = 0
   end subroutine CompactRelease
 
   !> Bytes held (hot + cold + index + shape table).
@@ -886,6 +856,7 @@ contains
     if (allocated(cl%shape_w)) nb = nb + 8 * size(cl%shape_w, kind=int64)
     if (allocated(cl%sid)) nb = nb + 4 * size(cl%sid, kind=int64)
     if (allocated(cl%sidpack)) nb = nb + 8 * size(cl%sidpack, kind=int64)
+    if (allocated(cl%zbuf)) nb = nb + size(cl%zbuf, kind=int64) + 16 * size(cl%zoff, kind=int64)
   end function CompactBytes
 
   subroutine CompactPrintStats(cl, label)

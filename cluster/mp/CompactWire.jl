@@ -120,7 +120,8 @@ ra(T, r, p, m) = m == 0 ? T[] : ltoh.(collect(reinterpret(T, r.b[p+1:p+sizeof(T)
 function wire_info(b::Vector{UInt8})
     length(b) >= HDR && b[1:4] == MAGIC || error("not a CLW1 buffer")
     r = Rd(b)
-    (version = r32(r, 4), form = r32(r, 8), wide = (r32(r, 12) & 1) == 1, n = r64(r, 16), n_input = r64(r, 24),
+    (version = r32(r, 4), form = r32(r, 8), wide = (r32(r, 12) & 1) == 1,
+     scheme = (r32(r, 12) >> 8) & 0xff, n = r64(r, 16), n_input = r64(r, 24),
      ox = r64(r, 32), oy = r64(r, 40), grid = r64(r, 48), cbits = r32(r, 56), sbits = r32(r, 60),
      nshape = r64(r, 64), nblk = r64(r, 72), npacked = r64(r, 80), nsid = r64(r, 88), bytes = length(b))
 end
@@ -137,6 +138,7 @@ end
 function decode_layer(b::Vector{UInt8})
     h = wire_info(b); r = Rd(b); n = Int(h.n)
     h.version == 1 || error("unsupported CLW version $(h.version)")
+    h.scheme == 0 || error("CLW1 block scheme $(h.scheme) (encrypted) needs its backend; only plain (0) is supported")
     n == 0 && return Matrix{Int32}(undef, 4, 0)
     if h.form == 2
         return reshape(ra(Int32, r, HDR, 4n), 4, n)

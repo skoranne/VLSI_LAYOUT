@@ -115,6 +115,7 @@ module DesignModule
      logical                :: is_compact = .false.
      integer(kind=c_int)    :: compact_state = 0  !> layerState bits valid after expand (HEAL)
      integer(kind=int64)    :: last_use = 0       !> op counter of the last use (LRU for the budget)
+     logical                :: frozen_skip = .false. !> entropy tier: freezing gained nothing, skip
      !> Shadow: after LayerExpand the cold form is kept (3-5 B/box) with the count and content
      !> hash of the expanded boxes. LayerCompact reuses it when the boxes are unchanged
      !> (same count and hash), so re-compacting an input layer costs nothing.
@@ -1213,9 +1214,11 @@ contains
 
   !> Box form -> compact (cold, bit-packed) form; frees boxes, tree and pnum table.
   !> No-op for small layers or when the layer cannot be encoded exactly.
-  subroutine LayerCompact( L, min_boxes )
+  subroutine LayerCompact( L, min_boxes, lossless )
     type(Layer), intent(inout), target :: L
     integer(kind=int64), intent(in), optional :: min_boxes
+    !> lossless: keep the Box form when the compact encoding would drop duplicate boxes
+    logical, intent(in), optional :: lossless
     integer(kind=int64) :: nmin
     integer :: status
     integer(kind=c_int) :: keep_state
@@ -1243,6 +1246,9 @@ contains
     end if
     tp = PhaseBegin('compact.encode')
     call CompactEncode( L%layer_boxes(1:L%n_used), L%n_used, L%compact, status )
+    if( status == 0 .and. present(lossless) ) then
+       if( lossless .and. L%compact%n /= L%n_used ) status = 4      !> duplicates would be lost
+    end if
     if( status /= 0 ) then
        call CompactRelease( L%compact )
        call PhaseEnd('compact.encode', tp, 0_int64)

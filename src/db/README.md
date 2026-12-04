@@ -157,13 +157,20 @@ with one MBR per block. When `2*cbits + sbits > 62`, the layer switches to a wid
 that keeps the shape ids in a separate stream.
 
 **Operations** (`MAGPARSER_COMPACT_LAYERS=1`):
-- Layers are compacted when they finish loading, expanded when an op needs them, and kept
-  within `MAGPARSER_COMPACT_BUDGET_GB` by an LRU.
+- Layers are compacted when they finish loading (a MAG design's KLBIN layers are loaded,
+  checked and compacted one at a time), expanded when an op needs them, and kept within
+  `MAGPARSER_COMPACT_BUDGET_GB` (default 16 GB; smaller budgets save memory but can move band
+  seams, see `../COMPRESSED_GEOMETRY.md`) by evicting the expanded layer whose next use
+  in the CTR is farthest away. Budget compaction is lossless only: a layer whose encoding
+  would drop duplicate boxes stays expanded.
 - An expanded layer keeps its packed copy. If the layer is unchanged, re-compacting it
   costs nothing.
 - `src/band_exec.f90` runs these ops in y-bands over compact inputs, so whole layers are
   never expanded: `+ * @ ~ ! ^`, GROW and SIZE (with a halo), and INTERACT when A is
-  healed.
+  healed. Every other box-level selector, including the `*_EDGE` ops, runs by owner band
+  (`BandedSelect`: each A box is decided once, in the band holding its y1, against the B
+  boxes within 2 units of it), which gives exactly the unbanded result. ASSERT_ZERO on a
+  compact layer only counts. See `../COMPRESSED_GEOMETRY.md`.
 - Band size is set by `MAGPARSER_BAND_BOXES` (default 48M; 0 turns banding off) or by
   `var band_boxes N` in the CTR. Banded outputs above `MAGPARSER_BAND_MERGE_MAX` boxes
   (default 400M) stay multi-part.
