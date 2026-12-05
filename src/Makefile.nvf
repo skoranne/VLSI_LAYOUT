@@ -247,9 +247,11 @@ test_layout_files.exe: test_layout_files.f90 viewer_tiles.o $(LIBRARY) db/liblay
 	$(FORTRAN_COMPILER) $(FCFLAGS) test_layout_files.f90 viewer_tiles.o $(LIBRARY) -o $@ $(LDFLAGS) $(LDLIBS)
 viewer_tiles.o: viewer_tiles.f90 $(LIBRARY)
 	$(FORTRAN_COMPILER) $(FCFLAGS) -c viewer_tiles.f90 -o $@
+db/oas_nets.o: db/oas_nets.cpp db/oas_nets.hpp db/def_oasis_schema.hpp db/layoutdb_internal.hpp
+	g++ -O2 -std=c++17 -c $< -o $@ -Idb
 include viewer_ui.mk
-MAGVIEWER.exe: magviewer.f90 $(LIBRARY) viewer_gl.o viewer_font.o viewer_tiles.o $(UI_OBJS) db/liblayoutdb.a
-	$(FORTRAN_COMPILER) $(FCFLAGS) magviewer.f90 viewer_font.o viewer_tiles.o $(LIBRARY) viewer_gl.o $(UI_OBJS) $(GLFW_LIB) $(LIBGL) $(UI_LIBS) -ldl -lm -o MAGVIEWER.exe $(LDFLAGS) $(LDLIBS)
+MAGVIEWER.exe: magviewer.f90 $(LIBRARY) viewer_gl.o viewer_font.o viewer_tiles.o $(UI_OBJS) db/oas_nets.o db/liblayoutdb.a
+	$(FORTRAN_COMPILER) $(FCFLAGS) magviewer.f90 viewer_font.o viewer_tiles.o $(LIBRARY) viewer_gl.o $(UI_OBJS) db/oas_nets.o $(GLFW_LIB) $(LIBGL) $(UI_LIBS) -ldl -lm -o MAGVIEWER.exe $(LDFLAGS) $(LDLIBS)
 
 # Any-angle exact kernel unit tests
 test_wide_int.exe: test_wide_int.o $(LIBRARY)

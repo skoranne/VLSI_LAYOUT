@@ -90,6 +90,17 @@ module DrawUsingOpenGL
   logical :: err_on = .true.
   character(len=512), public :: err_file = ''
 
+  !> Data-lake nets (DEF_NETREC / DEF_NET). flags bit 0 special,1 clock,2 power,3 ground,4 critical.
+  integer, public :: n_nets = 0
+  character(len=256), allocatable :: net_name(:), net_use(:)
+  integer, allocatable :: net_flags(:), net_nconn(:), net_idv(:)
+  logical, allocatable :: net_sel(:)
+  logical, public :: nets_show_special = .true., nets_show_clock = .true.
+  logical, public :: nets_show_power = .true., nets_show_ground = .true., nets_show_signal = .true.
+  logical, public :: nets_show_critical_only = .false.
+  integer, public :: net_cur = 0
+  character(len=512), public :: net_file = ''
+
   integer, parameter, public :: K_MAX_OPENGL_CAPACITY = 500000
   real(c_double), parameter  :: K_AUTO_LOD_ZOOM_RATIO = 0.015_c_double
 
@@ -167,6 +178,50 @@ module DrawUsingOpenGL
        character(kind=c_char), intent(out) :: buf(*)
        integer(c_int32_t), value :: n
      end function fnx_error
+  end interface
+  interface
+     integer(c_int32_t) function oas_nets_open(path) bind(C, name="oas_nets_open")
+       import :: c_char, c_int32_t
+       character(kind=c_char), intent(in) :: path(*)
+     end function oas_nets_open
+     integer(c_int32_t) function oas_nets_count() bind(C, name="oas_nets_count")
+       import :: c_int32_t
+     end function oas_nets_count
+     type(c_ptr) function oas_nets_name_c(i) bind(C, name="oas_nets_name")
+       import :: c_ptr, c_int32_t
+       integer(c_int32_t), value :: i
+     end function oas_nets_name_c
+     type(c_ptr) function oas_nets_use_c(i) bind(C, name="oas_nets_use")
+       import :: c_ptr, c_int32_t
+       integer(c_int32_t), value :: i
+     end function oas_nets_use_c
+     integer(c_int32_t) function oas_nets_flags(i) bind(C, name="oas_nets_flags")
+       import :: c_int32_t
+       integer(c_int32_t), value :: i
+     end function oas_nets_flags
+     integer(c_int64_t) function oas_nets_id(i) bind(C, name="oas_nets_id")
+       import :: c_int32_t, c_int64_t
+       integer(c_int32_t), value :: i
+     end function oas_nets_id
+     integer(c_int32_t) function oas_nets_nconn(i) bind(C, name="oas_nets_nconn")
+       import :: c_int32_t
+       integer(c_int32_t), value :: i
+     end function oas_nets_nconn
+     subroutine oas_nets_close() bind(C, name="oas_nets_close")
+     end subroutine oas_nets_close
+     integer(c_int32_t) function oas_nets_error(buf, n) bind(C, name="oas_nets_error")
+       import :: c_char, c_int32_t
+       character(kind=c_char), intent(out) :: buf(*)
+       integer(c_int32_t), value :: n
+     end function oas_nets_error
+     integer(c_int32_t) function oas_nets_mark_critical_file(path) bind(C, name="oas_nets_mark_critical_file")
+       import :: c_char, c_int32_t
+       character(kind=c_char), intent(in) :: path(*)
+     end function oas_nets_mark_critical_file
+     integer(c_int32_t) function oas_nets_mark_critical_cmd(cmd, oas_path) bind(C, name="oas_nets_mark_critical_cmd")
+       import :: c_char, c_int32_t
+       character(kind=c_char), intent(in) :: cmd(*), oas_path(*)
+     end function oas_nets_mark_critical_cmd
   end interface
 
 
@@ -277,6 +332,19 @@ module DrawUsingOpenGL
        character(kind=c_char), intent(in) :: label(*)
        real(c_float), value :: r, g, b
      end subroutine viewer_ui_set_layer
+     subroutine viewer_ui_set_net_count(n) bind(C, name="viewer_ui_set_net_count")
+       import :: c_int
+       integer(c_int), value :: n
+     end subroutine viewer_ui_set_net_count
+     subroutine viewer_ui_set_net(i, name, nn, use, nu, flags, nconn, selected) bind(C, name="viewer_ui_set_net")
+       import :: c_int, c_char
+       integer(c_int), value :: i, nn, nu, flags, nconn, selected
+       character(kind=c_char), intent(in) :: name(*), use(*)
+     end subroutine viewer_ui_set_net
+     subroutine viewer_ui_set_net_filters(sp, ck, pw, gd, sg, co, crit_count) bind(C, name="viewer_ui_set_net_filters")
+       import :: c_int
+       integer(c_int), value :: sp, ck, pw, gd, sg, co, crit_count
+     end subroutine viewer_ui_set_net_filters
      subroutine viewer_ui_set_view(x1, y1, x2, y2, um_per_px, cx, cy, in_view, boxes, frame_ms, hover, nh) &
           bind(C, name="viewer_ui_set_view")
        import :: c_double, c_int, c_long_long, c_char
@@ -833,6 +901,84 @@ contains
     call RenderChipBox()
     call RenderErrorMarkers(cam)
   end subroutine RenderMainViewport
+
+  function cptr_to_fstr(p, maxn) result(s)
+    type(c_ptr), intent(in) :: p
+    integer, intent(in), optional :: maxn
+    character(len=256) :: s
+    character(kind=c_char), pointer :: c(:)
+    integer :: i, n, lim
+    s = ''
+    if (.not. c_associated(p)) return
+    lim = 256; if (present(maxn)) lim = maxn
+    call c_f_pointer(p, c, [lim])
+    n = 0
+    do i = 1, lim
+       if (c(i) == c_null_char) exit
+       n = i
+    end do
+    do i = 1, min(n, len(s))
+       s(i:i) = c(i)
+    end do
+  end function cptr_to_fstr
+
+  subroutine LoadNets(path)
+    character(len=*), intent(in) :: path
+    integer(c_int32_t) :: n, i, f
+    character(kind=c_char, len=512) :: eb
+    character(len=1024) :: cmd
+    integer :: ln, nc
+    net_file = trim(path)
+    n = oas_nets_open(trim(path) // c_null_char)
+    if (n < 0) then
+       ln = oas_nets_error(eb, int(len(eb), c_int32_t))
+       write(*,'(A,A)') 'NETS: no net list: ', eb(1:max(0, min(int(ln), len(eb))))
+       n_nets = 0
+       return
+    end if
+    if (allocated(net_name)) deallocate(net_name, net_use, net_flags, net_nconn, net_idv, net_sel)
+    allocate(net_name(max(1,n)), net_use(max(1,n)), net_flags(max(1,n)), net_nconn(max(1,n)), net_idv(max(1,n)), net_sel(max(1,n)))
+    n_nets = n
+    net_sel = .false.
+    do i = 0, n - 1
+       net_name(i+1) = cptr_to_fstr(oas_nets_name_c(i))
+       net_use(i+1)  = cptr_to_fstr(oas_nets_use_c(i))
+       net_flags(i+1) = int(oas_nets_flags(i))
+       net_nconn(i+1) = int(oas_nets_nconn(i))
+       net_idv(i+1) = int(oas_nets_id(i))
+    end do
+    ! Optional STA critical-net marking: MAGVIEWER_STA_CMD may contain %s for the OASIS path.
+    call get_environment_variable('MAGVIEWER_STA_CMD', cmd, length=ln)
+    if (ln > 0) then
+       nc = int(oas_nets_mark_critical_cmd(trim(cmd)//c_null_char, trim(path)//c_null_char))
+       if (nc >= 0) then
+          do i = 0, n - 1
+             net_flags(i+1) = int(oas_nets_flags(i))
+          end do
+          write(*,'(A,I0,A)') 'NETS: STA marked ', nc, ' critical nets'
+       else
+          ln = oas_nets_error(eb, int(len(eb), c_int32_t))
+          write(*,'(A,A)') 'NETS: STA command failed: ', eb(1:max(0,min(int(ln),len(eb))))
+       end if
+    end if
+    call oas_nets_close()
+    write(*,'(A,I0,A)') 'NETS: loaded ', n_nets, ' nets from data lake'
+    call PublishNets()
+  end subroutine LoadNets
+
+  logical function NetVisibleByFilter(i) result(v)
+    integer, intent(in) :: i
+    integer :: f
+    v = .false.
+    if (i < 1 .or. i > n_nets) return
+    f = net_flags(i)
+    if (nets_show_critical_only .and. iand(f, 16) == 0) return
+    if (iand(f, 4) /= 0) then; v = nets_show_power; return; end if
+    if (iand(f, 8) /= 0) then; v = nets_show_ground; return; end if
+    if (iand(f, 2) /= 0) then; v = nets_show_clock; return; end if
+    if (iand(f, 1) /= 0) then; v = nets_show_special; return; end if
+    v = nets_show_signal
+  end function NetVisibleByFilter
 
   !> Read the error OASIS `path` (markers in its own units, scaled to the layout's).
   subroutine LoadErrorMarkers(path)
@@ -1621,7 +1767,79 @@ contains
        do
           cmd_id = viewer_ui_next_command(cmd_kind, cmd_a, cmd_s, int(len(cmd_s), c_int), cmd_ns)
           if (cmd_id == 0_c_int) exit
-          call RunUICommand(int(cmd_kind), cmd_a, cmd_out)
+          cmd_out = 'ok'
+          select case (int(cmd_kind))
+          case (20)  ! net filter: a1=index (0 signal,1 clock,2 power,3 ground,4 special,5 critical-only), a2=on/off
+             select case (nint(cmd_a(1)))
+             case (0); nets_show_signal = cmd_a(2) > 0.5_c_double
+             case (1); nets_show_clock = cmd_a(2) > 0.5_c_double
+             case (2); nets_show_power = cmd_a(2) > 0.5_c_double
+             case (3); nets_show_ground = cmd_a(2) > 0.5_c_double
+             case (4); nets_show_special = cmd_a(2) > 0.5_c_double
+             case (5); nets_show_critical_only = cmd_a(2) > 0.5_c_double
+             end select
+             call PublishNets()
+          case (21)  ! net select: a1=index(0-based), a2=select
+             li = nint(cmd_a(1)) + 1
+             if (li >= 1 .and. li <= n_nets) then
+                net_sel(li) = cmd_a(2) > 0.5_c_double
+                net_cur = li
+                if (iand(net_flags(li),16) /= 0) then
+                   write(cmd_out,'(A,A,A,A,A)') 'net ', trim(net_name(li)), ' use=', trim(net_use(li)), ' [CRITICAL]'
+                else
+                   write(cmd_out,'(A,A,A,A)') 'net ', trim(net_name(li)), ' use=', trim(net_use(li))
+                end if
+                call PublishNets()
+             else
+                cmd_out = 'error: no such net'
+             end if
+          case (22)  ! run STA: a1=1 means path in cmd_s, else use MAGVIEWER_STA_CMD
+             if (n_nets <= 0) then
+                cmd_out = 'error: no nets loaded (open a DEF2OASIS data-lake .oas)'
+             else
+                block
+                   integer(c_int32_t) :: nc2
+                   character(kind=c_char, len=512) :: eb2
+                   character(len=1024) :: scmd
+                   integer :: ln2
+                   nc2 = oas_nets_open(trim(net_file) // c_null_char)
+                   if (nc2 < 0) then
+                      ln2 = int(oas_nets_error(eb2, int(len(eb2), c_int32_t)))
+                      cmd_out = 'error: reopen nets: ' // eb2(1:max(0,min(ln2,len(eb2))))
+                   else
+                      if (nint(cmd_a(1)) == 1 .and. cmd_ns > 0) then
+                         nc2 = oas_nets_mark_critical_file(trim(cmd_s(1:cmd_ns)) // c_null_char)
+                      else
+                         call get_environment_variable('MAGVIEWER_STA_CMD', scmd, length=ln2)
+                         if (ln2 <= 0) then
+                            cmd_out = 'error: set MAGVIEWER_STA_CMD (command; %s = OASIS path) or pass a critical-nets file'
+                            call oas_nets_close()
+                            call viewer_ui_command_done(cmd_id, trim(cmd_out), int(len_trim(cmd_out), c_int))
+                            cycle
+                         end if
+                         nc2 = oas_nets_mark_critical_cmd(trim(scmd)//c_null_char, trim(net_file)//c_null_char)
+                      end if
+                   end if
+                   if (nc2 < 0) then
+                      ln2 = int(oas_nets_error(eb2, int(len(eb2), c_int32_t)))
+                      cmd_out = 'error: STA mark failed: ' // eb2(1:max(0,min(ln2,len(eb2))))
+                      call oas_nets_close()
+                   else
+                      block
+                         integer(c_int32_t) :: ii
+                         do ii = 0_c_int32_t, int(n_nets-1, c_int32_t)
+                            net_flags(ii+1) = int(oas_nets_flags(ii))
+                         end do
+                      end block
+                      call oas_nets_close()
+                      write(cmd_out,'(A,I0,A)') 'marked ', nc2, ' critical nets'
+                      call PublishNets()
+                   end if
+                end block
+             end if
+          case default
+             call RunUICommand(int(cmd_kind), cmd_a, cmd_out)
+          end select
           call viewer_ui_command_done(cmd_id, trim(cmd_out), int(len_trim(cmd_out), c_int))
        end do
        if (should_quit) exit
@@ -1863,6 +2081,21 @@ contains
             layers(i)%color(1), layers(i)%color(2), layers(i)%color(3), merge(1_c_int, 0_c_int, layers(i)%visible))
     end do
   end subroutine PublishLayers
+
+  subroutine PublishNets()
+    integer :: i, crit
+    crit = 0
+    call viewer_ui_set_net_count(int(n_nets, c_int))
+    do i = 1, n_nets
+       if (iand(net_flags(i), 16) /= 0) crit = crit + 1
+       call viewer_ui_set_net(int(i, c_int), trim(net_name(i)), int(len_trim(net_name(i)), c_int), &
+            trim(net_use(i)), int(len_trim(net_use(i)), c_int), int(net_flags(i), c_int), int(net_nconn(i), c_int), &
+            merge(1_c_int, 0_c_int, net_sel(i)))
+    end do
+    call viewer_ui_set_net_filters(merge(1_c_int,0_c_int,nets_show_special), merge(1_c_int,0_c_int,nets_show_clock), &
+         merge(1_c_int,0_c_int,nets_show_power), merge(1_c_int,0_c_int,nets_show_ground), &
+         merge(1_c_int,0_c_int,nets_show_signal), merge(1_c_int,0_c_int,nets_show_critical_only), int(crit, c_int))
+  end subroutine PublishNets
 
   real(real64) function clock_rate_r()
     integer(int64) :: r
@@ -2213,6 +2446,8 @@ program magviewer
      write(*,'(A,I4,2X,A)') '  ', i, trim(drawn_layers(i)%label)
   end do
   if (len_trim(errors_path) > 0) call LoadErrorMarkers(trim(errors_path))
+  ! Load data-lake net list for OASIS (DEF_NETREC). Cheap relative to geometry load.
+  if (is_layoutdb) call LoadNets(trim(filename))
   if (headless_info) then
      do i = 1, num_layers
         call drawn_layers(i)%chunk_cache%init(K_CSI_DEFAULT_CACHE)

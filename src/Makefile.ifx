@@ -194,9 +194,11 @@ test_layout_files.exe: test_layout_files.f90 viewer_tiles.o $(LIBRARY) db/liblay
 	$(LINKER_FC) $(FCFLAGS) test_layout_files.f90 viewer_tiles.o $(LIBRARY) -o $@ $(LDFLAGS) $(LDLIBS)
 viewer_tiles.o: viewer_tiles.f90 $(LIBRARY)
 	$(FC) $(FCFLAGS) -c viewer_tiles.f90 -o $@
+db/oas_nets.o: db/oas_nets.cpp db/oas_nets.hpp db/def_oasis_schema.hpp db/layoutdb_internal.hpp
+	$(CXX) -O2 -std=c++17 -c $< -o $@ -Idb
 include viewer_ui.mk
-MAGVIEWER.exe: magviewer.f90 $(LIBRARY) viewer_gl.o viewer_font.o viewer_tiles.o $(UI_OBJS) db/liblayoutdb.a omp_target_stubs.o
-	$(LINKER_FC) $(FCFLAGS) magviewer.f90 viewer_font.o viewer_tiles.o $(LIBRARY) viewer_gl.o $(UI_OBJS) omp_target_stubs.o -L$(GLFW_LIBDIR) -Wl,-rpath,$(GLFW_LIBDIR) -lglfw -lGL $(UI_LIBS) -ldl -o MAGVIEWER.exe $(LDFLAGS) $(LDLIBS)
+MAGVIEWER.exe: magviewer.f90 $(LIBRARY) viewer_gl.o viewer_font.o viewer_tiles.o $(UI_OBJS) db/oas_nets.o db/liblayoutdb.a omp_target_stubs.o
+	$(LINKER_FC) $(FCFLAGS) magviewer.f90 viewer_font.o viewer_tiles.o $(LIBRARY) viewer_gl.o $(UI_OBJS) db/oas_nets.o omp_target_stubs.o -L$(GLFW_LIBDIR) -Wl,-rpath,$(GLFW_LIBDIR) -lglfw -lGL $(UI_LIBS) -ldl -o MAGVIEWER.exe $(LDFLAGS) $(LDLIBS)
        
 ALL_EXE:    CONVERT.exe test_interaction.exe test_repetition.exe BOOST_XOR_CHECKER.exe generate_bin.exe MAGVIEWER.exe
 

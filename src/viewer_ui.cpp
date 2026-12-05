@@ -82,6 +82,7 @@ namespace {
 
 // ------------------------------------------------------------------ state published by Fortran
 struct LayerInfo { std::string label; float rgb[3] = {1, 1, 1}; bool visible = true; };
+struct NetInfo { std::string name, use; int flags = 0; int nconn = 0; int id = -1; bool selected = false; };
 struct ViewState {
     std::string file, cell, hover, renderer;
     double design[4] = {0, 0, 0, 0};
@@ -95,6 +96,9 @@ struct ViewState {
     double frame_ms = 0;
     long long frame = 0;
     std::vector<LayerInfo> layers;
+    std::vector<NetInfo> nets;
+    bool net_show_special = true, net_show_clock = true, net_show_power = true, net_show_ground = true, net_show_signal = true, net_show_critical_only = false;
+    int net_critical_count = 0;
 };
 std::mutex g_mu;                         // guards g_state, g_cmds, g_chat, g_user_msgs, g_capture
 std::condition_variable g_cv;
@@ -102,7 +106,8 @@ ViewState g_state;
 
 // ------------------------------------------------------------------ commands to Fortran
 enum CmdKind { CMD_SET_VIEW = 1, CMD_FIT = 2, CMD_ZOOM = 3, CMD_CENTER = 4, CMD_LAYER = 5,
-               CMD_ALL_LAYERS = 6, CMD_SOLO = 7, CMD_PLACEMENT_AT = 8, CMD_QUIT = 10, CMD_ERROR = 11 };
+               CMD_ALL_LAYERS = 6, CMD_SOLO = 7, CMD_PLACEMENT_AT = 8, CMD_QUIT = 10, CMD_ERROR = 11,
+               CMD_NET_FILTER = 20, CMD_NET_SELECT = 21, CMD_NET_RUN_STA = 22 };
 struct Cmd {
     int id = 0, kind = 0;
     double a[4] = {0, 0, 0, 0};
@@ -371,6 +376,10 @@ const Tool TOOLS[] = {
                    "x, y the error at that point (micrometres). Returns the error: kind (SHORT, OPEN, GAP, "
                    "PIN_CONFLICT, UNCONNECTED_PIN), both net names, layers, shapes and location.",
      R"({"type":"object","properties":{"index":{"type":"integer"},"step":{"type":"integer"},"x":{"type":"number"},"y":{"type":"number"}}})", false},
+    {"list_nets", "List nets from a loaded DEF2OASIS data-lake OASIS (name, use, flags: special/clock/power/ground/critical, connections). Optional filter: \"critical\", \"clock\", \"power\", \"ground\", \"special\", \"signal\" or a substring.",
+     R"({"type":"object","properties":{"filter":{"type":"string"},"limit":{"type":"integer"}}})", false},
+    {"run_sta", "Run STA critical-net marking. Uses MAGVIEWER_STA_CMD env (command, %s = OASIS path) or marks from an optional critical-nets file path argument.",
+     R"({"type":"object","properties":{"path":{"type":"string"}}})", false},
     {"screenshot", "An image of the layout area as it is drawn now (PNG). Optional path also saves it to a file.",
      R"({"type":"object","properties":{"path":{"type":"string"}}})", false},
     {"notify_user", "Show a message to the user in the MAGVIEWER prompt bar.",
@@ -484,6 +493,31 @@ ToolOut exec_tool(const std::string& name, const json& args) {
             if (f) { f.write(png.data(), (std::streamsize)png.size()); o.text += ", saved to " + p; }
             else o.text += ", could not write " + p;
         }
+    } else if (name == "list_nets") {
+        std::string filt = args.value("filter", std::string());
+        int limit = std::max(1, std::min(5000, (int)args.value("limit", 500)));
+        std::string lf = filt; for (auto& c: lf) c=(char)tolower((unsigned char)c);
+        std::vector<NetInfo> ns; { std::lock_guard<std::mutex> lk(g_mu); ns = g_state.nets; }
+        json arr = json::array(); int n=0;
+        for (size_t i=0;i<ns.size();++i) {
+            const NetInfo& ni = ns[i];
+            bool isCrit=(ni.flags&16)!=0, isClk=(ni.flags&2)!=0, isPw=(ni.flags&4)!=0, isGd=(ni.flags&8)!=0, isSp=(ni.flags&1)!=0;
+            if (!lf.empty()) {
+                bool cat = (lf=="critical"&&isCrit)||(lf=="clock"&&isClk)||(lf=="power"&&isPw)||(lf=="ground"&&isGd)||(lf=="special"&&isSp)||(lf=="signal"&&!isSp&&!isClk);
+                std::string ln=ni.name; for(auto& c:ln)c=(char)tolower((unsigned char)c);
+                if (!cat && ln.find(lf)==std::string::npos) continue;
+            }
+            arr.push_back({{"index",(int)i+1},{"name",ni.name},{"use",ni.use},{"special",isSp},{"clock",isClk},{"power",isPw},{"ground",isGd},{"critical",isCrit},{"connections",ni.nconn},{"selected",ni.selected}});
+            if (++n >= limit) break;
+        }
+        o.text = json({{"count",(int)ns.size()},{"shown",(int)arr.size()},{"nets",arr}}).dump(1);
+    } else if (name == "run_sta") {
+        if (args.contains("path") && args["path"].is_string()) {
+            // mark from file: pass path via command string mechanism
+            o.text = run_cmd(CMD_NET_RUN_STA, 1, 0, 0, 0, args["path"].get<std::string>());
+        } else {
+            o.text = run_cmd(CMD_NET_RUN_STA, 0, 0);
+        }
     } else if (name == "notify_user") {
         chat(WHO_ASSISTANT, "Claude: " + args.value("text", std::string()));
         o.text = "shown";
@@ -509,7 +543,7 @@ ToolOut exec_tool(const std::string& name, const json& args) {
 const char* SYSTEM_PROMPT =
     "You are the assistant built into MAGVIEWER, a viewer for VLSI layouts (Magic, GDSII, OASIS). "
     "Coordinates are in micrometres (um). You can change what the viewer shows with the tools: set_view, "
-    "fit_view, zoom, center_view, set_layers, goto_error, and read it with get_context, list_layers, placement_at. "
+    "fit_view, zoom, center_view, set_layers, goto_error, run_sta, and read it with get_context, list_layers, list_nets, placement_at. "
     "When the user refers to 'this' or 'here', use the context or call get_context. Answer briefly and "
     "say what you changed.";
 
@@ -769,7 +803,8 @@ GLFWwindow* g_win = nullptr;
 bool g_ui = false, g_core = true;
 bool g_show_log = false, g_with_ctx = true, g_focus_prompt = false;
 std::string g_script_prompt;     // MAGVIEWER_PROMPT: sent once after the first frame (tests)
-bool g_show_settings = false, g_show_connect = false, g_show_about = false, g_show_open = false, g_show_goto = false;
+bool g_show_settings = false, g_show_connect = false, g_show_about = false, g_show_open = false, g_show_goto = false, g_show_nets = false;
+char g_net_filter[128] = {};
 char g_prompt[2048] = "";
 char g_open_path[1024] = "";
 bool g_open_flatten = false;
@@ -982,6 +1017,49 @@ void post_cmd(int kind, double a0 = 0, double a1 = 0) {
     std::thread([=] { run_cmd(kind, a0, a1); }).detach();
 }
 
+void draw_nets() {
+    if (!g_show_nets) return;
+    if (!ImGui::Begin("Nets (data lake)", &g_show_nets)) { ImGui::End(); return; }
+    std::vector<NetInfo> ns; bool sp,ck,pw,gd,sg,co;
+    { std::lock_guard<std::mutex> lk(g_mu); ns=g_state.nets; sp=g_state.net_show_special; ck=g_state.net_show_clock; pw=g_state.net_show_power; gd=g_state.net_show_ground; sg=g_state.net_show_signal; co=g_state.net_show_critical_only; }
+    int ncrit=0; for (auto& n: ns) if (n.flags & 16) ncrit++;
+    ImGui::Text("%zu nets  (%d critical)", ns.size(), ncrit);
+    if (ImGui::Checkbox("signal", &sg)) post_cmd(CMD_NET_FILTER, 0, sg?1:0); ImGui::SameLine();
+    if (ImGui::Checkbox("clock", &ck))  post_cmd(CMD_NET_FILTER, 1, ck?1:0); ImGui::SameLine();
+    if (ImGui::Checkbox("power", &pw))  post_cmd(CMD_NET_FILTER, 2, pw?1:0); ImGui::SameLine();
+    if (ImGui::Checkbox("ground", &gd)) post_cmd(CMD_NET_FILTER, 3, gd?1:0); ImGui::SameLine();
+    if (ImGui::Checkbox("special", &sp)) post_cmd(CMD_NET_FILTER, 4, sp?1:0); ImGui::SameLine();
+    if (ImGui::Checkbox("critical only", &co)) post_cmd(CMD_NET_FILTER, 5, co?1:0);
+    if (ImGui::Button("Run STA")) post_cmd(CMD_NET_RUN_STA, 0, 0);
+    ImGui::SameLine(); ImGui::InputText("filter", g_net_filter, sizeof g_net_filter);
+    ImGui::Separator();
+    ImGui::BeginChild("##nets", ImVec2(0,0), ImGuiChildFlags_Borders);
+    std::string filt = g_net_filter; for (auto& c: filt) c = (char)tolower((unsigned char)c);
+    int nshow=0;
+    for (size_t i=0;i<ns.size();++i) {
+        const NetInfo& n = ns[i];
+        bool isCrit = (n.flags & 16) != 0, isClk = (n.flags & 2) != 0, isPw = (n.flags & 4) != 0, isGd = (n.flags & 8) != 0, isSp = (n.flags & 1) != 0;
+        if (co && !isCrit) continue;
+        if (isPw && !pw) continue;
+        if (isGd && !gd) continue;
+        if (isClk && !ck) continue;
+        if (isSp && !isPw && !isGd && !isClk && !sp) continue;
+        if (!isSp && !isClk && !sg) continue;
+        if (!filt.empty()) { std::string ln=n.name; for (auto& c: ln) c=(char)tolower((unsigned char)c); if (ln.find(filt)==std::string::npos) continue; }
+        nshow++;
+        const char* kind = isCrit?"CRIT": isPw?"PWR": isGd?"GND": isClk?"CLK": isSp?"SPEC":"SIG";
+        ImVec4 col = isCrit?ImVec4(1,0.3f,0.3f,1): isPw?ImVec4(1,0.5f,0.5f,1): isGd?ImVec4(0.5f,0.7f,1,1): isClk?ImVec4(1,0.9f,0.3f,1): ImVec4(0.9f,0.9f,0.9f,1);
+        ImGui::PushStyleColor(ImGuiCol_Text, col);
+        char lab[384];
+        snprintf(lab, sizeof lab, "[%s] %s%s##net%zu", kind, n.name.c_str(), n.use.empty()?"":(std::string("  (" )+n.use+")").c_str(), i);
+        if (ImGui::Selectable(lab, n.selected)) post_cmd(CMD_NET_SELECT, (double)i, n.selected?0:1);
+        ImGui::PopStyleColor();
+    }
+    if (nshow==0) ImGui::TextDisabled("(no nets match filter)");
+    ImGui::EndChild();
+    ImGui::End();
+}
+
 void save_screenshot_file() {
     char name[64];
     time_t t = time(nullptr);
@@ -1032,6 +1110,23 @@ void draw_menus() {
             if (ImGui::MenuItem(lab, i < 10 ? std::to_string((i + 1) % 10).c_str() : nullptr, ls[i].visible))
                 post_cmd(CMD_LAYER, (double)(i + 1), ls[i].visible ? 0 : 1);
         }
+        ImGui::EndMenu();
+    }
+    if (ImGui::BeginMenu("Nets")) {
+        std::vector<NetInfo> ns; bool sp,ck,pw,gd,sg,co; int crit=0;
+        { std::lock_guard<std::mutex> lk(g_mu); ns=g_state.nets; sp=g_state.net_show_special; ck=g_state.net_show_clock; pw=g_state.net_show_power; gd=g_state.net_show_ground; sg=g_state.net_show_signal; co=g_state.net_show_critical_only; crit=g_state.net_critical_count; }
+        char buf[96];
+        snprintf(buf,sizeof buf,"Nets (%zu)%s", ns.size(), ns.empty()?"  [no data-lake nets]":""); ImGui::MenuItem(buf, nullptr, false, false);
+        ImGui::Separator();
+        if (ImGui::MenuItem("Show signal", nullptr, sg)) post_cmd(CMD_NET_FILTER, 0, sg?0:1);
+        if (ImGui::MenuItem("Show clock", nullptr, ck))  post_cmd(CMD_NET_FILTER, 1, ck?0:1);
+        if (ImGui::MenuItem("Show power", nullptr, pw))  post_cmd(CMD_NET_FILTER, 2, pw?0:1);
+        if (ImGui::MenuItem("Show ground", nullptr, gd)) post_cmd(CMD_NET_FILTER, 3, gd?0:1);
+        if (ImGui::MenuItem("Show special (other)", nullptr, sp)) post_cmd(CMD_NET_FILTER, 4, sp?0:1);
+        snprintf(buf,sizeof buf,"Critical only (%d)", crit); if (ImGui::MenuItem(buf, nullptr, co)) post_cmd(CMD_NET_FILTER, 5, co?0:1);
+        ImGui::Separator();
+        if (ImGui::MenuItem("Run STA (MAGVIEWER_STA_CMD)")) post_cmd(CMD_NET_RUN_STA, 0, 0);
+        if (ImGui::MenuItem("Net list window...")) g_show_nets = true;
         ImGui::EndMenu();
     }
     if (ImGui::BeginMenu("Cell")) {
@@ -1216,6 +1311,7 @@ void viewer_ui_new_frame(void) {
     draw_about();
     draw_open();
     draw_goto();
+    draw_nets();
     ImGuiIO& io = ImGui::GetIO();
     viewer_gl_set_canvas(g_canvas_bottom, g_canvas_top);
     viewer_gl_set_capture(io.WantCaptureKeyboard || io.WantTextInput, io.WantCaptureMouse);
@@ -1271,6 +1367,24 @@ void viewer_ui_set_layer(int i, const char* label, int n, float r, float g, floa
     l.label.assign(label, (size_t)std::max(0, n));
     l.rgb[0] = r; l.rgb[1] = g; l.rgb[2] = b;
     l.visible = visible != 0;
+}
+void viewer_ui_set_net_count(int n) {
+    std::lock_guard<std::mutex> lk(g_mu);
+    g_state.nets.resize((size_t)std::max(0, n));
+}
+void viewer_ui_set_net(int i, const char* name, int nn, const char* use, int nu, int flags, int nconn, int selected) {
+    std::lock_guard<std::mutex> lk(g_mu);
+    if (i < 1 || i > (int)g_state.nets.size()) return;
+    NetInfo& n = g_state.nets[(size_t)i - 1];
+    n.name.assign(name, (size_t)std::max(0, nn));
+    n.use.assign(use, (size_t)std::max(0, nu));
+    n.flags = flags; n.nconn = nconn; n.selected = selected != 0;
+}
+void viewer_ui_set_net_filters(int sp, int ck, int pw, int gd, int sg, int co, int crit_count) {
+    std::lock_guard<std::mutex> lk(g_mu);
+    g_state.net_show_special = sp!=0; g_state.net_show_clock = ck!=0; g_state.net_show_power = pw!=0;
+    g_state.net_show_ground = gd!=0; g_state.net_show_signal = sg!=0; g_state.net_show_critical_only = co!=0;
+    g_state.net_critical_count = crit_count;
 }
 // Called once per frame, last: also counts frames (commands wait for the frame after them).
 void viewer_ui_set_view(double x1, double y1, double x2, double y2, double um_per_px, double cx, double cy, int in_view,
