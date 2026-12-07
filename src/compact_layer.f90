@@ -23,6 +23,13 @@
 !
 !  2*cbits + sbits must be <= 62 (keys stay non-negative int64); otherwise encoding
 !  reports status /= 0 and the caller keeps the plain Box array.
+!
+!  Key order: keys and the (w,h) shape keys whk = w<<32 | h are sorted with an *unsigned*
+!  64-bit sort (Thrust / std::sort on uint64) and searched with Fortran's *signed* `<`.
+!  The two orders agree because every such key is non-negative: Morton keys use at most 62
+!  bits, and CompactEncode rejects (status 2) any box whose width or height does not fit a
+!  non-negative int32, so w < 2**31 and h < 2**31. All coordinate differences are formed in
+!  int64 (int(x2,int64) - int(x1,int64)), never in the 32-bit coordinate kind.
 module CompactLayerModule
   use iso_fortran_env, only: int8, int32, int64, real64
   use iso_c_binding, only: c_loc, c_int32_t, c_int64_t, c_ptr
@@ -30,7 +37,7 @@ module CompactLayerModule
   use GeometryModule, only: Box
   use ProfilerModule, only: PhaseBegin, PhaseEnd
   use GeomBackendModule, only: K_SCHEME_PLAIN, K_GB_LANES, GeomBlock, gb_encode_block, &
-       gb_pack_payload, gb_unpack_payload, gb_put_bits, gb_require_plain
+       gb_pack_payload, gb_unpack_payload, gb_put_bits, gb_require_plain, gb_bit_length
   use omp_lib
   implicit none
   private
@@ -38,9 +45,11 @@ module CompactLayerModule
   public :: CompactLayer, CompactEncode, CompactDecode, CompactPack, CompactUnpack, &
        CompactRelease, CompactBytes, CompactPrintStats, CompactKeyOf, K_CL_BLOCK, &
        CompactDecodeBlocks, CompactMove, CompactDecodeCold, BoxSetHash, CompactMergeParts, CompactSortU64, CompactDecodeColdInto, &
-       CompactSortPairs
+       CompactSortPairs, CompactValidate
 
   integer(kind=int64), parameter :: K_CL_BLOCK = 128_int64
+  !> largest width/height the int32 shape table holds (and keeps w<<32|h non-negative)
+  integer(kind=int64), parameter :: K_MAX_WH = int(huge(0_int32), int64)
 
   type :: CompactLayer
      integer(kind=int64) :: n = 0              !< number of (unique) boxes
@@ -200,6 +209,12 @@ contains
     end if
   end subroutine decode_at
 
+  !> (w,h) shape key w<<32 | h, differences formed in int64 (no 32-bit overflow).
+  pure integer(kind=int64) function wh_key(b) result(k)
+    type(Box), intent(in) :: b
+    k = ior(shiftl(int(b%x2, int64) - int(b%x1, int64), 32), int(b%y2, int64) - int(b%y1, int64))
+  end function wh_key
+
   !> Key of one box under cl's parameters (shape must exist in cl's table).
   integer(kind=int64) function CompactKeyOf(cl, b) result(key)
     type(CompactLayer), intent(in) :: cl
@@ -208,7 +223,7 @@ contains
     integer :: lo, hi, mid
     qx = (int(b%x1, int64) + int(b%x2, int64) - cl%ox) / cl%grid
     qy = (int(b%y1, int64) + int(b%y2, int64) - cl%oy) / cl%grid
-    wh = ior(shiftl(int(b%x2 - b%x1, int64), 32), int(b%y2 - b%y1, int64))
+    wh = wh_key(b)
     lo = 1; hi = size(cl%shape_w)
     do while (lo < hi)
        mid = (lo + hi) / 2
@@ -233,7 +248,7 @@ contains
     integer(kind=int64) :: i, j, ox, oy, g, qmax, wh, nshape
     integer(kind=int64), allocatable :: whk(:)
     integer :: lo, hi, mid
-    logical :: bad
+    logical :: bad, wide_box
     real(kind=real64) :: tp
 
     call CompactRelease(cl)
@@ -245,15 +260,22 @@ contains
 
     tp = PhaseBegin('cl.scan')
     ! origin of centre sums, validity
-    ox = huge(ox); oy = huge(oy); bad = .false.
-    !$omp parallel do reduction(min:ox,oy) reduction(.or.:bad) schedule(static)
+    ox = huge(ox); oy = huge(oy); bad = .false.; wide_box = .false.
+    !$omp parallel do reduction(min:ox,oy) reduction(.or.:bad,wide_box) schedule(static)
     do i = 1, n
        ox = min(ox, int(boxes(i)%x1, int64) + int(boxes(i)%x2, int64))
        oy = min(oy, int(boxes(i)%y1, int64) + int(boxes(i)%y2, int64))
        bad = bad .or. boxes(i)%x2 < boxes(i)%x1 .or. boxes(i)%y2 < boxes(i)%y1
+       wide_box = wide_box .or. int(boxes(i)%x2, int64) - int(boxes(i)%x1, int64) > K_MAX_WH .or. &
+            int(boxes(i)%y2, int64) - int(boxes(i)%y1, int64) > K_MAX_WH
     end do
     if (bad) then
        status = 3
+       call PhaseEnd('cl.scan', tp, n)
+       return
+    end if
+    if (wide_box) then                 ! width/height does not fit the int32 shape table
+       status = 2
        call PhaseEnd('cl.scan', tp, n)
        return
     end if
@@ -300,7 +322,7 @@ contains
     allocate(whk(n))
     !$omp parallel do schedule(static)
     do i = 1, n
-       whk(i) = ior(shiftl(int(boxes(i)%x2 - boxes(i)%x1, int64), 32), int(boxes(i)%y2 - boxes(i)%y1, int64))
+       whk(i) = wh_key(boxes(i))
     end do
     call sort_u64(whk, n)
     nshape = 1
@@ -334,7 +356,7 @@ contains
     if (cl%wide) allocate(cl%sid(n))
     !$omp parallel do private(wh, lo, hi, mid) schedule(static)
     do i = 1, n
-       wh = ior(shiftl(int(boxes(i)%x2 - boxes(i)%x1, int64), 32), int(boxes(i)%y2 - boxes(i)%y1, int64))
+       wh = wh_key(boxes(i))
        lo = 1; hi = int(nshape)
        do while (lo < hi)
           mid = (lo + hi) / 2
@@ -468,7 +490,7 @@ contains
   !> Hot -> cold: per block, base key + fixed-width deltas. Drops the hot keys.
   subroutine CompactPack(cl)
     type(CompactLayer), intent(inout) :: cl
-    integer(kind=int64) :: k, i, i0, i1, nbits, pos
+    integer(kind=int64) :: k, i, i0, i1, nbits, pos, dmax
     type(GeomBlock) :: blk
     if (.not. allocated(cl%keys)) return
     if (allocated(cl%blk_base)) deallocate(cl%blk_base)
@@ -477,14 +499,18 @@ contains
     if (allocated(cl%packed)) deallocate(cl%packed)
     call gb_require_plain(cl%scheme, 'CompactPack')
     allocate(cl%blk_base(cl%nblk), cl%blk_bitoff(cl%nblk + 1), cl%blk_width(cl%nblk))
-    ! per block: keys -> computable block (delta lanes, width) through the backend
-    !$omp parallel do private(i0, i1, blk) schedule(static)
+    ! pass 1, per block: base key and delta width only (the max delta, exactly the width
+    ! gb_encode_block computes); the block is encoded once, in pass 2, into its final offset.
+    !$omp parallel do private(i0, i1, i, dmax) schedule(static)
     do k = 1, cl%nblk
        i0 = (k - 1) * K_CL_BLOCK + 1
        i1 = min(cl%n, k * K_CL_BLOCK)
-       call gb_encode_block(cl%keys(i0:i1), i1 - i0 + 1, blk)
-       cl%blk_base(k) = blk%base
-       cl%blk_width(k) = int(blk%width, int8)
+       dmax = 0
+       do i = i0 + 1, i1
+          dmax = max(dmax, cl%keys(i) - cl%keys(i - 1))
+       end do
+       cl%blk_base(k) = cl%keys(i0)
+       cl%blk_width(k) = int(gb_bit_length(dmax), int8)
     end do
     cl%blk_bitoff(1) = 0
     do k = 1, cl%nblk
@@ -751,7 +777,7 @@ contains
        p = int(item_p(it)); kb0 = item_kb(it); kb1 = min(kb0 + KG - 1, parts(p)%nblk)
        call CompactDecodeBlocks(parts(p), kb0, kb1, buf, nout)
        do j = 1, nout
-          wh = ior(shiftl(int(buf(j)%x2 - buf(j)%x1, int64), 32), int(buf(j)%y2 - buf(j)%y1, int64))
+          wh = wh_key(buf(j))
           lo = 1; hi = int(nshape)
           do while (lo < hi)
              mid = (lo + hi) / 2
@@ -801,6 +827,189 @@ contains
     call build_block_mbrs(out)
     call PhaseEnd('cl.merge', tp, out%n)
   end subroutine CompactMergeParts
+
+  !> Check a CompactLayer that came from outside the process (CLW1 wire buffer, file) before
+  !> any decode: header ranges, array sizes, shape table, that every decoded box fits the
+  !> coordinate kind, block bit offsets and widths against the packed array, and that every key
+  !> is non-negative, sorted, inside 2*cbits(+sbits) bits and names an existing shape. Keys are
+  !> rebuilt one at a time with a range check before the next addition, so a hostile payload
+  !> cannot overflow. On success the per-block MBR index is rebuilt (it is not transmitted).
+  !> status: 0 ok, 1 invalid header, 2 invalid arrays/offsets, 3 invalid key or shape id.
+  !> why: short reason when status /= 0.
+  subroutine CompactValidate(cl, status, why)
+    type(CompactLayer), intent(inout) :: cl
+    integer, intent(out) :: status
+    character(len=*), intent(out) :: why
+    integer(kind=int64), parameter :: K_LIM_COORD = 4294967296_int64       ! 2**32
+    integer(kind=int64) :: nshape, kbits, klim, smask, span, wmax, hmax, k, i, i0, i1, cnt
+    integer(kind=int64) :: nbits, npk, pos, word, off, v, mask, key, prev, sid, need
+    integer(kind=int32) :: w
+    logical :: hot
+    status = 1
+    why = ''
+    if (cl%frozen) then
+       why = 'frozen layer'; return
+    end if
+    if (cl%scheme /= K_SCHEME_PLAIN) then
+       why = 'block scheme not supported by this binary'; return
+    end if
+    if (cl%n < 1) then
+       why = 'n < 1'; return
+    end if
+    if (cl%nblk /= (cl%n + K_CL_BLOCK - 1) / K_CL_BLOCK) then
+       why = 'block count does not match n'; return
+    end if
+    if (cl%cbits < 1 .or. cl%cbits > 31 .or. cl%sbits < 0 .or. cl%sbits > 31) then
+       why = 'cbits/sbits out of range'; return
+    end if
+    if (.not. cl%wide .and. 2 * cl%cbits + cl%sbits > 62) then
+       why = 'narrow key wider than 62 bits'; return
+    end if
+    if (.not. allocated(cl%shape_w) .or. .not. allocated(cl%shape_h)) then
+       why = 'missing shape table'; return
+    end if
+    nshape = size(cl%shape_w, kind=int64)
+    if (nshape < 1 .or. size(cl%shape_h, kind=int64) /= nshape .or. nshape > shiftl(1_int64, cl%sbits)) then
+       why = 'shape table size'; return
+    end if
+    if (any(cl%shape_w < 0) .or. any(cl%shape_h < 0)) then
+       why = 'negative shape'; return
+    end if
+    ! every decoded coordinate must fit the 32-bit coordinate kind (and no int64 overflow):
+    ! centre sums lie in [o, o + (2**cbits - 1)*grid]; x1 = (sx - w)/2, x2 = x1 + w.
+    if (cl%grid < 1 .or. cl%grid > K_LIM_COORD) then
+       why = 'grid out of range'; return
+    end if
+    if (cl%ox > 2 * K_LIM_COORD .or. cl%ox < -2 * K_LIM_COORD .or. &
+        cl%oy > 2 * K_LIM_COORD .or. cl%oy < -2 * K_LIM_COORD) then
+       why = 'origin out of range'; return
+    end if
+    if (shiftl(1_int64, cl%cbits) - 1_int64 > (4_int64 * K_LIM_COORD) / cl%grid) then
+       why = 'coordinate span out of range'; return
+    end if
+    span = (shiftl(1_int64, cl%cbits) - 1_int64) * cl%grid
+    wmax = int(maxval(cl%shape_w), int64); hmax = int(maxval(cl%shape_h), int64)
+    if (cl%ox - wmax < -K_LIM_COORD .or. cl%ox + span + wmax > K_LIM_COORD - 2 .or. &
+        cl%oy - hmax < -K_LIM_COORD .or. cl%oy + span + hmax > K_LIM_COORD - 2) then
+       why = 'decoded boxes exceed 32-bit coordinates'; return
+    end if
+
+    status = 2
+    kbits = 2 * cl%cbits
+    if (.not. cl%wide) kbits = kbits + cl%sbits
+    klim = shiftl(1_int64, int(kbits))            ! keys < 2**kbits <= 2**62
+    smask = shiftl(1_int64, cl%sbits) - 1_int64
+    hot = allocated(cl%keys)
+    if (hot) then
+       if (size(cl%keys, kind=int64) < cl%n) then
+          why = 'key array too short'; return
+       end if
+       if (cl%wide) then
+          if (.not. allocated(cl%sid)) then
+             why = 'missing shape-id array'; return
+          end if
+          if (size(cl%sid, kind=int64) < cl%n) then
+             why = 'shape-id array too short'; return
+          end if
+       end if
+    else
+       if (.not. (allocated(cl%blk_base) .and. allocated(cl%blk_bitoff) .and. allocated(cl%blk_width) &
+            .and. allocated(cl%packed))) then
+          why = 'missing cold-form arrays'; return
+       end if
+       if (size(cl%blk_base, kind=int64) < cl%nblk .or. size(cl%blk_bitoff, kind=int64) < cl%nblk + 1 .or. &
+           size(cl%blk_width, kind=int64) < cl%nblk) then
+          why = 'cold-form block arrays too short'; return
+       end if
+       npk = size(cl%packed, kind=int64)
+       if (cl%blk_bitoff(1) /= 0) then
+          why = 'first block bit offset is not 0'; return
+       end if
+       do k = 1, cl%nblk
+          if (cl%blk_width(k) < 0 .or. cl%blk_width(k) > 62) then
+             why = 'block width out of range'; return
+          end if
+          cnt = min(cl%n, k * K_CL_BLOCK) - (k - 1) * K_CL_BLOCK
+          need = cl%blk_bitoff(k) + int(cl%blk_width(k), int64) * (cnt - 1)
+          if (cl%blk_bitoff(k + 1) /= need .or. need > 64_int64 * npk) then
+             why = 'block bit offsets inconsistent with widths or the packed array'; return
+          end if
+       end do
+       nbits = cl%blk_bitoff(cl%nblk + 1)
+       if (npk < nbits / 64 + 2) then          ! the unpacker reads one word past each field
+          why = 'packed array too short'; return
+       end if
+       if (cl%wide) then
+          if (.not. allocated(cl%sidpack)) then
+             why = 'missing shape-id stream'; return
+          end if
+          if (size(cl%sidpack, kind=int64) < max(1_int64, (cl%n * int(cl%sbits, int64) + 63) / 64)) then
+             why = 'shape-id stream too short'; return
+          end if
+       end if
+    end if
+
+    status = 3
+    prev = 0
+    do k = 1, cl%nblk
+       i0 = (k - 1) * K_CL_BLOCK + 1
+       i1 = min(cl%n, k * K_CL_BLOCK)
+       if (.not. hot) then
+          w = int(cl%blk_width(k), int32)
+          mask = shiftl(1_int64, w) - 1_int64
+          pos = cl%blk_bitoff(k)
+          key = cl%blk_base(k)
+       end if
+       do i = i0, i1
+          if (hot) then
+             key = cl%keys(i)
+          else if (i > i0) then
+             word = pos / 64 + 1
+             off = iand(pos, 63_int64)
+             v = ior(shiftr(cl%packed(word), int(off)), shiftl(shiftl(cl%packed(word + 1), 1), int(63 - off)))
+             key = key + iand(v, mask)          ! key < 2**62 and delta < 2**62: no overflow
+             pos = pos + w
+          end if
+          if (key < prev .or. key >= klim) then
+             why = 'key out of order or out of range'; return
+          end if
+          prev = key
+          if (cl%wide) then
+             sid = sid_of(cl, i)
+          else
+             sid = iand(key, smask)
+          end if
+          if (sid < 0 .or. sid >= nshape) then
+             why = 'shape id out of range'; return
+          end if
+       end do
+    end do
+    status = 0
+    call build_block_mbrs_any(cl)
+  end subroutine CompactValidate
+
+  !> Per-block MBRs from either form (hot keys or cold blocks).
+  subroutine build_block_mbrs_any(cl)
+    type(CompactLayer), intent(inout) :: cl
+    integer(kind=int64) :: k, i, nout
+    type(Box) :: buf(K_CL_BLOCK), m
+    if (allocated(cl%keys)) then
+       call build_block_mbrs(cl)
+       return
+    end if
+    if (allocated(cl%blk_mbr)) deallocate(cl%blk_mbr)
+    allocate(cl%blk_mbr(cl%nblk))
+    !$omp parallel do private(i, nout, buf, m) schedule(static)
+    do k = 1, cl%nblk
+       call CompactDecodeBlocks(cl, k, k, buf, nout)
+       m = buf(1)
+       do i = 2, nout
+          m%x1 = min(m%x1, buf(i)%x1); m%y1 = min(m%y1, buf(i)%y1)
+          m%x2 = max(m%x2, buf(i)%x2); m%y2 = max(m%y2, buf(i)%y2)
+       end do
+       cl%blk_mbr(k) = m
+    end do
+  end subroutine build_block_mbrs_any
 
   !> Move src into dst without copying the arrays; src is left empty.
   subroutine CompactMove(src, dst)
