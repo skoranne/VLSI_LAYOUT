@@ -23,6 +23,7 @@
 // It records the OASIS file's size and mtime; a stale sidecar is rebuilt.
 
 #include "oasis_parser.hpp"
+#include "ldb_guard.hpp"
 #include "layoutdb.h"
 #include <atomic>
 #include <map>
@@ -312,7 +313,7 @@ struct ldb_mvi {
 
 static void set_err(char* e, size_t n, const std::string& m) { if (e && n) snprintf(e, n, "%s", m.c_str()); }
 
-extern "C" int ldb_mvi_build(const char* oas_path, const char* mvi_path, int grid, char* err, size_t errn) {
+extern "C" int ldb_mvi_build(const char* oas_path, const char* mvi_path, int grid, char* err, size_t errn) { LDB_API_TRY
     const double t0 = now_s();
     std::string es;
     Mapped f;
@@ -529,9 +530,9 @@ extern "C" int ldb_mvi_build(const char* oas_path, const char* mvi_path, int gri
              nu, (long long)ndep, nl, (long long)total, t_scan, t_spec, now_s() - t0);
     set_err(err, errn, msg);
     return 0;
-}
+ LDB_API_CATCH_EB(-1, err, errn) }
 
-extern "C" ldb_mvi_t* ldb_mvi_open(const char* oas_path, const char* mvi_path, char* err, size_t errn) {
+extern "C" ldb_mvi_t* ldb_mvi_open(const char* oas_path, const char* mvi_path, char* err, size_t errn) { LDB_API_TRY
     std::unique_ptr<ldb_mvi> m(new ldb_mvi);
     std::string es;
     if (!m->oas.open(oas_path, es)) { set_err(err, errn, es); return nullptr; }
@@ -549,7 +550,7 @@ extern "C" ldb_mvi_t* ldb_mvi_open(const char* oas_path, const char* mvi_path, c
     m->dens = m->side.p + H.off_density;
     m->path = mvi_path;
     return m.release();
-}
+ LDB_API_CATCH_EB(nullptr, err, errn) }
 
 static std::string default_mvi_path(const char* oas) {
     std::string p = std::string(oas) + ".mvi";
@@ -564,7 +565,7 @@ static std::string default_mvi_path(const char* oas) {
 }
 
 extern "C" ldb_mvi_t* ldb_mvi_open_or_build(const char* oas_path, const char* mvi_path, int grid, int* built,
-                                            char* err, size_t errn) {
+                                            char* err, size_t errn) { LDB_API_TRY
     const std::string mp = mvi_path && *mvi_path ? std::string(mvi_path) : default_mvi_path(oas_path);
     if (built) *built = 0;
     if (ldb_mvi_t* m = ldb_mvi_open(oas_path, mp.c_str(), nullptr, 0)) return m;
@@ -576,15 +577,15 @@ extern "C" ldb_mvi_t* ldb_mvi_open_or_build(const char* oas_path, const char* mv
     ldb_mvi_t* m = ldb_mvi_open(oas_path, mp.c_str(), err, errn);
     if (m && err && errn) snprintf(err, errn, "%s", msg);
     return m;
-}
+ LDB_API_CATCH_EB(nullptr, err, errn) }
 
-extern "C" void ldb_mvi_close(ldb_mvi_t* m) { delete m; }
+extern "C" void ldb_mvi_close(ldb_mvi_t* m) { LDB_API_TRY delete m;  LDB_API_CATCH_VOID }
 
-extern "C" const char* ldb_mvi_path(const ldb_mvi_t* m) { return m ? m->path.c_str() : ""; }
+extern "C" const char* ldb_mvi_path(const ldb_mvi_t* m) { LDB_API_TRY return m ? m->path.c_str() : "";  LDB_API_CATCH("") }
 
 extern "C" int ldb_mvi_info(const ldb_mvi_t* m, double* unit, int64_t* bbox, int64_t* tile, int* nx, int* ny,
                             int* nlevels, int* nlayers, int64_t* nunits, int64_t* total_boxes, int64_t* n_dependent,
-                            double* build_s) {
+                            double* build_s) { LDB_API_TRY
     if (!m) return -1;
     const Hdr& H = *m->h;
     if (unit) *unit = H.unit;
@@ -599,9 +600,9 @@ extern "C" int ldb_mvi_info(const ldb_mvi_t* m, double* unit, int64_t* bbox, int
     if (n_dependent) *n_dependent = H.n_dependent;
     if (build_s) *build_s = H.build_s;
     return 0;
-}
+ LDB_API_CATCH(-1) }
 
-extern "C" int ldb_mvi_layer(const ldb_mvi_t* m, int i, int64_t* layer, int64_t* datatype, int64_t* count, int64_t* bbox) {
+extern "C" int ldb_mvi_layer(const ldb_mvi_t* m, int i, int64_t* layer, int64_t* datatype, int64_t* count, int64_t* bbox) { LDB_API_TRY
     if (!m || i < 0 || i >= m->h->nlayers) return -1;
     const LayerRec& L = m->layers[i];
     if (layer) *layer = L.layer;
@@ -609,10 +610,10 @@ extern "C" int ldb_mvi_layer(const ldb_mvi_t* m, int i, int64_t* layer, int64_t*
     if (count) *count = L.count;
     if (bbox) for (int k = 0; k < 4; ++k) bbox[k] = L.bbox[k];
     return 0;
-}
+ LDB_API_CATCH(-1) }
 
 extern "C" int ldb_mvi_density(const ldb_mvi_t* m, int i, int level, int* ax, int* ay,
-                               const uint32_t** counts, const float** coverage) {
+                               const uint32_t** counts, const float** coverage) { LDB_API_TRY
     if (!m || i < 0 || i >= m->h->nlayers || level < 0 || level >= m->h->nlevels || m->h->density_bytes == 0) return -1;
     const Hdr& H = *m->h;
     uint64_t off = m->layers[i].density_off;
@@ -623,7 +624,7 @@ extern "C" int ldb_mvi_density(const ldb_mvi_t* m, int i, int level, int* ax, in
     if (counts) *counts = (const uint32_t*)(m->dens + off);
     if (coverage) *coverage = (const float*)(m->dens + off + (uint64_t)bx * by * 4);
     return 0;
-}
+ LDB_API_CATCH(-1) }
 
 static bool meets(const int64_t* b, int64_t x1, int64_t y1, int64_t x2, int64_t y2) {
     return b[0] <= x2 && b[2] >= x1 && b[1] <= y2 && b[3] >= y1;
@@ -632,7 +633,7 @@ static bool meets(const int64_t* b, int64_t x1, int64_t y1, int64_t x2, int64_t 
 // Units holding boxes of layer i (i < 0: any layer) that meet the window. Returns the number
 // found; ids are written up to cap (0-based unit indices, file order).
 extern "C" int64_t ldb_mvi_units_in(const ldb_mvi_t* m, int i, int64_t x1, int64_t y1, int64_t x2, int64_t y2,
-                                    int64_t* ids, int64_t cap) {
+                                    int64_t* ids, int64_t cap) { LDB_API_TRY
     if (!m) return -1;
     int64_t n = 0;
     for (int64_t u = 0; u < m->h->nunits; ++u) {
@@ -647,9 +648,9 @@ extern "C" int64_t ldb_mvi_units_in(const ldb_mvi_t* m, int i, int64_t x1, int64
         }
     }
     return n;
-}
+ LDB_API_CATCH(-1) }
 
-extern "C" int64_t ldb_mvi_unit_boxes(const ldb_mvi_t* m, int64_t u, int i, int64_t* bbox) {
+extern "C" int64_t ldb_mvi_unit_boxes(const ldb_mvi_t* m, int64_t u, int i, int64_t* bbox) { LDB_API_TRY
     if (!m || u < 0 || u >= m->h->nunits) return -1;
     const UnitRec& U = m->units[u];
     int64_t n = 0;
@@ -662,7 +663,7 @@ extern "C" int64_t ldb_mvi_unit_boxes(const ldb_mvi_t* m, int64_t u, int i, int6
         }
     }
     return n;
-}
+ LDB_API_CATCH(-1) }
 
 namespace {
 struct DecodeSink {
@@ -692,7 +693,7 @@ struct DecodeSink {
 // Returns the number of boxes, or -(needed) if cap is too small, or INT64_MIN on error.
 // unit_off (optional, n+1 entries) receives each unit's first box index.
 extern "C" int64_t ldb_mvi_decode(const ldb_mvi_t* m, const int64_t* units, int64_t n, int i, int32_t* xyxy, int64_t cap,
-                                  int64_t* unit_off, char* err, size_t errn) {
+                                  int64_t* unit_off, char* err, size_t errn) { LDB_API_TRY
     if (!m) return INT64_MIN;
     std::vector<int64_t> off((size_t)n + 1, 0);
     for (int64_t k = 0; k < n; ++k) {
@@ -727,4 +728,4 @@ extern "C" int64_t ldb_mvi_decode(const ldb_mvi_t* m, const int64_t* units, int6
     if (bad) { set_err(err, errn, first); return INT64_MIN; }
     if (!first.empty()) set_err(err, errn, first);
     return off[(size_t)n];
-}
+ LDB_API_CATCH_EB(-1, err, errn) }

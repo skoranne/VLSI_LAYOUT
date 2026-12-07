@@ -1,4 +1,5 @@
 #include "layoutdb_internal.hpp"
+#include "ldb_guard.hpp"
 #include "layoutdb_hier.h"
 #include "flat_xform.hpp"
 #include <cstdio>
@@ -82,6 +83,7 @@ static bool cell_extent_flat(LdbFile* f, const std::string& cname,
     if(!cp){ out.valid=0; memo[cname]=out; return false; }
     // cycle guard
     if(visiting.count(cname)){ out.valid=0; return false; }
+    ldb_limits::check_depth(visiting.size(), "cell extent", cname);
     visiting.insert(cname);
     auto& cell = *cp;
     ldb_extent_t ext{0,0,0,0,0};
@@ -129,6 +131,7 @@ static bool hier_subtree_live(LdbFile* f, const std::string& cname, std::set<std
     if(!live && cp->layer_ext.empty() && (!cp->boxes.empty() || !cp->boxes_compact.empty() || cp->boxes_on_disk))
         live = true;                                  // no per-layer extents recorded: cannot prune
     if(!live){
+        ldb_limits::check_depth(visiting.size(), "layer filter", cname);
         visiting.insert(cname);
         for(auto& inst : cp->instances)
             if(hier_subtree_live(f, inst.ref_name, visiting)) { live = true; break; }
@@ -138,17 +141,19 @@ static bool hier_subtree_live(LdbFile* f, const std::string& cname, std::set<std
     return live;
 }
 
-static void hier_iter_cell(LdbFile* f, const std::string& cname, const ldbflat::Affine& cur_tr,
+// `visiting`: the cells on the current path (cycle guard; pointer compare, no string set churn
+// per repetition element). The depth is capped by LDB_MAX_DEPTH.
+static void hier_iter_cell(LdbFile* f, LdbCell* cp, const std::string& cname, const ldbflat::Affine& cur_tr,
                            int depth, int max_depth, ldb_box_cb cb, void* ud,
-                           std::set<std::string>& visiting, int64_t& approx){
-    LdbCell* cp = ldb_find_cell_with_libs(f, cname);
+                           std::vector<const LdbCell*>& visiting, int64_t& approx){
     if(!cp) return;
-    if(visiting.count(cname)) return; // cycle guard
+    for(const LdbCell* v : visiting) if(v == cp) return;   // cycle guard
+    ldb_limits::check_depth(visiting.size(), "hierarchical iteration", cname);
     if(!f->hier_reject.empty()){
         std::set<std::string> v2;
         if(!hier_subtree_live(f, cname, v2)) return;  // nothing the consumer wants below here
     }
-    visiting.insert(cname);
+    visiting.push_back(cp);
     auto& cell = *cp;
     const bool filt = !f->hier_reject.empty();
     // emit local geometry transformed
@@ -178,29 +183,31 @@ static void hier_iter_cell(LdbFile* f, const std::string& cname, const ldbflat::
     // recurse into instances if depth allows
     if(max_depth < 0 || depth < max_depth){
         for(auto& inst : cell.instances){
+            LdbCell* child_cp = ldb_find_cell_with_libs(f, inst.ref_name);   // once per instance
+            if(!child_cp) continue;
             // expand array/repetition (OASIS repetition-aware)
             int64_t cols = inst.tr.cols < 1 ? 1 : inst.tr.cols;
             int64_t rows = inst.tr.rows < 1 ? 1 : inst.tr.rows;
             for(int64_t r=0; r<rows; ++r){
                 for(int64_t c=0; c<cols; ++c){
                     ldbflat::Affine child = ldbflat::compose(cur_tr, ldbflat::from_placement(inst.tr, c, r));
-                    hier_iter_cell(f, inst.ref_name, child, depth+1, max_depth, cb, ud, visiting, approx);
+                    hier_iter_cell(f, child_cp, inst.ref_name, child, depth+1, max_depth, cb, ud, visiting, approx);
                 }
             }
         }
     }
-    visiting.erase(cname);
+    visiting.pop_back();
 }
 
 // Consumer-side layer filter: boxes of (layer, dt) are no longer emitted by the hierarchical
 // iterators, and cells whose whole subtree holds only rejected layers are skipped.
-extern "C" void ldb_hier_reject_layer(ldb_file_t* fh, int layer, int dt){
+extern "C" void ldb_hier_reject_layer(ldb_file_t* fh, int layer, int dt){ LDB_API_TRY
     auto* f=(LdbFile*)fh; if(!f) return;
     if(layer < 0 || layer > 1023 || dt < 0 || dt > 255) return;
     if(f->hier_reject.empty()) f->hier_reject.assign(1024u * 256u, 0);
     uint8_t& r = f->hier_reject[((size_t)layer << 8) | (size_t)dt];
     if(!r){ r = 1; ++f->hier_reject_gen; }
-}
+ LDB_API_CATCH_VOID }
 
 static void report_approx(const char* who, int64_t approx){
     if(approx > 0)
@@ -209,13 +216,13 @@ static void report_approx(const char* who, int64_t approx){
                 who, (long long)approx);
 }
 
-extern "C" int ldb_iterate_boxes_hier(ldb_file_t* fh, const char* top_cell, int max_depth, ldb_box_cb cb, void* ud){
+extern "C" int ldb_iterate_boxes_hier(ldb_file_t* fh, const char* top_cell, int max_depth, ldb_box_cb cb, void* ud){ LDB_API_TRY
     auto* f=(LdbFile*)fh; if(!f||!cb) return -1;
     std::string top = (top_cell && top_cell[0]) ? std::string(top_cell) : std::string();
     ldbflat::Affine idtr; int64_t approx = 0;
-    std::set<std::string> visiting;
+    std::vector<const LdbCell*> visiting;
     if(!top.empty()){
-        hier_iter_cell(f, top, idtr, 0, max_depth, cb, ud, visiting, approx);
+        hier_iter_cell(f, ldb_find_cell_with_libs(f, top), top, idtr, 0, max_depth, cb, ud, visiting, approx);
         report_approx("ldb_iterate_boxes_hier", approx);
         return 0;
     }
@@ -224,12 +231,12 @@ extern "C" int ldb_iterate_boxes_hier(ldb_file_t* fh, const char* top_cell, int 
     for(auto& c: f->cells){ indeg[c.name]; for(auto& r: c.refs) indeg[r]++; for(auto& ins: c.instances) indeg[ins.ref_name]++; }
     bool any=false;
     for(auto& c: f->cells){
-        if(indeg[c.name]==0){ any=true; visiting.clear(); hier_iter_cell(f, c.name, idtr, 0, max_depth, cb, ud, visiting, approx); }
+        if(indeg[c.name]==0){ any=true; visiting.clear(); hier_iter_cell(f, ldb_find_cell_with_libs(f, c.name), c.name, idtr, 0, max_depth, cb, ud, visiting, approx); }
     }
-    if(!any){ for(auto& c: f->cells){ visiting.clear(); hier_iter_cell(f, c.name, idtr, 0, max_depth, cb, ud, visiting, approx); } }
+    if(!any){ for(auto& c: f->cells){ visiting.clear(); hier_iter_cell(f, ldb_find_cell_with_libs(f, c.name), c.name, idtr, 0, max_depth, cb, ud, visiting, approx); } }
     report_approx("ldb_iterate_boxes_hier", approx);
     return 0;
-}
+ LDB_API_CATCH(-1) }
 
 struct ExtHierCtx { ldb_extent_t ext{0,0,0,0,0}; };
 static void ext_hier_cb(void* ud, const char*, int, int, int, int64_t x1,int64_t y1,int64_t x2,int64_t y2){
@@ -237,7 +244,7 @@ static void ext_hier_cb(void* ud, const char*, int, int, int, int64_t x1,int64_t
     ldb_extent_add_point(c->ext,x1,y1); ldb_extent_add_point(c->ext,x2,y2);
 }
 
-extern "C" int ldb_extent_whole_hier(ldb_file_t* fh, const char* top_cell, ldb_extent_t* out){
+extern "C" int ldb_extent_whole_hier(ldb_file_t* fh, const char* top_cell, ldb_extent_t* out){ LDB_API_TRY
     if(!fh||!out) return -1;
     auto* f=(LdbFile*)fh;
     std::string top = (top_cell && top_cell[0]) ? std::string(top_cell) : std::string();
@@ -263,17 +270,17 @@ extern "C" int ldb_extent_whole_hier(ldb_file_t* fh, const char* top_cell, ldb_e
     ExtHierCtx ctx;
     if(ldb_iterate_boxes_hier(fh, top_cell, -1, ext_hier_cb, &ctx) != 0) return -1;
     *out = ctx.ext; return ctx.ext.valid?0:1;
-}
+ LDB_API_CATCH(-1) }
 
-extern "C" int ldb_top_cell_count(ldb_file_t* fh){
+extern "C" int ldb_top_cell_count(ldb_file_t* fh){ LDB_API_TRY
     auto* f=(LdbFile*)fh; if(!f) return 0;
     std::map<std::string,int> indeg;
     for(auto& c: f->cells){ indeg[c.name]; for(auto& r: c.refs) indeg[r]++; for(auto& ins: c.instances) indeg[ins.ref_name]++; }
     int n=0; for(auto& c: f->cells) if(indeg[c.name]==0) n++;
     return n==0 ? (int)f->cells.size() : n;
-}
+ LDB_API_CATCH(0) }
 
-extern "C" const char* ldb_top_cell_name(ldb_file_t* fh, int i){
+extern "C" const char* ldb_top_cell_name(ldb_file_t* fh, int i){ LDB_API_TRY
     auto* f=(LdbFile*)fh; if(!f) return nullptr;
     std::map<std::string,int> indeg;
     for(auto& c: f->cells){ indeg[c.name]; for(auto& r: c.refs) indeg[r]++; for(auto& ins: c.instances) indeg[ins.ref_name]++; }
@@ -281,14 +288,14 @@ extern "C" const char* ldb_top_cell_name(ldb_file_t* fh, int i){
     for(auto& c: f->cells){ if(indeg[c.name]==0){ if(n==i) return c.name.c_str(); n++; } }
     if(n==0 && i>=0 && i<(int)f->cells.size()) return f->cells[i].name.c_str();
     return nullptr;
-}
+ LDB_API_CATCH(nullptr) }
 
 // ---------------------------------------------------------------- cell view / layer summary
-extern "C" int ldb_is_hierarchical(ldb_file_t* fh){
+extern "C" int ldb_is_hierarchical(ldb_file_t* fh){ LDB_API_TRY
     auto* f=(LdbFile*)fh; if(!f) return 0;
     for(auto& c: f->cells) if(!c.instances.empty()) return 1;
     return 0;
-}
+ LDB_API_CATCH(0) }
 
 static std::string resolve_cell(ldb_file_t* fh, const char* cell){
     if(cell && cell[0]) return std::string(cell);
@@ -296,16 +303,16 @@ static std::string resolve_cell(ldb_file_t* fh, const char* cell){
     return t ? std::string(t) : std::string();
 }
 
-extern "C" int64_t ldb_cell_placements(ldb_file_t* fh, const char* cell){
+extern "C" int64_t ldb_cell_placements(ldb_file_t* fh, const char* cell){ LDB_API_TRY
     auto* f=(LdbFile*)fh; if(!f) return 0;
     auto it = f->cell_index.find(resolve_cell(fh, cell));
     if(it == f->cell_index.end()) return 0;
     int64_t n = 0;
     for(auto& in: f->cells[it->second].instances) n += std::max<int64_t>(1,in.tr.cols) * std::max<int64_t>(1,in.tr.rows);
     return n;
-}
+ LDB_API_CATCH(0) }
 
-extern "C" int ldb_iterate_cell_view(ldb_file_t* fh, const char* cell, ldb_box_cb cb, void* ud){
+extern "C" int ldb_iterate_cell_view(ldb_file_t* fh, const char* cell, ldb_box_cb cb, void* ud){ LDB_API_TRY
     auto* f=(LdbFile*)fh; if(!f||!cb) return -1;
     std::string name = resolve_cell(fh, cell);
     LdbCell* cp = ldb_find_cell_with_libs(f, name);
@@ -331,7 +338,7 @@ extern "C" int ldb_iterate_cell_view(ldb_file_t* fh, const char* cell, ldb_box_c
         }
     }
     return 0;
-}
+ LDB_API_CATCH(-1) }
 
 typedef std::map<std::pair<int,int>, int64_t> LayerCount;
 static const LayerCount& flat_counts(LdbFile* f, const std::string& cname,
@@ -342,6 +349,7 @@ static const LayerCount& flat_counts(LdbFile* f, const std::string& cname,
     if(m != memo.end()) return m->second;
     LdbCell* cp = ldb_find_cell_with_libs(f, cname);
     if(!cp || visiting.count(cname)) return empty;
+    ldb_limits::check_depth(visiting.size(), "layer summary", cname);
     visiting.insert(cname);
     LayerCount cnt;
     auto& c = *cp;
@@ -358,7 +366,7 @@ static const LayerCount& flat_counts(LdbFile* f, const std::string& cname,
     return memo[cname] = std::move(cnt);
 }
 
-extern "C" int ldb_layer_summary_hier(ldb_file_t* fh, const char* cell, ldb_layer_summary_cb cb, void* ud){
+extern "C" int ldb_layer_summary_hier(ldb_file_t* fh, const char* cell, ldb_layer_summary_cb cb, void* ud){ LDB_API_TRY
     auto* f=(LdbFile*)fh; if(!f||!cb) return -1;
     std::string name = resolve_cell(fh, cell);
     LdbCell* root_cp = ldb_find_cell_with_libs(f, name);
@@ -391,9 +399,9 @@ extern "C" int ldb_layer_summary_hier(ldb_file_t* fh, const char* cell, ldb_laye
         cb(ud, kv.first.first, kv.first.second, o==own.end()?0:o->second, kv.second, nc==ncells.end()?0:nc->second);
     }
     return 0;
-}
+ LDB_API_CATCH(-1) }
 
-extern "C" int ldb_iterate_placements(ldb_file_t* fh, const char* cell, ldb_placement_cb cb, void* ud){
+extern "C" int ldb_iterate_placements(ldb_file_t* fh, const char* cell, ldb_placement_cb cb, void* ud){ LDB_API_TRY
     auto* f=(LdbFile*)fh; if(!f||!cb) return -1;
     std::string name = resolve_cell(fh, cell);
     LdbCell* cp = ldb_find_cell_with_libs(f, name);
@@ -416,9 +424,9 @@ extern "C" int ldb_iterate_placements(ldb_file_t* fh, const char* cell, ldb_plac
         }
     }
     return 0;
-}
+ LDB_API_CATCH(-1) }
 
-extern "C" int ldb_placement_properties(ldb_file_t* fh, const char* cell, int64_t index, ldb_kv_cb cb, void* ud){
+extern "C" int ldb_placement_properties(ldb_file_t* fh, const char* cell, int64_t index, ldb_kv_cb cb, void* ud){ LDB_API_TRY
     auto* f=(LdbFile*)fh; if(!f||!cb) return -1;
     auto it = f->cell_index.find(resolve_cell(fh, cell));
     if(it == f->cell_index.end()) return -2;
@@ -426,4 +434,4 @@ extern "C" int ldb_placement_properties(ldb_file_t* fh, const char* cell, int64_
     if(index < 0 || index >= (int64_t)c.instances.size()) return -3;
     for(auto& kv : c.instances[(size_t)index].props) cb(ud, kv.first.c_str(), kv.second.c_str());
     return 0;
-}
+ LDB_API_CATCH(-1) }

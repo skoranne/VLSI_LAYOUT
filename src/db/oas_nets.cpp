@@ -2,6 +2,7 @@
 // Author : Sandeep Koranne (C) 2026. All rights reserved.
 // Purpose: Net list from a DEF2OASIS data lake; see oas_nets.hpp.
 #include "oas_nets.hpp"
+#include "ldb_guard.hpp"
 #include "def_oasis_schema.hpp"
 #include "layoutdb.h"
 #include "layoutdb_internal.hpp"
@@ -171,7 +172,7 @@ static void mark_from_text(const std::string& text) {
 
 extern "C" {
 
-int32_t oas_nets_open(const char* path) {
+int32_t oas_nets_open(const char* path) { LDB_API_TRY
     G = Store{};
     if (!path || !*path) { G.err = "empty path"; return -1; }
     LdbFile* f = nullptr; ldb_file_t* h = nullptr;
@@ -224,23 +225,23 @@ int32_t oas_nets_open(const char* path) {
 
     // Stable sort: special/power/ground first by class then name? keep file order but it's fine.
     return (int32_t)G.nets.size();
-}
+ LDB_API_CATCH(-1) }
 
-int32_t oas_nets_count(void) { return (int32_t)G.nets.size(); }
-const char* oas_nets_name(int32_t i) { return (i >= 0 && (size_t)i < G.nets.size()) ? G.nets[(size_t)i].name.c_str() : ""; }
-const char* oas_nets_use(int32_t i) { return (i >= 0 && (size_t)i < G.nets.size()) ? G.nets[(size_t)i].use.c_str() : ""; }
-int32_t oas_nets_flags(int32_t i) { return (i >= 0 && (size_t)i < G.nets.size()) ? G.nets[(size_t)i].flags : 0; }
-int64_t oas_nets_id(int32_t i) { return (i >= 0 && (size_t)i < G.nets.size()) ? G.nets[(size_t)i].id : -1; }
-int32_t oas_nets_nconn(int32_t i) { return (i >= 0 && (size_t)i < G.nets.size()) ? G.nets[(size_t)i].nconn : 0; }
-void oas_nets_close(void) { G = Store{}; }
+int32_t oas_nets_count(void) { LDB_API_TRY return (int32_t)G.nets.size();  LDB_API_CATCH(0) }
+const char* oas_nets_name(int32_t i) { LDB_API_TRY return (i >= 0 && (size_t)i < G.nets.size()) ? G.nets[(size_t)i].name.c_str() : "";  LDB_API_CATCH("") }
+const char* oas_nets_use(int32_t i) { LDB_API_TRY return (i >= 0 && (size_t)i < G.nets.size()) ? G.nets[(size_t)i].use.c_str() : "";  LDB_API_CATCH("") }
+int32_t oas_nets_flags(int32_t i) { LDB_API_TRY return (i >= 0 && (size_t)i < G.nets.size()) ? G.nets[(size_t)i].flags : 0;  LDB_API_CATCH(0) }
+int64_t oas_nets_id(int32_t i) { LDB_API_TRY return (i >= 0 && (size_t)i < G.nets.size()) ? G.nets[(size_t)i].id : -1;  LDB_API_CATCH(-1) }
+int32_t oas_nets_nconn(int32_t i) { LDB_API_TRY return (i >= 0 && (size_t)i < G.nets.size()) ? G.nets[(size_t)i].nconn : 0;  LDB_API_CATCH(0) }
+void oas_nets_close(void) { LDB_API_TRY G = Store{};  LDB_API_CATCH_VOID }
 
-int32_t oas_nets_error(char* buf, int32_t n) {
+int32_t oas_nets_error(char* buf, int32_t n) { LDB_API_TRY
     if (!buf || n <= 0) return (int32_t)G.err.size();
     int32_t m = (int32_t)std::min<size_t>(G.err.size(), (size_t)n - 1);
     memcpy(buf, G.err.data(), (size_t)m); buf[m] = 0; return m;
-}
+ LDB_API_CATCH(0) }
 
-int32_t oas_nets_mark_critical_file(const char* path) {
+int32_t oas_nets_mark_critical_file(const char* path) { LDB_API_TRY
     if (!path || !*path) return 0;
     FILE* fp = std::fopen(path, "r");
     if (!fp) { G.err = std::string("cannot open ") + path; return -1; }
@@ -251,9 +252,9 @@ int32_t oas_nets_mark_critical_file(const char* path) {
     mark_from_text(txt);
     size_t after = 0; for (auto& n : G.nets) if (n.flags & 16) ++after;
     return (int32_t)(after - before);
-}
+ LDB_API_CATCH(-1) }
 
-int32_t oas_nets_mark_critical_cmd(const char* cmd, const char* oas_path) {
+int32_t oas_nets_mark_critical_cmd(const char* cmd, const char* oas_path) { LDB_API_TRY
     if (!cmd || !*cmd) { G.err = "empty STA command"; return -1; }
     std::string c(cmd);
     std::string p = oas_path ? oas_path : "";
@@ -270,6 +271,6 @@ int32_t oas_nets_mark_critical_cmd(const char* cmd, const char* oas_path) {
     mark_from_text(txt);
     size_t after = 0; for (auto& n : G.nets) if (n.flags & 16) ++after;
     return (int32_t)(after - before);
-}
+ LDB_API_CATCH(-1) }
 
 } // extern "C"

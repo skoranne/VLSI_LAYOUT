@@ -81,6 +81,11 @@ CblockStats& cblock_stats() {
     return s;
 }
 
+void cblock_stats_add_wait(double ms) {
+    std::lock_guard<std::mutex> lk(g_stats_mutex);
+    cblock_stats().wait_ms += ms;
+}
+
 const char* cblock_backend_name(CblockBackend b) {
     switch (b) {
     case CblockBackend::Serial: return "serial";
@@ -272,7 +277,8 @@ CblockBackend resolve_backend(CblockBackend requested, size_t nblocks, const Nvc
     return nblocks >= min_blocks ? CblockBackend::Gpu : CblockBackend::Cpu;
 }
 
-size_t decompress_cblock_batch(std::vector<CblockJob>& jobs, uint8_t* out, CblockBackend be, NvcompStatus& st) {
+size_t decompress_cblock_batch(std::vector<CblockJob>& jobs, uint8_t* out, CblockBackend be, NvcompStatus& st,
+                               CblockStats* stats) {
     const auto t0 = clk::now();
     size_t n_gpu = 0, n_retry = 0;
     for (auto& j : jobs) j.ok = false;
@@ -323,15 +329,18 @@ size_t decompress_cblock_batch(std::vector<CblockJob>& jobs, uint8_t* out, Cbloc
     for (auto& j : jobs) { if (!j.ok) ++failed; bin += j.comp_len; bout += j.uncomp_len; }
     {
         std::lock_guard<std::mutex> lk(g_stats_mutex);
-        CblockStats& cs = cblock_stats();
-        cs.blocks_gpu += n_gpu;
-        cs.blocks_cpu += jobs.size() - n_gpu - failed;
-        cs.blocks_retry += n_retry;
-        cs.blocks_failed += failed;
-        cs.windows += 1;
-        cs.bytes_in += bin;
-        cs.bytes_out += bout;
-        cs.inflate_ms += ms_since(t0);
+        const double ms = ms_since(t0);
+        for (CblockStats* cs : { &cblock_stats(), stats }) {
+            if (!cs) continue;
+            cs->blocks_gpu += n_gpu;
+            cs->blocks_cpu += jobs.size() - n_gpu - failed;
+            cs->blocks_retry += n_retry;
+            cs->blocks_failed += failed;
+            cs->windows += 1;
+            cs->bytes_in += bin;
+            cs->bytes_out += bout;
+            cs->inflate_ms += ms;
+        }
     }
     return failed;
 }
@@ -340,15 +349,18 @@ size_t decompress_cblock_batch(std::vector<CblockJob>& jobs, uint8_t* out, Cbloc
 // Serial single-block path (also used for nested / unscanned CBLOCKs).
 // ---------------------------------------------------------------------------
 bool decompress_cblock(uint8_t comp_type, const uint8_t* comp, size_t comp_size, std::vector<uint8_t>& out,
-                       size_t uncomp_size, NvcompStatus& st) {
+                       size_t uncomp_size, NvcompStatus& st, CblockStats* stats) {
     CblockJob j;
     j.src = comp; j.comp_len = comp_size; j.uncomp_len = uncomp_size; j.comp_type = comp_type;
     out.assign(uncomp_size, 0);
     if (uncomp_size > 0 && inflate_into(j, out.data())) {
         std::lock_guard<std::mutex> lk(g_stats_mutex);
-        cblock_stats().blocks_cpu += 1;
-        cblock_stats().bytes_in += comp_size;
-        cblock_stats().bytes_out += uncomp_size;
+        for (CblockStats* cs : { &cblock_stats(), stats }) {
+            if (!cs) continue;
+            cs->blocks_cpu += 1;
+            cs->bytes_in += comp_size;
+            cs->bytes_out += uncomp_size;
+        }
         return true;
     }
     char buf[96];

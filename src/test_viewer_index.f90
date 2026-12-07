@@ -136,6 +136,7 @@ program test_viewer_index
   write(*,'(A,F9.3,A,I0,A,I0,A,I0)') 'QUERY ', tq, ' s  boxes ', qtot, '  cache hits ', &
        sum(caches(1:nl)%hits), ' misses ', sum(caches(1:nl)%misses)
   if (verify) write(*,'(A,I0)') 'VERIFY mismatches ', nbad
+  if (nbad > 0) error stop 'test_viewer_index: query results differ from the brute-force oracle'
 
 contains
 

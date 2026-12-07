@@ -34,6 +34,7 @@
 //              marker per pin and net). A cell's metal that no LEF pin reaches inside the cell
 //              is an internal node with a label of its own: routing touching it is a SHORT.
 #include "net_xcheck.hpp"
+#include "ldb_guard.hpp"
 #include "def_oasis_schema.hpp"
 #include "layoutdb.h"
 #include "layoutdb_internal.hpp"
@@ -982,16 +983,16 @@ void cpy(const std::string& s, char* b, int32_t n) {
 
 extern "C" {
 
-int32_t fnx_info(const char* path, int32_t* schema, char* design, int32_t dlen, char* writer, int32_t wlen) {
+int32_t fnx_info(const char* path, int32_t* schema, char* design, int32_t dlen, char* writer, int32_t wlen) { LDB_API_TRY
     nx::Info info;
     if (!nx::file_info(path, info, g_nx_err)) return -1;
     if (schema) *schema = info.schema;
     cpy(info.design, design, dlen);
     cpy(info.writer.empty() ? std::string() : info.writer + " " + info.version, writer, wlen);
     return info.def2oasis ? 1 : 0;
-}
+ LDB_API_CATCH(-1) }
 
-int32_t fnx_check(const char* path, const char* out_oas, const char* csv, int64_t* stats, char* report, int32_t rlen) {
+int32_t fnx_check(const char* path, const char* out_oas, const char* csv, int64_t* stats, char* report, int32_t rlen) { LDB_API_TRY
     nx::Options o;
     o.out_oas = out_oas ? out_oas : "";
     o.csv = csv ? csv : "";
@@ -1006,27 +1007,27 @@ int32_t fnx_check(const char* path, const char* out_oas, const char* csv, int64_
     }
     cpy(rep, report, rlen);
     return 0;
-}
+ LDB_API_CATCH(1) }
 
-int32_t fnx_error(char* buf, int32_t n) { cpy(g_nx_err, buf, n); return (int32_t)std::min<size_t>(g_nx_err.size(), n > 0 ? (size_t)n - 1 : 0); }
+int32_t fnx_error(char* buf, int32_t n) { LDB_API_TRY cpy(g_nx_err, buf, n); return (int32_t)std::min<size_t>(g_nx_err.size(), n > 0 ? (size_t)n - 1 : 0);  LDB_API_CATCH(0) }
 
-int32_t fnx_markers_open(const char* path, double* unit) {
+int32_t fnx_markers_open(const char* path, double* unit) { LDB_API_TRY
     g_markers.clear();
     double u = 1000;
     if (!nx::read_markers(path, g_markers, u, g_nx_err)) return -1;
     if (unit) *unit = u;
     return (int32_t)g_markers.size();
-}
+ LDB_API_CATCH(-1) }
 
-int32_t fnx_marker(int32_t i, int64_t* box, int32_t* layer, int32_t* datatype, char* text, int32_t tlen) {
+int32_t fnx_marker(int32_t i, int64_t* box, int32_t* layer, int32_t* datatype, char* text, int32_t tlen) { LDB_API_TRY
     if (i < 0 || i >= (int32_t)g_markers.size()) return -1;
     const nx::Marker& m = g_markers[(size_t)i];
     box[0] = m.x1; box[1] = m.y1; box[2] = m.x2; box[3] = m.y2;
     *layer = m.layer; *datatype = m.datatype;
     cpy(m.text, text, tlen);
     return (int32_t)std::min<size_t>(m.text.size(), tlen > 0 ? (size_t)tlen - 1 : 0);
-}
+ LDB_API_CATCH(-1) }
 
-void fnx_markers_close(void) { g_markers.clear(); g_markers.shrink_to_fit(); }
+void fnx_markers_close(void) { LDB_API_TRY g_markers.clear(); g_markers.shrink_to_fit();  LDB_API_CATCH_VOID }
 
 } // extern "C"

@@ -26,6 +26,7 @@
 //     cell, and END carries their strict table offsets.  END is padded to 256 bytes.
 
 #include "oasis_codec.hpp"
+#include "ldb_guard.hpp"
 #include <zlib.h>
 #if defined(LAYOUTDB_USE_NVCOMP)
 #include <cuda_runtime.h>
@@ -1015,14 +1016,14 @@ void set_err(OasisPropWriter* w, char* errbuf, int errlen) {
 extern "C" {
 
 // flags: bit0 CBLOCK, bit1 repetitions, bit2 strict
-void* fpo_create(const char* path, const char* cell, int64_t grid_per_micron, int32_t flags) {
+void* fpo_create(const char* path, const char* cell, int64_t grid_per_micron, int32_t flags) { LDB_API_TRY
     auto* w = new OasisPropWriter();
     w->path = path; w->cell = (cell && *cell) ? cell : "TOP";
     w->grid = grid_per_micron > 0 ? (uint64_t)grid_per_micron : 1000;
     w->use_cblock = flags & 1; w->use_rep = flags & 2; w->strict = flags & 4;
     w->body.u8(16);                                      // XYRELATIVE at offset 0 of cell stream
     return w;
-}
+ LDB_API_CATCH(nullptr) }
 
 // Uncompressed bytes per CBLOCK (default 4 MiB); blocks always end on a record boundary.
 // Outline measures of one polygon given as disjoint boxes (4*nbox int64 x1,y1,x2,y2).
@@ -1031,7 +1032,7 @@ void* fpo_create(const char* path, const char* cell, int64_t grid_per_micron, in
 // out[3] line-end length; *le_dir -1 none / 0 E / 1 N / 2 W / 3 S.
 // Thread-safe (no shared state). Returns 0, or 1 if the outline could not be traced
 // (out[0] still valid, out[1] = -1, no line end).
-int32_t fpo_poly_geom(int64_t nbox, const int64_t* boxes, int64_t* out, int32_t* le_dir) {
+int32_t fpo_poly_geom(int64_t nbox, const int64_t* boxes, int64_t* out, int32_t* le_dir) { LDB_API_TRY
     out[0] = out[1] = out[2] = out[3] = 0; *le_dir = -1;
     if (nbox <= 0) return 1;
     if (nbox == 1) {
@@ -1055,21 +1056,21 @@ int32_t fpo_poly_geom(int64_t nbox, const int64_t* boxes, int64_t* out, int32_t*
     int d; line_end(loops, out[2], out[3], d);
     *le_dir = d;
     return 0;
-}
+ LDB_API_CATCH(1) }
 
-void fpo_set_cblock_bytes(void* h, int64_t n) {
+void fpo_set_cblock_bytes(void* h, int64_t n) { LDB_API_TRY
     if (n > 0) ((OasisPropWriter*)h)->cblock_bytes = (size_t)n;
-}
+ LDB_API_CATCH_VOID }
 
-void fpo_set_cblock_backend(void* h, int32_t backend) {
+void fpo_set_cblock_backend(void* h, int32_t backend) { LDB_API_TRY
     auto* w = (OasisPropWriter*)h;
     if (backend >= 0 && backend <= 2) w->cblock_backend = backend;
-}
+ LDB_API_CATCH_VOID }
 
 // poly_start: npoly+1 offsets, 1-based (Fortran CSR), or NULL for 1-box-per-polygon mode;
 // boxes: 4*nbox int64 (x1,y1,x2,y2). Both pointers are borrowed until fpo_end_layer().
 int32_t fpo_begin_layer(void* h, const char* lname, int64_t layer, int64_t datatype, int64_t npoly,
-                        const int64_t* poly_start, int64_t nbox, const int64_t* boxes) {
+                        const int64_t* poly_start, int64_t nbox, const int64_t* boxes) { LDB_API_TRY
     auto* w = (OasisPropWriter*)h;
     for (const auto& prev : w->layernames) {
         if (prev.second.first == layer && prev.second.second == datatype) {
@@ -1084,38 +1085,38 @@ int32_t fpo_begin_layer(void* h, const char* lname, int64_t layer, int64_t datat
     w->boxes_ptr = boxes;
     w->cols.clear();
     return 0;
-}
+ LDB_API_CATCH(1) }
 
 int32_t fpo_write_rect_chunk(void* h, int64_t layer, int64_t datatype, int64_t nbox,
-                             const int64_t* boxes, char* errbuf, int32_t errlen) {
+                             const int64_t* boxes, char* errbuf, int32_t errlen) { LDB_API_TRY
     auto* w = (OasisPropWriter*)h;
     bool ok = w->write_rect_chunk(layer, datatype, nbox, boxes);
     if (!ok) set_err(w, errbuf, errlen);
     return ok ? 0 : 1;
-}
+ LDB_API_CATCH_EB(1, errbuf, errlen) }
 
 // Any-angle polygons (no properties): npoly polygons, 1-based offsets poff(npoly+1) into xs/ys
 // (implicitly closed). Followed by fpo_finish_rect_layer for the layer name.
 int32_t fpo_write_polygons(void* h, int64_t layer, int64_t datatype, int64_t npoly, const int64_t* poff,
-                           const int64_t* xs, const int64_t* ys, char* errbuf, int32_t errlen) {
+                           const int64_t* xs, const int64_t* ys, char* errbuf, int32_t errlen) { LDB_API_TRY
     auto* w = (OasisPropWriter*)h;
     bool ok = w->write_polygons(layer, datatype, npoly, poff, xs, ys);
     if (!ok) set_err(w, errbuf, errlen);
     return ok ? 0 : 1;
-}
+ LDB_API_CATCH_EB(1, errbuf, errlen) }
 
-int32_t fpo_finish_rect_layer(void* h, const char* lname, int64_t layer, int64_t datatype) {
+int32_t fpo_finish_rect_layer(void* h, const char* lname, int64_t layer, int64_t datatype) { LDB_API_TRY
     auto* w = (OasisPropWriter*)h;
     std::string nm = lname ? lname : "";
     for (auto& c : nm) if ((unsigned char)c < 0x21 || (unsigned char)c > 0x7e) c = '_';
     if (!nm.empty()) w->layernames.push_back({ nm, { layer, datatype } });
     return 0;
-}
+ LDB_API_CATCH(1) }
 
 // Scalar column (field == "" / NULL) or a field of the STRUCT column `name` begun by kind=4.
 // present: npoly int8; ival/rval: npoly values; soff: npoly+1 0-based offsets into schars.
 int32_t fpo_column(void* h, const char* name, const char* field, int32_t kind, const int8_t* present,
-                   const int64_t* ival, const double* rval, const int64_t* soff, const char* schars) {
+                   const int64_t* ival, const double* rval, const int64_t* soff, const char* schars) { LDB_API_TRY
     auto* w = (OasisPropWriter*)h;
     int64_t n = w->npoly;
     bool is_field = field && *field;
@@ -1139,9 +1140,9 @@ int32_t fpo_column(void* h, const char* name, const char* field, int32_t kind, c
     if (kind == PK_STRING) for (int64_t i = 0; i < n; ++i) f.sv.emplace_back(schars + soff[i], (size_t)(soff[i + 1] - soff[i]));
     w->cols.back().fields.push_back(std::move(f));
     return 0;
-}
+ LDB_API_CATCH(1) }
 
-int32_t fpo_end_layer(void* h, const char* lname, char* errbuf, int32_t errlen) {
+int32_t fpo_end_layer(void* h, const char* lname, char* errbuf, int32_t errlen) { LDB_API_TRY
     auto* w = (OasisPropWriter*)h;
     bool ok = w->end_layer();
     std::string nm = lname ? lname : "";
@@ -1150,14 +1151,14 @@ int32_t fpo_end_layer(void* h, const char* lname, char* errbuf, int32_t errlen) 
     else if (ok) w->layernames.pop_back();
     if (!ok) set_err(w, errbuf, errlen);
     return ok ? 0 : 1;
-}
+ LDB_API_CATCH_EB(1, errbuf, errlen) }
 
-int32_t fpo_close(void* h, char* errbuf, int32_t errlen) {
+int32_t fpo_close(void* h, char* errbuf, int32_t errlen) { LDB_API_TRY
     auto* w = (OasisPropWriter*)h;
     bool ok = w->close();
     if (!ok) set_err(w, errbuf, errlen);
     delete w;
     return ok ? 0 : 1;
-}
+ LDB_API_CATCH_EB(1, errbuf, errlen) }
 
 } // extern "C"

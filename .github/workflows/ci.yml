@@ -1,0 +1,48 @@
+# Minimal CI: GNU toolchain on x86_64 Ubuntu, no GPU, no external design data.
+# The same steps run locally with `bash src/tools/ci_local.sh`.
+name: ci
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  gfortran:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    env:
+      BOOST_DIR: /usr/include
+      FC: gfortran
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          lfs: false          # sample layouts are Git-LFS pointers; nothing here needs them
+          fetch-depth: 0      # version_mod: git describe
+      - name: Install packages
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y gfortran g++ make python3 zlib1g-dev libsnappy-dev libzstd-dev libboost-dev
+      - name: Layout DB (NVCOMP=0) and its self-test
+        working-directory: src
+        run: |
+          make -C db -j4 all NVCOMP=0
+          db/db_oasis_selftest "$RUNNER_TEMP/selftest"
+      - name: MAGPARSER.exe (Makefile.gfortran)
+        working-directory: src
+        run: |
+          for i in 1 2 3; do make -k -j4 -f Makefile.gfortran MAGPARSER.exe NVCOMP=0 >/dev/null 2>&1 && break; done
+          make -f Makefile.gfortran MAGPARSER.exe NVCOMP=0
+      - name: make check-nodata (deps, unit tests, db fuzz/bombs)
+        working-directory: src
+        run: make -f Makefile.gfortran check-nodata NVCOMP=0 CHECK_TMP="$RUNNER_TEMP/check" CHECK_FUZZ_ITERS=300
+      - name: Review regressions (src/regress/review/*/run.sh)
+        working-directory: src
+        # some of them need KLayout or design data that a hosted runner does not have
+        continue-on-error: true
+        run: |
+          fail=0
+          for r in regress/review/*/run.sh; do
+            [ -f "$r" ] || continue
+            bash "$r" "$PWD/MAGPARSER.exe" || { echo "FAIL $r"; fail=$((fail+1)); }
+          done
+          exit $fail

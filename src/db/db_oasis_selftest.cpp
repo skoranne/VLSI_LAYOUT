@@ -24,6 +24,8 @@
 #include "oasis_writer.hpp"
 #include "layoutdb_internal.hpp"
 #include <zlib.h>
+#include <sys/stat.h>
+#include <cerrno>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -684,6 +686,11 @@ static void part_d(const std::string& dir) {
 int main(int argc, char** argv) {
     if (argc < 2) { fprintf(stderr, "usage: db_oasis_selftest OUTDIR\n"); return 2; }
     const std::string dir = argv[1];
+    // OUTDIR must exist (the writes below do not check fopen): create it, fail cleanly if impossible
+    if (mkdir(dir.c_str(), 0777) != 0 && errno != EEXIST) {
+        fprintf(stderr, "db_oasis_selftest: cannot create %s: %s\n", dir.c_str(), strerror(errno));
+        return 2;
+    }
     printf("A. codec vs. SEMI P39 tables\n");
     part_a();
     printf("B. reader files (every record type)\n");

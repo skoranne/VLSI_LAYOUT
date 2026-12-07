@@ -183,7 +183,7 @@ contains
 end module RectBooleanModule
 
 module rtree_parallel_mod
-  use rtree_boolean_mod
+  use RectBooleanModule   ! was rtree_boolean_mod (the module was renamed)
   use omp_lib
   implicit none
 
@@ -275,7 +275,7 @@ contains
        call out_list%push(tree_a(node_idx)%mbr)
     else
        do i = 1, tree_a(node_idx)%num_children
-          call extract_all_leaves(tree_a, tree_a(node_idx)%child_indices(i), out_list)
+          call extract_all_leaves(tree_a, int(tree_a(node_idx)%child_indices(i)), out_list)
        end do
     end if
   end subroutine extract_all_leaves

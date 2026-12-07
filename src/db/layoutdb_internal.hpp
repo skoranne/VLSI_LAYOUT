@@ -104,8 +104,13 @@ struct LdbFile {
     std::unordered_map<std::string, size_t> cell_index;
     std::map<int, std::string> propnames;
     std::map<int, std::string> propstrings;
-    std::vector<LdbRawRecord> gds_records; // lossless GDSII stream
+    std::vector<LdbRawRecord> gds_records; // lossless GDSII stream (no longer filled: see gds_raw_len)
+    size_t gds_raw_len = 0;     // GDSII: bytes of the mapped file up to and including ENDLIB
+                                // (lossless write-back straight from the mapping, no per-record copies)
     std::vector<uint8_t> oasis_raw; // captured/constructed for roundtrip experiments
+    // The file was read from OASIS and its mapping (map/size) holds the original bytes: the
+    // lossless write-back reads them from there instead of a heap copy of the whole file.
+    bool oasis_raw_from_map = false;
     std::vector<LdbProperty> file_properties;
     std::string error;
     size_t mem_bytes_extra = 0;

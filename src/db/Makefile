@@ -23,8 +23,11 @@ TESTS = MPW_MERGE db_extent db_extent_by_cell_layer db_hierarchy db_propnames db
 
 all: $(TESTS) liblayoutdb.a liblayoutdb.so
 
-$(CORE_OBJS): %.o: %.cpp layoutdb.h layoutdb_internal.hpp db_stats.h fracture.hpp oasis_codec.hpp nvcomp_support.hpp oasis_parser.hpp oasis_writer.hpp flat_xform.hpp
-	$(CXX) $(CXXFLAGS) -c $< -o $@
+# Header dependencies: generated per object by the compiler (-MMD -MP -> *.d, included below);
+# the explicit list stays as a fallback for the first build.
+DEPFLAGS = -MMD -MP
+$(CORE_OBJS): %.o: %.cpp layoutdb.h layoutdb_internal.hpp db_stats.h fracture.hpp oasis_codec.hpp nvcomp_support.hpp oasis_parser.hpp oasis_writer.hpp flat_xform.hpp ldb_guard.hpp
+	$(CXX) $(CXXFLAGS) $(DEPFLAGS) -c $< -o $@
 
 liblayoutdb.a: $(CORE_OBJS)
 	$(AR) rcs $@ $^
@@ -45,7 +48,7 @@ db_def2oas: db_def2oas.cpp def_reader.hpp oasis_codec.hpp $(CORE_OBJS)
 
 # Lossless LEF/DEF <-> OASIS data lake (regressions/def2oas_rt, DEF_OASIS_SCHEMA.md)
 lefdef_model.o: lefdef_model.cpp lefdef_model.hpp
-	$(CXX) $(CXXFLAGS) -c $< -o $@
+	$(CXX) $(CXXFLAGS) $(DEPFLAGS) -c $< -o $@
 
 db_def2oasis: db_def2oasis.cpp lefdef_model.o lefdef_model.hpp def_oasis_schema.hpp $(CORE_OBJS)
 	$(CXX) $(CXXFLAGS) $(filter %.cpp %.o %.a,$^) -o $@ $(LDFLAGS)
@@ -96,8 +99,9 @@ db_roundtrip: db_roundtrip.cpp $(CORE_OBJS)
 db_oasis2lefdef: db_oasis2lefdef.cpp $(CORE_OBJS)
 	$(CXX) $(CXXFLAGS) $^ -o $@ $(LDFLAGS)
 
+# oasis_rec.o is not part of liblayoutdb (record scanner of MPW_MERGE and the self-test).
 oasis_rec.o: oasis_rec.cpp oasis_rec.hpp oasis_codec.hpp fracture.hpp nvcomp_support.hpp
-	$(CXX) $(CXXFLAGS) -c $< -o $@
+	$(CXX) $(CXXFLAGS) $(DEPFLAGS) -c $< -o $@
 
 # MPW shuttle assembly: per-slot OASIS files -> one OASIS with scribe lanes
 MPW_MERGE: mpw_merge.cpp oasis_rec.o nvcomp_support.o oasis_rec.hpp oasis_codec.hpp
@@ -106,9 +110,18 @@ MPW_MERGE: mpw_merge.cpp oasis_rec.o nvcomp_support.o oasis_rec.hpp oasis_codec.
 db_hier_extent: db_hier_extent.cpp $(CORE_OBJS)
 	$(CXX) $(CXXFLAGS) $^ -o $@ $(LDFLAGS)
 
-clean:
-	rm -f $(CORE_OBJS) oasis_rec.o $(TESTS) liblayoutdb.a liblayoutdb.so *.rt *.oas.out
+# Sources of the core library (regressions/fuzz/run_fuzz.sh builds them with sanitizers).
+print-core-srcs:
+	@echo $(CORE_SRCS)
+# Link flags a program linking liblayoutdb.a needs (zlib, nvCOMP/cudart when enabled).
+print-ldflags:
+	@echo $(LDFLAGS)
 
-.PHONY: all clean
+clean:
+	rm -f $(CORE_OBJS) oasis_rec.o lefdef_model.o $(TESTS) liblayoutdb.a liblayoutdb.so *.rt *.oas.out *.d
+
+.PHONY: all clean print-core-srcs print-ldflags
 net_xcheck.o: net_xcheck.hpp def_oasis_schema.hpp lefdef_model.hpp
 def_probe.o: net_xcheck.hpp
+
+-include $(wildcard $(CORE_OBJS:.o=.d) oasis_rec.d lefdef_model.d)

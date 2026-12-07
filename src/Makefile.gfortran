@@ -43,11 +43,10 @@ all: MAGPARSER.exe
 
 # git rev-parse: in a git worktree .git is a file, not a directory
 GIT_DIR_PATH := $(shell git rev-parse --git-dir 2>/dev/null)
-version_mod.f90: $(wildcard $(GIT_DIR_PATH)/HEAD $(GIT_DIR_PATH)/index)
-	@echo "module version_mod" > $@
-	@echo "  implicit none" >> $@
-	@echo "  character(len=*), parameter :: commit_hash = '$(GIT_HASH)'" >> $@
-	@echo "end module version_mod" >> $@
+# version_mod.f90: `git describe --always --dirty`, rewritten only when the text changes
+# (tools/gen_version_mod.sh), so its users are not recompiled after every git index update.
+version_mod.f90: FORCE
+	@sh tools/gen_version_mod.sh $@
 
 clean:
 	rm -f *.o *.mod *.smod *.a *.exe
@@ -97,3 +96,6 @@ test_predicates.exe: test_predicates.o $(LIBRARY)
 
 test_measure.exe: test_measure.o $(LIBRARY)
 	$(FORTRAN_COMPILER) $(FCFLAGS) $^ -o $@ $(LDFLAGS) $(LDLIBS)
+
+# make check: dependency check, unit tests (built and run), db fuzz/bombs, review regressions
+include check.mk

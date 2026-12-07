@@ -500,10 +500,8 @@ static void emit_slot(Slot& S, const Options& opt) {
             flush(false);
         }, fi);
         flush(true);
-    } catch (const std::exception& e) {
+    } catch (const std::exception& e) {            // includes oasis_codec::ParseError
         S.error = S.path + ": " + e.what();
-    } catch (const oasis_codec::ParseError& e) {
-        S.error = S.path + ": " + e.msg;
     }
     S.t2 = now_s() - t0;
 }

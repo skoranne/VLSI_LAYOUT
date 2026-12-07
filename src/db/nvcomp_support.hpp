@@ -30,8 +30,9 @@ struct NvcompStatus {
 NvcompStatus nvcomp_init();
 
 // Single block (serial path). out is resized to the decompressed size.
+struct CblockStats;
 bool decompress_cblock(uint8_t comp_type, const uint8_t* comp, size_t comp_size, std::vector<uint8_t>& out,
-                       size_t uncomp_size, NvcompStatus& st);
+                       size_t uncomp_size, NvcompStatus& st, CblockStats* stats = nullptr);
 
 enum class CblockBackend { Serial, Cpu, Gpu, Auto };
 CblockBackend cblock_backend_from_env();
@@ -67,11 +68,14 @@ struct CblockStats {
     double wait_ms = 0.0;       // time the parser waited for a window (not overlapped)
     size_t bytes_in = 0, bytes_out = 0;
 };
-CblockStats& cblock_stats();
+CblockStats& cblock_stats();               // process-wide totals; read under concurrency only via a copy
+void cblock_stats_add_wait(double ms);       // adds to the global wait_ms under its lock
 
 // Decompress every job into out + job.out_off. `be` must be Cpu or Gpu (Auto is resolved
 // by the caller via resolve_backend). Returns the number of blocks that could not be decoded.
-size_t decompress_cblock_batch(std::vector<CblockJob>& jobs, uint8_t* out, CblockBackend be, NvcompStatus& st);
+// `stats` (optional): per-file statistics updated in addition to the process-wide ones.
+size_t decompress_cblock_batch(std::vector<CblockJob>& jobs, uint8_t* out, CblockBackend be, NvcompStatus& st,
+                               CblockStats* stats = nullptr);
 
 // Alignment (bytes) callers must use for CblockJob::out_off so that host and device windows
 // share one layout (lets the GPU path return a whole window with a single D2H copy).

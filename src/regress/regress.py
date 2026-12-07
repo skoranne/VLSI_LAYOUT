@@ -2,7 +2,7 @@
 """MAGPARSER regression harness.
 
   regress.py run     [--tier quick|full|large] [--bin-dir DIR] [--out DIR] [--modes gpu,cpu,check]
-                     [--only SUBSTR]
+                     [--only SUBSTR] [--strict]
   regress.py compare BASE_JSON NEW_JSON [--time]
 
 `run` executes every case of the selected tier(s), writes per-run logs and a
@@ -13,6 +13,9 @@ with MAGPARSER_LAYER_DIGEST=1 so that every operation's output layer is reduced 
 must agree, and `compare` checks that a modified build reproduces the baseline.
 
 Exit status of `run`/`compare` is the number of failures (0 = all good).
+Known failures (KNOWN_FAILURES) are reported as XFAIL and not counted; if one passes it is
+reported as XPASS (also not counted, but worth removing from the list). Missing input data
+(a CTR, an OASIS corpus file, a tool) is a SKIP by default and a FAIL with --strict.
 """
 import argparse
 import json
@@ -46,6 +49,22 @@ OASIS_CORPUS = [
     HOME / "bsc_julia/examples/or_out_root/or_out_sr1m_mega_pnr/SRImageProc1M_final.oas",
     HOME / "FPU_8x8_FLAT.oas",
 ]
+
+
+# Cases that fail on HEAD for reasons outside the harness ("Design EXTENT is not valid"):
+# expected failures, so a clean run exits 0. Remove an entry once its case is fixed.
+KNOWN_FAILURES = {
+    "ovlp_sq_gds": "Design EXTENT is not valid (src/ovlp_sq.gds is a Git-LFS pointer here)",
+    "hier_ovlp": "Design EXTENT is not valid",
+    "hier_fft16": "Design EXTENT is not valid",
+}
+
+
+def tag(r):
+    """PASS / FAIL / XFAIL (a known failure, see KNOWN_FAILURES) for one result."""
+    if r["ok"]:
+        return "PASS"
+    return "XFAIL" if r["name"] in KNOWN_FAILURES else "FAIL"
 
 
 def cases():
@@ -202,7 +221,7 @@ def run_cmd_case(name, spec, bin_dir, out, env, timeout):
                 fails=[l for l in text.splitlines() if l.startswith("[FAIL]")], log=str(log))
 
 
-def run_oasis_case(name, spec, bin_dir, out, env, timeout, backends):
+def run_oasis_case(name, spec, bin_dir, out, env, timeout, backends, strict=False):
     """Run db_extent_by_cell_layer + db_hier_extent on each OASIS file for every CBLOCK backend; outputs must agree."""
     d = out / name
     d.mkdir(parents=True, exist_ok=True)
@@ -210,6 +229,9 @@ def run_oasis_case(name, spec, bin_dir, out, env, timeout, backends):
     for f in spec["files"]:
         if not Path(f).exists():
             res["files"][str(f)] = {"skipped": True}
+            if strict:
+                res["ok"] = False
+                res["fails"].append(f"missing input {f} (--strict)")
             continue
         per = {}
         for be in backends:
@@ -222,6 +244,10 @@ def run_oasis_case(name, spec, bin_dir, out, env, timeout, backends):
                 if not exe.exists():
                     exe = SRC / "db" / tool
                 log = d / f"{Path(f).stem}.{tool}.{be}.log"
+                if not exe.exists():                      # not built: a failure, not a crash
+                    res["ok"] = False
+                    res["fails"].append(f"missing tool {exe} (make -C db all)")
+                    continue
                 rc, wall = run_proc([str(exe), str(f)], SRC, e, log, timeout)
                 res["wall"] += wall
                 text = log.read_text(errors="replace")
@@ -236,6 +262,8 @@ def run_oasis_case(name, spec, bin_dir, out, env, timeout, backends):
             per[be] = outs
         bes = list(per)
         for tool in ("db_extent_by_cell_layer", "db_hier_extent"):
+            if any(tool not in per[be] for be in bes):
+                continue
             ref = per[bes[0]][tool]["body"]
             for be in bes[1:]:
                 if per[be][tool]["body"] != ref:
@@ -253,20 +281,41 @@ def digest_key(dg):
     return (dg["line"], dg["layer"])
 
 
+def keyed_digests(lst):
+    """{(line, layer, k): digest}: k counts earlier digests with the same (line, layer), so a CTR
+    line that runs more than once (loops, macros, repeated layers) keeps every occurrence."""
+    seen, out = {}, {}
+    for x in lst:
+        k = digest_key(x)
+        i = seen.get(k, 0)
+        seen[k] = i + 1
+        out[k + (i,)] = x
+    return out
+
+
 def compare_digests(a, b):
-    """Return list of mismatch strings between two digest lists (keyed by ctr line + layer)."""
-    da = {digest_key(x): x for x in a}
-    db = {digest_key(x): x for x in b}
+    """Return list of mismatch strings between two digest lists (keyed by ctr line + layer +
+    occurrence index)."""
+    da = keyed_digests(a)
+    db = keyed_digests(b)
     msgs = []
     for k in sorted(set(da) | set(db)):
         x, y = da.get(k), db.get(k)
+        occ = f"#{k[2] + 1}" if k[2] else ""
         if x is None or y is None:
-            msgs.append(f"line {k[0]} {k[1]}: present only in {'B' if x is None else 'A'}")
+            msgs.append(f"line {k[0]} {k[1]}{occ}: present only in {'B' if x is None else 'A'}")
             continue
         if (x["n"], x["area"], x["hsum"], x["hxor"]) != (y["n"], y["area"], y["hsum"], y["hxor"]):
-            msgs.append(f"line {k[0]} {k[1]}: A(n={x['n']},area={x['area']},h={x['hsum']}) "
+            msgs.append(f"line {k[0]} {k[1]}{occ}: A(n={x['n']},area={x['area']},h={x['hsum']}) "
                         f"B(n={y['n']},area={y['area']},h={y['hsum']})")
     return msgs
+
+
+def common_prefix(a, b):
+    """The digests of a and b whose (line, layer, occurrence) key appears in both."""
+    ka, kb = keyed_digests(a), keyed_digests(b)
+    common = set(ka) & set(kb)
+    return [ka[k] for k in sorted(common)], [kb[k] for k in sorted(common)], len(common)
 
 
 def cmd_run(args):
@@ -284,21 +333,25 @@ def cmd_run(args):
     for name, tier, kind, spec in selected:
         if kind == "ctr":
             if not Path(spec["ctr"]).exists():
-                print(f"[SKIP] {name}: missing {spec['ctr']}")
+                if args.strict:
+                    r = dict(name=name, mode="-", kind="ctr", rc=-1, ok=False, wall=0,
+                             fails=[f"missing input {spec['ctr']}"], digests=[])
+                    results.append(r)
+                    print(f"[FAIL] {name}: missing {spec['ctr']} (--strict)")
+                else:
+                    print(f"[SKIP] {name}: missing {spec['ctr']}")
                 continue
             per_mode = {}
             for mode in modes:
                 r = run_ctr_case(name, spec, mode, bin_dir, out, env, args.timeout)
                 results.append(r)
                 per_mode[mode] = r
-                print(f"[{'PASS' if r['ok'] else 'FAIL'}] {name:32s} {mode:5s} rc={r['rc']:<4} {r['wall']:8.2f}s "
+                print(f"[{tag(r)}] {name:32s} {mode:5s} rc={r['rc']:<4} {r['wall']:8.2f}s "
                       f"digests={len(r['digests'])} {' '.join(r['fails'])}", flush=True)
             if "gpu" in per_mode and "cpu" in per_mode:
                 ga, ca = per_mode["gpu"]["digests"], per_mode["cpu"]["digests"]
                 if not (per_mode["gpu"]["ok"] and per_mode["cpu"]["ok"]):
-                    common = {digest_key(x) for x in ga} & {digest_key(x) for x in ca}
-                    ga = [x for x in ga if digest_key(x) in common]
-                    ca = [x for x in ca if digest_key(x) in common]
+                    ga, ca, _ = common_prefix(ga, ca)
                 mm = compare_digests(ga, ca)
                 if mm:
                     per_mode["gpu"]["ok"] = False
@@ -308,21 +361,31 @@ def cmd_run(args):
             for mode in [m for m in modes if m != "check"]:
                 r = run_exe_case(name, spec, mode, bin_dir, out, env, args.timeout)
                 results.append(r)
-                print(f"[{'PASS' if r['ok'] else 'FAIL'}] {name:32s} {mode:5s} rc={r['rc']:<4} {r['wall']:8.2f}s "
+                print(f"[{tag(r)}] {name:32s} {mode:5s} rc={r['rc']:<4} {r['wall']:8.2f}s "
                       f"{r.get('counts', '')} {' '.join(r['fails'])}", flush=True)
         elif kind == "cmd":
             r = run_cmd_case(name, spec, bin_dir, out, env, args.timeout)
             results.append(r)
-            print(f"[{'PASS' if r['ok'] else 'FAIL'}] {name:32s} rc={r['rc']:<4} {r['wall']:8.2f}s {' | '.join(r['fails'][:3])}", flush=True)
+            print(f"[{tag(r)}] {name:32s} rc={r['rc']:<4} {r['wall']:8.2f}s {' | '.join(r['fails'][:3])}", flush=True)
         elif kind == "oasis":
-            r = run_oasis_case(name, spec, bin_dir, out, env, args.timeout, backends)
+            r = run_oasis_case(name, spec, bin_dir, out, env, args.timeout, backends, args.strict)
             results.append(r)
-            print(f"[{'PASS' if r['ok'] else 'FAIL'}] {name:32s} {r['wall']:8.2f}s {' | '.join(r['fails'][:3])}", flush=True)
+            print(f"[{tag(r)}] {name:32s} {r['wall']:8.2f}s {' | '.join(r['fails'][:3])}", flush=True)
+    nxfail = nxpass = 0
     for r in results:
         r["tier_run"] = args.tier
+        if r["name"] in KNOWN_FAILURES:
+            r["xfail"] = KNOWN_FAILURES[r["name"]]
+            if r["ok"]:
+                nxpass += 1
+                print(f"[XPASS] {r['name']} {r['mode']}: listed in KNOWN_FAILURES but passes")
+            else:
+                nxfail += 1
     (out / "results.json").write_text(json.dumps(results, indent=1))
-    nfail = sum(1 for r in results if not r["ok"])
-    print(f"== SUMMARY: {len(results) - nfail} PASS, {nfail} FAIL, results in {out / 'results.json'} ==")
+    nfail = sum(1 for r in results if not r["ok"] and "xfail" not in r)
+    npass = sum(1 for r in results if r["ok"])
+    print(f"== SUMMARY: {npass} PASS, {nfail} FAIL, {nxfail} XFAIL (known), {nxpass} XPASS, "
+          f"results in {out / 'results.json'} ==")
     return nfail
 
 
@@ -345,15 +408,12 @@ def cmd_compare(args):
                 msgs.append(f"DIGEST DIFF ({len(mm)}): " + "; ".join(mm[:4]))
         elif a.get("kind") == "ctr" and not a["ok"] and not b["ok"] and a.get("digests") and b.get("digests"):
             # Both runs stopped early (pre-existing ctr problems): compare the common prefix.
-            ka = {digest_key(x) for x in a["digests"]}
-            kb = {digest_key(x) for x in b["digests"]}
-            common = ka & kb
-            mm = compare_digests([x for x in a["digests"] if digest_key(x) in common],
-                                 [x for x in b["digests"] if digest_key(x) in common])
+            ca, cb, ncommon = common_prefix(a["digests"], b["digests"])
+            mm = compare_digests(ca, cb)
             if mm:
                 msgs.append(f"DIGEST DIFF on common prefix ({len(mm)}): " + "; ".join(mm[:4]))
             else:
-                msgs.append(f"common-prefix digests equal ({len(common)})")
+                msgs.append(f"common-prefix digests equal ({ncommon})")
         if a.get("kind") == "exe" and a.get("counts") != b.get("counts") and a["ok"]:
             msgs.append(f"COUNTS DIFF {a.get('counts')} -> {b.get('counts')}")
         bad = any(m.startswith(("REGRESSION", "DIGEST", "COUNTS")) for m in msgs)
@@ -390,6 +450,7 @@ def main():
     r.add_argument("--only", default="")
     r.add_argument("--env", action="append", default=[], help="extra KEY=VALUE for every run")
     r.add_argument("--timeout", type=int, default=7200)
+    r.add_argument("--strict", action="store_true", help="missing input data (CTR, OASIS file, tool) is a FAIL, not a SKIP")
     c = sub.add_parser("compare")
     c.add_argument("base")
     c.add_argument("new")

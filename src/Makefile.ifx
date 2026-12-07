@@ -82,11 +82,10 @@ all: MAGPARSER.exe
 # This target writes a small .f90 module containing the hash
 # git rev-parse: in a git worktree .git is a file, not a directory
 GIT_DIR_PATH := $(shell git rev-parse --git-dir 2>/dev/null)
-version_mod.f90: $(wildcard $(GIT_DIR_PATH)/HEAD $(GIT_DIR_PATH)/index)
-	@echo "module version_mod" > $@
-	@echo "  implicit none" >> $@
-	@echo "  character(len=*), parameter :: commit_hash = '$(GIT_HASH)'" >> $@
-	@echo "end module version_mod" >> $@
+# version_mod.f90: `git describe --always --dirty`, rewritten only when the text changes
+# (tools/gen_version_mod.sh), so its users are not recompiled after every git index update.
+version_mod.f90: FORCE
+	@sh tools/gen_version_mod.sh $@
 
 unit_test: test_contour.exe test_morton.exe CONVERT.exe test_boxmerge.exe \
 	   test_skiplist.exe test_compact_layer.exe test_geom_backend.exe test_viewer_index.exe \
@@ -261,3 +260,6 @@ test_trap_dedup.exe: test_trap_dedup.o trap_dedup.o repl_trap.o $(LIBRARY) db/li
 # TRAPFIG.exe: stage dumps of the any-angle Boolean pipeline for docs/anyangle/figs/make_figs.py
 TRAPFIG.exe: trapfig_main.o $(LIBRARY) db/liblayoutdb.a
 	$(FORTRAN_COMPILER) $(FCFLAGS) trapfig_main.o $(LIBRARY) -o $@ $(LDFLAGS) $(LDLIBS)
+
+# make check: dependency check, unit tests (built and run), db fuzz/bombs, review regressions
+include check.mk
