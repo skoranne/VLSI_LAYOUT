@@ -4192,6 +4192,7 @@ contains
     netxcheck_mode = 1
     n_dag_uses = 0
     if( allocated( dag_eff ) ) deallocate( dag_eff )
+    call BandResetState()     !> band_override and the heal-once cache (band_exec.f90)
   end subroutine ResetInterpreterState
 
   !> Tech aliases (`var tech`) give one layer several names (met1, MET1, L68_20 ...), but the

@@ -116,7 +116,8 @@ contains
     call BuildTree( input_layer ) !> does sorting
     snappy_stream%layer_properties = ior( snappy_stream%layer_properties, input_layer%layerState )
     snappy_stream%layer_properties = iand( snappy_stream%layer_properties, not(LAYER_STATE_RTREE) ) !> no point in saving
-    if( .not. NeedsPNum( input_layer ) ) snappy_stream%arr => input_layer%pnumtable%arr
+    if( .not. NeedsPNum( input_layer ) .and. allocated( input_layer%pnumtable%arr ) ) &
+         snappy_stream%arr => input_layer%pnumtable%arr
     if( method_to_use == COMPRESSION_METHOD_SNAPPY .or. method_to_use == COMPRESSION_METHOD_ZLIB &
          .or. method_to_use == COMPRESSION_METHOD_ZSTD ) then
        !> ok
@@ -133,6 +134,7 @@ contains
     character(*), intent(in)   :: snap_filename
     type(CompressedStream)     :: snappy_stream
     integer                    :: pos, iunit, ios
+    logical                    :: is_klbin
     real(kind=real64)          :: tp
     !> for memory based layers we need an optimization that NO-FILE => EMPTY LAYER
     if( temporary_layers > 1 ) then
@@ -143,8 +145,11 @@ contains
        end if
        close(iunit)
     end if
-    pos = index( snap_filename, ".bin" )
-    if( pos /= 0 ) then !> we are going to assume this is a non-compressed binary file
+    !> a KLBIN (non-compressed) file is recognised by its suffix, not by ".bin" anywhere in the path
+    pos = len_trim( snap_filename )
+    is_klbin = .false.
+    if( pos >= 4 ) is_klbin = ( snap_filename(pos-3:pos) == '.bin' )
+    if( is_klbin ) then
        if( allocated(input_layer%layer_boxes) )   deallocate(input_layer%layer_boxes)
        if( allocated(input_layer%pnumtable%arr) )  deallocate(input_layer%pnumtable%arr)
        if( allocated(input_layer%tree%tree_nodes) ) deallocate(input_layer%tree%tree_nodes)
@@ -159,7 +164,7 @@ contains
        return
     end if
     tp = PhaseBegin('load.snap')
-    call RestoreCompressedStreamFromDisk( snap_filename, snappy_stream )
+    call RestoreCompressedStreamFromDisk( snap_filename, snappy_stream, keep_pnum=.true. )
     call DecompressStreamToBoxes( snappy_stream, input_layer%layer_boxes )
     input_layer%n_used  = size( input_layer%layer_boxes, kind=int64 )
     call PhaseEnd('load.snap', tp, input_layer%n_used)
@@ -169,6 +174,13 @@ contains
        error stop "ERROR: SNAP RESTORATION FAILED"
     end if
     input_layer%layerState = iand( snappy_stream%layer_properties, LAYER_STATE_EVERYTHING )
+    !> install the PNUM table saved with the layer (the reader keeps the PNUM bit only for us)
+    if( allocated( input_layer%pnumtable%arr ) ) deallocate( input_layer%pnumtable%arr )
+    if( snappy_stream%pnum_len > 0 ) then
+       allocate( input_layer%pnumtable%arr( snappy_stream%pnum_len ) )
+       input_layer%pnumtable%arr = snappy_stream%arr
+       deallocate( snappy_stream%arr )
+    end if
     call BuildTree( input_layer )
   end subroutine RestoreSnapToLayer
 
