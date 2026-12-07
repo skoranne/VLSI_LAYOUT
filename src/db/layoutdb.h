@@ -32,7 +32,9 @@ typedef struct {
 
 /* Message of the last failed call on this thread (every entry point catches C++ exceptions and
    returns its error value instead; see ldb_guard.hpp). Limits (environment): LDB_MAX_DEPTH
-   (hierarchy depth, default 1000), LDB_MAX_SHAPES (shapes per load, repetitions expanded). */
+   (hierarchy depth, default 1000), LDB_MAX_SHAPES (shapes per load, repetitions expanded),
+   LDB_MAX_FLAT (placements + shapes of one flat walk, checked in O(cells) before it; 0 = no limit,
+   the default). */
 const char* ldb_last_error(void);
 
 ldb_file_t* ldb_open(const char* path, char* errbuf, size_t errbuf_sz);

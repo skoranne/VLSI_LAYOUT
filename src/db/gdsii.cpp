@@ -71,7 +71,7 @@ bool parse_gdsii(LdbFile* f) {
     while (off+4 <= n) {
         uint16_t reclen = be16(p+off);
         if (reclen < 4 || off+reclen > n) { f->error="truncated GDSII record"; return false; }
-        uint8_t rtype=p[off+2], dtype=p[off+3];
+        uint8_t rtype=p[off+2];          // p[off+3]: data type (not needed: records are not copied)
         const uint8_t* data=p+off+4; size_t dlen=reclen-4;
         if (rtype==BGNSTR) {
             f->cells.push_back(LdbCell{}); cur=&f->cells.back(); in_elem=false; reset_elem();

@@ -133,6 +133,10 @@ static inline bool ldb_cell_nonempty(const LdbCell& c) {
            !c.instances.empty() || !c.polys.empty() || !c.texts.empty();
 }
 
+// Throws LdbLimitError when the flat expansion below `top` (placements + shapes, saturating,
+// computed in O(cells + instances)) exceeds LDB_MAX_FLAT (see ldb_guard.hpp; 0 = unlimited).
+void ldb_check_flat_work(struct LdbFile* f, const struct LdbCell* top, const char* who);
+
 static inline LdbCell* ldb_find_cell_with_libs(LdbFile* f, const std::string& cname) {
     if (!f) return nullptr;
     auto it = f->cell_index.find(cname);

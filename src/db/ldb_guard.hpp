@@ -48,6 +48,16 @@ inline uint64_t max_shapes() {
     return env_u64("LDB_MAX_SHAPES", def);
 }
 
+// Flat-expansion budget (LDB_MAX_FLAT): the largest number of flat placements + shapes a flat
+// walk may produce. 0 (the default) = unlimited: flat streaming of 1e10+ shapes is a real use.
+// The estimate is computed in O(cells + instances) before the walk (ldb_check_flat_work), so a
+// few-hundred-byte DAG that flattens to 2^40 shapes is rejected at once when a budget is set.
+inline uint64_t max_flat() {
+    const char* v = std::getenv("LDB_MAX_FLAT");
+    if (!v || !*v) return 0;
+    return std::strtoull(v, nullptr, 10);
+}
+
 // Throws LdbLimitError when a recursive walk is `depth` levels deep and the cap is reached.
 inline void check_depth(size_t depth, const char* who, const std::string& cell) {
     static const int cap = max_depth();

@@ -453,10 +453,45 @@ static void ldb_flat_walk_cell(LdbFile* f, LdbCell* cp, const ldbflat::Affine& a
     on_stack.pop_back();
 }
 
+// Saturating flat work below a cell: 1 per placement + its own shapes, children multiplied by
+// their array counts. Memoized per cell, so O(cells + instances) for any DAG.
+static uint64_t ldb_flat_work_cell(LdbFile* f, const LdbCell* cp,
+                                   std::unordered_map<const LdbCell*, uint64_t>& memo, size_t depth){
+    if(!cp) return 0;
+    auto it = memo.find(cp);
+    if(it != memo.end()) return it->second;                          // done, or on the path (0)
+    ldb_limits::check_depth(depth, "flatten", cp->name);
+    memo[cp] = 0;
+    const uint64_t SAT = UINT64_MAX;
+    uint64_t w = 1 + cp->boxes.size() + cp->polys.size() + cp->texts.size() + cp->boxes_compact.size() / 2;
+    for(const auto& inst: cp->instances){
+        const uint64_t cw = ldb_flat_work_cell(f, ldb_find_cell_with_libs(f, inst.ref_name), memo, depth + 1);
+        uint64_t n = 0, p = 0;
+        if(__builtin_mul_overflow((uint64_t)std::max<int64_t>(1, inst.tr.rows),
+                                  (uint64_t)std::max<int64_t>(1, inst.tr.cols), &n) ||
+           __builtin_mul_overflow(n, cw, &p) || __builtin_add_overflow(w, p, &w)) { w = SAT; break; }
+    }
+    memo[cp] = w;
+    return w;
+}
+
+void ldb_check_flat_work(LdbFile* f, const LdbCell* top, const char* who){
+    const uint64_t cap = ldb_limits::max_flat();
+    if(!cap || !top) return;
+    std::unordered_map<const LdbCell*, uint64_t> memo;
+    const uint64_t w = ldb_flat_work_cell(f, top, memo, 0);
+    if(w > cap)
+        throw LdbLimitError(std::string(who) + ": cell '" + top->name + "' flattens to " +
+                            (w == UINT64_MAX ? std::string("more than 2^64") : std::to_string(w)) +
+                            " placements+shapes, above LDB_MAX_FLAT=" + std::to_string(cap));
+}
+
 template <class Leaf>
 static void ldb_flat_walk(LdbFile* f, const std::string& cname, const ldbflat::Affine& acc,
                           LdbWalkStack& on_stack, Leaf& leaf){
-    ldb_flat_walk_cell(f, ldb_find_cell_with_libs(f, cname), acc, on_stack, leaf);
+    LdbCell* top = ldb_find_cell_with_libs(f, cname);
+    ldb_check_flat_work(f, top, "flatten");
+    ldb_flat_walk_cell(f, top, acc, on_stack, leaf);
 }
 
 // Flattened boxes from the top cell(s), labelled with the top cell name. Orthogonal
