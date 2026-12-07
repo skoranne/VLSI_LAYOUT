@@ -18,6 +18,40 @@ submodule (DesignModule) DesignBooleanImplModule
 
 contains
 
+  !> Aliasing guard: `X = X op Y` (the output is one of the inputs). The body frees or
+  !> replaces the output while it still reads the inputs, so it computes into a scratch
+  !> layer that is then swapped into the output.
+  module subroutine CalculateNOT(input_layer_A, input_layer_B, output_layer, preprocess_out, b_needs_heal)
+    type(Layer), intent(inout) :: input_layer_A, input_layer_B
+    type(Layer), intent(inout) :: output_layer
+    logical, intent(in), optional :: preprocess_out, b_needs_heal
+    type(Layer) :: scratch
+    if( LayersAliased( output_layer, input_layer_A ) .or. LayersAliased( output_layer, input_layer_B ) ) then
+       call not_body(input_layer_A, input_layer_B, scratch, preprocess_out, b_needs_heal)
+       call swap_layer( output_layer, scratch, .false. )
+       call ClearLayer( scratch )
+    else
+       call not_body(input_layer_A, input_layer_B, output_layer, preprocess_out, b_needs_heal)
+    end if
+  end subroutine CalculateNOT
+
+  !> Aliasing guard: `X = X op Y` (the output is one of the inputs). The body frees or
+  !> replaces the output while it still reads the inputs, so it computes into a scratch
+  !> layer that is then swapped into the output.
+  module subroutine CalculateAND(input_layer_A, input_layer_B, output_layer, preprocess_out)
+    type(Layer), intent(inout) :: input_layer_A, input_layer_B
+    type(Layer), intent(inout) :: output_layer
+    logical, intent(in), optional :: preprocess_out
+    type(Layer) :: scratch
+    if( LayersAliased( output_layer, input_layer_A ) .or. LayersAliased( output_layer, input_layer_B ) ) then
+       call and_body(input_layer_A, input_layer_B, scratch, preprocess_out)
+       call swap_layer( output_layer, scratch, .false. )
+       call ClearLayer( scratch )
+    else
+       call and_body(input_layer_A, input_layer_B, output_layer, preprocess_out)
+    end if
+  end subroutine CalculateAND
+
   module subroutine CalculateOR( input_layer_A, input_layer_B, output_layer )
     type(Layer), intent(inout) :: input_layer_A, input_layer_B
     type(Layer), intent(inout) :: output_layer
@@ -61,7 +95,7 @@ contains
     call PreprocessLayer( output_layer )
   end subroutine CalculateOR
 
-  module subroutine CalculateAND( input_layer_A, input_layer_B, output_layer, preprocess_out )
+  subroutine and_body( input_layer_A, input_layer_B, output_layer, preprocess_out )
     type(Layer), intent(inout) :: input_layer_A, input_layer_B
     type(Layer), intent(inout) :: output_layer
     logical, intent(in), optional :: preprocess_out
@@ -188,17 +222,11 @@ contains
     if( alloc_status /= 0 ) then
        error stop "ALLOCATION FAILED in CalculateAND"
     end if
+    !> num_boxesC is the sum of the per-thread counts, so the copies below cannot overrun
+    !> (the former capacity checks with `error stop` were unreachable and are gone).
     i = 1
     do tid = 1, nthreads
        if( buffers(tid)%n_used == 0 ) cycle
-       if (i + buffers(tid)%n_used - 1 > size(output_layer%layer_boxes)) then
-          print *, "FATAL: Output layer capacity exceeded by thread ", tid
-          error stop
-       end if
-       if (buffers(tid)%n_used > size(buffers(tid)%layer_boxes)) then
-          print *, "FATAL: Thread ", tid, " over-reported its used size!"
-          error stop
-       end if
        do j = 1, buffers(tid)%n_used
           output_layer%layer_boxes(i + j - 1) = buffers(tid)%layer_boxes(j)
        end do
@@ -222,19 +250,28 @@ contains
       integer(kind=int64), intent(in) :: n_q, n_t, r_idx
       type(RTreeNode), intent(in) :: t_nodes(:)
       type(Layer), intent(inout) :: bufs(:)
-      integer(kind=int64), parameter :: K_DFS_STACK = 256
-      integer(kind=int64) :: dfs_stack(K_DFS_STACK)
-      integer(kind=int64) :: sp, curr_idx, child_idx, c_end, qi, tk
+      integer(kind=int64) :: dfs_stack(K_RTREE_DFS_STACK)
+      integer(kind=int64) :: sp, lo, hi, qi, tk
       integer :: ltid
+      logical :: got, ovf, any_ovf
       type(Box) :: boxQ, boxT, tmpB
-      type(RTreeNode) :: cNode, chNode
 
-      !$omp parallel do private(dfs_stack, sp, curr_idx, child_idx, c_end, qi, tk, ltid, boxQ, boxT, tmpB, cNode, chNode)
+      any_ovf = .false.
+      !$omp parallel do private(dfs_stack, sp, lo, hi, qi, tk, ltid, boxQ, boxT, tmpB, got, ovf) &
+      !$omp reduction(.or.:any_ovf)
       do qi = 1, n_q
          ltid = omp_get_thread_num() + 1
          boxQ = q_boxes(qi)
          if (size(t_nodes) == 0) then
-            do tk = 1, n_t
+            sp = 0; lo = 1; hi = n_t
+            got = .true.
+         else
+            ovf = .false.
+            call RTreeQueryStart(t_nodes, r_idx, boxQ, .false., dfs_stack, sp)
+            call RTreeQueryNextLeaf(t_nodes, boxQ, .false., dfs_stack, sp, lo, hi, got, ovf)
+         end if
+         do while (got)
+            do tk = lo, min(hi, n_t)
                boxT = t_boxes(tk)
                if (boxQ%x1 < boxT%x2 .and. boxQ%x2 > boxT%x1 .and. &
                    boxQ%y1 < boxT%y2 .and. boxQ%y2 > boxT%y1) then
@@ -245,47 +282,16 @@ contains
                   call push_box(tmpB, bufs(ltid))
                end if
             end do
-            cycle
-         end if
-         chNode = t_nodes(r_idx)
-         if (boxQ%x1 >= chNode%mbr%x2 .or. boxQ%x2 <= chNode%mbr%x1 .or. &
-             boxQ%y1 >= chNode%mbr%y2 .or. boxQ%y2 <= chNode%mbr%y1) cycle
-         sp = 1
-         dfs_stack(1) = r_idx
-         do while (sp > 0)
-            curr_idx = dfs_stack(sp)
-            sp = sp - 1
-            cNode = t_nodes(curr_idx)
-            if (cNode%IsLeaf) then
-               c_end = min(cNode%ChildStart + int(cNode%NumChildren, kind=int64) - 1_int64, n_t)
-               do tk = cNode%ChildStart, c_end
-                  boxT = t_boxes(tk)
-                  if (boxQ%x1 < boxT%x2 .and. boxQ%x2 > boxT%x1 .and. &
-                      boxQ%y1 < boxT%y2 .and. boxQ%y2 > boxT%y1) then
-                     tmpB%x1 = max(boxQ%x1, boxT%x1)
-                     tmpB%y1 = max(boxQ%y1, boxT%y1)
-                     tmpB%x2 = min(boxQ%x2, boxT%x2)
-                     tmpB%y2 = min(boxQ%y2, boxT%y2)
-                     call push_box(tmpB, bufs(ltid))
-                  end if
-               end do
-            else
-               c_end = cNode%ChildStart + int(cNode%NumChildren, kind=int64) - 1_int64
-               do child_idx = cNode%ChildStart, c_end
-                  chNode = t_nodes(child_idx)
-                  if (boxQ%x1 < chNode%mbr%x2 .and. boxQ%x2 > chNode%mbr%x1 .and. &
-                      boxQ%y1 < chNode%mbr%y2 .and. boxQ%y2 > chNode%mbr%y1) then
-                     if (sp < K_DFS_STACK) then
-                        sp = sp + 1
-                        dfs_stack(sp) = child_idx
-                     end if
-                  end if
-               end do
-            end if
+            if (size(t_nodes) == 0) exit
+            call RTreeQueryNextLeaf(t_nodes, boxQ, .false., dfs_stack, sp, lo, hi, got, ovf)
          end do
+         if (size(t_nodes) /= 0) then
+            if (ovf) any_ovf = .true.
+         end if
       end do
+      if (any_ovf) call RTreeDfsOverflow('CalculateAND')
     end subroutine and_cpu_query
-  end subroutine CalculateAND
+  end subroutine and_body
 
   !> Direct multithreaded R-Tree box-subtraction algorithm for A NOT B
 #if defined(__APPLE__) && defined(__INTEL_COMPILER)
@@ -293,7 +299,7 @@ contains
   !> frees its per-thread buffers ("allocatable array is not allocated" or a
   !> segmentation fault, also with unmodified sources), so this platform keeps
   !> the scanline formulation  A NOT B = A AND complement(B within bbox(A)).
-  module subroutine CalculateNOT( input_layer_A, input_layer_B, output_layer, preprocess_out, b_needs_heal )
+  subroutine not_body( input_layer_A, input_layer_B, output_layer, preprocess_out, b_needs_heal )
     type(Layer), intent(inout) :: input_layer_A, input_layer_B
     type(Layer), intent(inout) :: output_layer
     logical, intent(in), optional :: preprocess_out, b_needs_heal
@@ -326,27 +332,26 @@ contains
        call CalculateAND( input_layer_A, temp_layer, output_layer, preprocess_out=do_pre_out )
     end if
     if (profiling_enabled) call RecordTime("CalculateNOT", get_cpu_time() - t_start)
-  end subroutine CalculateNOT
+  end subroutine not_body
 #else
-  module subroutine CalculateNOT( input_layer_A, input_layer_B, output_layer, preprocess_out, b_needs_heal )
+  subroutine not_body( input_layer_A, input_layer_B, output_layer, preprocess_out, b_needs_heal )
     type(Layer), intent(inout) :: input_layer_A, input_layer_B
     type(Layer), intent(inout) :: output_layer
     logical, intent(in), optional :: preprocess_out, b_needs_heal
     real(kind=real64) :: t_start
     integer(kind=int64) :: num_boxesA, num_boxesB, num_boxesC
-    integer(kind=int64), parameter :: K_DFS_STACK = 1024
     integer(kind=int64), parameter :: K_INIT_BOX_COUNT = 4096
     integer(kind=int64), parameter :: K_INIT_FRAG_CAP = 64
-    integer(kind=int64) :: dfs_stack(K_DFS_STACK)
-    integer(kind=int64) :: sp, curr_idx, child_idx, c_end, root_idx
+    integer(kind=int64) :: dfs_stack(K_RTREE_DFS_STACK)
+    integer(kind=int64) :: sp, lo, c_end, root_idx
     integer(kind=int64) :: i, j, k, m, n_frags, n_next, cur_buf, nxt_buf
     integer(kind=int64) :: init_cap, offset
     integer(kind=int64), allocatable :: offsets(:)
     type(Layer), allocatable :: buffers(:)
     type(Box), allocatable :: frag_a(:), frag_b(:)
-    type(Box) :: boxA, boxB, root_mbr
-    type(RTreeNode) :: currNode, childNode
+    type(Box) :: boxA, boxB, root_mbr, remB
     integer(kind=K_COORDINATE_KIND) :: rem_x1, rem_y1, rem_x2, rem_y2
+    logical :: got, ovf, any_ovf
     integer :: nthreads, tid, alloc_status, sched_chunk
     logical :: has_tree, use_gpu_not, do_pre_out, heal_b
     ! GPU path (ComputeNOTGPU): its output plus the A boxes it hands back for CPU recompute
@@ -439,6 +444,7 @@ contains
        tp = PhaseBegin('not.cpu')
     end if
 
+    any_ovf = .false.
     nthreads = max(1, omp_get_max_threads())
     !> The GPU fallback list holds only the heavy A boxes (too many fragments for the kernel's
     !> fixed budget), often adjacent: chunks of 256 handed a few threads all the work (small
@@ -454,9 +460,10 @@ contains
     end do
 
     !$omp parallel default(shared) &
-    !$omp private(dfs_stack, sp, curr_idx, child_idx, c_end, i, ii, k, m, tid, &
-    !$omp         boxA, boxB, currNode, childNode, frag_a, frag_b, &
-    !$omp         n_frags, n_next, cur_buf, nxt_buf, rem_x1, rem_y1, rem_x2, rem_y2)
+    !$omp private(dfs_stack, sp, lo, c_end, i, ii, k, m, tid, got, ovf, remB, &
+    !$omp         boxA, boxB, frag_a, frag_b, &
+    !$omp         n_frags, n_next, cur_buf, nxt_buf, rem_x1, rem_y1, rem_x2, rem_y2) &
+    !$omp reduction(.or.:any_ovf)
     tid = omp_get_thread_num() + 1
     allocate(frag_a(K_INIT_FRAG_CAP), frag_b(K_INIT_FRAG_CAP))
 
@@ -514,44 +521,35 @@ contains
        frag_a(1) = boxA
        rem_x1 = boxA%x1; rem_y1 = boxA%y1; rem_x2 = boxA%x2; rem_y2 = boxA%y2
 
-       sp = 1
-       dfs_stack(1) = root_idx
-       dfs_loop: do while (sp > 0)
-          curr_idx = dfs_stack(sp)
-          sp = sp - 1
-          currNode = input_layer_B%tree%tree_nodes(curr_idx)
-          if (currNode%IsLeaf) then
-             c_end = min(currNode%ChildStart + int(currNode%NumChildren, kind=int64) - 1_int64, num_boxesB)
-             do k = currNode%ChildStart, c_end
-                boxB = input_layer_B%layer_boxes(k)
-                if (rem_x1 < boxB%x2 .and. rem_x2 > boxB%x1 .and. &
-                    rem_y1 < boxB%y2 .and. rem_y2 > boxB%y1) then
-                   if (cur_buf == 1) then
-                      call subtract_box_from_frags(boxB, frag_a, n_frags, frag_b, n_next, rem_x1, rem_y1, rem_x2, rem_y2)
-                      n_frags = n_next
-                      cur_buf = 2
-                   else
-                      call subtract_box_from_frags(boxB, frag_b, n_frags, frag_a, n_next, rem_x1, rem_y1, rem_x2, rem_y2)
-                      n_frags = n_next
-                      cur_buf = 1
-                   end if
-                   if (n_frags == 0) exit dfs_loop
+       remB%x1 = rem_x1; remB%y1 = rem_y1; remB%x2 = rem_x2; remB%y2 = rem_y2
+       ovf = .false.
+       call RTreeQueryStart(input_layer_B%tree%tree_nodes, root_idx, remB, .false., dfs_stack, sp)
+       dfs_loop: do
+          !> the query box shrinks to the remaining fragments' bbox as B boxes are subtracted
+          remB%x1 = rem_x1; remB%y1 = rem_y1; remB%x2 = rem_x2; remB%y2 = rem_y2
+          call RTreeQueryNextLeaf(input_layer_B%tree%tree_nodes, remB, .false., dfs_stack, sp, &
+               lo, c_end, got, ovf)
+          if (.not. got) exit dfs_loop
+          c_end = min(c_end, num_boxesB)
+          do k = lo, c_end
+             boxB = input_layer_B%layer_boxes(k)
+             if (rem_x1 < boxB%x2 .and. rem_x2 > boxB%x1 .and. &
+                 rem_y1 < boxB%y2 .and. rem_y2 > boxB%y1) then
+                if (cur_buf == 1) then
+                   call subtract_box_from_frags(boxB, frag_a, n_frags, frag_b, n_next, rem_x1, rem_y1, rem_x2, rem_y2)
+                   n_frags = n_next
+                   cur_buf = 2
+                else
+                   call subtract_box_from_frags(boxB, frag_b, n_frags, frag_a, n_next, rem_x1, rem_y1, rem_x2, rem_y2)
+                   n_frags = n_next
+                   cur_buf = 1
                 end if
-             end do
-          else
-             c_end = currNode%ChildStart + int(currNode%NumChildren, kind=int64) - 1_int64
-             do child_idx = currNode%ChildStart, c_end
-                childNode = input_layer_B%tree%tree_nodes(child_idx)
-                if (rem_x1 < childNode%mbr%x2 .and. rem_x2 > childNode%mbr%x1 .and. &
-                    rem_y1 < childNode%mbr%y2 .and. rem_y2 > childNode%mbr%y1) then
-                   !> never drop a subtree: a silently skipped B box would leave area in A-B
-                   if (sp >= K_DFS_STACK) error stop "CalculateNOT: R-tree DFS stack overflow"
-                   sp = sp + 1
-                   dfs_stack(sp) = child_idx
-                end if
-             end do
-          end if
+                if (n_frags == 0) exit dfs_loop
+             end if
+          end do
        end do dfs_loop
+       !> never drop a subtree: a silently skipped B box would leave area in A-B
+       if (ovf) any_ovf = .true.
 
        if (n_frags > 0) then
           if (cur_buf == 1) then
@@ -569,6 +567,7 @@ contains
 
     deallocate(frag_a, frag_b)
     !$omp end parallel
+    if (any_ovf) call RTreeDfsOverflow('CalculateNOT')
 
     num_boxesC = gpu_count + sum([ (buffers(i)%n_used, i=1,nthreads) ])
     if (use_gpu_not) then
@@ -713,7 +712,7 @@ contains
       end if
     end subroutine subtract_box_from_frags
 
-  end subroutine CalculateNOT
+  end subroutine not_body
 #endif
 
 end submodule DesignBooleanImplModule
