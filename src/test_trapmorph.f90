@@ -24,6 +24,7 @@ program test_trapmorph
   call test_manhattan_ring_and_vanish(nfail)
   call test_rotated_angles(nfail)
   call test_fused_pair(nfail)
+  call test_micro_ears(nfail)
 
   if (nfail == 0) then
      write(*, '(A)') 'test_trapmorph: PASS'
@@ -67,6 +68,57 @@ contains
        nfail = nfail + 1
     end if
   end subroutine check_eq
+
+  !> Review 2026-12 (Top-7): a 1-dbu micro ear is dropped from the loops the collar is built
+  !> from; its triangle must go into the collar, or SHRINK leaves it as a separate sliver
+  !> (convex ear: area2 12801 in 2 polygons instead of 12800 in 1) and GROW leaves a reflex
+  !> ear (a 1-dbu notch) as a hole.
+  subroutine test_micro_ears(nfail)
+    integer, intent(inout) :: nfail
+    integer(int64) :: poff(2), px(7), py(7), n, on, a2
+    type(Trapezoid), allocatable :: tr(:), o(:)
+    type(TrapMergeStats) :: st
+    type(TrapMorphStats) :: ms
+    type(TrapPolys) :: P
+    integer :: status
+    poff = [1_int64, 8_int64]
+    ! convex ear (50,100)-(51,101)-(51,100) on top of a 100 x 100 square
+    px = [0_int64, 100_int64, 100_int64, 51_int64, 51_int64, 50_int64, 0_int64]
+    py = [0_int64, 0_int64, 100_int64, 100_int64, 101_int64, 100_int64, 100_int64]
+    call TrapMergePolygons(1_int64, poff, px, py, tr, n, st, status)
+    call TrapMorph(tr, n, 10_int64, 10_int64, 10_int64, 10_int64, .true., o, on, ms, status)
+    call TrapPNum(o, on, P); call TrapPolyOutline(o, on, P)
+    a2 = area2_of(o, on)
+    write(*, '(A,I0,A,I0)') '  convex micro ear SHRINK 10: area2=', a2, ' polygons=', P%np
+    if (status /= 0 .or. ms%anomalies /= 0 .or. a2 /= 12800 .or. P%np /= 1) then
+       write(*, '(A)') 'FAIL micro ear SHRINK (want area2 12800, 1 polygon)'; nfail = nfail + 1
+    end if
+    call TrapMorph(tr, n, 10_int64, 10_int64, 10_int64, 10_int64, .false., o, on, ms, status)
+    call TrapPNum(o, on, P); call TrapPolyOutline(o, on, P)
+    if (status /= 0 .or. ms%anomalies /= 0 .or. P%np /= 1 .or. sum(P%holes(1:P%np)) /= 0) then
+       write(*, '(A)') 'FAIL micro ear GROW (want 1 polygon, no hole)'; nfail = nfail + 1
+    end if
+    ! reflex ear (a notch (51,100)-(51,99)-(50,100)) as A NOT B with the notch triangle as B,
+    ! so the trapezoids keep it; GROW 10 must fill it: 120 x 120, no hole
+    block
+      integer(int64) :: pb(2), bx(3), by(3)
+      type(TrapList) :: res(1)
+      px(1:4) = [0_int64, 100_int64, 100_int64, 0_int64]; py(1:4) = [0_int64, 0_int64, 100_int64, 100_int64]
+      pb = [1_int64, 4_int64]; bx = [51_int64, 51_int64, 50_int64]; by = [100_int64, 99_int64, 100_int64]
+      st = TrapMergeStats()
+      call TrapBooleanPolygons(1_int64, [1_int64, 5_int64], px(1:4), py(1:4), 1_int64, pb, bx, by, 1, [TOP_NOT], &
+                               res, st, status)
+      a2 = area2_of(res(1)%t, res(1)%n)
+      call TrapMorph(res(1)%t, res(1)%n, 10_int64, 10_int64, 10_int64, 10_int64, .false., o, on, ms, status)
+      call TrapPNum(o, on, P); call TrapPolyOutline(o, on, P)
+      write(*, '(A,I0,A,I0,A,I0,A,I0)') '  notched square area2=', a2, ' GROW 10: area2=', area2_of(o, on), &
+           ' polygons=', P%np, ' holes=', sum(P%holes(1:P%np))
+      if (status /= 0 .or. ms%anomalies /= 0 .or. area2_of(o, on) /= 28800 .or. P%np /= 1 .or. &
+          sum(P%holes(1:P%np)) /= 0) then
+         write(*, '(A)') 'FAIL reflex micro ear GROW (want area2 28800, 1 polygon, no hole)'; nfail = nfail + 1
+      end if
+    end block
+  end subroutine test_micro_ears
 
   subroutine test_manhattan_square(nfail)
     integer, intent(inout) :: nfail

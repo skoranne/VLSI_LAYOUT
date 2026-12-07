@@ -260,7 +260,7 @@ contains
              end if
              if (m - (i - 1 - k) > 3 .and. (ear .or. kink)) then
                 changed = .true.          ! drop tx(i)
-                if (kink .and. .not. ear) then
+                if (ear .or. kink) then          ! the dropped triangle goes into the collar
                    if (3 * (nkt + 1) > size(ktx)) call grow_i64(ktx, kty, 6 * (nkt + 1))
                    ktx(3 * nkt + 1) = ax; kty(3 * nkt + 1) = ay
                    ktx(3 * nkt + 2) = bx; kty(3 * nkt + 2) = by
