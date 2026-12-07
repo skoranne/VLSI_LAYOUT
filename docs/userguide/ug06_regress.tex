@@ -172,6 +172,35 @@ Use a KLayout build with Python support (the repository's notes name 0.30.3 unde
 system KLayout that only runs Ruby macros cannot execute these scripts. On macOS, where KLayout
 is not installed, \texttt{gdstk} serves as the independent reader.
 
+\section{\texttt{make check} and continuous integration}\label{sec:ug-check}
+
+\begin{itemize}
+  \item \texttt{make -f Makefile.nvf check} (also \texttt{Makefile.ifx} and
+    \texttt{Makefile.gfortran}) runs, and fails on the first failing step:
+    \begin{itemize}
+      \item \texttt{check-deps}: \texttt{tools/check\_deps.py} verifies that
+        \texttt{DEPENDENCIES.txt} lists every module \texttt{use} edge;
+      \item \texttt{check-unit}: builds \emph{and runs} the unit programs (\texttt{test\_*.exe});
+        each exits non-zero on a mismatch;
+      \item \texttt{check-db}: \texttt{db\_oasis\_selftest} and the reader fuzz test
+        (\texttt{src/db/regressions/fuzz/run\_fuzz.sh}: crafted bombs plus random mutations under
+        ASan/UBSan, each with a time and memory limit);
+      \item \texttt{check-review}: every \texttt{src/regress/review/*/run.sh} (the regression
+        tests of the December 2026 review, Appendix~\ref{app:resolution}).
+    \end{itemize}
+    \texttt{make check-nodata} skips the steps that need external designs.
+  \item \texttt{regress.py run --strict} counts missing input data as a failure (by default it is
+    \texttt{[SKIP]}). The three known failures (\texttt{ovlp\_sq\_gds}, \texttt{hier\_ovlp},
+    \texttt{hier\_fft16}) are reported as \texttt{XFAIL}, so a clean run exits 0. Digests of a
+    CTR line that runs several times (m4 loops) are compared per occurrence.
+  \item \texttt{.github/workflows/ci.yml} builds the layout database and a gfortran MAGPARSER on
+    x86-64 and runs \texttt{make check-nodata}; \texttt{tools/ci\_local.sh} runs the same steps
+    locally.
+  \item \texttt{version\_mod.f90} is rewritten only when the \texttt{git describe --always
+    --dirty} string changes, so \texttt{git add} or \texttt{git status} no longer trigger a full
+    rebuild.
+\end{itemize}
+
 \section{Practical notes}
 
 \begin{itemize}
@@ -182,4 +211,12 @@ is not installed, \texttt{gdstk} serves as the independent reader.
     \texttt{\$VAR} expansion in \texttt{decl} lines to keep a CTR portable.
   \item \texttt{MAGPARSER\_\allowbreak{}PHASE\_\allowbreak{}TIMERS=1} adds a phase table to a log, and
     \texttt{regress.py compare --time} compares timings of two runs.
+  \item Spill files (\texttt{var temporary\_layers 2}) are named
+    \texttt{<temp\_folder>/<db>\_MTL\_<layer>.p<pid>\_<n>} and are deleted when the run ends, so
+    concurrent runs and reruns in one folder never read each other's files.
+  \item Hostile or corrupt inputs fail with a message instead of crashing. Limits, each an
+    environment variable: \texttt{LDB\_MAX\_SHAPES} (flat shapes per file, default about
+    RAM$/96$), \texttt{LDB\_MAX\_DEPTH} (hierarchy depth, default 1000), \texttt{LDB\_MAX\_FLAT}
+    (flat placements before a walk, default unlimited), \texttt{MAGPARSER\_RPC\_MAX\_BYTES}
+    (bytes per RPC request, default 8~GiB, at most half the available memory).
 \end{itemize}

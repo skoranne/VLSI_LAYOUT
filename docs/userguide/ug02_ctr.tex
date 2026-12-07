@@ -16,16 +16,22 @@ others. This chapter is a reference for the language as implemented by
   \item A CTR file is first expanded by \texttt{m4} (Section~\ref{sec:ug-m4}), then read one line at
     a time. Every line is one statement; there are no continuation lines (one exception: the
     block form of \texttt{exec oasout}, Section~\ref{sec:ug-oasout-block}).
-  \item Leading blanks are ignored and empty lines are skipped. The first blank-delimited word is
-    the statement keyword. Keywords and sub-keywords (\texttt{decl}, \texttt{design},
-    \texttt{exec}, \texttt{run}, \dots) are lower case and case sensitive; operator names such as
-    \texttt{GROW} or \texttt{INTERACT} are converted to upper case and may be written in either.
-  \item A comment line starts with \texttt{\#} followed by a blank. (A word such as \texttt{\#foo}
-    is taken as an unknown keyword; the line is reported as \texttt{Unknown command} and skipped.)
-  \item Lines may be up to 4096 characters long (1024 when the TRS optimizer is enabled).
-  \item In \texttt{decl} statements write exactly one blank on each side of the \texttt{=}
-    (\texttt{decl design d1 = file.oas}). In \texttt{exec run} the \texttt{=} must be followed by
-    a blank.
+  \item Leading blanks are ignored and empty lines are skipped. Words are separated by blanks or
+    TABs. The first word is the statement keyword. Keywords and sub-keywords (\texttt{decl},
+    \texttt{design}, \texttt{exec}, \texttt{run}, \dots) and operator names (\texttt{GROW},
+    \texttt{INTERACT}, \dots) are case-insensitive.
+  \item A comment line starts with \texttt{\#}.
+  \item \textbf{Strict parsing.} Since December 2026 the interpreter rejects, with the line number,
+    anything it cannot read completely: an unknown keyword, a wrong number of arguments for an
+    operator, a value that is not a number, extra tokens after the operands (\texttt{a + b + c};
+    write two statements), a duplicate database name, and a line longer than the buffer. Before,
+    these lines were reported and skipped, or partly read, and the run still exited with status
+    0. Appendix~\ref{app:resolution} lists the changes.
+  \item Lines may be up to 4096 characters long; a longer line is an error. The TRS optimizer
+    leaves lines over 1024 characters unoptimized (with a warning). Mapping lines in an
+    \texttt{exec oasout} block may be up to 1024 characters.
+  \item In \texttt{decl} statements the \texttt{=} may have any spacing
+    (\texttt{decl design d1=file.oas}).
   \item File names in \texttt{decl design}, \texttt{decl hierdesign}, \texttt{decl arraydesign} and
     \texttt{decl output}, and the arguments of \texttt{exec oasout}, \texttt{propdump},
     \texttt{propinfo}, \texttt{netinfo}, \texttt{netxcheck}, \texttt{defcheck} and \texttt{tech},
@@ -69,7 +75,7 @@ others. This chapter is a reference for the language as implemented by
 
 \subsection{Database declarations}
 
-A program can declare up to 32 database handles. Each \texttt{decl} is executed when it is read,
+A program can declare up to 1024 database handles; declaring the same name twice is an error (after \texttt{delete} the name may be reused). Each \texttt{decl} is executed when it is read,
 so a design is loaded at its \texttt{decl} line.
 
 \begin{center}
@@ -307,9 +313,11 @@ message (and the run stops when \texttt{abort\_\allowbreak{}on\_\allowbreak{}ass
 \midrule
 \multicolumn{3}{@{}l}{\textit{Single-layer operations}} \\
 \texttt{A AND nothing} & Self-overlap: the region covered by at least two shapes of $A$. Not
-  intersection: that is \texttt{*} or \texttt{AND2}. On Manhattan layers $A$ must still be
-  unhealed (as loaded); on a healed layer an \texttt{ERROR} is printed and nothing is
-  computed. & exact \\
+  intersection: that is \texttt{*} or \texttt{AND2}. On Manhattan layers the loader heals every
+  layer, so the drawn overlaps are gone: if healing merged overlapping shapes the run stops with
+  an \texttt{ERROR} (it used to return an empty layer with status 0); if the layer never had
+  overlaps the result is empty. Through the library API on an unhealed layer it is computed
+  exactly. & exact \\
 \texttt{A COPY nothing} & Copy of $A$, including its property table. & exact \\
 \texttt{A MERGE nothing} & Copy of $A$ healed into disjoint merged boxes. & exact \\
 \texttt{A EXTENT nothing} & The bounding box of $A$ as one box (empty for an empty layer). & exact \\

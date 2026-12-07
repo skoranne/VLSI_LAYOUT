@@ -303,6 +303,9 @@ contains
 
   !> Side of the inserted segment s relative to the stored segment t, inside a region of the
   !> DAG where their (sheared) y-ranges overlap: -1 left of t, +1 right of t.
+  !> Precondition (S-mode): s and t are snap-rounded fragments, so they never overlap collinearly.
+  !> A result of 0 (collinear overlap) can only come from input that violates this; the caller
+  !> then walks right, which is not meaningful outside S-mode.
   integer function seg_side(M, s, t) result(sd)
     type(RictMap), intent(in) :: M
     integer(int32), intent(in) :: s, t

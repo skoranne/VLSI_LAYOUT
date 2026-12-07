@@ -129,3 +129,18 @@ later work:
     segment. Keep it covered by a performance test.
   \item RICT inherits finding~1, because it consumes the same \texttt{TrapBuildEdges} output.
 \end{itemize}
+
+\section{Status}
+All findings above were fixed on the \texttt{review-fixes} branch. They are W4, items 1--10, in
+\texttt{docs/review/resolution\_w4.md}; Appendix~\ref{app:resolution} gives the summary.
+\begin{itemize}
+  \item \textbf{Self-intersecting polygons} are resolved under the nonzero rule.
+  \item \textbf{Output order} is canonical.
+  \item \textbf{Interval matching} is a two-pointer merge.
+  \item \textbf{Duplicate source segments} are removed before snap rounding.
+  \item \textbf{Seam loops} are clamped to the band window, and edges are bucketed per band.
+  \item \textbf{The sweep is re-entrant} (local arenas).
+  \item \textbf{Smaller fixes:} per-operator statistics, the silent paths, the int32 guards, and
+    \texttt{stitch} helpers with explicit arguments.
+\end{itemize}
+The RICT \texttt{seg\_side} precondition is documented in the code.

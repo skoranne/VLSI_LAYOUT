@@ -1,0 +1,305 @@
+% app_d_resolution.tex -- resolution of the December 2026 adversarial review
+\chapter{Review Findings and Their Resolution}
+\label{app:resolution}
+
+In December 2026 the code base had an adversarial review on five axes: accuracy, stability,
+efficiency, elegance and long-term maintenance. The review is in \texttt{docs/REVIEW\_2026-12.md}
+and, for the scanline kernel, in Appendix~\ref{app:review}. It was carried out by six independent
+reviewers, and every finding in its top list was reproduced with a small CTR or harness.
+
+This appendix records how each finding was resolved. The fixes were made in five workstreams on
+separate branches and merged into \texttt{review-fixes}.
+\begin{itemize}
+  \item W1: the CTR interpreter.
+  \item W2: storage and I/O.
+  \item W3: the box engine and the GPU.
+  \item W4: the any-angle engine.
+  \item W5: the C++ layout database, the build and the tests.
+\end{itemize}
+
+Each workstream has a detailed note in \texttt{docs/review/resolution\_w$n$.md}, giving each
+item's problem, the change made (file and routine), the test and its status. The same note
+records whether the test failed on \texttt{master} \texttt{334dac5}.
+
+\section{Rules followed by every fix}
+\begin{itemize}
+  \item \textbf{Every fix has a regression test that fails before the fix and passes after it.}
+    The tests are in \texttt{src/regress/review/w$n$/}, and each directory has a
+    \texttt{run.sh} whose exit status is the number of failures. The new
+    \texttt{make check} (Section~\ref{sec:ug-check}) runs them all.
+  \item \textbf{Correct programs do not change.} The digest harness was compared before and after
+    in CPU and GPU modes, and \texttt{regress.py compare} reports no differing cases.
+  \item \textbf{Exactness is preserved.} The checks are:
+    \begin{itemize}
+      \item the rational gold clips (Chapter~\ref{ch:snapround}) still pass 12 of 12 within
+        $\tfrac12$~dbu;
+      \item the KLayout XOR of each new gold output against the old one is 0;
+      \item \texttt{RICTCMP} still reproduces the sweep bit for bit.
+    \end{itemize}
+\end{itemize}
+
+\section{The twelve most serious findings}
+\begin{center}
+\small
+\begin{longtable}{@{}>{\raggedright\arraybackslash}p{3.3cm}>{\raggedright\arraybackslash}p{8.6cm}>{\raggedright\arraybackslash}p{2.6cm}@{}}
+\toprule
+\textbf{Finding} & \textbf{Resolution} & \textbf{Status / test} \\
+\midrule
+\endhead
+1. Output aliases an input (\texttt{X = X op Y}): INTERACT segfaulted, GROW gave area 400
+  instead of 6200, GPU AND had undefined behaviour. &
+  Two layers of defence:
+  \begin{itemize}
+    \item The interpreter computes into a scratch layer and moves the result into the left-hand
+      side in $O(1)$ with \texttt{LayerMoveInto}. One guard covers every path: banded, expanded,
+      selector, morphology and any-angle.
+    \item The library routines (\texttt{CalculateAND}, \texttt{CalculateNOT}, the topological
+      selectors, GROW and the single-layer AND) detect aliasing themselves with
+      \texttt{LayersAliased}.
+  \end{itemize} &
+  FIXED. \texttt{w1/t01}, \texttt{t02}, \texttt{t13}; \texttt{w3/alias.ctr} \\
+2. Empty intermediate used as an operand: crash, or a stale spill file from an earlier run read
+  as the layer. &
+  \begin{itemize}
+    \item An explicit \texttt{Layer\%on\_disk} flag replaces the ``\texttt{n\_used==0} means
+      restore'' heuristic at 13 sites.
+    \item Spill names are unique per run (\texttt{.p<pid>\_<n>}) and built with a proper path
+      join.
+    \item Spill files are deleted when a layer is reassigned and at exit.
+    \item The spill format now has a magic number, a version, a field check and atomic writes,
+      and the PNUM table survives the round trip.
+  \end{itemize} &
+  FIXED. \texttt{w1/t03--t05}; \texttt{w2/test\_spill\_format} \\
+3. The parser silently dropped or misread input (\texttt{a + b + c}, \texttt{1e+2}, wrong
+  argument counts, unknown or mis-cased keywords exiting 0, \texttt{decl} spacing, \texttt{!=}). &
+  One blank/TAB tokenizer, used by both the interpreter and the TRS front end.
+  \begin{itemize}
+    \item The operator is the token after the first operand.
+    \item Argument counts are checked per operator, and every number is validated.
+    \item Keywords are case-insensitive.
+    \item An unknown keyword or extra token is an error with its line number.
+  \end{itemize} &
+  FIXED. \texttt{w1/t06} plus 16 negative CTRs \\
+4. The DAG garbage collector freed a tech-aliased layer still in use. &
+  Liveness is keyed on the resolved (database, layer index), not on the spelled name. &
+  FIXED. \texttt{w1/t08} \\
+5. The design table had a fixed size of 32 with no bounds check, and a duplicate
+  \texttt{decl} was accepted. &
+  1024 entries with a checked limit; a duplicate name is an error. &
+  FIXED. \texttt{w1/t07}, \texttt{neg/n09} \\
+6. A few hundred bytes of OASIS could crash the C++ reader or make it exhaust memory. &
+  \begin{itemize}
+    \item Exception barrier (\texttt{ldb\_guard.hpp}) on all 97 C entry points, with
+      \texttt{ldb\_last\_error()}; the Boost.Polygon API got the same barrier.
+    \item Repetitions are capped at $2^{31}$, plus a shape budget.
+    \item A CBLOCK whose declared size exceeds the DEFLATE limit is rejected.
+    \item Checked arithmetic throughout.
+    \item Hierarchy depth is capped at 1000 levels.
+    \item An optional budget on flat placements.
+  \end{itemize} &
+  FIXED. Fuzz suite: 53 failures before, 0 after (500 mutations, every bomb $<0.1$~s under
+  ASan) \\
+7. SHRINK left a 1-dbu sliver at a convex micro-ear. &
+  The dropped ear triangles are added to the collar. The matching GROW reflex-ear hole is fixed
+  the same way. &
+  FIXED. \texttt{test\_trapmorph}: area2 12800 in 1 polygon \\
+8. \texttt{IS\_RECTANGLE}/\texttt{IS\_SQUARE\_WITH\_ROTATION} accepted octagons. &
+  Vertex test against the minimum-area bounding rectangle: every vertex within 1~dbu of it, and
+  every corner of it within 1.5~dbu of a vertex. &
+  FIXED. Octagons rejected and snap-rounded rectangles accepted from 0 to 90° in 7.5° steps \\
+9. Self-intersecting polygons: a bow-tie became empty, and a figure-eight cut holes in other
+  shapes. &
+  A polygon whose edges meet is resolved on its own under the nonzero rule (KLayout's
+  semantics) and re-emitted. Simple and keyhole polygons are unchanged. Such a polygon is
+  rounded twice, so its bound is $2\cdot\tfrac{\sqrt2}{2}$~dbu. &
+  FIXED. \texttt{test\_trapscan}, \texttt{w4/selfint.ctr} \\
+10. Single-layer \texttt{AND} did nothing and left stale output. &
+  Rewritten:
+  \begin{itemize}
+    \item the output is always cleared;
+    \item the HEAL mark is truthful;
+    \item there is no 65\,536-leaf limit.
+  \end{itemize}
+  The loader heals every layer, so a CTR cannot see drawn overlaps. On a layer whose overlaps
+  were merged it now stops with an \texttt{ERROR} instead of returning an empty layer. &
+  PARTIAL: exact through the API; in a CTR, a clear error \\
+11. Output was not reproducible from run to run; CPU mode still ran GPU algorithms. &
+  \begin{itemize}
+    \item Band results are gathered in band order, and the trapezoid order is canonical, so the
+      same OASIS bytes come out for any thread or band count.
+    \item \texttt{gpu\_offload\_enabled} checks \texttt{OMP\_TARGET\_OFFLOAD=DISABLED} first,
+      even inside parallel regions, and logs the path taken.
+    \item \texttt{MAGPARSER\_TRAP\_SEAM\_GRID} and \texttt{MAGPARSER\_MORPH\_FUSE\_K} still change
+      geometry by design, and say so in their \texttt{INFO} line.
+  \end{itemize} &
+  FIXED. \texttt{w4/determinism.ctr}, \texttt{w3/cpugpu.ctr} \\
+12. Error handling: \texttt{error stop} in the kernels, \texttt{stop} exiting with status 0,
+  ignored \texttt{iostat}, files written in place, an unchecked snappy length. &
+  \begin{itemize}
+    \item \texttt{stop} becomes \texttt{error stop} or a returned status.
+    \item \texttt{iostat} is checked on every read and write.
+    \item Files are written to a temporary name and then renamed.
+    \item Decompressed lengths are checked (snappy, zstd, zlib).
+    \item The \texttt{error stop}s reachable from user input are now status returns.
+    \item m4 and TRS temporary files are removed on every exit, and the CTR path is
+      shell-quoted.
+  \end{itemize} &
+  FIXED. \texttt{w2/test\_spill\_format}, \texttt{w1/t11}, \texttt{t12} \\
+\bottomrule
+\end{longtable}
+\end{center}
+
+\section{Other findings, by axis}
+\paragraph{Accuracy.}
+\begin{itemize}
+  \item \textbf{int32 subtraction before widening.} Every area, width and key computation now
+    widens first: \texttt{measure}, \texttt{geometry}, \texttt{RLEMerge},
+    \texttt{gpu\_pnummerge}, \texttt{compact\_layer}, \texttt{boxmerge},
+    \texttt{property\_table} and \texttt{controlparser}.
+    \begin{itemize}
+      \item \texttt{box\_perimeter} is computed in \texttt{real64}.
+      \item \texttt{box\_scale} saturates.
+      \item \texttt{CompactEncode} returns status 2 for a box wider than $2^{31}$.
+    \end{itemize}
+  \item \textbf{Touch semantics are pinned by \texttt{test\_box\_predicates}.}
+    \texttt{box\_not\_interact} is exactly the negation of \texttt{box\_interact}. The Fortran
+    Morton key now matches the C++ key.
+  \item \textbf{\texttt{trap\_out.cpp}} decides loop and hole orientation and the order of
+    split points exactly, no longer in \texttt{long double}.
+  \item \textbf{Measurement.} The return codes of \texttt{ldb\_trapset\_measure} are checked.
+    \texttt{AnyAngleMeasure} sums $2A$ in 128 bits and prints the exact value.
+  \item \textbf{FASCL.} \texttt{+ - *} and unary \texttt{-} raise a runtime error on int64
+    overflow.
+  \item \textbf{RPC \texttt{MERGE}} now merges, as in a CTR. It used to compute the self-overlap.
+  \item \textbf{Deferred.} A fast path for MERGE$(A)=A$ on lattice input was not built. Deciding
+    that it applies costs as much as snap rounding itself (resolution note W4, item 19).
+\end{itemize}
+
+\paragraph{Stability.}
+\begin{itemize}
+  \item \textbf{CLW1 wire format.} \texttt{CompactValidate} checks every header field, bit offset
+    and shape id. The test applied about 12\,500 random mutants and saw no crash; master
+    segfaulted.
+  \item \textbf{RPC server.} Each request is limited to \texttt{MAGPARSER\_RPC\_MAX\_BYTES}, and
+    the server replies with an error status instead of stopping. A short read abandons the whole
+    request.
+  \item \textbf{R-tree.} One shared traversal iterator with a 1024-entry stack (the proven bound
+    is 226). Stack overflow on the CPU path is now an error; it used to skip children silently.
+  \item \textbf{Re-entrancy.} \texttt{TrapSweepMulti} uses local arenas inside parallel regions.
+  \item \textbf{Per-run state.} \texttt{ResetInterpreterState}, \texttt{BandResetState} and
+    \texttt{AnyAngleResetState} clear module state at the start of every run, so successive RPC
+    jobs start clean.
+  \item \textbf{Temporary files and KLayout.} No more \texttt{system()} with a spliced path: the
+    database launches KLayout with \texttt{posix\_spawnp} and creates temporary files with
+    \texttt{mkstemps}.
+  \item \textbf{Line lengths.} Over-long CTR lines and \texttt{oasout} mapping lines are errors;
+    they used to be truncated.
+\end{itemize}
+
+\paragraph{Efficiency.} Single-thread timings, master against the fixed branch:
+\begin{center}
+\small
+\begin{tabular}{@{}lrr@{}}
+\toprule
+Case & master & fixed \\
+\midrule
+Corner-touching stripes, 8k / 32k (interval matching) & 0.68 / 7.27 s & 0.28 / 0.29 s \\
+Identical copies, 1k / 4k (snap rounding per cell) & 0.25 / 4.06 s & $<$0.001 / 0.001 s \\
+Banded tall parallelogram, 200k / 800k rows (seam loop) & 0.27 / 3.03 s & 0.38 / 0.91 s \\
+\texttt{trap\_topo} piece cover, 1400 candidates & 5.68 s & 0.15 s \\
+\texttt{ReplMemoize}, 10k instances & 0.32 s & 0.001 s \\
+Open 162~MB GDS, peak RSS & 2.27 GB & 0.76 GB \\
+\bottomrule
+\end{tabular}
+\end{center}
+Other efficiency fixes:
+\begin{itemize}
+  \item \texttt{CompactPack} encodes each block once.
+  \item The OASIS reader keeps no heap copy of the mapped file, and the GDS reader makes no
+    per-record copies.
+  \item Each repetition resolves its child cell once, not once per element.
+  \item \texttt{poly\_props} walks only the occupied slope slots.
+  \item The frame functions no longer copy layers with allocatable components inside parallel
+    loops.
+\end{itemize}
+
+\paragraph{Elegance.}
+\begin{itemize}
+  \item \textbf{Shared code.}
+    \begin{itemize}
+      \item One R-tree query iterator for the CPU paths.
+      \item One module of \texttt{ldb\_trapset\_*} bindings (\texttt{trap\_out\_capi.f90}).
+      \item One set of \texttt{ldb\_open\_opts}/extent bindings.
+    \end{itemize}
+  \item \textbf{Dead code removed,} each item checked with grep first:
+    \begin{itemize}
+      \item \texttt{WORK\_IN\_PROGRESS} GPU blocks;
+      \item \texttt{ComputeSelfCheckGPU};
+      \item the old sort and heal variants;
+      \item \texttt{RemoveIdentical};
+      \item \texttt{CalculateOverlapCount} and \texttt{CalculateSingletonCount}.
+    \end{itemize}
+    \texttt{PerformMergeGPU} is kept for two tests and corrected to \texttt{<=}.
+  \item \textbf{Smaller fixes.} The tautological identity check in \texttt{repl\_trap} is
+    removed. \texttt{gridlayer PerformOperation} no longer always stops with an error.
+\end{itemize}
+
+\paragraph{Long-term maintenance.}
+\begin{itemize}
+  \item \textbf{Build dependencies.}
+    \begin{itemize}
+      \item \texttt{DEPENDENCIES.txt} gained the 20 missing module edges, and
+        \texttt{tools/check\_deps.py} guards it.
+      \item \texttt{db/Makefile} uses \texttt{-MMD -MP}.
+      \item \texttt{version\_mod.f90} is rewritten only when its content changes.
+    \end{itemize}
+  \item \textbf{Tests.}
+    \begin{itemize}
+      \item \texttt{make check} builds and runs the unit tests.
+      \item The 13 unit tests that could never fail now assert their results. One of them,
+        \texttt{test\_omp1}, revealed a real mapping bug, now fixed.
+      \item New tests: compact round trip, spill format, wire fuzz, box predicates, R-tree
+        iterator, \texttt{trap\_topo}, \texttt{ReplMemoize}, and a banded-versus-unbanded
+        comparison.
+    \end{itemize}
+  \item \textbf{Harness and CI.}
+    \begin{itemize}
+      \item \texttt{regress.py}: \texttt{--strict}, \texttt{XFAIL} for known failures, digests
+        compared per occurrence.
+      \item A CI workflow for x86-64 gfortran. Hard-coded paths in the makefiles are now
+        overridable.
+    \end{itemize}
+\end{itemize}
+
+\section{What changes for users}
+\begin{itemize}
+  \item \textbf{Programs that were silently wrong now stop with an error} and a line number:
+    unknown keywords, extra tokens, wrong argument counts, duplicate \texttt{decl} names, over-long
+    lines. Of the 179 CTR and m4 files checked in, only one line is affected, and it already
+    failed.
+  \item \textbf{Spill files} are per run and deleted at exit. A layer that was flushed to
+    \texttt{.oas} and is then used as an operand is an error.
+  \item \textbf{Trapezoid output order is canonical,} so OASIS bytes differ from earlier versions
+    even where the geometry is identical.
+  \item \textbf{Morton order} of boxes with negative centres, or coordinates at or above $2^{30}$,
+    now matches the C++ and Thrust key.
+  \item \textbf{New limits,} each set by an environment variable: \texttt{LDB\_MAX\_SHAPES},
+    \texttt{LDB\_MAX\_DEPTH}, \texttt{LDB\_MAX\_FLAT} and \texttt{MAGPARSER\_RPC\_MAX\_BYTES}
+    (Section~\ref{sec:ug-check}).
+\end{itemize}
+
+\section{Open items}
+\begin{itemize}
+  \item \textbf{Single-layer \texttt{AND} in a CTR} needs the loader to keep the drawn
+    (unhealed) boxes.
+  \item \textbf{GDS round path ends (\texttt{PATHTYPE~1})} and \texttt{ABSMAG}/\texttt{ABSANGLE}
+    only produce a warning; the geometry is not changed.
+  \item \textbf{The CI workflow} has not yet run on GitHub, because the branch has not been
+    pushed.
+  \item \textbf{\texttt{LDB\_MAX\_FLAT}} defaults to unlimited so that streaming of $10^{10}$
+    shapes keeps working. Set it for untrusted input.
+  \item \textbf{Remaining \texttt{error stop}s} are not reachable from ordinary input; they are
+    listed in the W3 note.
+  \item \textbf{The OASIS loader drops a polygon that traverses the same square twice,} before it
+    reaches the engine.
+\end{itemize}

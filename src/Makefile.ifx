@@ -273,4 +273,14 @@ TRAPFIG.exe: trapfig_main.o $(LIBRARY) db/liblayoutdb.a
 	$(FORTRAN_COMPILER) $(FCFLAGS) trapfig_main.o $(LIBRARY) -o $@ $(LDFLAGS) $(LDLIBS)
 
 # make check: dependency check, unit tests (built and run), db fuzz/bombs, review regressions
+
+test_traptopo.exe: test_traptopo.o $(LIBRARY) db/liblayoutdb.a
+	$(FORTRAN_COMPILER) $(FCFLAGS) test_traptopo.o $(LIBRARY) -o $@ $(LDFLAGS) $(LDLIBS)
+
+test_replmemo.exe: test_replmemo.o repl_trap.o trap_dedup.o $(LIBRARY) db/liblayoutdb.a
+	$(FORTRAN_COMPILER) $(FCFLAGS) test_replmemo.o repl_trap.o trap_dedup.o $(LIBRARY) -o $@ $(LDFLAGS) $(LDLIBS)
+
+# December 2026 review regressions (src/regress/review, docs/review)
+REVIEW_UNIT = test_compact_roundtrip.exe test_spill_format.exe test_clw_fuzz.exe test_box_predicates.exe test_w3_units.exe test_trapmorph.exe test_trappred.exe test_trapscan.exe test_traptopo.exe test_replmemo.exe
+CHECK_UNIT_EXTRA ?= $(REVIEW_UNIT)
 include check.mk
