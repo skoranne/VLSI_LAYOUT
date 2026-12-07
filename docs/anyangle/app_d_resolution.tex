@@ -186,6 +186,13 @@ records whether the test failed on \texttt{master} \texttt{334dac5}.
   \item \textbf{R-tree.} One shared traversal iterator with a 1024-entry stack (the proven bound
     is 226). Stack overflow on the CPU path is now an error; it used to skip children silently.
   \item \textbf{Re-entrancy.} \texttt{TrapSweepMulti} uses local arenas inside parallel regions.
+  \item \textbf{Sweep-arena growth.} Found by the new tests. The per-thread sweep arenas doubled
+    their per-operator arrays every time the operator count changed between calls, for example
+    a merge followed by a multi-operator Boolean. After enough alternations a run aborted with
+    an allocation of about $8\cdot10^{13}$ bytes. The bug was latent on master; it showed up at
+    20 or more threads. Capacity is now kept when the operator count changes.
+    \texttt{test\_trapscan} (\texttt{t\_arena\_toggle}, \texttt{t\_thread\_counts}) covers it at
+    1 to 64 threads.
   \item \textbf{Per-run state.} \texttt{ResetInterpreterState}, \texttt{BandResetState} and
     \texttt{AnyAngleResetState} clear module state at the start of every run, so successive RPC
     jobs start clean.
