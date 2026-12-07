@@ -121,7 +121,7 @@ struct GroupPoly {
     std::vector<std::pair<int64_t, int64_t>> dirs_tmp, by_y2_flat;
     std::vector<std::pair<int64_t, int>> nodes_at_flat;      // original loop vertices, sorted by (y, id)
     std::unordered_map<int64_t, std::vector<int>> nodes_extra;  // bridge vertices by y, insertion order
-    std::vector<std::pair<long double, int>> pts_tmp;
+    std::vector<int> pts_idx;
     std::vector<char> used2_tmp;
     GroupPoly(const Trap* t) : T(t) {}
 
@@ -130,6 +130,30 @@ struct GroupPoly {
         const int k = (int)seg.size();
         seg.push_back({ -1, -1, dx, dy });
         pr.push_back({ ya, xa.n, xa.d, 2 * k }); pr.push_back({ yb, xb.n, xb.d, 2 * k + 1 });
+    }
+
+    // Exact orientation of a closed loop L of segments of S (L[k] ends where L[k+1] starts):
+    // +1 counter-clockwise, -1 clockwise. At the loop's lexicographically smallest vertex (y,
+    // then x) every other loop vertex lies above it or on its row to the right, so the turn
+    // there - the cross product of the integer directions in and out - is the loop's
+    // orientation (no rounding, unlike a long double shoelace over rational vertices). Only a
+    // degenerate spike at that vertex (cross 0) falls back to the shoelace sum.
+    int loop_orient(const std::vector<Seg>& S, const std::vector<int>& L) const {
+        const size_t m = L.size();
+        size_t kb = 0;
+        for (size_t k = 1; k < m; ++k) {
+            const VKey& p = vk[(size_t)S[(size_t)L[k]].a]; const VKey& b = vk[(size_t)S[(size_t)L[kb]].a];
+            if (p.y < b.y || (p.y == b.y && qcmp(Q{ p.n, p.d }, Q{ b.n, b.d }) < 0)) kb = k;
+        }
+        const Seg& in = S[(size_t)L[(kb + m - 1) % m]]; const Seg& out = S[(size_t)L[kb]];
+        const i128 c = (i128)in.dx * out.dy - (i128)in.dy * out.dx;
+        if (c != 0) return c > 0 ? 1 : -1;
+        long double a2 = 0;
+        for (size_t k = 0; k < m; ++k) {
+            const VKey& p = vk[(size_t)S[(size_t)L[k]].a]; const VKey& q = vk[(size_t)S[(size_t)L[k]].b];
+            a2 += (long double)p.n / (long double)p.d * (long double)q.y - (long double)q.n / (long double)q.d * (long double)p.y;
+        }
+        return a2 > 0 ? 1 : -1;
     }
 
     void run(const int64_t* M, int64_t nm, ChunkOut& out) {
@@ -248,15 +272,11 @@ struct GroupPoly {
             while (!seen[(size_t)s0]) { seen[(size_t)s0] = 1; ls.push_back(s0); s0 = nxt[(size_t)s0]; if (s0 < 0) { ok = false; break; } }
             if (!ok || s0 != i) { st.anomalies++; continue; }
             const size_t L = ls.size();
-            long double a2 = 0;
             for (size_t k = 0; k < L; ++k) {
                 const Seg& a = seg[(size_t)ls[(k + L - 1) % L]]; const Seg& b = seg[(size_t)ls[k]];
                 if (!(a.dx == b.dx && a.dy == b.dy)) nvert++;
-                const VKey& p = vk[(size_t)b.a]; const VKey& q = vk[(size_t)b.b];
-                const long double px = (long double)p.n / (long double)p.d, qx = (long double)q.n / (long double)q.d;
-                a2 += px * (long double)q.y - qx * (long double)p.y;
             }
-            chi += a2 > 0 ? 1 : -1;
+            chi += loop_orient(seg, ls);
             loops++;
         }
         (void)chi;
@@ -382,19 +402,18 @@ struct GroupPoly {
         for (int i = 0; i < ns; ++i) {
             const Seg& sg = seg[(size_t)i];
             if (q < splits.size() && splits[q].first == i) {
-                pts_tmp.clear();
-                const VKey& a = vk[(size_t)sg.a];
-                const long double ax = (long double)a.n / (long double)a.d;
-                while (q < splits.size() && splits[q].first == i) {
-                    const VKey& p = vk[(size_t)splits[q].second];
-                    const long double t = sg.dy != 0 ? (long double)(p.y - a.y) / (long double)sg.dy
-                                                     : ((long double)p.n / (long double)p.d - ax) / (long double)sg.dx;
-                    pts_tmp.push_back({ t, splits[q].second });
-                    ++q;
-                }
-                std::sort(pts_tmp.begin(), pts_tmp.end());
+                // split points in order along the segment, exactly: by y in the direction of
+                // dy, or (horizontal) by x in the direction of dx
+                pts_idx.clear();
+                while (q < splits.size() && splits[q].first == i) { pts_idx.push_back(splits[q].second); ++q; }
+                const int64_t sy = sg.dy > 0 ? 1 : (sg.dy < 0 ? -1 : 0), sx = sg.dx > 0 ? 1 : -1;
+                std::sort(pts_idx.begin(), pts_idx.end(), [&](int u, int w) {
+                    const VKey& pu = vk[(size_t)u]; const VKey& pw = vk[(size_t)w];
+                    if (sy != 0) return sy * pu.y < sy * pw.y;
+                    return sx * qcmp(Q{ pu.n, pu.d }, Q{ pw.n, pw.d }) < 0;
+                });
                 int prev = sg.a;
-                for (auto& pp : pts_tmp) { if (pp.second != prev) { seg2.push_back({ prev, pp.second, sg.dx, sg.dy }); prev = pp.second; } }
+                for (int pp : pts_idx) { if (pp != prev) { seg2.push_back({ prev, pp, sg.dx, sg.dy }); prev = pp; } }
                 seg2.push_back({ prev, sg.b, sg.dx, sg.dy });
             } else {
                 seg2.push_back(sg);
@@ -427,17 +446,15 @@ struct GroupPoly {
         int64_t neg = 0, pos = 0;
         for (int i = 0; i < n2; ++i) {
             if (seen2[(size_t)i]) continue;
-            long double a2 = 0;
             int s0 = i;
+            ls.clear();
             while (!seen2[(size_t)s0]) {
                 seen2[(size_t)s0] = 1;
-                const VKey& p = vk[(size_t)seg2[(size_t)s0].a]; const VKey& r = vk[(size_t)seg2[(size_t)s0].b];
-                const long double px = (long double)p.n / (long double)p.d, rx = (long double)r.n / (long double)r.d;
-                a2 += px * (long double)r.y - rx * (long double)p.y;
+                ls.push_back(s0);
                 s0 = nx2[(size_t)s0];
             }
             if (s0 != i) { st.anomalies++; return -1; }
-            if (a2 > 0) pos++; else neg++;
+            if (loop_orient(seg2, ls) > 0) pos++; else neg++;
         }
         if (pos != 1) st.anomalies++;
         return neg;

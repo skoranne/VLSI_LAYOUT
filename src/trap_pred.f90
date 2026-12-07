@@ -22,6 +22,7 @@ module TrapPredModule
   use omp_lib
   use WideIntModule
   use TrapezoidModule
+  use TrapOutCapiModule
   use TrapPNumModule
   implicit none
   private
@@ -72,36 +73,6 @@ module TrapPredModule
 
   real(real64), parameter :: PI = 3.14159265358979323846_real64
 
-  interface
-     function ldb_trapset_loops(n, rec, lab, np, stats) result(h) bind(c, name='ldb_trapset_loops')
-       import :: c_ptr, c_int64_t, Trapezoid
-       integer(c_int64_t), value :: n, np
-       type(Trapezoid), intent(in) :: rec(*)
-       integer(c_int64_t), intent(in) :: lab(*)
-       integer(c_int64_t), intent(out) :: stats(*)
-       type(c_ptr) :: h
-     end function ldb_trapset_loops
-     subroutine ldb_trapset_loops_poly_off(h, poff) bind(c, name='ldb_trapset_loops_poly_off')
-       import :: c_ptr, c_int64_t
-       type(c_ptr), value :: h
-       integer(c_int64_t), intent(out) :: poff(*)
-     end subroutine ldb_trapset_loops_poly_off
-     function ldb_trapset_polys_count(h, nvert) result(n) bind(c, name='ldb_trapset_polys_count')
-       import :: c_ptr, c_int64_t
-       type(c_ptr), value :: h
-       integer(c_int64_t), intent(out) :: nvert
-       integer(c_int64_t) :: n
-     end function ldb_trapset_polys_count
-     subroutine ldb_trapset_polys_get(h, poff, xs, ys) bind(c, name='ldb_trapset_polys_get')
-       import :: c_ptr, c_int64_t
-       type(c_ptr), value :: h
-       integer(c_int64_t), intent(out) :: poff(*), xs(*), ys(*)
-     end subroutine ldb_trapset_polys_get
-     subroutine ldb_trapset_polys_free(h) bind(c, name='ldb_trapset_polys_free')
-       import :: c_ptr
-       type(c_ptr), value :: h
-     end subroutine ldb_trapset_polys_free
-  end interface
 
 contains
 
@@ -272,6 +243,7 @@ contains
     real(real64), allocatable, intent(inout) :: wr1(:), wr2(:), wr3(:), wr4(:), wr5(:), wr6(:), wr7(:), wr8(:), wr9(:), wr10(:), wr11(:), wr12(:), wr13(:)
 
     real(real64) :: area_dbu, perim_dbu, val, ch_area, mabr_w, mabr_l, mabr_area, mabr_ang, diam, dnotch
+    real(real64) :: bux, buy
     integer(int64) :: l0, l1, nl, nconv, nconc, nvert_tot, nholes
     logical :: is_ortho, is_45, is_rect_rot, is_rect
 
@@ -345,7 +317,7 @@ contains
     case (TPRED_WIDTH, TPRED_LENGTH, TPRED_ASPECT, TPRED_DIAMETER, TPRED_SOLIDITY, &
           TPRED_IS_RECT_ROT, TPRED_IS_SQ_ROT)
        call poly_hull_mabr(loff, lx, ly, l0, l1, ch_area, mabr_w, mabr_l, mabr_area, mabr_ang, diam, &
-                           wi1, wi2, wi3, wi4, wr1, wr2)
+                           wi1, wi2, wi3, wi4, wr1, wr2, bux, buy)
        select case (pred)
        case (TPRED_WIDTH);    ok = cmp_val(mabr_w / prec, cmp, v1, v2)
        case (TPRED_LENGTH);   ok = cmp_val(mabr_l / prec, cmp, v1, v2)
@@ -361,6 +333,10 @@ contains
           is_rect_rot = (nholes == 0 .and. nl == 1 .and. mabr_area > 0.0_real64 .and. &
                          area_dbu >= 0.85_real64 * mabr_area .and. &
                          abs(area_dbu - mabr_area) <= max(2.0_real64, 0.55_real64 * perim_dbu))
+          ! shape test (the area tolerance above grows with the perimeter, so it accepts chamfered
+          ! squares): every vertex within 1 dbu of the MABR's boundary and a vertex within 1.5 dbu
+          ! of every MABR corner (snap rounding moves a lattice vertex by <= sqrt(2)/2 dbu)
+          if (is_rect_rot) is_rect_rot = rect_vertex_fit(lx, ly, loff(l0), loff(l0 + 1) - 1, bux, buy)
           if (pred == TPRED_IS_RECT_ROT) then
              ok = is_rect_rot
           else
@@ -471,10 +447,12 @@ contains
 
   ! ------------------------------------------------------------------ convex hull + O(nh) rotating calipers
 
+  !> bux, buy (optional): unit direction of the MABR's first side (the hull edge it rests on).
   subroutine poly_hull_mabr(loff, lx, ly, l0, l1, ch_area, mabr_w, mabr_l, mabr_area, mabr_ang, diam, &
-                            px, py, hx, hy, dx, dy)
+                            px, py, hx, hy, dx, dy, bux, buy)
     integer(int64), intent(in) :: loff(:), lx(:), ly(:), l0, l1
     real(real64), intent(out) :: ch_area, mabr_w, mabr_l, mabr_area, mabr_ang, diam
+    real(real64), intent(out), optional :: bux, buy
     integer(int64), allocatable, intent(inout) :: px(:), py(:), hx(:), hy(:)
     real(real64), allocatable, intent(inout) :: dx(:), dy(:)
     integer(int64) :: npts, l, a, b, i, j, k, t, nh, ox, oy
@@ -483,6 +461,8 @@ contains
 
     ch_area = 0.0_real64; mabr_w = 0.0_real64; mabr_l = 0.0_real64
     mabr_area = 0.0_real64; mabr_ang = 0.0_real64; diam = 0.0_real64
+    if (present(bux)) bux = 1.0_real64
+    if (present(buy)) buy = 0.0_real64
     npts = 0
     do l = l0, l1
        npts = npts + (loff(l + 1) - loff(l))
@@ -626,11 +606,42 @@ contains
           mabr_w = min(w, h)
           mabr_l = max(w, h)
           mabr_ang = atan2(uy, ux)
+          if (present(bux)) bux = ux
+          if (present(buy)) buy = uy
        end if
     end do
     diam = sqrt(dmax2)
     if (mabr_area > 0.5_real64 * huge(1.0_real64)) mabr_area = 0.0_real64
   end subroutine poly_hull_mabr
+
+  !> Rotated-rectangle shape test of the loop lx/ly(a:b) against its minimum-area bounding
+  !> rectangle with side direction (ux, uy): every vertex lies within 1 dbu of the rectangle's
+  !> boundary and every rectangle corner has a vertex within 1.5 dbu. Rejects chamfered squares
+  !> (octagons), notches and slots; accepts lattice rotated rectangles, snap-rounded or not.
+  pure logical function rect_vertex_fit(lx, ly, a, b, ux, uy) result(ok)
+    integer(int64), intent(in) :: lx(:), ly(:), a, b
+    real(real64), intent(in) :: ux, uy
+    real(real64), parameter :: TOL_SIDE = 1.0_real64 + 1.0e-9_real64, TOL_CORNER = 1.5_real64
+    real(real64) :: pu, pv, umin, umax, vmin, vmax, dc(4)
+    integer(int64) :: j
+    ok = .false.
+    if (b - a + 1 < 4) return
+    umin = huge(1.0_real64); umax = -umin; vmin = umin; vmax = -umin
+    do j = a, b                                   ! coordinates relative to the first vertex
+       pu = real(lx(j) - lx(a), real64) * ux + real(ly(j) - ly(a), real64) * uy
+       pv = -real(lx(j) - lx(a), real64) * uy + real(ly(j) - ly(a), real64) * ux
+       umin = min(umin, pu); umax = max(umax, pu); vmin = min(vmin, pv); vmax = max(vmax, pv)
+    end do
+    dc = huge(1.0_real64)
+    do j = a, b
+       pu = real(lx(j) - lx(a), real64) * ux + real(ly(j) - ly(a), real64) * uy
+       pv = -real(lx(j) - lx(a), real64) * uy + real(ly(j) - ly(a), real64) * ux
+       if (min(pu - umin, umax - pu, pv - vmin, vmax - pv) > TOL_SIDE) return
+       dc(1) = min(dc(1), hypot(pu - umin, pv - vmin)); dc(2) = min(dc(2), hypot(pu - umax, pv - vmin))
+       dc(3) = min(dc(3), hypot(pu - umax, pv - vmax)); dc(4) = min(dc(4), hypot(pu - umin, pv - vmax))
+    end do
+    ok = all(dc <= TOL_CORNER)
+  end function rect_vertex_fit
 
   pure integer(int32) function cross_sign_i64(ax, ay, bx, by, cx, cy) result(s)
     integer(int64), intent(in) :: ax, ay, bx, by, cx, cy

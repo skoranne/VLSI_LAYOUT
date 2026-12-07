@@ -1,0 +1,18 @@
+program w4_determinism
+# Review W4 item 2: the any-angle results (and so the OASIS bytes) must not depend on the
+# thread count or the band count. run.sh runs this with several OMP_NUM_THREADS /
+# MAGPARSER_BAND_SWEEP_BANDS settings and compares the output files byte for byte.
+var temp_folder @WORK@/
+var temporary_layers 2
+var anyangle 1
+var trs_rules none
+decl design d = @WORK@/quads.oas
+decl memory m = nothing
+exec init m:nothing
+exec run m:o = d:L1_D0 + d:L2_D0
+exec run m:x = d:L1_D0 ^ d:L2_D0
+exec run m:n = d:L1_D0 @ d:L2_D0
+exec oasout m:o @OUT@_o.oas 10 0
+exec oasout m:x @OUT@_x.oas 11 0
+exec oasout m:n @OUT@_n.oas 12 0
+end

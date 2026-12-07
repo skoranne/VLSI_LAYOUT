@@ -26,6 +26,7 @@ module TrapPNumModule
   use, intrinsic :: iso_c_binding, only: c_int, c_int32_t, c_int64_t, c_double
   use WideIntModule
   use TrapezoidModule
+  use TrapOutCapiModule
   use CompactLayerModule, only: CompactSortPairs
   implicit none
   private
@@ -56,19 +57,6 @@ module TrapPNumModule
 
   public :: TrapPNum, traps_touch, TrapPolyOutline, TrapRecords
 
-  interface
-     function ldb_trapset_measure(n, rec, lab, np, nvert, holes, perim, stats) result(rc) &
-          bind(c, name='ldb_trapset_measure')
-       import :: c_int, c_int64_t, c_double, Trapezoid
-       integer(c_int64_t), value :: n, np
-       type(Trapezoid), intent(in) :: rec(*)
-       integer(c_int64_t), intent(in) :: lab(*)
-       integer(c_int64_t), intent(out) :: nvert(*), holes(*)
-       real(c_double), intent(out) :: perim(*)
-       integer(c_int64_t), intent(out) :: stats(*)
-       integer(c_int) :: rc
-     end function ldb_trapset_measure
-  end interface
 
 contains
 
@@ -287,9 +275,7 @@ contains
     !$omp parallel do schedule(dynamic, 256) private(tid, j, i, h, q, rr, ip, ya, frac, v, fi, fn, fd, fex, is_int)
     do c = 1, P%np
        tid = omp_get_thread_num()
-       if (TT(tid)%n > 0) then
-          TT(tid)%used = .false.; TT(tid)%n = 0
-       end if
+       call stab_clear(TT(tid))                     ! O(slopes of the previous polygon)
        ip = 0
        P%x1(c) = huge(1_int64); P%y1(c) = huge(1_int64); P%x2(c) = -huge(1_int64); P%y2(c) = -huge(1_int64)
        P%npieces(c) = cstart(c + 1) - cstart(c)
@@ -311,14 +297,12 @@ contains
           end if
        end do
        frac = 0; fi = 0; fn = 0; fd = 1; fex = .true.
-       if (TT(tid)%n > 0) then
-          do j = 1, TT(tid)%cap
-             if (.not. TT(tid)%used(j)) cycle
-             call i128_divmod(TT(tid)%acc(j), TT(tid)%dy(j), q, rr)
-             ip = ip + q
-             call frac_acc_add(rr, TT(tid)%dy(j), fi, fn, fd, frac, fex)
-          end do
-       end if
+       do h = 1, TT(tid)%n                          ! occupied slots only (exact sums: order-free)
+          j = TT(tid)%slot(h)
+          call i128_divmod(TT(tid)%acc(j), TT(tid)%dy(j), q, rr)
+          ip = ip + q
+          call frac_acc_add(rr, TT(tid)%dy(j), fi, fn, fd, frac, fex)
+       end do
        call frac_acc_final(fi, fn, fd, frac, fex, q, is_int)
        if (.not. is_int) then
           !$omp atomic
@@ -400,6 +384,10 @@ contains
        st = 0
        rc = ldb_trapset_measure(n, t, P%lab, P%np, P%nvert, P%holes, P%perim, st)
        P%outline_anomalies = st(1)
+       if (rc /= 0) P%outline_anomalies = max(1_int64, P%outline_anomalies)
+       !> a polygon whose hole count failed comes back as -1: count it, never sum it as -1 holes
+       P%outline_anomalies = P%outline_anomalies + count(P%holes(1:P%np) < 0)
+       where (P%holes(1:P%np) < 0) P%holes(1:P%np) = 0
     end if
     P%have_outline = .true.
     P%t_outline = omp_get_wtime() - t0

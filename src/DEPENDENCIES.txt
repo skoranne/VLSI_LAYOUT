@@ -1,4 +1,4 @@
-LIB_OBJS = commonmodule.o wide_int.o exact_predicates.o trapezoid.o trap_compact.o trap_arena.o trap_merge.o rict.o trap_band_stream.o trap_pnum.o trap_topo.o trap_morph.o trap_pred.o nurbs_curve.o nurbs_bool.o nurbs_gpu.o device_registry.o geom_backend.o compact_layer.o compact_entropy.o measure.o systeminfo.o systeminfo_macos.o hashtable.o geometry.o design.o band_exec.o anyangle_ops.o array_stmt.o \
+LIB_OBJS = commonmodule.o wide_int.o exact_predicates.o trapezoid.o trap_compact.o trap_arena.o trap_merge.o rict.o trap_band_stream.o trap_out_capi.o trap_pnum.o trap_topo.o trap_morph.o trap_pred.o nurbs_curve.o nurbs_bool.o nurbs_gpu.o device_registry.o geom_backend.o compact_layer.o compact_entropy.o measure.o systeminfo.o systeminfo_macos.o hashtable.o geometry.o design.o band_exec.o anyangle_ops.o array_stmt.o \
            controlparser.o hdfdata.o datastructures.o \
            rtree.o pnum_cc.o pnum_cc_gpu.o box_not_native.o box_not_gpu.o kernel_dump.o pnummerge.o magparser.o contour.o version_mod.o morton.o \
 	   polygon_fracture.o boxmerge.o kldata.o design_impl.o design_boolean_impl.o design_topo_impl.o design_device_impl.o gpu_morton_sort.o\
@@ -77,7 +77,9 @@ trapezoid.o: wide_int.o exact_predicates.o
 trap_merge.o: wide_int.o exact_predicates.o trapezoid.o compact_layer.o
 test_trapmerge.o: trap_merge.o trapezoid.o
 test_trapbool.o: trap_merge.o trapezoid.o trap_pnum.o
-trap_pnum.o: trapezoid.o wide_int.o compact_layer.o
+test_trapscan.o: wide_int.o trapezoid.o trap_merge.o
+trap_pnum.o: trapezoid.o wide_int.o compact_layer.o trap_out_capi.o
+trap_out_capi.o: trapezoid.o
 trapbool_main.o: trap_merge.o trapezoid.o trap_pnum.o
 repl_trap.o: trap_merge.o trapezoid.o wide_int.o trap_dedup.o
 trapcensus_main.o: repl_trap.o trap_dedup.o trap_merge.o trapezoid.o wide_int.o
@@ -88,15 +90,17 @@ test_predicates.o: wide_int.o exact_predicates.o
 # Rotation-invariant layer measurements (exec measure)
 measure.o: geometry.o compact_layer.o
 test_measure.o: measure.o geometry.o
-anyangle_ops.o: design.o hashtable.o measure.o trap_merge.o trap_pnum.o trap_topo.o trap_morph.o trap_pred.o trapezoid.o wide_int.o
+anyangle_ops.o: design.o hashtable.o measure.o trap_merge.o trap_pnum.o trap_topo.o trap_morph.o trap_pred.o trapezoid.o wide_int.o trap_out_capi.o
 test_trapoverlap.o: trapezoid.o
 trap_arena.o: trapezoid.o
 trap_merge.o: wide_int.o exact_predicates.o trapezoid.o trap_arena.o compact_layer.o
 trap_band_stream.o: trapezoid.o trap_arena.o trap_merge.o
 trap_topo.o: trapezoid.o trap_pnum.o
-trap_morph.o: trapezoid.o trap_merge.o trap_pnum.o
-trap_pred.o: wide_int.o trapezoid.o trap_pnum.o
+trap_morph.o: trapezoid.o trap_merge.o trap_pnum.o trap_out_capi.o
+trap_pred.o: wide_int.o trapezoid.o trap_pnum.o trap_out_capi.o
 test_trapmorph.o: trapezoid.o trap_merge.o trap_pnum.o trap_morph.o
+test_traptopo.o: trapezoid.o trap_merge.o trap_topo.o
+test_replmemo.o: repl_trap.o
 test_trappred.o: trapezoid.o trap_merge.o trap_pnum.o trap_pred.o anyangle_ops.o
 test_trapstream.o: trapezoid.o trap_merge.o trap_band_stream.o
 

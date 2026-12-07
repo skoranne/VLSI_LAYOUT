@@ -54,6 +54,9 @@ module TrapMergeModule
        TOP_XOR = 4, TOP_BNOTA = 5, TOP_SELF2 = 6, TOP_A = 7, TOP_B = 8
   integer(int64), parameter :: K32 = 4294967296_int64       ! 2**32, operand B weight
   integer, parameter :: MAXOPS = 8                            !< ops per multi-op sweep
+  !> Element counts of one call that int32 ids (edges, hot pixels, fragments, raw trapezoids)
+  !> can index; larger calls are refused with an anomaly instead of wrapping silently.
+  integer(int64), parameter :: I32LIM = 2147483647_int64
 
   !> Edges or fragments (SoA). Non-horizontal: y1 < y2. Horizontal: y1 == y2, x1 < x2, w = 0.
   type, public :: FragSet
@@ -305,6 +308,7 @@ contains
        st%t_sweep = st%t_sweep + sk%t_sweep; st%t_stitch = st%t_stitch + sk%t_stitch
        st%bands = sk%bands
        st%traps = st%traps + sk%traps
+       st%traps_raw = st%traps_raw + sk%traps_raw; st%boxes = st%boxes + sk%boxes
     else
        do k = 1, nops
           sk = TrapMergeStats()
@@ -315,6 +319,7 @@ contains
           st%t_sweep = st%t_sweep + sk%t_sweep; st%t_stitch = st%t_stitch + sk%t_stitch
           st%bands = sk%bands
           st%traps = st%traps + res(k)%n
+          st%traps_raw = st%traps_raw + sk%traps_raw; st%boxes = st%boxes + sk%boxes
        end do
     end if
     call free_set(F)
@@ -341,9 +346,9 @@ contains
     type(FragSet) :: EA, EB, E, Eband, Fband
     type(TrapMergeStats) :: sk
     type(Trapezoid), allocatable :: tb(:), grow(:)
-    integer(int64), allocatable :: nacc(:)
+    integer(int64), allocatable :: nacc(:), bcnt(:), boff(:), bfill(:), bedge(:)
     real(real64) :: t0
-    integer(int64) :: ymin, ymax, H, lo, hi, i, m, nb_band
+    integer(int64) :: ymin, ymax, H, lo, hi, i, m, nb_band, lo0, nbt, b, b0, b1, j
     integer :: k, st2
     t0 = omp_get_wtime()
     st%polygons = npA + npB
@@ -366,28 +371,48 @@ contains
     st%edges = E%n
     do k = 1, nops
        allocate(res(k)%t(1024))
+       res(k)%anomalies = 0; res(k)%traps_raw = 0; res(k)%boxes = 0
     end do
     allocate(nacc(nops)); nacc = 0
     if (E%n > 0) then
        ymin = minval(E%y1(1:E%n)); ymax = maxval(E%y2(1:E%n))
        H = max(1_int64, band_rows) * seam
-       lo = ymin - modulo(ymin, seam)                 ! floor to a seam row
-       nb_band = 0
-       do while (lo < ymax)
-          hi = lo + H
-          m = 0                                       ! edges meeting rows lo-1 .. hi+1
-          do i = 1, E%n
-             if (E%y2(i) >= lo - 1 .and. E%y1(i) <= hi + 1) m = m + 1
+       lo0 = ymin - modulo(ymin, seam)                ! floor to a seam row
+       nbt = 0                                        ! bands lo0 + b*H, b = 0 .. nbt-1, lo < ymax
+       if (ymax > lo0) nbt = (ymax - lo0 + H - 1) / H
+       ! bucket the edges by band once: edge i meets band b (rows lo-1 .. hi+1) for
+       ! b0 <= b <= b1; buckets keep the edge order, so each band sees the same edge list as a scan
+       allocate(bcnt(0:max(nbt, 1_int64) - 1), boff(0:max(nbt, 1_int64)), bfill(0:max(nbt, 1_int64) - 1))
+       bcnt = 0
+       do i = 1, E%n
+          call edge_bands(E%y1(i), E%y2(i), lo0, H, nbt, b0, b1)
+          do b = b0, b1
+             bcnt(b) = bcnt(b) + 1
           end do
+       end do
+       boff(0) = 0
+       do b = 0, nbt - 1
+          boff(b + 1) = boff(b) + bcnt(b)
+       end do
+       allocate(bedge(max(boff(nbt), 1_int64)))
+       bfill(0:nbt - 1) = boff(0:nbt - 1)
+       do i = 1, E%n
+          call edge_bands(E%y1(i), E%y2(i), lo0, H, nbt, b0, b1)
+          do b = b0, b1
+             bfill(b) = bfill(b) + 1; bedge(bfill(b)) = i
+          end do
+       end do
+       nb_band = 0
+       do b = 0, nbt - 1
+          lo = lo0 + b*H
+          hi = lo + H
+          m = bcnt(b)                                 ! edges meeting rows lo-1 .. hi+1
           if (m > 0) then
              call alloc_set(Eband, m)
-             m = 0
-             do i = 1, E%n
-                if (E%y2(i) >= lo - 1 .and. E%y1(i) <= hi + 1) then
-                   m = m + 1
-                   Eband%x1(m) = E%x1(i); Eband%y1(m) = E%y1(i); Eband%x2(m) = E%x2(i); Eband%y2(m) = E%y2(i)
-                   Eband%w(m) = E%w(i)
-                end if
+             do j = 1, m
+                i = bedge(boff(b) + j)
+                Eband%x1(j) = E%x1(i); Eband%y1(j) = E%y1(i); Eband%x2(j) = E%x2(i); Eband%y2(j) = E%y2(i)
+                Eband%w(j) = E%w(i)
              end do
              sk = TrapMergeStats()
              call TrapSnapRound(Eband, Fband, sk, seam=seam, rlo=lo, rhi=hi)
@@ -399,6 +424,9 @@ contains
                 sk = TrapMergeStats()
                 call TrapSweepUnion(Fband, 0, tb, m, sk, ops(k))
                 st%anomalies = st%anomalies + sk%anomalies
+                res(k)%anomalies = res(k)%anomalies + sk%anomalies
+                res(k)%traps_raw = res(k)%traps_raw + sk%traps_raw
+                st%traps_raw = st%traps_raw + sk%traps_raw
                 if (m > 0) then
                    if (nacc(k) + m > size(res(k)%t, kind=int64)) then
                       allocate(grow(max(2*size(res(k)%t, kind=int64), nacc(k) + m)))
@@ -412,15 +440,17 @@ contains
              call free_set(Fband)
           end if
           nb_band = nb_band + 1
-          lo = hi
        end do
        st%bands = nb_band
     end if
     call free_set(E)
     do k = 1, nops
        call TrapStitchSeams(res(k)%t, nacc(k), seam)
+       call canon_sort(res(k)%t, nacc(k))
        res(k)%n = nacc(k)
        st%traps = st%traps + nacc(k)
+       res(k)%boxes = count(trap_is_box(res(k)%t(1:nacc(k))), kind=int64)
+       st%boxes = st%boxes + res(k)%boxes
     end do
     st%t_total = omp_get_wtime() - t0
   end subroutine TrapBooleanBanded
@@ -488,6 +518,17 @@ contains
     call free_set(F)
     st%t_total = st%t_total + (omp_get_wtime() - t0)
   end subroutine TrapBooleanBand
+
+  !> Bands b0 .. b1 (of 0 .. nbt-1, band b = rows lo0 + b*H .. lo0 + (b+1)*H) whose rows lo-1 ..
+  !> hi+1 meet the edge rows y1 .. y2 (empty when b0 > b1).
+  pure subroutine edge_bands(y1, y2, lo0, H, nbt, b0, b1)
+    integer(int64), intent(in) :: y1, y2, lo0, H, nbt
+    integer(int64), intent(out) :: b0, b1
+    ! y2 >= lo0 + b*H - 1  <=>  b <= floor((y2 + 1 - lo0) / H)
+    ! y1 <= lo0 + (b+1)*H + 1  <=>  b >= ceil((y1 - 1 - lo0) / H) - 1
+    b1 = min(nbt - 1, fdiv(y2 + 1 - lo0, H))
+    b0 = max(0_int64, -fdiv(-(y1 - 1 - lo0), H) - 1)
+  end subroutine edge_bands
 
   !> Multi-op sweep (one treap walk for all ops of a Boolean call); MAGPARSER_MULTI_SWEEP=0
   !> falls back to one sweep per op (identical output).
@@ -717,52 +758,111 @@ contains
 
   !> Directed edges of npoly polygons. By default every polygon is normalised to ccw (each one
   !> adds +1 inside); with oriented = .true. the given orientation is kept (cw adds -1).
+  !>
+  !> Self-intersecting polygons (default mode). A polygon is one shape: its region is the set of
+  !> points with nonzero winding number of its own boundary (the nonzero rule; KLayout gives a
+  !> raw bow-tie both lobes, a pentagram its centre). Normalising by the sign of the net area is
+  !> right only when the polygon's winding takes the values {0, s}, s = sign of the net area.
+  !> A polygon with a self-contact (two non-adjacent edges that meet, or two adjacent edges that
+  !> fold back on each other; poly_contact) is checked: it is snap rounded alone with its natural
+  !> orientation (poly_resolve) and the winding on both sides of every fragment is computed.
+  !> If every value is in {0, s} (keyholes, touching loops) the polygon is emitted as before.
+  !> Otherwise (bow-tie, figure-eight, pentagram, multiply traversed loops) it is replaced by its
+  !> resolved boundary: the snapped fragments with winding ind(W_right /= 0) - ind(W_left /= 0),
+  !> which add exactly 1 inside the nonzero region and 0 elsewhere. Such a polygon is rounded twice
+  !> (alone, then with the others), so its vertices move by up to 2 x sqrt(2)/2 dbu instead of one.
   subroutine TrapBuildEdges(npoly, poff, px, py, E, status, oriented)
     integer(int64), intent(in) :: npoly, poff(:), px(:), py(:)
     type(FragSet), intent(inout) :: E
     integer, intent(out) :: status
     logical, intent(in), optional :: oriented
-    integer(int64), allocatable :: cnt(:), off(:)
+    integer(int64), allocatable :: cnt(:), off(:), craw(:), flist(:)
     integer(int32), allocatable :: ori(:)
-    integer(int64) :: i, tot
+    logical, allocatable :: cpx(:), resolved(:)
+    type(FragSet), allocatable :: R(:)
+    integer(int64), allocatable :: rid(:)
+    integer(int64) :: i, tot, nfl, k, m
     integer :: st1
-    logical :: keep
+    logical :: keep, cons
     keep = .false.
     if (present(oriented)) keep = oriented
     status = 0
     allocate(cnt(max(npoly, 1_int64)), ori(max(npoly, 1_int64)), off(max(npoly, 1_int64) + 1))
+    allocate(craw(max(npoly, 1_int64)), cpx(max(npoly, 1_int64)))
     !$omp parallel do schedule(dynamic, 1024) private(st1) reduction(max:status)
     do i = 1, npoly
-       call poly_scan(px, py, poff(i), poff(i + 1) - 1, cnt(i), ori(i), st1)
+       call poly_scan(px, py, poff(i), poff(i + 1) - 1, cnt(i), ori(i), st1, craw(i))
        status = max(status, st1)
+       cpx(i) = .false.
+       if (st1 == 0 .and. .not. keep .and. craw(i) >= 3) &
+            cpx(i) = poly_contact(px, py, poff(i), poff(i + 1) - 1, craw(i))
     end do
     !$omp end parallel do
     if (status /= 0) then
        call alloc_set(E, 0_int64); return
     end if
     if (keep) where (ori /= 0) ori = 1_int32      ! emit as given: cw loops contribute -1
+    ! self-contact polygons: check the winding values, resolve the inconsistent ones
+    nfl = count(cpx(1:npoly))
+    allocate(rid(max(npoly, 1_int64)), resolved(max(nfl, 1_int64)), R(max(nfl, 1_int64)), flist(max(nfl, 1_int64)))
+    rid = 0
+    if (nfl > 0) then
+       k = 0
+       do i = 1, npoly
+          if (cpx(i)) then
+             k = k + 1; flist(k) = i; rid(i) = k
+          end if
+       end do
+       !$omp parallel do schedule(dynamic, 1) private(i, cons)
+       do k = 1, nfl
+          i = flist(k)
+          call poly_resolve(px, py, poff(i), poff(i + 1) - 1, craw(i), ori(i), R(k), cons)
+          resolved(k) = .not. cons
+       end do
+       !$omp end parallel do
+       do k = 1, nfl
+          i = flist(k)
+          if (resolved(k)) then
+             cnt(i) = R(k)%n
+          else
+             rid(i) = 0; call free_set(R(k))
+          end if
+       end do
+    end if
     off(1) = 0
     do i = 1, npoly
        off(i + 1) = off(i) + cnt(i)
     end do
     tot = off(npoly + 1)
     call alloc_set(E, tot)
-    !$omp parallel do schedule(dynamic, 1024)
+    !$omp parallel do schedule(dynamic, 1024) private(k, m)
     do i = 1, npoly
-       if (cnt(i) > 0) call poly_emit(px, py, poff(i), poff(i + 1) - 1, ori(i), off(i), E)
+       if (cnt(i) <= 0) cycle
+       if (rid(i) > 0) then
+          k = rid(i)
+          do m = 1, cnt(i)
+             E%x1(off(i) + m) = R(k)%x1(m); E%y1(off(i) + m) = R(k)%y1(m)
+             E%x2(off(i) + m) = R(k)%x2(m); E%y2(off(i) + m) = R(k)%y2(m); E%w(off(i) + m) = R(k)%w(m)
+          end do
+       else
+          call poly_emit(px, py, poff(i), poff(i + 1) - 1, ori(i), off(i), E)
+       end if
     end do
     !$omp end parallel do
   end subroutine TrapBuildEdges
 
   !> Count the non-degenerate edges of one polygon and its orientation (+1 ccw, -1 cw, 0 flat).
-  subroutine poly_scan(px, py, a, b, cnt, ori, status)
+  !> cnt and ori are 0 for a polygon with net area 0 or fewer than 3 edges; craw is the edge
+  !> count before that rule (a self-intersecting polygon can have net area 0).
+  subroutine poly_scan(px, py, a, b, cnt, ori, status, craw)
     integer(int64), intent(in) :: px(:), py(:), a, b
     integer(int64), intent(out) :: cnt
     integer(int32), intent(out) :: ori
     integer, intent(out) :: status
+    integer(int64), intent(out) :: craw
     type(i128) :: acc
     integer(int64) :: j, k
-    cnt = 0; ori = 0; status = 0
+    cnt = 0; ori = 0; status = 0; craw = 0
     if (b - a + 1 < 3) return
     acc = i128_from_int64(0_int64)
     do j = a, b
@@ -774,11 +874,161 @@ contains
        if (px(j) /= px(k) .or. py(j) /= py(k)) cnt = cnt + 1
        acc = i128_add(acc, i128_from_int64(px(j)*py(k) - px(k)*py(j)))
     end do
+    craw = cnt
     ori = i128_sign(acc)
     if (ori == 0 .or. cnt < 3) then
        cnt = 0; ori = 0
     end if
   end subroutine poly_scan
+
+  !> Does the polygon touch itself? .true. when two non-adjacent edges have a common point, or
+  !> two adjacent edges overlap (a fold back). Exact. m = number of non-degenerate edges.
+  !> Small polygons test all pairs; large ones sweep the edges in y with an active list.
+  logical function poly_contact(px, py, a, b, m) result(touch)
+    integer(int64), intent(in) :: px(:), py(:), a, b, m
+    integer(int64), allocatable :: vx(:), vy(:), key(:), ord(:), act(:)
+    integer(int64) :: j, k, nv, na, p, e, nk
+    touch = .false.
+    allocate(vx(m + 1), vy(m + 1))
+    nv = 0
+    do j = a, b
+       k = j + 1
+       if (k > b) k = a
+       if (px(j) == px(k) .and. py(j) == py(k)) cycle
+       nv = nv + 1; vx(nv) = px(j); vy(nv) = py(j)
+    end do
+    if (nv < 3) return
+    vx(nv + 1) = vx(1); vy(nv + 1) = vy(1)
+    ! folds: adjacent edges j, j+1 collinear and opposite
+    do j = 1, nv
+       k = j + 1; if (k > nv) k = 1
+       p = k + 1; if (p > nv) p = 1
+       if (orient2d(vx(j), vy(j), vx(k), vy(k), vx(p), vy(p)) == 0) then
+          ! collinear: opposite directions iff one non-zero component product is negative
+          if (vx(k) /= vx(j)) then
+             if ((vx(k) - vx(j))*(vx(p) - vx(k)) < 0) touch = .true.
+          else
+             if ((vy(k) - vy(j))*(vy(p) - vy(k)) < 0) touch = .true.
+          end if
+          if (touch) return
+       end if
+    end do
+    if (nv <= 32) then
+       do j = 1, nv - 2
+          do k = j + 2, nv
+             if (j == 1 .and. k == nv) cycle
+             if (edges_meet(vx, vy, j, k)) then
+                touch = .true.; return
+             end if
+          end do
+       end do
+       return
+    end if
+    ! y sweep: edges by min y, active list of edges whose max y is not below the current min y
+    allocate(key(nv), ord(nv), act(nv))
+    do j = 1, nv
+       key(j) = min(vy(j), vy(j + 1)) + KB; ord(j) = j
+    end do
+    call radix_sort_pairs(key, ord, nv)
+    na = 0
+    do p = 1, nv
+       e = ord(p)
+       nk = 0
+       do k = 1, na                                  ! drop edges that end below this one
+          if (max(vy(act(k)), vy(act(k) + 1)) >= min(vy(e), vy(e + 1))) then
+             nk = nk + 1; act(nk) = act(k)
+          end if
+       end do
+       na = nk
+       do k = 1, na
+          j = act(k)
+          if (abs(j - e) == 1 .or. abs(j - e) == nv - 1) cycle     ! adjacent (folds done above)
+          if (max(vx(j), vx(j + 1)) < min(vx(e), vx(e + 1))) cycle
+          if (min(vx(j), vx(j + 1)) > max(vx(e), vx(e + 1))) cycle
+          if (edges_meet(vx, vy, min(j, e), max(j, e))) then
+             touch = .true.; return
+          end if
+       end do
+       na = na + 1; act(na) = e
+    end do
+  end function poly_contact
+
+  !> Do the closed polygon edges i1 and i2 (vertex arrays closed by vx(nv+1) = vx(1)) meet?
+  logical function edges_meet(vx, vy, i1, i2)
+    integer(int64), intent(in) :: vx(:), vy(:), i1, i2
+    edges_meet = seg_intersect_kind(vx(i1), vy(i1), vx(i1 + 1), vy(i1 + 1), &
+                                    vx(i2), vy(i2), vx(i2 + 1), vy(i2 + 1)) /= K_SEG_NONE
+  end function edges_meet
+
+  !> Check / resolve one self-contact polygon (see TrapBuildEdges). s = sign of its net area.
+  !> consistent = .true.: its winding only takes the values {0, s}; R is left empty.
+  !> Otherwise R = the resolved boundary (fragments, winding +-1 on the nonzero region's
+  !> boundary, horizontal fragments with 0), in TrapBuildEdges' edge convention.
+  subroutine poly_resolve(px, py, a, b, m, s, R, consistent)
+    integer(int64), intent(in) :: px(:), py(:), a, b, m
+    integer(int32), intent(in) :: s
+    type(FragSet), intent(inout) :: R
+    logical, intent(out) :: consistent
+    type(FragSet) :: E1, F1
+    type(TrapMergeStats) :: st1
+    integer(int64), allocatable :: wl(:), nw(:)
+    integer(int64) :: i, j, ym2, n
+    call alloc_set(E1, m)
+    call poly_emit(px, py, a, b, 1_int32, 0_int64, E1)    ! natural orientation
+    call TrapSnapRound(E1, F1, st1, cpu_only=.true.)
+    call free_set(E1)
+    n = F1%n
+    allocate(wl(max(n, 1_int64)), nw(max(n, 1_int64)))
+    wl = 0
+    do i = 1, n
+       if (F1%y1(i) == F1%y2(i)) cycle
+       ym2 = F1%y1(i) + F1%y2(i)                    ! twice the mid row of fragment i
+       do j = 1, n
+          if (j == i .or. F1%y1(j) == F1%y2(j)) cycle
+          if (2*F1%y1(j) > ym2 .or. 2*F1%y2(j) <= ym2) cycle
+          if (frag_left_at(F1, j, i, ym2)) wl(i) = wl(i) + F1%w(j)
+       end do
+    end do
+    consistent = .true.
+    do i = 1, n                                     ! every winding value in {0, s}?
+       if (F1%y1(i) == F1%y2(i)) cycle
+       if (wl(i) /= 0 .and. (s == 0 .or. wl(i) /= s)) consistent = .false.
+       if (wl(i) + F1%w(i) /= 0 .and. (s == 0 .or. wl(i) + F1%w(i) /= s)) consistent = .false.
+    end do
+    if (consistent) then
+       call free_set(F1); return
+    end if
+    j = 0
+    do i = 1, n
+       if (F1%y1(i) == F1%y2(i)) then
+          nw(i) = 0; j = j + 1
+       else
+          nw(i) = merge(1_int64, 0_int64, wl(i) + F1%w(i) /= 0) - merge(1_int64, 0_int64, wl(i) /= 0)
+          if (nw(i) /= 0) j = j + 1
+       end if
+    end do
+    call alloc_set(R, j)
+    j = 0
+    do i = 1, n
+       if (F1%y1(i) /= F1%y2(i) .and. nw(i) == 0) cycle
+       j = j + 1
+       R%x1(j) = F1%x1(i); R%y1(j) = F1%y1(i); R%x2(j) = F1%x2(i); R%y2(j) = F1%y2(i); R%w(j) = nw(i)
+    end do
+    call free_set(F1)
+  end subroutine poly_resolve
+
+  !> Is fragment j strictly left of fragment i at the row ym2 / 2 (both non-horizontal, j
+  !> spanning that row)? Exact: x(y) dy = x1 dy + (y - y1) dx, compared in i128.
+  logical function frag_left_at(F, j, i, ym2) result(lt)
+    type(FragSet), intent(in) :: F
+    integer(int64), intent(in) :: j, i, ym2
+    type(i128) :: xj, xi
+    integer(int64) :: dyj, dyi
+    dyj = F%y2(j) - F%y1(j); dyi = F%y2(i) - F%y1(i)
+    xj = i128_add(i128_mul64(2*F%x1(j), dyj), i128_mul64(ym2 - 2*F%y1(j), F%x2(j) - F%x1(j)))
+    xi = i128_add(i128_mul64(2*F%x1(i), dyi), i128_mul64(ym2 - 2*F%y1(i), F%x2(i) - F%x1(i)))
+    lt = i128_cmp(i128_mul_i64(xj, dyi), i128_mul_i64(xi, dyj)) < 0
+  end function frag_left_at
 
   subroutine poly_emit(px, py, a, b, ori, off, E)
     integer(int64), intent(in) :: px(:), py(:), a, b, off
@@ -982,6 +1232,14 @@ contains
     end do
   end function key_bits
 
+  !> floor(a / b) for b > 0 (exact; host and device).
+  pure integer(int64) function fdiv(a, b) result(q)
+    !$omp declare target
+    integer(int64), intent(in) :: a, b
+    q = a / b
+    if (mod(a, b) /= 0 .and. a < 0) q = q - 1
+  end function fdiv
+
   !> Exact reject filter for pixel_hits_segment (GPU hits kernels): .true. when the line through
   !> (ax,ay)-(bx,by) misses the closed unit square around (px,py), so the segment cannot hit
   !> the pixel. The line value L = dx*(y-ay) - dy*(x-ax) at the four corners is
@@ -1036,7 +1294,7 @@ contains
     integer(int32), allocatable, target :: rval(:), pu(:), cnt(:), hval(:)
     integer(int64) :: i, j, c, cy, cy0, cy1, cx, cx0, cx1, yb0, yb1, ya, yb, xa, xb, base
     integer(int64) :: nr, nu, maxc, nc, ni, np, ctr, nseam, nhot0, nhot, nhu, nh, nf, m, off, la, lb
-    integer(int64) :: p, q, u, ea, eb, qe, own, key, c8, lo, hi, mid, h, ks, ksn, ksd, kq, kr, hx, mm
+    integer(int64) :: p, q, u, ea, eb, qe, own, key, c8, lo, hi, mid, h, ks, ksn, ksd, kq, kr, hx, mm, klo, khi
     integer :: r, cc, k
     integer(c_int32_t) :: crc
     real(real64) :: ra, rb, slope, t0, t1, tt(6)
@@ -1180,20 +1438,14 @@ contains
     if (sg > 0) then
        allocate(nsm(n), soff(n))
        !$omp target enter data map(alloc: nsm, soff)
-       !$omp target teams distribute parallel do private(ks, c)
+       !$omp target teams distribute parallel do private(c, klo, khi)
        do i = 1, n
           c = 0
           if (y2(i) - y1(i) >= 2) then
-             ks = (y1(i) + 1) / sg
-             if (y1(i) + 1 < 0 .and. mod(y1(i) + 1, sg) /= 0) ks = ks - 1
-             if (ks * sg <= y1(i)) ks = ks + 1
-             ks = ks - 1
-             do
-                ks = ks + 1
-                if (ks * sg >= y2(i)) exit
-                if (ks * sg < wlo - 1 .or. ks * sg > whi + 1) cycle
-                c = c + 1
-             end do
+             ! seam rows k*sg strictly inside the edge and inside rows wlo-1 .. whi+1
+             klo = max(fdiv(y1(i), sg) + 1, -fdiv(-(wlo - 1), sg))
+             khi = min(-fdiv(-y2(i), sg) - 1, fdiv(whi + 1, sg))
+             c = max(0_int64, khi - klo + 1)
           end if
           nsm(i) = c
        end do
@@ -1248,19 +1500,14 @@ contains
     end if
     if (nseam > 0) then
        off = 2*n + nc
-       !$omp target teams distribute parallel do private(ks, ksn, ksd, kq, kr, hx, j, base)
+       !$omp target teams distribute parallel do private(ks, ksn, ksd, kq, kr, hx, j, base, klo, khi)
        do i = 1, n
           if (y2(i) - y1(i) < 2) cycle
           base = off + soff(i)
-          ks = (y1(i) + 1) / sg
-          if (y1(i) + 1 < 0 .and. mod(y1(i) + 1, sg) /= 0) ks = ks - 1
-          if (ks * sg <= y1(i)) ks = ks + 1
-          ks = ks - 1
+          klo = max(fdiv(y1(i), sg) + 1, -fdiv(-(wlo - 1), sg))
+          khi = min(-fdiv(-y2(i), sg) - 1, fdiv(whi + 1, sg))
           j = 0
-          do
-             ks = ks + 1
-             if (ks * sg >= y2(i)) exit
-             if (ks * sg < wlo - 1 .or. ks * sg > whi + 1) cycle
+          do ks = klo, khi
              ksd = y2(i) - y1(i)
              ksn = x1(i) * ksd + (x2(i) - x1(i)) * (ks * sg - y1(i))
              kq = ksn / ksd; kr = ksn - kq * ksd
@@ -1571,13 +1818,131 @@ contains
   !>   and only fragments between kept chain points are emitted; E must contain every edge that
   !>   meets rows rlo-1..rhi+1. With rlo, rhi on seam rows the fragments equal the global
   !>   (seam) result restricted to rlo <= y <= rhi, so bands can be rounded independently.
-  subroutine TrapSnapRound(E, F, st, seam, rlo, rhi)
+  !>   A window without a seam is rejected (anomaly, F empty): the chains would stop short of
+  !>   the window rows.
+  !> cpu_only (optional): never use the GPU chain (per-polygon checks in TrapBuildEdges).
+  !> Identical edges are merged first (windings added; an edge whose windings cancel stays, with
+  !> winding 0, for its hot pixels): the fragments are exactly those of the full edge set (every
+  !> fragment of a duplicate coincides with one of its first copy, merge_identical keeps the
+  !> lowest index), and the cost no longer grows with the square of the copies per grid cell.
+  !> Limits: fewer than 2**31 edges and hot pixel candidates per call (int32 ids; else an
+  !> anomaly and F empty).
+  subroutine TrapSnapRound(E, F, st, seam, rlo, rhi, cpu_only)
     type(FragSet), intent(in) :: E
     type(FragSet), intent(inout) :: F
     type(TrapMergeStats), intent(inout) :: st
     integer(int64), intent(in), optional :: seam, rlo, rhi
-    integer(int64) :: sg, wlo, whi, ks, ksn, ksd, kq, kr, npt_e
-    logical :: windowed
+    logical, intent(in), optional :: cpu_only
+    integer(int64) :: sg, wlo, whi, ndup, i, m
+    integer(int64), allocatable :: rep(:), pos(:)
+    logical :: windowed, cpu
+    type(FragSet) :: Ed
+    sg = 0
+    if (present(seam)) sg = max(0_int64, seam)
+    windowed = present(rlo) .and. present(rhi)
+    cpu = .false.
+    if (present(cpu_only)) cpu = cpu_only
+    wlo = -huge(wlo) / 4; whi = huge(whi) / 4          ! no overflow in wlo-1, whi+1
+    if (windowed) then
+       wlo = rlo; whi = rhi
+       if (sg <= 0) then
+          write(*, '(a)') 'ERROR: TrapSnapRound: a row window (rlo, rhi) needs a seam > 0'
+          st%anomalies = st%anomalies + 1
+          call alloc_set(F, 0_int64); return
+       end if
+    end if
+    if (E%n >= I32LIM) then
+       write(*, '(a,i0,a)') 'ERROR: TrapSnapRound: ', E%n, ' edges in one call (limit 2**31-1)'
+       st%anomalies = st%anomalies + 1
+       call alloc_set(F, 0_int64); return
+    end if
+    if (E%n == 0) then
+       call alloc_set(F, 0_int64); return
+    end if
+    allocate(rep(E%n))
+    call ident_reps(E%n, E%x1, E%y1, E%x2, E%y2, rep, ndup)
+    if (ndup == 0) then
+       deallocate(rep)
+       call snap_core(E, F, st, sg, wlo, whi, windowed, cpu)
+       return
+    end if
+    allocate(pos(E%n))
+    m = 0
+    do i = 1, E%n
+       if (rep(i) == i) then
+          m = m + 1; pos(i) = m
+       end if
+    end do
+    call alloc_set(Ed, m)
+    do i = 1, E%n
+       if (rep(i) == i) then
+          Ed%x1(pos(i)) = E%x1(i); Ed%y1(pos(i)) = E%y1(i); Ed%x2(pos(i)) = E%x2(i); Ed%y2(pos(i)) = E%y2(i)
+          Ed%w(pos(i)) = E%w(i)
+       end if
+    end do
+    do i = 1, E%n
+       if (rep(i) /= i) Ed%w(pos(rep(i))) = Ed%w(pos(rep(i))) + E%w(i)
+    end do
+    deallocate(rep, pos)
+    call snap_core(Ed, F, st, sg, wlo, whi, windowed, cpu)
+    call free_set(Ed)
+  end subroutine TrapSnapRound
+
+  !> rep(i) = the smallest j such that segment j equals segment i (rep(i) = i for the first
+  !> copy); ndup = number of i with rep(i) /= i. Hash buckets, each split into its groups of
+  !> equal segments in O(bucket size x groups) (no all-pairs scan).
+  subroutine ident_reps(n, x1, y1, x2, y2, rep, ndup)
+    integer(int64), intent(in) :: n, x1(:), y1(:), x2(:), y2(:)
+    integer(int64), intent(out) :: rep(:)
+    integer(int64), intent(out) :: ndup
+    integer(int64), allocatable :: key(:), ukey(:), ustart(:)
+    integer(int32), allocatable :: idx(:)
+    integer(int64) :: i, nu, u, p, a, best, left
+    ndup = 0
+    if (n <= 0) return
+    allocate(key(n), idx(n))
+    !$omp parallel do
+    do i = 1, n
+       key(i) = shiftr(mix64(mix64(mix64(mix64(x1(i)) + y1(i)) + x2(i)) + y2(i)), 1)
+       idx(i) = int(i, int32)
+       rep(i) = i
+    end do
+    !$omp end parallel do
+    call CompactSortPairs(key, idx, n)
+    call run_starts(key, n, ukey, ustart, nu)
+    !$omp parallel do schedule(dynamic, 4096) private(p, a, best, left) reduction(+:ndup)
+    do u = 1, nu
+       if (ustart(u + 1) - ustart(u) < 2) cycle
+       do p = ustart(u), ustart(u + 1) - 1
+          rep(idx(p)) = 0                                   ! unassigned
+       end do
+       left = ustart(u + 1) - ustart(u)
+       do while (left > 0)
+          best = huge(best)                                 ! lowest unassigned index = next group
+          do p = ustart(u), ustart(u + 1) - 1
+             if (rep(idx(p)) == 0) best = min(best, int(idx(p), int64))
+          end do
+          do p = ustart(u), ustart(u + 1) - 1
+             a = idx(p)
+             if (rep(a) /= 0) cycle
+             if (x1(a) == x1(best) .and. y1(a) == y1(best) .and. x2(a) == x2(best) .and. y2(a) == y2(best)) then
+                rep(a) = best; left = left - 1
+                if (a /= best) ndup = ndup + 1
+             end if
+          end do
+       end do
+    end do
+    !$omp end parallel do
+  end subroutine ident_reps
+
+  !> TrapSnapRound on a duplicate-free edge set (sg, wlo, whi, windowed already resolved).
+  subroutine snap_core(E, F, st, sg, wlo, whi, windowed, cpu)
+    type(FragSet), intent(in) :: E
+    type(FragSet), intent(inout) :: F
+    type(TrapMergeStats), intent(inout) :: st
+    integer(int64), intent(in) :: sg, wlo, whi
+    logical, intent(in) :: windowed, cpu
+    integer(int64) :: ks, ksn, ksd, kq, kr, npt_e, klo, khi, nbad
     type(CellGrid) :: g
     integer(int64) :: xmin, xmax, ymin, ymax, i, j, nr, nu, nhu, nhot0, nhot, ncross, ninexact
     integer(int64) :: u, p, q, ea, eb, h, cnt, tot, npairs, maxc, wbox, hbox, target
@@ -1595,16 +1960,6 @@ contains
 
     t0 = omp_get_wtime()
     nt = omp_get_max_threads()
-    sg = 0
-    if (present(seam)) sg = max(0_int64, seam)
-    windowed = present(rlo) .and. present(rhi)
-    wlo = -huge(wlo) / 4; whi = huge(whi) / 4          ! no overflow in wlo-1, whi+1
-    if (windowed) then
-       wlo = rlo; whi = rhi
-    end if
-    if (E%n == 0) then
-       call alloc_set(F, 0_int64); return
-    end if
     xmin = huge(xmin); ymin = huge(ymin); xmax = -huge(xmax); ymax = -huge(ymax)
     !$omp parallel do reduction(min:xmin,ymin) reduction(max:xmax,ymax)
     do i = 1, E%n
@@ -1624,7 +1979,8 @@ contains
 
     ! ---- GPU chain (trap_gpu_mode): the whole snap rounding on the device; on a device
     ! failure (e.g. no memory) the CPU path below runs instead
-    gpu_mode = trap_gpu_mode(E%n)
+    gpu_mode = 0
+    if (.not. cpu) gpu_mode = trap_gpu_mode(E%n)
     capt = gpu_mode == 2
     grc = 0
 #if defined(MAGPARSER_OFFLOAD)
@@ -1724,27 +2080,24 @@ contains
     ! ---- seam pixels: edge crossings with the rows y = k*sg (strictly inside the edge), the
     ! exact point (x1 + (x2-x1)(y-y1)/(y2-y1), y) rounded half up like the crossings above
     if (sg > 0) then
-       !$omp parallel default(shared) private(tid, i, ks, ksn, ksd, kq, kr, hx)
+       !$omp parallel default(shared) private(tid, i, ks, ksn, ksd, kq, kr, hx, klo, khi)
        tid = omp_get_thread_num()
        !$omp do schedule(dynamic, 4096)
        do i = 1, E%n
           if (E%y2(i) - E%y1(i) < 2) cycle
-          ks = (E%y1(i) + 1) / sg                       ! first k with k*sg > y1 (floor for y1 >= 0)
-          if (E%y1(i) + 1 < 0 .and. mod(E%y1(i) + 1, sg) /= 0) ks = ks - 1
-          if (ks * sg <= E%y1(i)) ks = ks + 1
-          do while (ks * sg < E%y2(i))
-             if (ks * sg >= wlo - 1 .and. ks * sg <= whi + 1) then
-                ksd = E%y2(i) - E%y1(i)
-                ksn = E%x1(i) * ksd + (E%x2(i) - E%x1(i)) * (ks * sg - E%y1(i))
-                kq = ksn / ksd; kr = ksn - kq * ksd
-                if (kr < 0) then
-                   kq = kq - 1; kr = kr + ksd
-                end if
-                hx = kq
-                if (kr >= ksd - kr) hx = hx + 1
-                call buf_push(tb(tid), (ks * sg + KB)*K31 + (hx + KB))
+          ! seam rows k*sg strictly inside the edge and inside rows wlo-1 .. whi+1
+          klo = max(fdiv(E%y1(i), sg) + 1, -fdiv(-(wlo - 1), sg))
+          khi = min(-fdiv(-E%y2(i), sg) - 1, fdiv(whi + 1, sg))
+          do ks = klo, khi
+             ksd = E%y2(i) - E%y1(i)
+             ksn = E%x1(i) * ksd + (E%x2(i) - E%x1(i)) * (ks * sg - E%y1(i))
+             kq = ksn / ksd; kr = ksn - kq * ksd
+             if (kr < 0) then
+                kq = kq - 1; kr = kr + ksd
              end if
-             ks = ks + 1
+             hx = kq
+             if (kr >= ksd - kr) hx = hx + 1
+             call buf_push(tb(tid), (ks * sg + KB)*K31 + (hx + KB))
           end do
        end do
        !$omp end do
@@ -1757,6 +2110,14 @@ contains
     do tid = 0, nt - 1
        nhot0 = nhot0 + tb(tid)%n
     end do
+    if (nhot0 >= I32LIM) then
+       write(*, '(a,i0,a)') 'ERROR: TrapSnapRound: ', nhot0, ' hot pixel candidates in one call (limit 2**31-1)'
+       st%anomalies = st%anomalies + 1
+       do tid = 0, nt - 1
+          if (allocated(tb(tid)%v)) deallocate(tb(tid)%v)
+       end do
+       call alloc_set(F, 0_int64); return
+    end if
     allocate(hk(nhot0), hval(nhot0))
     !$omp parallel do
     do i = 1, E%n
@@ -1878,9 +2239,10 @@ contains
       integer(int64), allocatable :: ptx(:), pty(:)
       logical :: vin
       call alloc_set(G, foff(E%n + 1))
+      nbad = 0
       !$omp parallel default(shared) private(i, a, b, m, c, r, npt, ptx, pty, h, j, nf, vin)
       allocate(ptx(16), pty(16))
-      !$omp do schedule(dynamic, 4096)
+      !$omp do schedule(dynamic, 4096) reduction(+:nbad)
       do i = 1, E%n
          a = hoff(i) + 1; b = hoff(i + 1)
          npt = b - a + 3
@@ -1923,7 +2285,9 @@ contains
             else
                G%x1(nf) = ptx(j); G%y1(nf) = pty(j); G%x2(nf) = ptx(j + 1); G%y2(nf) = pty(j + 1)
                G%w(nf) = E%w(i)
-               if (pty(j + 1) < pty(j)) G%w(nf) = 0      ! cannot happen (monotone); dropped
+               if (pty(j + 1) < pty(j)) then             ! cannot happen (chains are monotone)
+                  G%w(nf) = 0; nbad = nbad + 1
+               end if
             end if
          end do
       end do
@@ -1931,6 +2295,10 @@ contains
       deallocate(ptx, pty)
       !$omp end parallel
       deallocate(hits, dummy, hoff, foff, hpx, hpy)
+      if (nbad > 0) then
+         write(*, '(a,i0,a)') 'ERROR: TrapSnapRound: ', nbad, ' non-monotone fragments (dropped)'
+         st%anomalies = st%anomalies + nbad
+      end if
       st%fragments = G%n
       call merge_identical(G, F, st)
       call free_set(G)
@@ -1939,7 +2307,7 @@ contains
 #if defined(MAGPARSER_OFFLOAD)
     if (capt) call snap_gpu_check(E, g, sg, wlo, whi, windowed, F, st, cc)
 #endif
-  end subroutine TrapSnapRound
+  end subroutine snap_core
 
 #if defined(MAGPARSER_OFFLOAD)
   !> MAGPARSER_TRAP_GPU_CHECK=1: run the GPU chain on the same edges and compare every phase
@@ -2027,56 +2395,31 @@ contains
 
   !> Identical fragments (after snap rounding overlapping fragments are identical) become one,
   !> with the windings added; non-horizontal fragments with total winding 0 are dropped,
-  !> horizontal duplicates are dropped. Survivors keep their original relative order.
+  !> horizontal duplicates are dropped. Survivors (the lowest index of each group) keep their
+  !> original relative order. Linear in the group sizes (ident_reps), not quadratic.
   subroutine merge_identical(G, F, st)
     type(FragSet), intent(inout) :: G
     type(FragSet), intent(inout) :: F
     type(TrapMergeStats), intent(inout) :: st
-    integer(int64), allocatable :: key(:), ukey(:), ustart(:)
-    integer(int32), allocatable :: idx(:)
+    integer(int64), allocatable :: rep(:), pos(:)
     logical, allocatable :: keep(:)
-    integer(int64) :: i, nu, u, p, q, a, b, m, best
-    integer(int64), allocatable :: pos(:)
-    allocate(key(G%n), idx(G%n), keep(G%n))
-    !$omp parallel do
-    do i = 1, G%n
-       key(i) = shiftr(mix64(mix64(mix64(mix64(G%x1(i)) + G%y1(i)) + G%x2(i)) + G%y2(i)), 1)
-       idx(i) = int(i, int32)
-       keep(i) = .true.
-    end do
-    !$omp end parallel do
-    call CompactSortPairs(key, idx, G%n)
-    call run_starts(key, G%n, ukey, ustart, nu)
-    !$omp parallel do schedule(dynamic, 4096) private(p, q, a, b, best)
-    do u = 1, nu
-       if (ustart(u + 1) - ustart(u) < 2) cycle
-       do p = ustart(u), ustart(u + 1) - 1
-          a = idx(p)
-          if (.not. keep(a)) cycle
-          ! survivor = lowest index among the identical ones
-          best = a
-          do q = ustart(u), ustart(u + 1) - 1
-             b = idx(q)
-             if (b == a .or. .not. keep(b)) cycle
-             if (G%x1(a) == G%x1(b) .and. G%y1(a) == G%y1(b) .and. G%x2(a) == G%x2(b) &
-                 .and. G%y2(a) == G%y2(b)) best = min(best, b)
-          end do
-          if (best /= a) cycle
-          do q = ustart(u), ustart(u + 1) - 1
-             b = idx(q)
-             if (b == a .or. .not. keep(b)) cycle
-             if (G%x1(a) == G%x1(b) .and. G%y1(a) == G%y1(b) .and. G%x2(a) == G%x2(b) &
-                 .and. G%y2(a) == G%y2(b)) then
-                G%w(a) = G%w(a) + G%w(b)
-                keep(b) = .false.
-             end if
-          end do
+    integer(int64) :: i, m, ndup
+    if (G%n >= I32LIM) then
+       write(*, '(a,i0,a)') 'ERROR: TrapSnapRound: ', G%n, ' fragments in one call (limit 2**31-1)'
+       st%anomalies = st%anomalies + 1
+       call alloc_set(F, 0_int64); return
+    end if
+    allocate(rep(max(G%n, 1_int64)), keep(max(G%n, 1_int64)))
+    call ident_reps(G%n, G%x1, G%y1, G%x2, G%y2, rep, ndup)
+    if (ndup > 0) then
+       do i = 1, G%n                                  ! serial: groups are summed in index order
+          if (rep(i) /= i) G%w(rep(i)) = G%w(rep(i)) + G%w(i)
        end do
-    end do
-    !$omp end parallel do
+    end if
     m = 0
-    allocate(pos(G%n))
+    allocate(pos(max(G%n, 1_int64)))
     do i = 1, G%n
+       keep(i) = rep(i) == i
        if (keep(i) .and. G%y1(i) /= G%y2(i) .and. G%w(i) == 0) keep(i) = .false.
        if (keep(i)) m = m + 1
        pos(i) = m
@@ -2174,12 +2517,8 @@ contains
     integer(int64), parameter :: NBIN = 65536
     integer(int64) :: ymin, ymax, i, nnh, tot, acc, b, nb, b0, b1, j, span
     integer(int64), allocatable :: hist(:), ybnd(:), bcnt(:), boff(:), bids(:), bpos(:)
-    integer(int64), allocatable :: ry1(:), ry2(:), rl(:), rr(:)
-    integer :: nbw, nt, tid, q
-    real(real64) :: t0, t1
-    integer(int64) :: atot(8), nq
-    integer(int64), allocatable :: qcnt(:,:), qoff(:,:), qbeg(:)
-    real(real64) :: t2
+    integer :: nbw, nt, q
+    real(real64) :: t0
 
     if (nops < 1 .or. nops > MAXOPS) error stop 'TrapSweepMulti: 1 <= nops <= MAXOPS'
     t0 = omp_get_wtime()
@@ -2257,52 +2596,99 @@ contains
        end if
     end do
     nt = max(1, omp_get_max_threads())
-    if (.not. allocated(g_sw)) then
-       allocate(g_sw(0:nt - 1))
-    else if (size(g_sw) < nt) then
-       deallocate(g_sw)
-       allocate(g_sw(0:nt - 1))
+    if (omp_in_parallel()) then
+       ! called from inside a parallel region (another thread may be using g_sw): own arenas
+       block
+         type(Sweep), allocatable :: loc(:)
+         allocate(loc(0:nt - 1))
+         call sweep_bands(F, nb, ybnd, bids, boff, bcnt, nops, ops, res, st, nt, loc, t0)
+         deallocate(loc)
+       end block
+    else
+       if (.not. allocated(g_sw)) then
+          allocate(g_sw(0:nt - 1))
+       else if (size(g_sw) < nt) then
+          deallocate(g_sw)
+          allocate(g_sw(0:nt - 1))
+       end if
+       call sweep_bands(F, nb, ybnd, bids, boff, bcnt, nops, ops, res, st, nt, g_sw, t0)
     end if
+  end subroutine TrapSweepMulti
+
+  !> The band sweeps of TrapSweepMulti with the per-thread arenas SW(0:nt-1), then the gather
+  !> and the stitch. The raw trapezoids are gathered in band order (not in the order the threads
+  !> finished their bands), and the stitched result is put in canonical order (canon_sort), so
+  !> the output is identical for every run, thread count and band count.
+  subroutine sweep_bands(F, nb, ybnd, bids, boff, bcnt, nops, ops, res, st, nt, SW, t0)
+    type(FragSet), intent(in) :: F
+    integer(int64), intent(in) :: nb, ybnd(0:), bids(:), boff(0:), bcnt(0:)
+    integer, intent(in) :: nops, nt
+    integer(int32), intent(in) :: ops(:)
+    type(TrapList), intent(inout) :: res(:)
+    type(TrapMergeStats), intent(inout) :: st
+    type(Sweep), intent(inout) :: SW(0:)
+    real(real64), intent(in) :: t0
+    integer(int64), allocatable :: ry1(:), ry2(:), rl(:), rr(:)
+    integer(int64), allocatable :: qcnt(:,:), qoff(:,:), qbeg(:), sbeg(:), send(:)
+    integer, allocatable :: stid(:)
+    integer(int64) :: atot(8), nq, tot, b, i, j, anom
+    integer :: tid, q
+    real(real64) :: t1, t2
+    type(TrapMergeStats) :: sq
     do tid = 0, nt - 1
-       g_sw(tid)%nop = nops
-       g_sw(tid)%ops = TOP_NONZERO
-       g_sw(tid)%ops(1:nops) = ops(1:nops)
-       g_sw(tid)%nout = 0
-       g_sw(tid)%anomalies = 0
-       g_sw(tid)%atype = 0
-       g_sw(tid)%rng = -1831433054_int32
-       g_sw(tid)%n_init = 0; g_sw(tid)%n_ev = 0; g_sw(tid)%n_clu = 0
-       g_sw(tid)%t_setup = 0; g_sw(tid)%t_init = 0; g_sw(tid)%t_rows = 0; g_sw(tid)%t_close = 0
+       SW(tid)%nop = nops
+       SW(tid)%ops = TOP_NONZERO
+       SW(tid)%ops(1:nops) = ops(1:nops)
+       SW(tid)%nout = 0
+       SW(tid)%anomalies = 0
+       SW(tid)%atype = 0
+       SW(tid)%rng = -1831433054_int32
+       SW(tid)%n_init = 0; SW(tid)%n_ev = 0; SW(tid)%n_clu = 0
+       SW(tid)%t_setup = 0; SW(tid)%t_init = 0; SW(tid)%t_rows = 0; SW(tid)%t_close = 0
     end do
+    allocate(sbeg(0:nb - 1), send(0:nb - 1), stid(0:nb - 1))
     !$omp parallel do schedule(dynamic, 1) private(tid)
     do b = 0, nb - 1
        tid = omp_get_thread_num()
-       call sweep_band(F, bids(boff(b) + 1:boff(b + 1)), bcnt(b), ybnd(b), ybnd(b + 1), g_sw(tid))
+       stid(b) = tid; sbeg(b) = SW(tid)%nout
+       call sweep_band(F, bids(boff(b) + 1:boff(b + 1)), bcnt(b), ybnd(b), ybnd(b + 1), SW(tid))
+       send(b) = SW(tid)%nout
     end do
     !$omp end parallel do
     tot = 0
     atot = 0
+    anom = 0
     do tid = 0, nt - 1
-       tot = tot + g_sw(tid)%nout
-       st%anomalies = st%anomalies + g_sw(tid)%anomalies
-       atot = atot + g_sw(tid)%atype
+       tot = tot + SW(tid)%nout
+       anom = anom + SW(tid)%anomalies
+       atot = atot + SW(tid)%atype
     end do
+    st%anomalies = st%anomalies + anom
+    if (tot >= I32LIM) then
+       write(*, '(a,i0,a)') 'ERROR: TrapSweepMulti: ', tot, ' raw trapezoids in one call (limit 2**31-1)'
+       st%anomalies = st%anomalies + 1
+       do q = 1, nops
+          allocate(res(q)%t(0)); res(q)%anomalies = anom + 1
+       end do
+       return
+    end if
     if (any(atot /= 0)) write(*, '(a,8(1x,i0))') 'TrapSweepUnion anomaly types:', atot
     if (sweep_profile()) write(*, '(a,i0,a,i0,a,i0,a,i0,a,i0,a,4(f0.2,a),f0.2)') 'SWEEPPROFILE nops=', nops, &
-         ' bands=', nb, ' init=', sum(g_sw(0:nt - 1)%n_init), ' events=', sum(g_sw(0:nt - 1)%n_ev), &
-         ' clusters=', sum(g_sw(0:nt - 1)%n_clu), ' thread-s setup=', sum(g_sw(0:nt - 1)%t_setup), ' init=', &
-         sum(g_sw(0:nt - 1)%t_init), ' rows=', sum(g_sw(0:nt - 1)%t_rows), ' close=', &
-         sum(g_sw(0:nt - 1)%t_close), ' max_thread_rows=', maxval(g_sw(0:nt - 1)%t_rows)
-    st%traps_raw = tot
+         ' bands=', nb, ' init=', sum(SW(0:nt - 1)%n_init), ' events=', sum(SW(0:nt - 1)%n_ev), &
+         ' clusters=', sum(SW(0:nt - 1)%n_clu), ' thread-s setup=', sum(SW(0:nt - 1)%t_setup), ' init=', &
+         sum(SW(0:nt - 1)%t_init), ' rows=', sum(SW(0:nt - 1)%t_rows), ' close=', &
+         sum(SW(0:nt - 1)%t_close), ' max_thread_rows=', maxval(SW(0:nt - 1)%t_rows)
+    st%traps_raw = st%traps_raw + tot
     t1 = omp_get_wtime()
     st%t_sweep = st%t_sweep + (t1 - t0)
-    ! per-(thread, op) counts and offsets, then a parallel scatter into op-contiguous arrays
-    allocate(qcnt(nops, 0:nt - 1), qoff(nops, 0:nt - 1))
-    !$omp parallel do private(i, q)
-    do tid = 0, nt - 1
-       qcnt(:, tid) = 0
-       do i = 1, g_sw(tid)%nout
-          q = g_sw(tid)%outq(i); qcnt(q, tid) = qcnt(q, tid) + 1
+    ! per-(op, band) counts and offsets (op-major, then band order), parallel scatter
+    allocate(qcnt(nops, 0:nb - 1), qoff(nops, 0:nb - 1))
+    !$omp parallel do private(i, q, tid)
+    do b = 0, nb - 1
+       qcnt(:, b) = 0
+       tid = stid(b)
+       do i = sbeg(b) + 1, send(b)
+          q = SW(tid)%outq(i); qcnt(q, b) = qcnt(q, b) + 1
        end do
     end do
     !$omp end parallel do
@@ -2310,38 +2696,44 @@ contains
     j = 0
     do q = 1, nops
        qbeg(q) = j
-       do tid = 0, nt - 1
-          qoff(q, tid) = j; j = j + qcnt(q, tid)
+       do b = 0, nb - 1
+          qoff(q, b) = j; j = j + qcnt(q, b)
        end do
     end do
     qbeg(nops + 1) = j
     allocate(ry1(max(j, 1_int64)), ry2(max(j, 1_int64)), rl(max(j, 1_int64)), rr(max(j, 1_int64)))
-    !$omp parallel do private(i, q, nq)
-    do tid = 0, nt - 1
-       do i = 1, g_sw(tid)%nout
-          q = g_sw(tid)%outq(i)
-          qoff(q, tid) = qoff(q, tid) + 1; nq = qoff(q, tid)
-          ry1(nq) = g_sw(tid)%oy1(i); ry2(nq) = g_sw(tid)%oy2(i)
-          rl(nq) = g_sw(tid)%outl(i); rr(nq) = g_sw(tid)%outr(i)
+    !$omp parallel do private(i, q, nq, tid)
+    do b = 0, nb - 1
+       tid = stid(b)
+       do i = sbeg(b) + 1, send(b)
+          q = SW(tid)%outq(i)
+          qoff(q, b) = qoff(q, b) + 1; nq = qoff(q, b)
+          ry1(nq) = SW(tid)%oy1(i); ry2(nq) = SW(tid)%oy2(i)
+          rl(nq) = SW(tid)%outl(i); rr(nq) = SW(tid)%outr(i)
        end do
     end do
     !$omp end parallel do
     t2 = omp_get_wtime()
     do q = 1, nops
        nq = qbeg(q + 1) - qbeg(q)
+       sq = TrapMergeStats()
        associate (a1 => ry1(qbeg(q) + 1:qbeg(q + 1)), a2 => ry2(qbeg(q) + 1:qbeg(q + 1)), &
                   a3 => rl(qbeg(q) + 1:qbeg(q + 1)), a4 => rr(qbeg(q) + 1:qbeg(q + 1)))
        if (stitch_all()) then
-          call stitch(F, a1, a2, a3, a4, nq, res(q)%t, res(q)%n, st)
+          call stitch(F, a1, a2, a3, a4, nq, res(q)%t, res(q)%n, sq)
        else
-          call stitch(F, a1, a2, a3, a4, nq, res(q)%t, res(q)%n, st, ybnd, nb)
+          call stitch(F, a1, a2, a3, a4, nq, res(q)%t, res(q)%n, sq, ybnd, nb)
        end if
        end associate
+       ! per-op statistics: the sweep's anomalies are shared by all ops of one joint sweep
+       res(q)%traps_raw = nq; res(q)%boxes = sq%boxes; res(q)%anomalies = anom + sq%anomalies
+       st%anomalies = st%anomalies + sq%anomalies
+       st%boxes = st%boxes + sq%boxes
        st%traps = st%traps + res(q)%n
     end do
     if (sweep_profile()) write(*, '(a,f0.3,a,f0.3)') 'SWEEPPROFILE gather=', t2 - t1, ' stitch=', omp_get_wtime() - t2
     st%t_stitch = st%t_stitch + (omp_get_wtime() - t1)
-  end subroutine TrapSweepMulti
+  end subroutine sweep_bands
 
   pure integer(int64) function band_of(ybnd, nb, y) result(b)
     integer(int64), intent(in) :: ybnd(0:), nb, y
@@ -2851,7 +3243,7 @@ contains
     integer(int64), intent(in) :: e0, e1, s0, s1
     integer(int32) :: L, R, n
     integer(int64) :: W0, wold, wnew
-    integer :: nold, nnew, k, j, q
+    integer :: nold, nnew, k, j, jj, q
     integer(int64) :: i
     L = tr_last_lt(S, xa)
     R = tr_first_gt(S, xb)
@@ -2891,16 +3283,33 @@ contains
        if (q == 1 .and. wnew /= wold) then
           S%anomalies = S%anomalies + 1; S%atype(6) = S%atype(6) + 1
        end if
+       ! match new intervals with old ones bounded by the same two lines. Both lists are in x
+       ! order at row y (by their left boundary, which is exact at y), and a match has the same
+       ! left line, hence the same x: one merge pass (two pointers) instead of all pairs. At most
+       ! one active fragment lies on a line, so the match is unique (same result as the first
+       ! unused match of an all-pairs scan).
        S%used(1:max(nold, 1)) = .false.
+       j = 1
        do k = 1, nnew
           S%nys(k) = S%y
           if (S%nL(k) == 0 .or. S%nR(k) == 0) cycle
-          do j = 1, nold
-             if (S%used(j)) cycle
-             if (S%oL(j, q) == 0 .or. S%oR(j, q) == 0) cycle
-             if (same_line(S, S%oL(j, q), S%nL(k)) .and. same_line(S, S%oR(j, q), S%nR(k))) then
-                S%used(j) = .true.; S%nys(k) = S%oys(j, q); exit
+          do while (j <= nold)                       ! skip old intervals left of new interval k
+             if (S%oL(j, q) /= 0) then
+                if (x_cmp(S, S%oL(j, q), S%nL(k)) >= 0) exit
              end if
+             j = j + 1
+          end do
+          jj = j
+          do while (jj <= nold)                      ! old intervals whose left boundary is at the same x
+             if (S%oL(jj, q) /= 0) then
+                if (x_cmp(S, S%oL(jj, q), S%nL(k)) > 0) exit
+                if (.not. S%used(jj) .and. S%oR(jj, q) /= 0) then
+                   if (same_line(S, S%oL(jj, q), S%nL(k)) .and. same_line(S, S%oR(jj, q), S%nR(k))) then
+                      S%used(jj) = .true.; S%nys(k) = S%oys(jj, q); exit
+                   end if
+                end if
+             end if
+             jj = jj + 1
           end do
        end do
        do j = 1, nold
@@ -2977,6 +3386,7 @@ contains
     real(real64) :: tq0, tq1
 
     tq0 = omp_get_wtime()
+    S%rng = -1831433054_int32          ! treap priorities depend on the band only, not on the thread
     nn = 0; nh = 0
     do i = 1, nid
        if (F%y1(ids(i)) == F%y2(ids(i))) then
@@ -3208,12 +3618,17 @@ contains
     integer :: status, st2
     real(real64) :: tp(5)
     tp(1) = omp_get_wtime()
+    if (n >= I32LIM) then
+       write(*, '(a,i0,a)') 'ERROR: stitch: ', n, ' raw trapezoids in one call (limit 2**31-1)'
+       st%anomalies = st%anomalies + 1
+       allocate(traps(1)); ntrap = 0; return
+    end if
     allocate(alive(max(n, 1_int64)), cid(max(n, 1_int64)))
     alive(1:n) = .true.
     if (present(ybnd)) then
        nc = 0
        do i = 1, n
-          if (interior_row(ry1(i)) .or. interior_row(ry2(i))) then
+          if (interior_row(ybnd, nbnd, ry1(i)) .or. interior_row(ybnd, nbnd, ry2(i))) then
              nc = nc + 1; cid(nc) = i
           end if
        end do
@@ -3246,7 +3661,7 @@ contains
        do p = ustart(u) + 1, ustart(u + 1) - 1
           t = idx(p); q = p - 1
           do while (q >= ustart(u))
-             if (.not. raw_less(t, int(idx(q), int64))) exit
+             if (.not. raw_less(lk, ry1, cid, t, int(idx(q), int64))) exit
              idx(q + 1) = idx(q); q = q - 1
           end do
           idx(q + 1) = int(t, int32)
@@ -3290,39 +3705,91 @@ contains
     do i = 1, ntrap
        if (trap_is_box(traps(i))) m = m + 1
     end do
-    st%boxes = m
+    st%boxes = st%boxes + m
+    call canon_sort(traps, ntrap)
     tp(5) = omp_get_wtime()
     if (sweep_profile()) write(*, '(a,i0,a,i0,5(a,f0.3))') 'STITCHPROFILE n=', n, ' cand=', nc, ' keys=', &
          tp(2) - tp(1), ' sort=', tp(3) - tp(2), ' join=', tp(4) - tp(3), ' convert=', omp_get_wtime() - tp(4)
-  contains
-    logical function raw_less(x, y)
-      integer(int64), intent(in) :: x, y
-      integer :: k
-      do k = 1, 6
-         if (lk(k, x) /= lk(k, y)) then
-            raw_less = lk(k, x) < lk(k, y); return
-         end if
-      end do
-      raw_less = ry1(cid(x)) < ry1(cid(y))
-    end function raw_less
-
-    logical function interior_row(y)
-      integer(int64), intent(in) :: y
-      integer(int64) :: lo, hi, mid
-      interior_row = .false.
-      lo = 1; hi = nbnd - 1
-      do while (lo <= hi)
-         mid = (lo + hi) / 2
-         if (ybnd(mid) == y) then
-            interior_row = .true.; return
-         else if (ybnd(mid) < y) then
-            lo = mid + 1
-         else
-            hi = mid - 1
-         end if
-      end do
-    end function interior_row
   end subroutine stitch
+
+  !> stitch: raw trapezoid x before y in the (line keys, y1) order. Module procedure with
+  !> explicit arguments (no host association of the caller's arrays inside its OpenMP loop).
+  logical function raw_less(lk, ry1, cid, x, y)
+    integer(int64), intent(in) :: lk(:, :), ry1(:), cid(:), x, y
+    integer :: k
+    do k = 1, 6
+       if (lk(k, x) /= lk(k, y)) then
+          raw_less = lk(k, x) < lk(k, y); return
+       end if
+    end do
+    raw_less = ry1(cid(x)) < ry1(cid(y))
+  end function raw_less
+
+  !> Is y one of the interior band rows ybnd(1:nbnd-1)?
+  logical function interior_row(ybnd, nbnd, y)
+    integer(int64), intent(in) :: ybnd(0:), nbnd, y
+    integer(int64) :: lo, hi, mid
+    interior_row = .false.
+    lo = 1; hi = nbnd - 1
+    do while (lo <= hi)
+       mid = (lo + hi) / 2
+       if (ybnd(mid) == y) then
+          interior_row = .true.; return
+       else if (ybnd(mid) < y) then
+          lo = mid + 1
+       else
+          hi = mid - 1
+       end if
+    end do
+  end function interior_row
+
+  !> Canonical order of an interior-disjoint trapezoid set: by y1, then by a 32-bit hash of the
+  !> left side, ties (equal key) by trap_less. (y1, left side) identifies a trapezoid of such a
+  !> set, so the order depends only on the set: not on bands, threads or the input order.
+  subroutine canon_sort(t, n)
+    type(Trapezoid), intent(inout) :: t(:)
+    integer(int64), intent(in) :: n
+    integer(int64), allocatable :: key(:)
+    integer(int32), allocatable :: idx(:)
+    type(Trapezoid), allocatable :: tmp(:)
+    type(Trapezoid) :: tv
+    integer(int64) :: i, p, q, r, iv
+    if (n < 2) return
+    allocate(key(n), idx(n))
+    !$omp parallel do
+    do i = 1, n
+       key(i) = (int(t(i)%y1, int64) + KB)*4294967296_int64 + iand(mix64(mix64(mix64(mix64( &
+                int(t(i)%l%ax, int64)) + t(i)%l%k) + t(i)%l%dx) + t(i)%l%dy), 4294967295_int64)
+       idx(i) = int(i, int32)
+    end do
+    !$omp end parallel do
+    call CompactSortPairs(key, idx, n)
+    ! equal keys: order the run by trap_less (insertion sort; runs are almost always single)
+    p = 1
+    do while (p <= n)
+       r = p
+       do while (r < n)
+          if (key(r + 1) /= key(p)) exit
+          r = r + 1
+       end do
+       do q = p + 1, r
+          iv = idx(q); tv = t(iv); i = q - 1
+          do while (i >= p)
+             if (.not. trap_less(tv, t(idx(i)))) exit
+             idx(i + 1) = idx(i); i = i - 1
+          end do
+          idx(i + 1) = int(iv, int32)
+       end do
+       p = r + 1
+    end do
+    allocate(tmp(n))
+    !$omp parallel do
+    do i = 1, n
+       tmp(i) = t(idx(i))
+    end do
+    !$omp end parallel do
+    t(1:n) = tmp(1:n)
+  end subroutine canon_sort
 
   !> Canonical key of the line through fragment f: primitive (dx, dy), dy > 0, and c = x dy - y dx.
   subroutine line_key(F, fi, dx, dy, c)

@@ -297,11 +297,21 @@ test_trapoverlap.exe: test_trapoverlap.o $(LIBRARY)
 test_trapmorph.exe: test_trapmorph.o $(LIBRARY) db/liblayoutdb.a
 	$(FORTRAN_COMPILER) $(FCFLAGS) test_trapmorph.o $(LIBRARY) -o $@ $(LDFLAGS) $(LDLIBS)
 
+test_traptopo.exe: test_traptopo.o $(LIBRARY) db/liblayoutdb.a
+	$(FORTRAN_COMPILER) $(FCFLAGS) test_traptopo.o $(LIBRARY) -o $@ $(LDFLAGS) $(LDLIBS)
+
+test_replmemo.exe: test_replmemo.o repl_trap.o trap_dedup.o $(LIBRARY) db/liblayoutdb.a
+	$(FORTRAN_COMPILER) $(FCFLAGS) test_replmemo.o repl_trap.o trap_dedup.o $(LIBRARY) -o $@ $(LDFLAGS) $(LDLIBS)
+
 test_trappred.exe: test_trappred.o $(LIBRARY) db/liblayoutdb.a
 	$(FORTRAN_COMPILER) $(FCFLAGS) test_trappred.o $(LIBRARY) -o $@ $(LDFLAGS) $(LDLIBS)
 
 test_trapstream.exe: test_trapstream.o $(LIBRARY) db/liblayoutdb.a
 	$(FORTRAN_COMPILER) $(FCFLAGS) test_trapstream.o $(LIBRARY) -o $@ $(LDFLAGS) $(LDLIBS)
+
+# review regressions of the any-angle scanline (docs/review/resolution_w4.md)
+test_trapscan.exe: test_trapscan.o $(LIBRARY) db/liblayoutdb.a
+	$(FORTRAN_COMPILER) $(FCFLAGS) test_trapscan.o $(LIBRARY) -o $@ $(LDFLAGS) $(LDLIBS)
 
 test_nurbs.exe: test_nurbs.o $(LIBRARY) db/liblayoutdb.a
 	$(FORTRAN_COMPILER) $(FCFLAGS) test_nurbs.o $(LIBRARY) -o $@ $(LDFLAGS) $(LDLIBS)

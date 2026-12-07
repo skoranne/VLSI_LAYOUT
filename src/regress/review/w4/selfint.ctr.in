@@ -1,0 +1,32 @@
+program w4_selfint
+# Review W4 item 1: self-intersecting / self-overlapping polygons follow the per-polygon nonzero
+# rule (KLayout's merge semantics). Every check is an exact identity (XOR = 0).
+var temp_folder @WORK@/
+var temporary_layers 2
+var anyangle 1
+var trs_rules none
+var abort_on_assert_zero 2
+decl design d = @WORK@/selfint.oas
+decl memory m = nothing
+exec init m:nothing
+# bow-tie = its two lobes (the lobes have windings +1 and -1)
+exec run m:x1 = d:L1_D0 ^ d:L2_D0
+exec run m:x1 = m:x1 ASSERT_ZERO m:nothing
+# bow-tie crossing at a repeated vertex
+exec run m:x2 = d:L3_D0 ^ d:L4_D0
+exec run m:x2 = m:x2 ASSERT_ZERO m:nothing
+# (the square traversed twice, L5, is dropped by the OASIS loader before it reaches the engine;
+#  test_trapscan covers it at the engine level)
+# the pentagram's centre is inside: adding a box in the centre changes nothing
+exec run m:u4 = d:L7_D0 + d:L8_D0
+exec run m:x4 = m:u4 ^ d:L7_D0
+exec run m:x4 = m:x4 ASSERT_ZERO m:nothing
+# figure-eight P: P u Q (Q inside the clockwise lobe) = P's two lobes
+exec run m:u5 = d:L9_D0 + d:L10_D0
+exec run m:x5 = m:u5 ^ d:L11_D0
+exec run m:x5 = m:x5 ASSERT_ZERO m:nothing
+# bow-tie as a Boolean operand: AND with the right half = the right lobe
+exec run m:a6 = d:L1_D0 * d:L12_D0
+exec run m:x6 = m:a6 ^ d:L13_D0
+exec run m:x6 = m:x6 ASSERT_ZERO m:nothing
+end

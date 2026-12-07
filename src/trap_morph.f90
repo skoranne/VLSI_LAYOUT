@@ -25,6 +25,7 @@ module TrapMorphModule
   use, intrinsic :: iso_c_binding
   use omp_lib
   use TrapezoidModule
+  use TrapOutCapiModule
   use TrapMergeModule
   use TrapPNumModule
   implicit none
@@ -37,38 +38,6 @@ module TrapMorphModule
      real(real64) :: t_loops = 0.0_real64, t_collar = 0.0_real64, t_bool = 0.0_real64, t_total = 0.0_real64
   end type TrapMorphStats
 
-  interface
-     function ldb_trapset_loops(n, rec, lab, np, stats) result(h) bind(c, name='ldb_trapset_loops')
-       import :: c_ptr, c_int64_t, Trapezoid
-       integer(c_int64_t), value :: n, np
-       type(Trapezoid), intent(in) :: rec(*)
-       integer(c_int64_t), intent(in) :: lab(*)
-       integer(c_int64_t), intent(out) :: stats(*)
-       type(c_ptr) :: h
-     end function ldb_trapset_loops
-     function ldb_trapset_polys(n, rec, stats) result(h) bind(c, name='ldb_trapset_polys')
-       import :: c_ptr, c_int64_t, Trapezoid
-       integer(c_int64_t), value :: n
-       type(Trapezoid), intent(in) :: rec(*)
-       integer(c_int64_t), intent(out) :: stats(*)
-       type(c_ptr) :: h
-     end function ldb_trapset_polys
-     function ldb_trapset_polys_count(h, nvert) result(n) bind(c, name='ldb_trapset_polys_count')
-       import :: c_ptr, c_int64_t
-       type(c_ptr), value :: h
-       integer(c_int64_t), intent(out) :: nvert
-       integer(c_int64_t) :: n
-     end function ldb_trapset_polys_count
-     subroutine ldb_trapset_polys_get(h, poff, xs, ys) bind(c, name='ldb_trapset_polys_get')
-       import :: c_ptr, c_int64_t
-       type(c_ptr), value :: h
-       integer(c_int64_t), intent(out) :: poff(*), xs(*), ys(*)
-     end subroutine ldb_trapset_polys_get
-     subroutine ldb_trapset_polys_free(h) bind(c, name='ldb_trapset_polys_free')
-       import :: c_ptr
-       type(c_ptr), value :: h
-     end subroutine ldb_trapset_polys_free
-  end interface
 
 contains
 
@@ -291,7 +260,7 @@ contains
              end if
              if (m - (i - 1 - k) > 3 .and. (ear .or. kink)) then
                 changed = .true.          ! drop tx(i)
-                if (kink .and. .not. ear) then
+                if (ear .or. kink) then          ! the dropped triangle goes into the collar
                    if (3 * (nkt + 1) > size(ktx)) call grow_i64(ktx, kty, 6 * (nkt + 1))
                    ktx(3 * nkt + 1) = ax; kty(3 * nkt + 1) = ay
                    ktx(3 * nkt + 2) = bx; kty(3 * nkt + 2) = by
