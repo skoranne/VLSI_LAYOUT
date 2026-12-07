@@ -4,6 +4,7 @@
 //     MODE 0 open only, 1 flat boxes, 2 whole extent, 3 print hierarchy, 4 hierarchical extent,
 //          5 hierarchical boxes, 6 flat polygons, 7 stream boxes, 8 layer summary, 9 write OASIS + GDS
 //
+// LDB_FUZZ_CAP (default 2e7) caps the callbacks; LDB_MAX_FLAT defaults to 4 * LDB_FUZZ_CAP.
 // Exit status: 0 ok, 1 clean error (message printed as "ERR ..."), 3 callback cap reached (the
 // file flattens to more than LDB_FUZZ_CAP shapes: bounded time, not a failure). Anything else
 // (a signal, std::terminate, a sanitizer report) is a failure of the reader.
@@ -31,6 +32,10 @@ static int report(int rc, const char* what) {
 int main(int argc, char** argv) {
     if (argc < 3) { fprintf(stderr, "usage: fuzz_harness FILE MODE [OUTDIR]\n"); return 2; }
     if (const char* c = getenv("LDB_FUZZ_CAP")) g_cap = atoll(c);
+    // Flat-expansion budget of the library (LDB_MAX_FLAT, unlimited by default): 4x the callback
+    // cap, so a small DAG that flattens to 2^40 shapes is rejected before the walk (rc 1)
+    // instead of being walked up to the cap.
+    if (!getenv("LDB_MAX_FLAT")) setenv("LDB_MAX_FLAT", std::to_string(4 * g_cap).c_str(), 1);
     const int mode = atoi(argv[2]);
     char e[512];
     if (mode == 7) {

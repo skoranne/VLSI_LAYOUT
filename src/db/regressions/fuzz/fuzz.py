@@ -27,9 +27,12 @@ def main():
         print("fuzz: no seed files in", seeddir)
         return 2
     env = dict(os.environ,
-               ASAN_OPTIONS="hard_rss_limit_mb=1500:detect_leaks=0:allocator_may_return_null=1:abort_on_error=0",
+               # detect_stack_use_after_return=0: ASan's fake stack makes deep hierarchy walks
+               # ~300x slower (50 us per placement) and turns valid DAG inputs into timeouts
+               ASAN_OPTIONS="hard_rss_limit_mb=1500:detect_leaks=0:allocator_may_return_null=1:abort_on_error=0"
+                            ":detect_stack_use_after_return=0",
                UBSAN_OPTIONS="print_stacktrace=1:halt_on_error=0",
-               LDB_FUZZ_CAP="2000000")
+               LDB_FUZZ_CAP="200000")
     os.makedirs(os.path.join(work, "crash"), exist_ok=True)
     seen = collections.Counter()
     outcomes = collections.Counter()

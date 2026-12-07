@@ -43,18 +43,27 @@ if build asan -g -O1 -fno-omit-frame-pointer -fsanitize=address,undefined -fno-s
 else
     fail "build harness"; echo "== $fails failure(s)"; exit 1
 fi
-export ASAN_OPTIONS="hard_rss_limit_mb=1500:detect_leaks=0:allocator_may_return_null=1"
+# detect_stack_use_after_return=0: the fake stack makes deep hierarchy walks ~300x slower
+export ASAN_OPTIONS="hard_rss_limit_mb=1500:detect_leaks=0:allocator_may_return_null=1:detect_stack_use_after_return=0"
 export UBSAN_OPTIONS="print_stacktrace=1:halt_on_error=0"
 
 # ---------------------------------------------------------------- bombs
 python3 "$HERE/mk_bombs.py" "$WORK/bombs" > "$WORK/bombs.list" || { fail "mk_bombs.py"; exit 1; }
-# expected outcome per (file, mode): e = rc 1 with message, o = rc 0, c = rc 3 (cap), x = rc 0 or 1
+# fixed inputs found by the fuzzer (checked in next to this script)
+# (.bin, not .oas: *.oas is Git-LFS in this repository)
+for s in "$HERE"/slow_*.bin; do [ -f "$s" ] && cp "$s" "$WORK/bombs/" && echo "$(basename "$s") fuzz-found" >> "$WORK/bombs.list"; done
+# every bomb run under ASan must end within ASAN_LIMIT_S seconds (a 1 KB file is rejected in ms)
+ASAN_LIMIT_S="${ASAN_LIMIT_S:-2}"
+# expected outcome per (file, mode): e = rc 1 with message, o = rc 0, c = rc 3 (cap), x = rc 0 or 1,
+# y = rc 1 or 3 (rejected by LDB_MAX_FLAT, or the callback cap)
 expect() {
     case "$1" in
     bomb_rect.oas|bomb_dim.oas|cblock_big.oas|ovf.oas|layer_big.oas|ptlist_count.oas|dup_cell.oas|dup_cell.gds) echo e ;;
     deep.oas) case "$2" in 1|4|5|6|8) echo e ;; 3) echo x ;; *) echo o ;; esac ;;
     cycle.oas) echo o ;;
-    dag.oas) case "$2" in 1|5|6) echo c ;; *) echo o ;; esac ;;
+    dag.oas) case "$2" in 1|5|6) echo y ;; *) echo o ;; esac ;;
+    slow_1_56_m1.bin) case "$2" in 1|5|6) echo e ;; *) echo x ;; esac ;;   # 2^40-shape DAG
+    *) echo x ;;
     esac
 }
 for f in $(cut -d' ' -f1 "$WORK/bombs.list"); do
@@ -71,15 +80,19 @@ for f in $(cut -d' ' -f1 "$WORK/bombs.list"); do
         e) [ $rc -eq 1 ] && [ -n "$msg" ] || ok=0 ;;
         o) [ $rc -eq 0 ] || ok=0 ;;
         c) [ $rc -eq 3 ] || ok=0 ;;
+        y) [ $rc -eq 1 ] || [ $rc -eq 3 ] || ok=0 ;;
         x) [ $rc -eq 0 ] || [ $rc -eq 1 ] || ok=0 ;;
         esac
         [ -n "$rss" ] && [ "$rss" -lt 1048576 ] || ok=0
         # sanitized build: no report
+        t0=$(date +%s%N)
         aout=$(LDB_FUZZ_CAP=200000 timeout 60 "$WORK/harness_asan" "$WORK/bombs/$f" "$mode" 2>&1)
         arc=$?
+        ams=$(( ($(date +%s%N) - t0) / 1000000 ))
+        if [ $ams -gt $(( ASAN_LIMIT_S * 1000 )) ]; then ok=0; msg="asan took ${ams} ms (limit ${ASAN_LIMIT_S} s) $msg"; fi
         if echo "$aout" | grep -q "AddressSanitizer\|runtime error\|terminate called"; then ok=0; msg="sanitizer: $(echo "$aout" | grep -m1 'AddressSanitizer\|runtime error\|terminate')"; fi
         case $arc in 0|1|3) ;; *) ok=0; msg="asan rc=$arc $msg" ;; esac
-        if [ $ok -eq 1 ]; then pass "bomb $f mode $mode: rc=$rc rss=${rss}KB ${msg}"
+        if [ $ok -eq 1 ]; then pass "bomb $f mode $mode: rc=$rc rss=${rss}KB asan=${ams}ms ${msg}"
         else fail "bomb $f mode $mode: rc=$rc (expected $exp) rss=${rss:-?}KB ${msg}"; fi
     done
 done
