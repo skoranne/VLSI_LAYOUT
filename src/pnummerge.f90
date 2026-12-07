@@ -113,7 +113,7 @@ contains
        call uf%merge(eb%pairs(1, k), eb%pairs(2, k))
     end do
   end subroutine process_edges
-  subroutine PerformMergeWithOverlapDetection(uf, sorted_boxes, capacity, tree_nodes, &
+  recursive subroutine PerformMergeWithOverlapDetection(uf, sorted_boxes, capacity, tree_nodes, &
        root_index, overlap_area, overlap_perimeter, area_overlap_roots)
     type(UnionFind), intent(out) :: uf
     type(Box), intent(in)        :: sorted_boxes(:)
@@ -126,10 +126,8 @@ contains
     integer(kind=int64), allocatable, intent(out) :: area_overlap_roots(:) 
 
     integer(kind=int64) :: num_boxes, i, k, j
-    integer(kind=int64), parameter :: K_STACK_SIZE = 256
-    integer(kind=int64) :: Stack(K_STACK_SIZE), StackPtr, curr_index, child_idx
-    logical             :: overlapx, overlapy
-    type(RTreeNode)     :: currNode, childNode
+    integer(kind=int64) :: Stack(K_RTREE_DFS_STACK), StackPtr, lo, hi
+    logical             :: overlapx, overlapy, got, ovf, any_ovf
     type(Box)           :: tempBox, boxI, boxK
     type(EdgeBuffer), allocatable :: buffers(:)
 
@@ -163,29 +161,32 @@ contains
        allocate(area_overlap_roots(0))
        return
     end if
-    if( root_index == 0 ) error stop "ERROR: No PNUM processing without RTree"
+    if( root_index <= 0 .or. size(tree_nodes, kind=int64) == 0 ) then
+       !> no tree supplied: build one over the boxes as given (any order gives a valid tree)
+       block
+         type(RTreeNode), allocatable :: tmp_nodes(:)
+         integer(kind=int64) :: tmp_root
+         allocate(tmp_nodes(CalculateTotalNodes(num_boxes, K_LEAF_CAPACITY)))
+         call BuildRTree(sorted_boxes, K_LEAF_CAPACITY, tmp_nodes, tmp_root)
+         call PerformMergeWithOverlapDetection(uf, sorted_boxes, capacity, tmp_nodes, tmp_root, &
+              overlap_area, overlap_perimeter, area_overlap_roots)
+       end block
+       return
+    end if
 
-    !$omp parallel do private(i, k, Stack, StackPtr, curr_index, child_idx, &
-    !$omp   overlapx, overlapy, currNode, childNode, boxI, boxK, tempBox, tid) schedule(dynamic)
+    any_ovf = .false.
+    !$omp parallel do private(i, k, Stack, StackPtr, lo, hi, got, ovf, &
+    !$omp   overlapx, overlapy, boxI, boxK, tempBox, tid) schedule(dynamic) reduction(.or.:any_ovf)
     do i = 1, num_boxes
        tid = omp_get_thread_num() + 1
        boxI = sorted_boxes(i)
 
-       ! Inline Root MBR Check
-       overlapx = max(tree_nodes(root_index)%mbr%x1, boxI%x1) <= min(tree_nodes(root_index)%mbr%x2, boxI%x2)
-       overlapy = max(tree_nodes(root_index)%mbr%y1, boxI%y1) <= min(tree_nodes(root_index)%mbr%y2, boxI%y2)
-
-       if (overlapx .and. overlapy) then
-          StackPtr = 1
-          Stack(StackPtr) = root_index
-
-          do while (StackPtr > 0)
-             curr_index = Stack(StackPtr)
-             StackPtr = StackPtr - 1
-             currNode = tree_nodes(curr_index)
-
-             if (currNode%IsLeaf) then
-                do k = currNode%ChildStart, currNode%ChildStart + currNode%NumChildren - 1
+       ovf = .false.
+       call RTreeQueryStart(tree_nodes, root_index, boxI, .true., Stack, StackPtr)
+       do
+             call RTreeQueryNextLeaf(tree_nodes, boxI, .true., Stack, StackPtr, lo, hi, got, ovf)
+             if (.not. got) exit
+                do k = lo, hi
                    if (k <= i) cycle
                    boxK = sorted_boxes(k)
 
@@ -214,21 +215,11 @@ contains
                       end if
                    end if
                 end do
-             else
-                do child_idx = currNode%ChildStart, currNode%ChildStart + currNode%NumChildren - 1
-                   childNode = tree_nodes(child_idx)
-                   overlapx = max(childNode%mbr%x1, boxI%x1) <= min(childNode%mbr%x2, boxI%x2)
-                   overlapy = max(childNode%mbr%y1, boxI%y1) <= min(childNode%mbr%y2, boxI%y2)
-                   if (overlapx .and. overlapy) then
-                      StackPtr = StackPtr + 1
-                      Stack(StackPtr) = child_idx
-                   end if
-                end do
-             end if
-          end do
-       end if
+       end do
+       if (ovf) any_ovf = .true.
     end do
 
+    if (any_ovf) call RTreeDfsOverflow('PerformMergeWithOverlapDetection')
     ! Sequential reduction
     overlap_area = sum(overlap_areas)
     overlap_perimeter = sum(overlap_perimeters)
@@ -286,7 +277,7 @@ contains
 
   end subroutine PerformMergeWithOverlapDetection
 
-  subroutine PerformMerge(uf, sorted_boxes, capacity, tree_nodes, root_index, overlap_area, overlap_perimeter)
+  recursive subroutine PerformMerge(uf, sorted_boxes, capacity, tree_nodes, root_index, overlap_area, overlap_perimeter)
     type(UnionFind), intent(out) :: uf
     type(Box), intent(in)        :: sorted_boxes(:)
     integer(kind=int64), intent(in) :: capacity
@@ -296,10 +287,8 @@ contains
     real(kind=real64), intent(out)  :: overlap_perimeter
 
     integer(kind=int64) :: num_boxes, i, k
-    integer(kind=int64), parameter :: K_STACK_SIZE = 256
-    integer(kind=int64) :: Stack(K_STACK_SIZE), StackPtr, curr_index, child_idx
-    logical             :: overlapx, overlapy
-    type(RTreeNode)     :: currNode, childNode
+    integer(kind=int64) :: Stack(K_RTREE_DFS_STACK), StackPtr, lo, hi
+    logical             :: overlapx, overlapy, got, ovf, any_ovf
     type(Box)           :: tempBox, boxI, boxK
     type(EdgeBuffer), allocatable :: buffers(:)
 
@@ -323,7 +312,17 @@ contains
        overlap_perimeter = 0.0_real64
        return
     end if
-    if( root_index == 0 ) error stop "ERROR: No PNUM processing without RTree"
+    if( root_index <= 0 .or. size(tree_nodes, kind=int64) == 0 ) then
+       !> no tree supplied: build one over the boxes as given (any order gives a valid tree)
+       block
+         type(RTreeNode), allocatable :: tmp_nodes(:)
+         integer(kind=int64) :: tmp_root
+         allocate(tmp_nodes(CalculateTotalNodes(num_boxes, K_LEAF_CAPACITY)))
+         call BuildRTree(sorted_boxes, K_LEAF_CAPACITY, tmp_nodes, tmp_root)
+         call PerformMerge(uf, sorted_boxes, capacity, tmp_nodes, tmp_root, overlap_area, overlap_perimeter)
+       end block
+       return
+    end if
 
     num_nodes = size(tree_nodes, kind=int64)
     if( num_nodes > 0 .and. gpu_offload_enabled(num_boxes) ) then
@@ -367,27 +366,19 @@ contains
        overlap_perimeters(i) = 0.0
     end do
 
-    !$omp parallel do private(i, k, Stack, StackPtr, curr_index, child_idx, &
-    !$omp   overlapx, overlapy, currNode, childNode, boxI, boxK, tempBox, tid) schedule(dynamic, 1024)
+    any_ovf = .false.
+    !$omp parallel do private(i, k, Stack, StackPtr, lo, hi, got, ovf, &
+    !$omp   overlapx, overlapy, boxI, boxK, tempBox, tid) schedule(dynamic, 1024) reduction(.or.:any_ovf)
     do i = 1, num_boxes
        tid = omp_get_thread_num() + 1
        boxI = sorted_boxes(i)
 
-       ! Inline Root MBR Check
-       overlapx = max(tree_nodes(root_index)%mbr%x1, boxI%x1) <= min(tree_nodes(root_index)%mbr%x2, boxI%x2)
-       overlapy = max(tree_nodes(root_index)%mbr%y1, boxI%y1) <= min(tree_nodes(root_index)%mbr%y2, boxI%y2)
-
-       if (overlapx .and. overlapy) then
-          StackPtr = 1
-          Stack(StackPtr) = root_index
-
-          do while (StackPtr > 0)
-             curr_index = Stack(StackPtr)
-             StackPtr = StackPtr - 1
-             currNode = tree_nodes(curr_index)
-
-             if (currNode%IsLeaf) then
-                do k = currNode%ChildStart, currNode%ChildStart + currNode%NumChildren - 1
+       ovf = .false.
+       call RTreeQueryStart(tree_nodes, root_index, boxI, .true., Stack, StackPtr)
+       do
+             call RTreeQueryNextLeaf(tree_nodes, boxI, .true., Stack, StackPtr, lo, hi, got, ovf)
+             if (.not. got) exit
+                do k = lo, hi
                    if (k <= i) cycle
                    boxK = sorted_boxes(k)
 
@@ -412,21 +403,11 @@ contains
                       end if
                    end if
                 end do
-             else
-                do child_idx = currNode%ChildStart, currNode%ChildStart + currNode%NumChildren - 1
-                   childNode = tree_nodes(child_idx)
-                   overlapx = max(childNode%mbr%x1, boxI%x1) <= min(childNode%mbr%x2, boxI%x2)
-                   overlapy = max(childNode%mbr%y1, boxI%y1) <= min(childNode%mbr%y2, boxI%y2)
-                   if (overlapx .and. overlapy) then
-                      StackPtr = StackPtr + 1
-                      Stack(StackPtr) = child_idx
-                   end if
-                end do
-             end if
-          end do
-       end if
+       end do
+       if (ovf) any_ovf = .true.
     end do
 
+    if (any_ovf) call RTreeDfsOverflow('PerformMerge')
     ! Sequential reduction
     overlap_area = sum(overlap_areas)
     overlap_perimeter = sum(overlap_perimeters)
@@ -471,94 +452,44 @@ contains
     logical, allocatable, intent(out) :: is_singleton(:)
     integer(kind=int64), intent(out)  :: num_singletons
 
-    integer(kind=int64) :: num_boxes
-    integer(kind=int64) :: i, j, currnode, childidx
-
-    ! --- Explicit Thread-Local Stack ---
-    integer(kind=int64), parameter :: K_STACK_SIZE = 256
-    integer(kind=int64) :: stack(K_STACK_SIZE)
-    integer(kind=int64) :: stackptr
-
-    ! --- Inlined Math Variables ---
-    type(Box) :: qbox, nodembr, targetbox
-    logical   :: overlapx, overlapy
+    integer(kind=int64) :: num_boxes, i, j, lo, hi, sp
+    integer(kind=int64) :: stack(K_RTREE_DFS_STACK)
+    type(Box) :: qbox, targetbox
+    logical   :: got, ovf, any_ovf
 
     num_boxes = size(sorted_boxes, kind=int64)
-
-    ! Allocate the output boolean mask to mirror the boxes array
     allocate(is_singleton(num_boxes))
-
-    ! Assume all boxes are singletons until proven otherwise
+    !> a box is a singleton when no other box meets it (closed test: touching counts)
     is_singleton = .true.
     num_singletons = 0
+    any_ovf = .false.
 
-    ! Use dynamic scheduling for the CPU to balance dense vs. sparse bounding box regions
-    !$omp parallel do schedule(dynamic) &
-    !$omp private(i, j, currnode, childidx, stack, stackptr, qbox, nodembr, targetbox, overlapx, overlapy)
+    !$omp parallel do schedule(dynamic) private(i, j, lo, hi, sp, stack, qbox, targetbox, got, ovf) &
+    !$omp reduction(.or.:any_ovf)
     do i = 1, num_boxes
        qbox = sorted_boxes(i)
-       stackptr = 1
-       stack(stackptr) = root_index
-
-       ! We name the loop so we can break out of it instantly
-       search_tree: do while (stackptr > 0)
-
-          ! Pop current node
-          currnode = stack(stackptr)
-          stackptr = stackptr - 1
-          nodembr = tree_nodes(currnode)%mbr
-
-          ! 1. Internal Node / Root MBR Overlap check (<= includes edge sharing)
-          overlapx = max(nodembr%x1, qbox%x1) <= min(nodembr%x2, qbox%x2)
-          overlapy = max(nodembr%y1, qbox%y1) <= min(nodembr%y2, qbox%y2)
-          if (.not. (overlapx .and. overlapy)) cycle search_tree
-
-          ! 2. Process based on node type
-          if (tree_nodes(currnode)%IsLeaf) then
-
-             ! Iterate exactly over the known number of children (No ghost boxes)
-             do j = tree_nodes(currnode)%ChildStart, tree_nodes(currnode)%ChildStart + tree_nodes(currnode)%NumChildren - 1
-
-                ! A box cannot intersect itself
-                if (j == i) cycle
-
-                targetbox = sorted_boxes(j)
-
-                ! Strict geometry overlap check
-                overlapx = max(targetbox%x1, qbox%x1) <= min(targetbox%x2, qbox%x2)
-                if (overlapx) then
-                   overlapy = max(targetbox%y1, qbox%y1) <= min(targetbox%y2, qbox%y2)
-
-                   if (overlapy) then
-                      ! Interaction found! Mark as false and immediately stop searching.
-                      is_singleton(i) = .false.
-                      exit search_tree
-                   end if
-                end if
-
-             end do
-
-          else
-
-             ! Internal node: Push exact contiguous children to the stack
-             do j = tree_nodes(currnode)%ChildStart, tree_nodes(currnode)%ChildStart + tree_nodes(currnode)%NumChildren - 1
-                if (stackptr < K_STACK_SIZE) then
-                   stackptr = stackptr + 1
-                   stack(stackptr) = j
-                else
-                   ! Safety catch in case of incredibly deep trees
-                   error stop "ERROR: EXPLICIT STACK OVERFLOW"
-                end if
-             end do
-
-          end if
+       ovf = .false.
+       call RTreeQueryStart(tree_nodes, root_index, qbox, .true., stack, sp)
+       search_tree: do
+          call RTreeQueryNextLeaf(tree_nodes, qbox, .true., stack, sp, lo, hi, got, ovf)
+          if (.not. got) exit search_tree
+          do j = lo, hi
+             if (j == i) cycle
+             targetbox = sorted_boxes(j)
+             if (max(targetbox%x1, qbox%x1) <= min(targetbox%x2, qbox%x2) .and. &
+                 max(targetbox%y1, qbox%y1) <= min(targetbox%y2, qbox%y2)) then
+                is_singleton(i) = .false.
+                exit search_tree
+             end if
+          end do
        end do search_tree
+       if (ovf) any_ovf = .true.
     end do
+    if (any_ovf) call RTreeDfsOverflow('FindSingletonsCPU')
 
-    ! Quickly tally the singletons using Fortran's highly optimized
     num_singletons = count(is_singleton)
-
   end subroutine FindSingletonsCPU
+  !> Number of pairs (i<k) of boxes whose interiors overlap (touching pairs are not counted).
   subroutine ComputeInteractionsCPU( tree_nodes, number_nodes, sorted_boxes, num_boxes, root_index, interaction_count )
     integer(kind=int64), intent(in) :: number_nodes, num_boxes
     type(Box), intent(in)           :: sorted_boxes(num_boxes)
@@ -566,79 +497,34 @@ contains
     integer(kind=int64), intent(in) :: root_index
     integer(kind=int64), intent(out):: interaction_count
 
-    integer(kind=int64) :: i, k
-
-    ! --- Inlined Search Tree Variables ---
-    integer(kind=int64), parameter  :: K_STACK_SIZE = 256
-    integer(kind=int64) :: Stack(K_STACK_SIZE)
-    integer(kind=int64) :: StackPtr
-    integer(kind=int64) :: curr_index, child_idx
-    logical             :: overlapx, overlapy
-    type(RTreeNode)     :: currNode, childNode
+    integer(kind=int64) :: i, k, lo, hi, sp
+    integer(kind=int64) :: Stack(K_RTREE_DFS_STACK)
+    type(Box)           :: qbox
+    logical             :: got, ovf, any_ovf
 
     interaction_count = 0
+    if( number_nodes == 0 ) return
+    any_ovf = .false.
 
-    !$komp target enter data map(to: tree_nodes(1:number_nodes), sorted_boxes(1:num_boxes))
-    ! Using dynamic scheduling to handle work-imbalance in dense regions
-    !$omp parallel do schedule(dynamic) &
-    !$omp private(i, k, Stack, StackPtr, curr_index, child_idx, overlapx, overlapy, currNode, childNode) &
-    !$omp reduction(+:interaction_count)
+    !$omp parallel do schedule(dynamic) private(i, k, lo, hi, sp, Stack, qbox, got, ovf) &
+    !$omp reduction(+:interaction_count) reduction(.or.:any_ovf)
     do i = 1, num_boxes
-
-       if( number_nodes == 0 ) cycle
-
-       ! Inline Root MBR Overlap Check
-       overlapx = max(tree_nodes(root_index)%mbr%x1, sorted_boxes(i)%x1) <= min(tree_nodes(root_index)%mbr%x2, sorted_boxes(i)%x2)
-       if (overlapx) then
-          overlapy = max(tree_nodes(root_index)%mbr%y1, sorted_boxes(i)%y1) <= min(tree_nodes(root_index)%mbr%y2, sorted_boxes(i)%y2)
-       else
-          overlapy = .false.
-       end if
-
-       ! Only traverse if the root overlaps
-       if (overlapx .and. overlapy) then
-          StackPtr = 1
-          Stack(StackPtr) = root_index
-
-          do while (StackPtr > 0)
-             curr_index = Stack(StackPtr)
-             StackPtr = StackPtr - 1
-             currNode = tree_nodes(curr_index)
-
-             if( currNode%IsLeaf ) then
-                ! Direct interaction check: No leafboxes array needed!
-                do k = currNode%ChildStart, currNode%ChildStart + currNode%NumChildren - 1
-                   ! Ensure we don't double count interactions
-                   if( k <= i ) cycle
-
-                   ! Inline box_overlap check
-                   overlapx = max(sorted_boxes(i)%x1, sorted_boxes(k)%x1) < min(sorted_boxes(i)%x2, sorted_boxes(k)%x2) !> OVERLAP
-                   if (overlapx) then
-                      overlapy = max(sorted_boxes(i)%y1, sorted_boxes(k)%y1) < &
-                           min(sorted_boxes(i)%y2, sorted_boxes(k)%y2) !> OVERLAP
-                      if (overlapy) then
-                         interaction_count = interaction_count + 1
-                      end if
-                   end if
-                end do
-             else
-                ! Internal node traversal
-                do child_idx = currNode%ChildStart, currNode%ChildStart + currNode%NumChildren - 1
-                   childNode = tree_nodes(child_idx)
-
-                   overlapx = max( childNode%mbr%x1, sorted_boxes(i)%x1 ) <= min( childNode%mbr%x2, sorted_boxes(i)%x2 )
-                   if (overlapx) then
-                      overlapy = max( childNode%mbr%y1, sorted_boxes(i)%y1 ) <= min( childNode%mbr%y2, sorted_boxes(i)%y2 )
-                      if (overlapy) then
-                         StackPtr = StackPtr + 1
-                         Stack(StackPtr) = child_idx
-                      end if
-                   end if
-                end do
+       qbox = sorted_boxes(i)
+       ovf = .false.
+       call RTreeQueryStart(tree_nodes, root_index, qbox, .true., Stack, sp)
+       do
+          call RTreeQueryNextLeaf(tree_nodes, qbox, .true., Stack, sp, lo, hi, got, ovf)
+          if (.not. got) exit
+          do k = max(lo, i + 1), hi
+             if (max(qbox%x1, sorted_boxes(k)%x1) < min(qbox%x2, sorted_boxes(k)%x2) .and. &
+                 max(qbox%y1, sorted_boxes(k)%y1) < min(qbox%y2, sorted_boxes(k)%y2)) then
+                interaction_count = interaction_count + 1
              end if
           end do
-       end if
+       end do
+       if (ovf) any_ovf = .true.
     end do
+    if (any_ovf) call RTreeDfsOverflow('ComputeInteractionsCPU')
   end subroutine ComputeInteractionsCPU
 
 end module PNumMergeModule
