@@ -31,6 +31,8 @@ module DesignModule
   use PropertyTableModule, only: PropertyTable
   use TrapezoidModule, only: Trapezoid
   use TrapCompactModule, only: TrapCold, TrapColdEncode, TrapColdDecode, TrapColdRelease, TrapColdBytes
+  use CompactTrapModule, only: CompactTrap, CompactTrapEncode, CompactTrapDecode, CompactTrapRelease, &
+       CompactTrapBytes
   use iso_c_binding
   use iso_fortran_env, only : int32, int64, real64
   use omp_lib
@@ -43,6 +45,7 @@ module DesignModule
   public :: NeedsSorting, NeedsRTree, NeedsPNum, NeedsHealing
   public :: LayerHas, LayerMark, LayerUnmark, LayerReserve
   public :: LayerCompact, LayerExpand, LayerDropCompact, LayerExpandedBytes, CompactLayersEnabled, TrapLayerCold, TrapLayerWarm, TrapLayerExpandedBytes
+  public :: TrapLayerColdBytes, TrapLayerDecodeCopy, TrapColdFormSet
   public :: LayerAppendPart, LayerFinishParts
   public :: push_box, ClearLayer, CopyLayer, AssignFromBox, swap_layer, FinalizeLayer, DeleteDesign
   public :: LayerMoveInto
@@ -148,6 +151,10 @@ module DesignModule
      !> allocated and n_traps keeps the count; TrapLayerWarm restores it before any access
      logical :: is_tcold = .false.
      type(TrapCold) :: tcold
+     !> with is_tcold: the cold form is the block-indexed CompactTrap (compact_trap.f90,
+     !> `var anyangle_compact 1` / MAGPARSER_AA_COMPACT) instead of the zstd TrapCold
+     logical :: is_tcompact = .false.
+     type(CompactTrap) :: tcomp
      !> Source polygons of an any-angle layer read from a file (raw_off 1-based, n+1 entries;
      !> int32 lattice coordinates). Booleans on loaded layers snap these, unmerged, jointly
      !> (one rounding of the input, and self-overlap AND sees the input overlaps). Results and
@@ -404,6 +411,10 @@ module DesignModule
 
   end interface
 
+  !> trapezoid cold-form choice (TrapColdFormSet; MAGPARSER_AA_COMPACT when never set)
+  integer, save :: tcold_form = 0
+  logical, save :: tcold_form_set = .false.
+
 contains
   !------------------------------------------------------------------
   !  Layer state (non-polymorphic: avoids ifx static RTTI prologue writes)
@@ -502,7 +513,9 @@ contains
     if( allocated( input_layer_A%traps ) ) deallocate( input_layer_A%traps )
     input_layer_A%n_traps = 0
     if( input_layer_A%is_tcold ) call TrapColdRelease( input_layer_A%tcold )
+    if( input_layer_A%is_tcompact ) call CompactTrapRelease( input_layer_A%tcomp )
     input_layer_A%is_tcold = .false.
+    input_layer_A%is_tcompact = .false.
     if( allocated( input_layer_A%raw_off ) ) deallocate( input_layer_A%raw_off )
     if( allocated( input_layer_A%raw_x ) ) deallocate( input_layer_A%raw_x, input_layer_A%raw_y )
     input_layer_A%raw_np = 0
@@ -532,11 +545,7 @@ contains
     if( input_layer_A%n_traps > 0 ) then          !> any-angle layer: the trapezoids are the geometry
        call ClearLayer( output_layer )
        if( input_layer_A%is_tcold ) then
-          block
-            integer :: tst
-            call TrapColdDecode( input_layer_A%tcold, output_layer%traps, tst )
-            if( tst /= 0 ) error stop "CopyLayer: trapezoid cold decode failed"
-          end block
+          call TrapLayerDecodeCopy( input_layer_A, output_layer%traps )
        else
           allocate( output_layer%traps, source=input_layer_A%traps(1:input_layer_A%n_traps) )
        end if
@@ -1249,26 +1258,99 @@ contains
 
   !> Trapezoid layer -> cold zstd form (lossless); drops the outline-polygon cache. Loaded
   !> source polygons (raw_cache_n < 0) are kept: they are the operand of the joint snap.
+  !> Cold-form choice for TrapLayerCold: 0 zstd TrapCold (default), 1 CompactTrap (block
+  !> indexed, Morton keys; zstd when the layer is not in canonical order or not encodable),
+  !> 2 the smaller of the two. `var anyangle_compact N` or MAGPARSER_AA_COMPACT=N.
+  subroutine TrapColdFormSet( mode )
+    integer, intent(in) :: mode
+    tcold_form = max(0, min(2, mode)); tcold_form_set = .true.
+  end subroutine TrapColdFormSet
+
+  integer function tcold_form_get() result(m)
+    character(len=8) :: v
+    integer :: ln, ist
+    if( .not. tcold_form_set ) then
+       tcold_form_set = .true.; tcold_form = 0
+       call get_environment_variable('MAGPARSER_AA_COMPACT', v, ln, ist)
+       if( ist == 0 .and. ln > 0 ) then
+          read(v, *, iostat=ist) m
+          if( ist == 0 ) tcold_form = max(0, min(2, m))
+       end if
+    end if
+    m = tcold_form
+  end function tcold_form_get
+
+  !> Bytes of the cold form of a trapezoid layer (0 when warm).
+  integer(kind=int64) function TrapLayerColdBytes( L ) result(nb)
+    type(Layer), intent(in) :: L
+    nb = 0
+    if( .not. L%is_tcold ) return
+    if( L%is_tcompact ) then
+       nb = CompactTrapBytes( L%tcomp )
+    else
+       nb = TrapColdBytes( L%tcold )
+    end if
+  end function TrapLayerColdBytes
+
+  !> Decode the cold form of L into t (L unchanged), in the layer's original order.
+  subroutine TrapLayerDecodeCopy( L, t )
+    type(Layer), intent(in) :: L
+    type(Trapezoid), allocatable, intent(inout) :: t(:)
+    integer :: st
+    if( L%is_tcompact ) then
+       call CompactTrapDecode( L%tcomp, t, canonical=.true. )
+    else
+       call TrapColdDecode( L%tcold, t, st )
+       if( st /= 0 ) error stop "TrapLayerDecodeCopy: trapezoid cold decode failed"
+    end if
+  end subroutine TrapLayerDecodeCopy
+
   subroutine TrapLayerCold( L )
     type(Layer), intent(inout) :: L
-    integer :: st
+    integer :: st, form
     real(kind=real64) :: tp
+    logical :: use_ct
     if( L%is_tcold .or. L%n_traps < 65536_int64 .or. .not. allocated( L%traps ) ) return
     tp = PhaseBegin('tcold.encode')
-    call TrapColdEncode( L%traps, L%n_traps, L%tcold, st )
-    if( st /= 0 ) then
-       call PhaseEnd('tcold.encode', tp, 0_int64)
-       return
+    form = tcold_form_get()
+    use_ct = .false.
+    if( form > 0 ) then
+       call CompactTrapEncode( L%traps, L%n_traps, L%tcomp, st )
+       !> lossless including order: the canonical decode must give back L%traps as they are
+       use_ct = st == 0 .and. L%tcomp%canonical
+       if( .not. use_ct ) call CompactTrapRelease( L%tcomp )
     end if
-    if( debug_verbosity > 0 .or. PhaseTimersEnabled() ) write(*,'(A,I0,A,I0,A,F0.2,A)') &
-         'INFO: trapezoid layer cold: ', L%n_traps, ' traps, ', TrapColdBytes( L%tcold ), ' bytes (', &
-         real(TrapColdBytes( L%tcold ), real64) / real(L%n_traps, real64), ' B/trap)'
+    if( form /= 1 .or. .not. use_ct ) then
+       call TrapColdEncode( L%traps, L%n_traps, L%tcold, st )
+       if( st /= 0 ) then
+          call TrapColdRelease( L%tcold )
+          if( .not. use_ct ) then
+             call PhaseEnd('tcold.encode', tp, 0_int64)
+             return
+          end if
+       else if( use_ct ) then                       !> form 2: keep the smaller one
+          if( debug_verbosity > 0 .or. PhaseTimersEnabled() ) write(*,'(A,I0,A,F0.3,A,F0.3,A,I0,A,L1)') &
+               'INFO: trapezoid cold forms: n=', L%n_traps, ' zstd_B/trap=', &
+               real(TrapColdBytes( L%tcold ), real64) / real(L%n_traps, real64), ' compact_B/trap=', &
+               real(CompactTrapBytes( L%tcomp ), real64) / real(L%n_traps, real64), ' shapes=', &
+               L%tcomp%nshape, ' inline=', L%tcomp%inline
+          if( TrapColdBytes( L%tcold ) <= CompactTrapBytes( L%tcomp ) ) then
+             call CompactTrapRelease( L%tcomp ); use_ct = .false.
+          else
+             call TrapColdRelease( L%tcold )
+          end if
+       end if
+    end if
+    L%is_tcompact = use_ct
+    L%is_tcold = .true.
+    if( debug_verbosity > 0 .or. PhaseTimersEnabled() ) write(*,'(A,A,A,I0,A,I0,A,F0.2,A)') &
+         'INFO: trapezoid layer cold (', merge('compact', 'zstd   ', use_ct), '): ', L%n_traps, ' traps, ', &
+         TrapLayerColdBytes( L ), ' bytes (', real(TrapLayerColdBytes( L ), real64) / real(L%n_traps, real64), ' B/trap)'
     deallocate( L%traps )
     if( L%raw_cache_n >= 0 .and. allocated( L%raw_off ) ) then
        deallocate( L%raw_off, L%raw_x, L%raw_y )
        L%raw_np = 0; L%raw_cache_n = -1
     end if
-    L%is_tcold = .true.
     call PhaseEnd('tcold.encode', tp, L%n_traps)
   end subroutine TrapLayerCold
 
@@ -1278,10 +1360,15 @@ contains
     real(kind=real64) :: tp
     if( .not. L%is_tcold ) return
     tp = PhaseBegin('tcold.decode')
-    call TrapColdDecode( L%tcold, L%traps, st )
-    if( st /= 0 ) error stop "TrapLayerWarm: trapezoid cold decode failed"
-    call TrapColdRelease( L%tcold )
-    L%is_tcold = .false.
+    if( L%is_tcompact ) then
+       call CompactTrapDecode( L%tcomp, L%traps, canonical=.true. )
+       call CompactTrapRelease( L%tcomp )
+    else
+       call TrapColdDecode( L%tcold, L%traps, st )
+       if( st /= 0 ) error stop "TrapLayerWarm: trapezoid cold decode failed"
+       call TrapColdRelease( L%tcold )
+    end if
+    L%is_tcold = .false.; L%is_tcompact = .false.
     call PhaseEnd('tcold.decode', tp, L%n_traps)
   end subroutine TrapLayerWarm
 

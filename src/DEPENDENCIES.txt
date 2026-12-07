@@ -32,7 +32,7 @@ datastructures.o: commonmodule.o
 pnummerge.o: kernel_dump.o pnum_cc.o datastructures.o rtree.o geometry.o gpu_pnummerge.o interaction.o utilities.o profiler.o
 gpu_pnummerge.o: interaction.o device_registry.o
 polygon_fracture.o: commonmodule.o hdfdata.o
-design.o: trapezoid.o trap_compact.o property_table.o compact_layer.o device_registry.o datastructures.o rtree.o pnummerge.o polygon_fracture.o morton.o gpu_morton_sort.o boost_polygon_apif.o profiler.o
+design.o: trapezoid.o trap_compact.o compact_trap.o property_table.o compact_layer.o device_registry.o datastructures.o rtree.o pnummerge.o polygon_fracture.o morton.o gpu_morton_sort.o boost_polygon_apif.o profiler.o
 design_impl.o: commonmodule.o design.o geometry.o boost_polygon_apif.o diskdesign_impl.o
 design_boolean_impl.o: kernel_dump.o box_not_native.o pnum_cc.o commonmodule.o design.o geometry.o rtree.o interaction.o polygon_fracture.o profiler.o
 design_topo_impl.o: commonmodule.o design.o geometry.o rtree.o interaction.o
@@ -90,7 +90,7 @@ test_predicates.o: wide_int.o exact_predicates.o
 # Rotation-invariant layer measurements (exec measure)
 measure.o: geometry.o compact_layer.o
 test_measure.o: measure.o geometry.o
-anyangle_ops.o: design.o hashtable.o measure.o trap_merge.o trap_pnum.o trap_topo.o trap_morph.o trap_pred.o trapezoid.o wide_int.o trap_out_capi.o
+anyangle_ops.o: design.o compact_trap.o compact_layer.o trap_compact.o hashtable.o measure.o trap_merge.o trap_pnum.o trap_topo.o trap_morph.o trap_pred.o trapezoid.o wide_int.o trap_out_capi.o
 test_trapoverlap.o: trapezoid.o
 trap_arena.o: trapezoid.o
 trap_merge.o: wide_int.o exact_predicates.o trapezoid.o trap_arena.o compact_layer.o
