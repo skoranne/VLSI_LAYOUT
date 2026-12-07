@@ -381,7 +381,7 @@ contains
              end if
           case ('EXTENT');   call CreateEXTENT(A, C)
           case ('COPY');     call CopyLayer(C, A)
-          case ('MERGE');    call CalculateSingleLayerAND(A, C)
+          case ('MERGE');    call CopyLayer(C, A); call MergeHealLayer(C)   ! same as CTR MERGE (was the self-overlap AND)
           case default
              call CalculateTopologicalSelect(A, B, C, topo)
           end select

@@ -268,7 +268,7 @@ contains
           bi = t%poly_boxes(i)
           t%bbox(p)%x1 = min( t%bbox(p)%x1, boxes(bi)%x1 ); t%bbox(p)%y1 = min( t%bbox(p)%y1, boxes(bi)%y1 )
           t%bbox(p)%x2 = max( t%bbox(p)%x2, boxes(bi)%x2 ); t%bbox(p)%y2 = max( t%bbox(p)%y2, boxes(bi)%y2 )
-          t%area(p) = t%area(p) + int( boxes(bi)%x2 - boxes(bi)%x1, int64 ) * int( boxes(bi)%y2 - boxes(bi)%y1, int64 )
+          t%area(p) = t%area(p) + (int(boxes(bi)%x2,int64) - int(boxes(bi)%x1,int64)) * (int(boxes(bi)%y2,int64) - int(boxes(bi)%y1,int64))
        end do
     end do
     !$omp end parallel do

@@ -389,9 +389,9 @@ contains
     res%active = .true.
 
     ! 4. Area Check to preserve strictly rectangular shapes
-    area_bound = int(res%pbox%x2 - res%pbox%x1, int64) * int(res%pbox%y2 - res%pbox%y1, int64)
-    area_a     = int(a%pbox%x2 - a%pbox%x1, int64) * int(a%pbox%y2 - a%pbox%y1, int64)
-    area_b     = int(b%pbox%x2 - b%pbox%x1, int64) * int(b%pbox%y2 - b%pbox%y1, int64)
+    area_bound = (int(res%pbox%x2,int64) - int(res%pbox%x1,int64)) * (int(res%pbox%y2,int64) - int(res%pbox%y1,int64))
+    area_a     = (int(a%pbox%x2,int64) - int(a%pbox%x1,int64)) * (int(a%pbox%y2,int64) - int(a%pbox%y1,int64))
+    area_b     = (int(b%pbox%x2,int64) - int(b%pbox%x1,int64)) * (int(b%pbox%y2,int64) - int(b%pbox%y1,int64))
 
     if (area_bound == area_a + area_b - area_intersect) then
        mergeable = .true.

@@ -398,7 +398,7 @@ contains
     else if( n > 0 .and. allocated( lyr%layer_boxes ) ) then
        do i = 1, n
           associate( b => lyr%layer_boxes(i) )
-            area = area + int(b%x2 - b%x1, int64) * int(b%y2 - b%y1, int64)
+            area = area + (int(b%x2,int64) - int(b%x1,int64)) * (int(b%y2,int64) - int(b%y1,int64))
             h = iand( int(b%x1, int64) * 73856093_int64, M32 )
             h = iand( ieor( h, int(b%y1, int64) * 19349663_int64 ) * 83492791_int64, M32 )
             h = iand( ieor( h, int(b%x2, int64) * 2654435761_int64 ) * 40503_int64, M32 )
@@ -441,7 +441,7 @@ contains
           call CompactDecodeBlocks( cp, k, k, buf, nout )
           do i = 1, nout
              associate( b => buf(i) )
-               ba = ba + int(b%x2 - b%x1, int64) * int(b%y2 - b%y1, int64)
+               ba = ba + (int(b%x2,int64) - int(b%x1,int64)) * (int(b%y2,int64) - int(b%y1,int64))
                h = iand( int(b%x1, int64) * 73856093_int64, M32 )
                h = iand( ieor( h, int(b%y1, int64) * 19349663_int64 ) * 83492791_int64, M32 )
                h = iand( ieor( h, int(b%x2, int64) * 2654435761_int64 ) * 40503_int64, M32 )
