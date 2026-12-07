@@ -318,20 +318,10 @@ contains
 
     call PhaseEnd('cl.scan', tp, n)
     tp = PhaseBegin('cl.shapes')
-    ! shape dictionary: sort the (w,h) keys, keep the unique ones
-    allocate(whk(n))
-    !$omp parallel do schedule(static)
-    do i = 1, n
-       whk(i) = wh_key(boxes(i))
-    end do
-    call sort_u64(whk, n)
-    nshape = 1
-    do i = 2, n
-       if (whk(i) /= whk(nshape)) then
-          nshape = nshape + 1
-          whk(nshape) = whk(i)
-       end if
-    end do
+    ! shape dictionary: the sorted unique (w,h) keys. Per-thread hash sets keep the transient
+    ! at O(threads * shapes) instead of an 8 B/box key array; a layer with very many distinct
+    ! shapes falls back to sorting all n keys. Same table either way.
+    call unique_shapes(boxes, n, whk, nshape)
 
     cl%cbits = max(1, bit_length(qmax))
     cl%sbits = bit_length(nshape - 1)
@@ -407,22 +397,128 @@ contains
        cl%keys(nu) = cl%keys(i)
        if (cl%wide) cl%sid(nu) = cl%sid(i)
     end do
-    if (nu < n) then
-       block
-         integer(kind=int64), allocatable :: tmp(:)
-         integer(kind=int32), allocatable :: tsid(:)
-         allocate(tmp(nu))
-         tmp(1:nu) = cl%keys(1:nu)
-         call move_alloc(tmp, cl%keys)
-         if (cl%wide) then
-            allocate(tsid(nu))
-            tsid(1:nu) = cl%sid(1:nu)
-            call move_alloc(tsid, cl%sid)
-         end if
-       end block
-    end if
+    ! The arrays are not shrunk to nu: a shrinking copy would cost another 8 B/box while the
+    ! caller's input boxes are still alive. Only keys(1:n) / sid(1:n) are the hot form; the
+    ! tail is dropped by CompactPack (the hot arrays are released there).
     cl%n = nu
   end subroutine dedup_sorted
+
+  !> Sorted unique (w,h) shape keys of boxes(1:n) -> whk(1:nshape) (whk may be longer).
+  !> Common case (at most K_SH_TAB/2 shapes per thread): one fixed-size hash set per thread, in
+  !> a single table allocated here (no per-thread growth, so nothing stays cached in thread
+  !> heaps). More shapes: chunks of K_SH_CHUNK keys are sorted and merged into the running
+  !> unique list, so no n-sized key array is built either way.
+  subroutine unique_shapes(boxes, n, whk, nshape)
+    type(Box), intent(in) :: boxes(:)
+    integer(kind=int64), intent(in) :: n
+    integer(kind=int64), allocatable, intent(out) :: whk(:)
+    integer(kind=int64), intent(out) :: nshape
+    integer(kind=int64), parameter :: K_SH_TAB = 16384, K_SH_CHUNK = 4194304
+    integer, parameter :: K_SH_LG = 14
+    integer(kind=int64), allocatable :: tab(:,:), uk(:), ck(:), mg(:)
+    integer(kind=int64) :: i, j, cnt, wh, h, nu, c0, c1, m, a, b
+    integer :: nt, t
+    logical :: overflow, stop_now
+    nt = max(1, omp_get_max_threads())
+    allocate(tab(0:K_SH_TAB - 1, 0:nt - 1))
+    overflow = .false.
+    !$omp parallel private(i, cnt, wh, h, t, stop_now) num_threads(nt)
+    t = omp_get_thread_num()
+    tab(:, t) = -1_int64
+    cnt = 0
+    !$omp do schedule(static)
+    do i = 1, n
+       !$omp atomic read
+       stop_now = overflow
+       if (stop_now) cycle
+       wh = wh_key(boxes(i))
+       h = iand(shiftr(wh * (-7046029254386353131_int64), 64 - K_SH_LG), K_SH_TAB - 1)
+       do
+          if (tab(h, t) == wh) exit
+          if (tab(h, t) < 0) then
+             tab(h, t) = wh
+             cnt = cnt + 1
+             if (2 * cnt > K_SH_TAB) then
+                !$omp atomic write
+                overflow = .true.
+             end if
+             exit
+          end if
+          h = iand(h + 1, K_SH_TAB - 1)
+       end do
+    end do
+    !$omp end do
+    !$omp end parallel
+    if (.not. overflow) then
+       nu = count(tab >= 0)
+       allocate(uk(max(nu, 1_int64)))
+       nu = 0
+       do t = 0, nt - 1
+          do i = 0, K_SH_TAB - 1
+             if (tab(i, t) >= 0) then
+                nu = nu + 1
+                uk(nu) = tab(i, t)
+             end if
+          end do
+       end do
+       deallocate(tab)
+       call sort_u64(uk, nu)
+       call unique_inplace(uk, nu)
+    else
+       deallocate(tab)
+       allocate(uk(0), ck(min(n, K_SH_CHUNK)))
+       nu = 0
+       do c0 = 1, n, K_SH_CHUNK
+          c1 = min(n, c0 + K_SH_CHUNK - 1)
+          m = c1 - c0 + 1
+          !$omp parallel do schedule(static)
+          do i = 1, m
+             ck(i) = wh_key(boxes(c0 + i - 1))
+          end do
+          call sort_u64(ck, m)
+          call unique_inplace(ck, m)
+          ! merge the sorted unique lists uk(1:nu) and ck(1:m)
+          allocate(mg(nu + m))
+          a = 1; b = 1; j = 0
+          do while (a <= nu .or. b <= m)
+             if (b > m) then
+                wh = uk(a); a = a + 1
+             else if (a > nu) then
+                wh = ck(b); b = b + 1
+             else if (uk(a) < ck(b)) then
+                wh = uk(a); a = a + 1
+             else if (ck(b) < uk(a)) then
+                wh = ck(b); b = b + 1
+             else
+                wh = uk(a); a = a + 1; b = b + 1
+             end if
+             j = j + 1
+             mg(j) = wh
+          end do
+          nu = j
+          call move_alloc(mg, uk)
+       end do
+       deallocate(ck)
+    end if
+    nshape = nu
+    call move_alloc(uk, whk)
+  end subroutine unique_shapes
+
+  !> Sorted a(1:m) -> its distinct values in a(1:m) (m updated).
+  subroutine unique_inplace(a, m)
+    integer(kind=int64), intent(inout) :: a(:)
+    integer(kind=int64), intent(inout) :: m
+    integer(kind=int64) :: i, k
+    if (m <= 1) return
+    k = 1
+    do i = 2, m
+       if (a(i) /= a(k)) then
+          k = k + 1
+          a(k) = a(i)
+       end if
+    end do
+    m = k
+  end subroutine unique_inplace
 
   !> Decode key -> box (exact).
   pure subroutine decode_key(key, sbits, smask, ox, oy, g, sw, sh, b)
@@ -689,7 +785,8 @@ contains
   !> materialising the boxes: global origin = min origin, grid = gcd of the part grids and
   !> origin offsets, shape table = union of the part tables; every part's blocks are decoded
   !> in parallel straight into the global key array, which is then sorted and de-duplicated.
-  !> Peak memory is the 8 B/box key array plus the parts. Parts are released.
+  !> Peak memory is the 8 B/box key array plus the parts (plus a 4 B/box shape-id array only
+  !> when the part headers cannot rule out the wide layout). Parts are released.
   !> status: 0 ok, 1 empty, 2 keys exceed 62 bits (parts left intact for the caller).
   subroutine CompactMergeParts(parts, np, out, status)
     type(CompactLayer), intent(inout) :: parts(:)
@@ -697,8 +794,9 @@ contains
     type(CompactLayer), intent(inout) :: out
     integer, intent(out) :: status
     integer(kind=int64), parameter :: KG = 64
-    integer(kind=int64) :: ntot, ox, oy, g, nsh, nshape, qmax, it, nit, kb0, kb1, nout, j, wh, qx, qy
+    integer(kind=int64) :: ntot, ox, oy, g, nsh, nshape, qmax, it, nit, kb0, kb1, nout, j, wh, qx, qy, qb
     integer(kind=int64), allocatable :: whk(:), off(:), item_p(:), item_kb(:)
+    logical :: direct
     type(Box), allocatable :: buf(:)
     integer :: p, lo, hi, mid
     real(kind=real64) :: tp
@@ -768,7 +866,20 @@ contains
        j = j + parts(p)%n
     end do
 
-    allocate(out%keys(ntot), out%sid(ntot))    !> Morton codes + shape ids; narrowed below if they fit
+    ! Upper bound of the merged centre index from the part headers (a part's index is below
+    ! 2**cbits in its own frame). If even the bound gives a narrow layout, the final layout is
+    ! narrow (cbits only shrinks) and the keys are written in final form, without the 4 B/box
+    ! shape-id array. Otherwise (or forced wide) Morton codes and ids are kept apart until the
+    ! exact cbits is known, as before.
+    qb = 0
+    do p = 1, np
+       if (parts(p)%n <= 0) cycle
+       qb = max(qb, ((shiftl(1_int64, parts(p)%cbits) - 1) * parts(p)%grid + parts(p)%ox - ox) / g, &
+                    ((shiftl(1_int64, parts(p)%cbits) - 1) * parts(p)%grid + parts(p)%oy - oy) / g)
+    end do
+    direct = (2 * max(1, bit_length(qb)) + out%sbits <= 62) .and. .not. force_wide()
+    allocate(out%keys(ntot))                   !> Morton codes (+ shape ids when direct)
+    if (.not. direct) allocate(out%sid(ntot))
     qmax = 0
     !$omp parallel private(it, p, kb0, kb1, nout, j, wh, qx, qy, lo, hi, mid, buf) reduction(max:qmax)
     allocate(buf(KG * K_CL_BLOCK))
@@ -790,8 +901,13 @@ contains
           qx = (int(buf(j)%x1, int64) + int(buf(j)%x2, int64) - ox) / g
           qy = (int(buf(j)%y1, int64) + int(buf(j)%y2, int64) - oy) / g
           qmax = max(qmax, qx, qy)
-          out%keys(off(it) + j) = ior(spread_bits(qx), shiftl(spread_bits(qy), 1))
-          out%sid(off(it) + j) = lo - 1
+          if (direct) then
+             out%keys(off(it) + j) = ior(shiftl(ior(spread_bits(qx), shiftl(spread_bits(qy), 1)), out%sbits), &
+                  int(lo - 1, int64))
+          else
+             out%keys(off(it) + j) = ior(spread_bits(qx), shiftl(spread_bits(qy), 1))
+             out%sid(off(it) + j) = lo - 1
+          end if
        end do
     end do
     !$omp end do
@@ -813,7 +929,9 @@ contains
        call CompactRelease(parts(p))
     end do
     out%wide = (2 * out%cbits + out%sbits > 62) .or. force_wide()
-    if (out%wide) then
+    if (direct) then
+       call sort_u64(out%keys, ntot)
+    else if (out%wide) then
        call sort_pairs(out%keys, out%sid, ntot)
     else
        !$omp parallel do schedule(static)
