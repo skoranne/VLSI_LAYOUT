@@ -13,6 +13,8 @@
 #include "nvcomp_support.hpp"
 #include "fracture.hpp"
 #include "oasis_codec.hpp"
+#include "ldb_guard.hpp"
+#include <climits>
 #include <cstring>
 #include <cstdio>
 #include <array>
@@ -82,8 +84,8 @@ struct CblockRef { const uint8_t* src; uint64_t comp_type, uncomp_len, comp_len;
 
 class CblockSource {
 public:
-    CblockSource(std::vector<CblockRef> refs, db::CblockBackend be, db::NvcompStatus& st)
-        : refs_(std::move(refs)), be_(be), st_(st) {
+    CblockSource(std::vector<CblockRef> refs, db::CblockBackend be, db::NvcompStatus& st, db::CblockStats* stats = nullptr)
+        : refs_(std::move(refs)), be_(be), st_(st), stats_(stats) {
         const char* e = std::getenv("LDB_CBLOCK_BATCH_MB");
         size_t mb = e && *e ? (size_t)std::strtoull(e, nullptr, 10) : 256;
         window_bytes_ = std::max<size_t>(mb, 1) * 1024 * 1024;
@@ -107,8 +109,9 @@ public:
             } else {
                 cur_ = decode(i);
             }
-            db::cblock_stats().wait_ms +=
-                std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+            const double wms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+            if (stats_) stats_->wait_ms += wms;
+            db::cblock_stats_add_wait(wms);
             if (cur_->last < refs_.size()) {
                 const size_t start = cur_->last;
                 next_ = std::async(std::launch::async, [this, start]() { return decode(start); });
@@ -152,7 +155,7 @@ private:
         w->last = i;
         w->buf.reserve(off, be == db::CblockBackend::Gpu);
         const auto t0 = std::chrono::steady_clock::now();
-        db::decompress_cblock_batch(w->jobs, w->buf.p, be, st_);
+        db::decompress_cblock_batch(w->jobs, w->buf.p, be, st_, stats_);
         const double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
         if (be_ == db::CblockBackend::Auto && st_.available) {
             double& rate = (be == db::CblockBackend::Gpu) ? gpu_rate_ : cpu_rate_;
@@ -173,6 +176,7 @@ private:
     std::vector<CblockRef> refs_;
     db::CblockBackend be_;
     db::NvcompStatus& st_;
+    db::CblockStats* stats_ = nullptr;       // per-file statistics (Parser::cstats)
     size_t window_bytes_ = 0, gpu_align_ = 0;
     size_t windows_done_ = 0;
     double cpu_rate_ = 0.0, gpu_rate_ = 0.0;
@@ -214,6 +218,34 @@ struct Parser {
     void* stream_ud = nullptr;
     size_t streamed = 0;
     size_t skip = 0;                         // drop this many boxes first (re-decode of a dependent block)
+    // Shape budget (LDB_MAX_SHAPES): boxes, kept polygons and texts one load may create with
+    // repetitions expanded; a repetition bomb fails here before anything is allocated.
+    uint64_t shape_budget = ldb_limits::max_shapes(), shapes = 0;
+    db::CblockStats cstats;                  // this file's CBLOCK statistics
+    void charge(Reader& s, uint64_t per_position, const Repetition& rep) {
+        if (scan_only || per_position == 0) return;
+        const uint64_t n = rep.count();
+        if (n > (shape_budget - shapes) / per_position)
+            s.fail("shape budget exceeded: " + std::to_string(per_position) + " x " + std::to_string(n) +
+                   " repeated shapes after " + std::to_string(shapes) + " (limit " + std::to_string(shape_budget) +
+                   ", raise LDB_MAX_SHAPES)");
+        shapes += per_position * n;
+    }
+    // The offsets of a repetition added to [x1,x2]x[y1,y2] must stay in int64.
+    static void rep_range(Reader& s, const Repetition& rep, int64_t x1, int64_t y1, int64_t x2, int64_t y2) {
+        int64_t lox = 0, hix = 0, loy = 0, hiy = 0;
+        if (rep.regular) {
+            for (int64_t c : { (int64_t)0, rep.cols - 1 })
+                for (int64_t r : { (int64_t)0, rep.rows - 1 }) {
+                    const int64_t ox = c * rep.dx + r * rep.rdx, oy = c * rep.dy + r * rep.rdy;   // checked at read
+                    lox = std::min(lox, ox); hix = std::max(hix, ox); loy = std::min(loy, oy); hiy = std::max(hiy, oy);
+                }
+        } else {
+            for (auto& o : rep.offs) { lox = std::min(lox, o.x); hix = std::max(hix, o.x); loy = std::min(loy, o.y); hiy = std::max(hiy, o.y); }
+        }
+        (void)s.add(std::min(x1, x2), lox); (void)s.add(std::max(x1, x2), hix);
+        (void)s.add(std::min(y1, y2), loy); (void)s.add(std::max(y1, y2), hiy);
+    }
 
     // --- speculative decoding (see the header comment) ---------------------------
     struct Dependent {};
@@ -250,11 +282,19 @@ struct Parser {
     void emit(Reader& s, const Repetition& rep, int kind, int64_t x1, int64_t y1, int64_t x2, int64_t y2) {
         if (scan_only) return;
         if (cur < 0) s.fail("geometry outside a cell");
+        charge(s, 1, rep);
+        rep_range(s, rep, x1, y1, x2, y2);
         rep.for_each([&](int64_t ox, int64_t oy) { add_box(m.layer, m.datatype, kind, x1 + ox, y1 + oy, x2 + ox, y2 + oy); });
     }
     void emit_rects(Reader& s, const Repetition& rep, int kind) {
         if (scan_only) return;
         if (cur < 0) s.fail("geometry outside a cell");
+        charge(s, rects.size(), rep);
+        if (!rects.empty()) {
+            int64_t x1 = rects[0][0], y1 = rects[0][1], x2 = rects[0][2], y2 = rects[0][3];
+            for (auto& r : rects) { x1 = std::min({ x1, r[0], r[2] }); x2 = std::max({ x2, r[0], r[2] }); y1 = std::min({ y1, r[1], r[3] }); y2 = std::max({ y2, r[1], r[3] }); }
+            rep_range(s, rep, x1, y1, x2, y2);
+        }
         rep.for_each([&](int64_t ox, int64_t oy) {
             for (auto& r : rects) add_box(m.layer, m.datatype, kind, r[0] + ox, r[1] + oy, r[2] + ox, r[3] + oy);
         });
@@ -268,8 +308,14 @@ struct Parser {
     }
 
     // Exact shape for the model: `verts` as a polygon (kind 0) or path centreline (kind 1).
-    void keep_poly(const Repetition& rep, int kind, int64_t hw = 0) {
+    void keep_poly(Reader& s, const Repetition& rep, int kind, int64_t hw = 0) {
         if (!keep_polys || stream_cb || scan_only || cur < 0) return;
+        charge(s, 1, rep);
+        if (!verts.empty()) {
+            int64_t x1 = verts[0].x, y1 = verts[0].y, x2 = x1, y2 = y1;
+            for (auto& q : verts) { x1 = std::min(x1, q.x); x2 = std::max(x2, q.x); y1 = std::min(y1, q.y); y2 = std::max(y2, q.y); }
+            rep_range(s, rep, x1, y1, x2, y2);
+        }
         LdbCell& c = cells[(size_t)cur].cell;
         c.polys_extra = true;
         rep.for_each([&](int64_t ox, int64_t oy) {
@@ -284,7 +330,7 @@ struct Parser {
     // Fill `verts` (a closed polygon) as rectangles.
     void emit_polygon(Reader& s, const Repetition& rep) {
         if (scan_only) return;
-        keep_poly(rep, 0);
+        keep_poly(s, rep, 0);
         rects.clear();
         if (is_manhattan(verts)) fracture_manhattan(verts, rects);
         else { fracture_general(verts, rects); ++approximated; }
@@ -301,17 +347,17 @@ struct Parser {
         if (!present) { if (b) use(b); return; }
         const int64_t d = s.sint();
         if (b) { use(D_REL); if (m.relative) use(b); set(b); }
-        v = m.relative ? v + d : d;
+        v = m.relative ? s.add(v, d) : d;
     }
     void modal_u(Reader& s, bool present, uint64_t& v, uint32_t b) {
         if (present) { v = s.uint_(); set(b); } else use(b);
     }
     void modal_i(Reader& s, bool present, int64_t& v, uint32_t b) {
-        if (present) { v = (int64_t)s.uint_(); set(b); } else use(b);
+        if (present) { v = s.u63(); set(b); } else use(b);
     }
     void read_layer(Reader& s, uint8_t info) {                         // L = bit 0, D = bit 1
-        modal_u(s, (info & 0x01) != 0, m.layer, D_LAYER);
-        modal_u(s, (info & 0x02) != 0, m.datatype, D_DT);
+        if (info & 0x01) { m.layer = (uint64_t)s.int31(); set(D_LAYER); } else use(D_LAYER);
+        if (info & 0x02) { m.datatype = (uint64_t)s.int31(); set(D_DT); } else use(D_DT);
     }
     void read_rep_into(Reader& s) {
         if (track && s.off < s.n && s.p[s.off] == 0) use(D_REP);       // type 0: reuse the modal one
@@ -339,13 +385,18 @@ struct Parser {
             set(D_PCELL);
         } else use(D_PCELL);
         double mag = 1.0, angle;
-        if (general) { if (info & 0x04) mag = s.real(); angle = (info & 0x02) ? s.real() : 0.0; }
+        if (general) {
+            if (info & 0x04) mag = s.real();
+            angle = (info & 0x02) ? s.real() : 0.0;
+            if (!(mag > 0) || !std::isfinite(mag) || !std::isfinite(angle)) s.fail("PLACEMENT with an invalid magnification or angle");
+        }
         else angle = 90.0 * ((info >> 1) & 3);
         coord(s, (info & 0x20) != 0, m.place_x, D_PX);
         coord(s, (info & 0x10) != 0, m.place_y, D_PY);
         const Repetition* rep = &single();
         if (info & 0x08) { read_rep_into(s); rep = &m.rep; }
         if (scan_only) return;
+        if (!rep->regular) charge(s, 1, *rep);
         last_inst_lo = cells[(size_t)cur].insts.size();
         struct SetHi { Parser* p; ~SetHi() { p->last_inst_hi = p->cells[(size_t)p->cur].insts.size(); } } set_hi{ this };
         PInst pi; pi.ref = m.place_cell;
@@ -369,8 +420,8 @@ struct Parser {
             else if (store) { m.text_by_ref = false; m.text_str = s.str(); }
             else s.skip_str();
         }
-        if (info & 0x01) m.textlayer = s.uint_();
-        if (info & 0x02) m.texttype = s.uint_();
+        if (info & 0x01) m.textlayer = (uint64_t)s.int31();
+        if (info & 0x02) m.texttype = (uint64_t)s.int31();
         read_xy(s, info, m.text_x, m.text_y, 0, 0);        // texts carry no area: not tracked
         const Repetition* rep = &single();
         if (info & 0x04) {                                  // a new repetition is modal for shapes too
@@ -380,6 +431,8 @@ struct Parser {
             rep = &m.rep;
         }
         if (!store) return;
+        charge(s, 1, *rep);
+        rep_range(s, *rep, m.text_x, m.text_y, m.text_x, m.text_y);
         PCell& pc = cells[(size_t)cur];
         rep->for_each([&](int64_t ox, int64_t oy) {
             LdbTextElem t; t.layer = (int)m.textlayer; t.texttype = (int)m.texttype; t.x = m.text_x + ox; t.y = m.text_y + oy;
@@ -397,7 +450,7 @@ struct Parser {
         else modal_i(s, (info & 0x20) != 0, m.geom_h, D_GH);
         read_xy(s, info, m.geom_x, m.geom_y);
         const Repetition& rep = read_rep(s, info);
-        emit(s, rep, 2, m.geom_x, m.geom_y, m.geom_x + m.geom_w, m.geom_y + m.geom_h);
+        emit(s, rep, 2, m.geom_x, m.geom_y, s.add(m.geom_x, m.geom_w), s.add(m.geom_y, m.geom_h));
     }
 
     void polygon(Reader& s) {
@@ -407,7 +460,7 @@ struct Parser {
         read_xy(s, info, m.geom_x, m.geom_y);
         const Repetition& rep = read_rep(s, info);
         verts.clear(); verts.push_back({ m.geom_x, m.geom_y });
-        for (auto& q : m.polygon_pts) verts.push_back({ m.geom_x + q.x, m.geom_y + q.y });
+        for (auto& q : m.polygon_pts) verts.push_back({ s.add(m.geom_x, q.x), s.add(m.geom_y, q.y) });
         emit_polygon(s, rep);
     }
 
@@ -433,8 +486,8 @@ struct Parser {
         const int64_t hw = m.half_width;
         if (m.path_pts.empty()) return;
         verts.clear(); verts.push_back({ m.geom_x, m.geom_y });
-        for (auto& q : m.path_pts) verts.push_back({ m.geom_x + q.x, m.geom_y + q.y });
-        keep_poly(rep, 1, hw);                       // exact path, zero-width centrelines included
+        for (auto& q : m.path_pts) verts.push_back({ s.add(m.geom_x, q.x), s.add(m.geom_y, q.y) });
+        keep_poly(s, rep, 1, hw);                       // exact path, zero-width centrelines included
         if (hw == 0) return;                         // no area: no boxes
         rects.clear();
         if (!path_to_rects(verts, hw, m.ext_start, m.ext_end, rects)) {             // any-angle: outline box
@@ -562,6 +615,9 @@ struct Parser {
         if (cblock_depth > 0) s.fail("CBLOCK nested in a CBLOCK");                       // 11.4
         if (comp_type != 0) s.fail("CBLOCK comp-type " + std::to_string(comp_type) + " (only 0 = DEFLATE is defined)");
         s.need(comp_len);
+        if (!oasis_codec::cblock_sizes_ok(uncomp_len, comp_len))
+            s.fail("CBLOCK uncomp-byte-count " + std::to_string(uncomp_len) + " impossible for " +
+                   std::to_string(comp_len) + " compressed bytes");
         if (scan_only) {                     // record and skip: payload is self-contained
             if (scan_refs) scan_refs->push_back(CblockRef{ s.p + s.off, comp_type, uncomp_len, comp_len });
             s.off += (size_t)comp_len;
@@ -583,7 +639,7 @@ struct Parser {
             // mismatch with the scan or undecodable in batch: decode this block inline below
         }
         std::vector<uint8_t> out;
-        bool ok = db::decompress_cblock((uint8_t)comp_type, s.p + s.off, (size_t)comp_len, out, (size_t)uncomp_len, nvst);
+        bool ok = db::decompress_cblock((uint8_t)comp_type, s.p + s.off, (size_t)comp_len, out, (size_t)uncomp_len, nvst, &cstats);
         if (!ok || out.size() != uncomp_len) s.fail("CBLOCK decompression failed");
         s.off += (size_t)comp_len;
         ++cblocks;
@@ -697,6 +753,9 @@ struct Parser {
             f->cell_index[name] = f->cells.size();
             f->cells.push_back(std::move(c));
         }
+        for (auto* t : { &propnames, &propstrings })
+            for (auto& kv : t->names)
+                if (kv.first > (uint64_t)INT_MAX) throw ParseError{ "reference number " + std::to_string(kv.first) + " out of int range" };
         for (auto& kv : propnames.names) f->propnames[(int)kv.first] = kv.second;
         for (auto& kv : propstrings.names) f->propstrings[(int)kv.first] = kv.second;
         for (auto& pp : props) {

@@ -41,7 +41,8 @@ static double be_real8(const uint8_t* p){
 bool parse_gdsii(LdbFile* f) {
     const uint8_t* p=(const uint8_t*)f->map; size_t n=f->size; size_t off=0;
     LdbCell* cur=nullptr; int cur_layer=0, cur_dtype=0; bool in_elem=false; int elem_type=0;
-    f->gds_records.clear();
+    f->gds_records.clear(); f->gds_raw_len = 0;
+    size_t n_round_paths = 0, n_abs_strans = 0;
 
     // per-element state for SREF/AREF
     std::string sname;
@@ -72,13 +73,13 @@ bool parse_gdsii(LdbFile* f) {
         if (reclen < 4 || off+reclen > n) { f->error="truncated GDSII record"; return false; }
         uint8_t rtype=p[off+2], dtype=p[off+3];
         const uint8_t* data=p+off+4; size_t dlen=reclen-4;
-        LdbRawRecord rr; rr.rtype=rtype; rr.dtype=dtype; rr.bytes.assign(p+off, p+off+reclen);
-        f->gds_records.push_back(std::move(rr));
         if (rtype==BGNSTR) {
             f->cells.push_back(LdbCell{}); cur=&f->cells.back(); in_elem=false; reset_elem();
         } else if (rtype==STRNAME && cur) {
             cur->name.assign((const char*)data,(const char*)data+dlen);
             while(!cur->name.empty() && cur->name.back()==0) cur->name.pop_back();
+            // same policy as the OASIS reader: a structure name defined twice is an error
+            if (f->cell_index.count(cur->name)) { f->error="GDSII structure '"+cur->name+"' is defined twice"; return false; }
             f->cell_index[cur->name]=f->cells.size()-1;
         } else if (rtype==ENDSTR) {
             reset_elem();
@@ -143,6 +144,7 @@ bool parse_gdsii(LdbFile* f) {
                     for(auto& q: xypts) verts.push_back({q.first, q.second});
                     if(elem_type==PATH){
                         const int64_t hw = width/2;
+                        if(pathtype==1) ++n_round_paths;
                         // 0: flush ends, 1: round (taken as square), 2: square, 4: explicit extensions
                         const int64_t e0 = (pathtype==4) ? bgn_extn : (pathtype==0 ? 0 : hw);
                         const int64_t e1 = (pathtype==4) ? end_extn : (pathtype==0 ? 0 : hw);
@@ -188,6 +190,7 @@ bool parse_gdsii(LdbFile* f) {
             has_strans = true;
             uint16_t bits = be16(data);
             strans_mirror = (bits & 0x8000) != 0;
+            if (bits & 0x0006) ++n_abs_strans;          // ABSMAG / ABSANGLE: not supported
         } else if (rtype==MAG && dlen>=8) {
             has_mag = true; mag = be_real8(data);
         } else if (rtype==ANGLE && dlen>=8) {
@@ -219,9 +222,15 @@ bool parse_gdsii(LdbFile* f) {
         }
         off += reclen;
     }
+    f->gds_raw_len = off;
+    if (n_round_paths)
+        fprintf(stderr, "WARNING: GDSII: %zu PATHTYPE 1 (round-ended) paths approximated with square "
+                "half-width end extensions (as in their OASIS export)\n", n_round_paths);
+    if (n_abs_strans)
+        fprintf(stderr, "WARNING: GDSII: %zu SREF/AREF with ABSMAG/ABSANGLE set; the flag is ignored and the "
+                "magnification/angle are composed relative to the parent\n", n_abs_strans);
     for(size_t i=0;i<f->cells.size();++i) if(f->cells[i].name.empty()){ f->cells[i].name="__cell_"+std::to_string(i); f->cell_index[f->cells[i].name]=i; }
-    f->mem_bytes_extra = f->gds_records.size()*sizeof(LdbRawRecord);
-    for(auto& r: f->gds_records) f->mem_bytes_extra += r.bytes.capacity();
+    f->mem_bytes_extra = 0;
     return true;
 }
 

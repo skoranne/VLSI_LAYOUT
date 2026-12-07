@@ -8,6 +8,7 @@
 // strict-mode file of any size opens in milliseconds; this is what the viewer uses for its
 // first frame, layer names and cell bounding boxes.
 #include "layoutdb.h"
+#include "ldb_guard.hpp"
 #include "oasis_codec.hpp"
 #include <zlib.h>
 #include <chrono>
@@ -108,6 +109,7 @@ bool table_bytes(const uint8_t* data, uint64_t size, uint64_t off, std::vector<u
     uint64_t comp_type = s.uint_(), ulen = s.uint_(), clen = s.uint_();
     if (comp_type != 0) return false;
     s.need(clen);
+    if (!oasis_codec::cblock_sizes_ok(ulen, clen)) return false;
     buf.resize((size_t)ulen);
     z_stream zs{};
     if (inflateInit2(&zs, -15) != Z_OK) return false;
@@ -199,7 +201,7 @@ void parse_layername_table(ldb_oas_info* I, const uint8_t* data, uint64_t size) 
 
 extern "C" {
 
-ldb_oas_info_t* ldb_oas_info_open(const char* path, char* errbuf, size_t errbuf_sz) {
+ldb_oas_info_t* ldb_oas_info_open(const char* path, char* errbuf, size_t errbuf_sz) { LDB_API_TRY
     auto t0 = std::chrono::steady_clock::now();
     auto fail = [&](const std::string& m) -> ldb_oas_info_t* {
         if (errbuf && errbuf_sz) snprintf(errbuf, errbuf_sz, "%s", m.c_str());
@@ -258,6 +260,7 @@ ldb_oas_info_t* ldb_oas_info_open(const char* path, char* errbuf, size_t errbuf_
                     uint64_t comp_type = r.uint_(), ulen = r.uint_(), clen = r.uint_();
                     if (comp_type != 0 || ulen > (256ull << 20)) return false;
                     r.need(clen);
+                    if (!oasis_codec::cblock_sizes_ok(ulen, clen)) return false;
                     std::vector<uint8_t> buf((size_t)ulen);
                     z_stream zs{};
                     if (inflateInit2(&zs, -15) != Z_OK) return false;
@@ -312,17 +315,17 @@ ldb_oas_info_t* ldb_oas_info_open(const char* path, char* errbuf, size_t errbuf_
     ::munmap(map, size);
     I->open_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
     return I;
-}
+ LDB_API_CATCH_EB(nullptr, errbuf, errbuf_sz) }
 
-void ldb_oas_info_close(ldb_oas_info_t* I) { delete I; }
+void ldb_oas_info_close(ldb_oas_info_t* I) { LDB_API_TRY delete I;  LDB_API_CATCH_VOID }
 
-int ldb_oas_info_strict(const ldb_oas_info_t* I) {
+int ldb_oas_info_strict(const ldb_oas_info_t* I) { LDB_API_TRY
     if (!I) return 0;
     return (I->table_off[0] != 0 && I->table_flag[0] == 1) ? 1 : 0;
-}
-int ldb_oas_info_offsets_ok(const ldb_oas_info_t* I) { return I ? I->verified : 0; }
-double ldb_oas_info_unit(const ldb_oas_info_t* I) { return I ? I->unit : 0.0; }
-double ldb_oas_info_open_ms(const ldb_oas_info_t* I) { return I ? I->open_ms : 0.0; }
+ LDB_API_CATCH(0) }
+int ldb_oas_info_offsets_ok(const ldb_oas_info_t* I) { LDB_API_TRY return I ? I->verified : 0;  LDB_API_CATCH(0) }
+double ldb_oas_info_unit(const ldb_oas_info_t* I) { LDB_API_TRY return I ? I->unit : 0.0;  LDB_API_CATCH(0.0) }
+double ldb_oas_info_open_ms(const ldb_oas_info_t* I) { LDB_API_TRY return I ? I->open_ms : 0.0;  LDB_API_CATCH(0.0) }
 
 static void copy_name(const std::string& s, char* out, int len) {
     if (!out || len <= 0) return;
@@ -330,24 +333,24 @@ static void copy_name(const std::string& s, char* out, int len) {
     memcpy(out, s.data(), k); out[k] = '\0';
 }
 
-int ldb_oas_info_top(const ldb_oas_info_t* I, char* name, int len) {
+int ldb_oas_info_top(const ldb_oas_info_t* I, char* name, int len) { LDB_API_TRY
     if (!I || I->top.empty()) return 0;
     copy_name(I->top, name, len); return 1;
-}
+ LDB_API_CATCH(-1) }
 
-int ldb_oas_info_n_layernames(const ldb_oas_info_t* I) { return I ? (int)I->layers.size() : 0; }
+int ldb_oas_info_n_layernames(const ldb_oas_info_t* I) { LDB_API_TRY return I ? (int)I->layers.size() : 0;  LDB_API_CATCH(0) }
 
 int ldb_oas_info_layername(const ldb_oas_info_t* I, int i, int64_t* l_lo, int64_t* l_hi,
-                           int64_t* d_lo, int64_t* d_hi, int* is_text, char* name, int len) {
+                           int64_t* d_lo, int64_t* d_hi, int* is_text, char* name, int len) { LDB_API_TRY
     if (!I || i < 0 || i >= (int)I->layers.size()) return 0;
     const LayerName& l = I->layers[(size_t)i];
     *l_lo = (int64_t)l.l_lo; *l_hi = l.l_hi == ~0ull ? -1 : (int64_t)l.l_hi;
     *d_lo = (int64_t)l.d_lo; *d_hi = l.d_hi == ~0ull ? -1 : (int64_t)l.d_hi;
     *is_text = l.text ? 1 : 0;
     copy_name(l.name, name, len); return 1;
-}
+ LDB_API_CATCH(-1) }
 
-int ldb_oas_info_layer_name(const ldb_oas_info_t* I, int layer, int datatype, char* name, int len) {
+int ldb_oas_info_layer_name(const ldb_oas_info_t* I, int layer, int datatype, char* name, int len) { LDB_API_TRY
     if (!I) return 0;
     for (const LayerName& l : I->layers) {
         if (l.text) continue;
@@ -356,25 +359,26 @@ int ldb_oas_info_layer_name(const ldb_oas_info_t* I, int layer, int datatype, ch
         copy_name(l.name, name, len); return 1;
     }
     return 0;
-}
+ LDB_API_CATCH(-1) }
 
-int ldb_oas_info_n_cells(const ldb_oas_info_t* I) { return I ? (int)I->cells.size() : 0; }
+int ldb_oas_info_n_cells(const ldb_oas_info_t* I) { LDB_API_TRY return I ? (int)I->cells.size() : 0;  LDB_API_CATCH(0) }
 
 int ldb_oas_info_cell(const ldb_oas_info_t* I, int i, char* name, int len, int64_t* offset,
-                      int* bbox_flags, int64_t* bbox) {
+                      int* bbox_flags, int64_t* bbox) { LDB_API_TRY
     if (!I || i < 0 || i >= (int)I->cells.size()) return 0;
     const CellInfo& c = I->cells[(size_t)i];
     copy_name(c.name, name, len);
     *offset = c.offset; *bbox_flags = c.bbox_flags;
     bbox[0] = c.x; bbox[1] = c.y; bbox[2] = c.x + c.w; bbox[3] = c.y + c.h;
     return 1;
-}
+ LDB_API_CATCH(-1) }
 
 } // extern "C"
 
-int ldb_oas_info_n_fileprops(const ldb_oas_info_t* I) { return I ? (int)I->fileprops.size() : 0; }
+int ldb_oas_info_n_fileprops(const ldb_oas_info_t* I) { LDB_API_TRY return I ? (int)I->fileprops.size() : 0; LDB_API_CATCH(0) }
 
 int ldb_oas_info_fileprop(const ldb_oas_info_t* I, int i, char* name, int len, char* values, int vlen) {
+    LDB_API_TRY
     if (!I || i < 0 || i >= (int)I->fileprops.size()) return -1;
     const auto& fp = I->fileprops[(size_t)i];
     if (name && len > 0) snprintf(name, (size_t)len, "%s", fp.first.c_str());
@@ -382,4 +386,5 @@ int ldb_oas_info_fileprop(const ldb_oas_info_t* I, int i, char* name, int len, c
     for (size_t k = 0; k < fp.second.size(); ++k) { if (k) v += '\t'; v += fp.second[k]; }
     if (values && vlen > 0) snprintf(values, (size_t)vlen, "%s", v.c_str());
     return (int)fp.second.size();
+    LDB_API_CATCH(-1)
 }

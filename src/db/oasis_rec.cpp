@@ -253,6 +253,7 @@ struct Scanner {
         if (in_cblock) s.fail("CBLOCK nested in a CBLOCK");
         s.need(comp_len);
         std::vector<uint8_t> out;
+        if (!oasis_codec::cblock_sizes_ok(uncomp_len, comp_len)) s.fail("CBLOCK uncomp-byte-count impossible for its compressed size");
         bool ok = db::decompress_cblock((uint8_t)comp_type, s.p + s.off, (size_t)comp_len, out, (size_t)uncomp_len, nvst);
         if (!ok || out.size() != uncomp_len) s.fail("CBLOCK decompression failed");
         s.off += (size_t)comp_len;

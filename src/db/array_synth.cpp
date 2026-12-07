@@ -13,6 +13,7 @@
 //   The offsets are written as an explicit-point repetition (OASIS repetition type 10/11), so
 //   the file states the integer offsets instead of a lattice that readers would re-round.
 #include "layoutdb.h"
+#include "ldb_guard.hpp"
 #include "layoutdb_internal.hpp"
 #include "flat_xform.hpp"
 #include "oasis_writer.hpp"
@@ -51,7 +52,7 @@ extern "C" int ldb_array_write(const char* lib_path, const char* cell_in, const 
                                const char* top_name, int64_t cols, int64_t rows,
                                int64_t step_x, int64_t step_y, int64_t gap, double angle_deg,
                                int64_t org_x, int64_t org_y, int mirror,
-                               int64_t* ext_out, int64_t* info_out, char* err, size_t errsz) {
+                               int64_t* ext_out, int64_t* info_out, char* err, size_t errsz) { LDB_API_TRY
     auto fail = [&](const std::string& m) {
         if (err && errsz) std::snprintf(err, errsz, "%s", m.c_str());
         return 1;
@@ -113,7 +114,7 @@ extern "C" int ldb_array_write(const char* lib_path, const char* cell_in, const 
     wr.end_cell();
     if (!wr.close()) return fail("arraydesign: " + wr.error());
     return 0;
-}
+ LDB_API_CATCH_EB(-1, err, errsz) }
 
 // Instance offsets of `decl arraydesign` (same arithmetic as ldb_array_write): offs[2k], offs[2k+1]
 // = o_ij for k = j*cols + i; info_out as in ldb_array_write; ext_out = {xmin, ymin, xmax, ymax} of
@@ -122,7 +123,7 @@ extern "C" int ldb_array_write(const char* lib_path, const char* cell_in, const 
 extern "C" int ldb_array_offsets(const char* lib_path, const char* cell_in,
                                  int64_t cols, int64_t rows, int64_t step_x, int64_t step_y, int64_t gap,
                                  double angle_deg, int64_t org_x, int64_t org_y,
-                                 int64_t* offs, int64_t* ext_out, int64_t* info_out, char* err, size_t errsz) {
+                                 int64_t* offs, int64_t* ext_out, int64_t* info_out, char* err, size_t errsz) { LDB_API_TRY
     auto fail = [&](const std::string& m) {
         if (err && errsz) std::snprintf(err, errsz, "%s", m.c_str());
         return 1;
@@ -151,4 +152,4 @@ extern "C" int ldb_array_offsets(const char* lib_path, const char* cell_in,
     ext_out[0] = e.xmin; ext_out[1] = e.ymin; ext_out[2] = e.xmax; ext_out[3] = e.ymax;
     info_out[0] = w; info_out[1] = h; info_out[2] = sx; info_out[3] = sy; info_out[4] = cols * rows;
     return 0;
-}
+ LDB_API_CATCH_EB(-1, err, errsz) }

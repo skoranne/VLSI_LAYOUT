@@ -58,7 +58,7 @@ static int parse_oasis_impl(LdbFile* f, ldb_box_cb stream_cb, void* stream_ud) {
         } catch (...) { refs.clear(); }
         scan_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
         if (refs.size() >= 2) {
-            source.reset(new CblockSource(std::move(refs), backend, ps.nvst));
+            source.reset(new CblockSource(std::move(refs), backend, ps.nvst, &ps.cstats));
             ps.src = source.get();
         }
     }
@@ -80,13 +80,13 @@ static int parse_oasis_impl(LdbFile* f, ldb_box_cb stream_cb, void* stream_ud) {
         f->error = "STREAMED BOXES=" + std::to_string(ps.streamed) + " CBLOCKS=" + std::to_string(ps.cblocks);
         return 0;
     }
-    // Original bytes are kept for the lossless write-back path.
-    f->oasis_raw.assign(data, data + f->size);
-    f->mem_bytes_extra = f->oasis_raw.capacity();
+    // The lossless write-back path reads the original bytes from the file mapping, which
+    // stays open until ldb_close (no heap copy of the whole file).
+    f->oasis_raw_from_map = true;
     size_t nboxes = 0;
     for (auto& c : f->cells) nboxes += c.boxes.size();
     char buf[400];
-    const db::CblockStats& cs = db::cblock_stats();
+    const db::CblockStats& cs = ps.cstats;          // this file only (the global one is process-wide)
     snprintf(buf, sizeof(buf),
              "CELLS=%zu BOXES=%zu CBLOCKS=%zu APPROXIMATED=%zu CBLOCK_BACKEND=%s CBLOCK_GPU=%zu CBLOCK_CPU=%zu "
              "CBLOCK_RETRY=%zu CBLOCK_INFLATE_MS=%.1f CBLOCK_WAIT_MS=%.1f CBLOCK_SCAN_MS=%.1f",

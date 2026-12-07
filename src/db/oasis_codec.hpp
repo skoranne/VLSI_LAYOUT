@@ -10,10 +10,16 @@
 #include <vector>
 #include <algorithm>
 #include <cmath>
+#include <exception>
 
 namespace oasis_codec {
 
-struct ParseError { std::string msg; };
+// Derives from std::exception so the C API barrier (ldb_guard.hpp) reports its message.
+struct ParseError : std::exception {
+    std::string msg;
+    ParseError(std::string m) : msg(std::move(m)) {}
+    const char* what() const noexcept override { return msg.c_str(); }
+};
 using ldbgeom::Pt;
 
 // ---------------------------------------------------------------------------
@@ -73,6 +79,18 @@ struct Reader {
         static const int oy[8] = { 0, 1, 0, -1, 1, 1, -1, -1 };
         dx = ox[dir] * mag; dy = oy[dir] * mag;
     }
+    // Checked int64 arithmetic: overflow in a coordinate is a parse error, never wrap-around.
+    int64_t add(int64_t a, int64_t b) const {
+        int64_t r; if (__builtin_add_overflow(a, b, &r)) fail("coordinate overflow"); return r;
+    }
+    int64_t mul(int64_t a, int64_t b) const {
+        int64_t r; if (__builtin_mul_overflow(a, b, &r)) fail("coordinate overflow"); return r;
+    }
+    // Unsigned value used as a signed int64 (widths, spacings): must fit with headroom.
+    int64_t u63() { uint64_t v = uint_(); if (v > (1ull << 62)) fail("value out of range"); return (int64_t)v; }
+    // Layer, datatype and other values the model keeps as int.
+    int int31() { uint64_t v = uint_(); if (v > 0x7fffffffull) fail("value " + std::to_string(v) + " out of int range"); return (int)v; }
+
     void delta2(int64_t& dx, int64_t& dy) { uint64_t u = uint_(); octant((unsigned)(u & 3), (int64_t)(u >> 2), dx, dy); }
     void delta3(int64_t& dx, int64_t& dy) { uint64_t u = uint_(); octant((unsigned)(u & 7), (int64_t)(u >> 3), dx, dy); }
     void gdelta(int64_t& dx, int64_t& dy) {
@@ -98,11 +116,18 @@ inline bool is_astring(const std::string& s) {
 // ---------------------------------------------------------------------------
 // Repetitions
 // ---------------------------------------------------------------------------
+// Limits of one repetition: at most 2^31 columns / rows / positions, and every offset
+// (including the farthest corner of a lattice) must fit in int64.
+constexpr uint64_t kMaxRepDim = 1ull << 31;
+
 struct Repetition {
     bool regular = true;                     // cols x rows lattice
     int64_t cols = 1, rows = 1;
     int64_t dx = 0, dy = 0, rdx = 0, rdy = 0;
     std::vector<Pt> offs;              // irregular: every position, first is (0,0)
+
+    // Number of positions (cols, rows <= 2^31, so the product cannot overflow).
+    uint64_t count() const { return regular ? (uint64_t)cols * (uint64_t)rows : (uint64_t)offs.size(); }
 
     template <class F> void for_each(F&& f) const {
         if (!regular) { for (auto& o : offs) f(o.x, o.y); return; }
@@ -115,36 +140,58 @@ inline void read_repetition(Reader& s, Repetition& rep) {
     uint64_t type = s.uint_();
     if (type == 0) return;                   // reuse the modal repetition
     rep = Repetition();
+    auto dim = [&]() -> int64_t {            // column / row / position count (stored minus 2)
+        const uint64_t v = s.uint_();
+        if (v > kMaxRepDim - 2) s.fail("repetition dimension " + std::to_string(v) + " + 2 exceeds 2^31");
+        return (int64_t)v + 2;
+    };
     auto irregular = [&](bool along_x, bool has_grid, bool general) {
-        uint64_t count = s.uint_() + 2;
-        int64_t grid = has_grid ? (int64_t)s.uint_() : 1;
+        const uint64_t count = (uint64_t)dim();
+        int64_t grid = has_grid ? s.u63() : 1;
+        // every further position takes at least one byte: a count beyond the record is a lie
+        if (count - 1 > s.n - s.off) s.fail("repetition count exceeds the record");
         rep.regular = false;
         rep.offs.reserve((size_t)std::min<uint64_t>(count, 1u << 20));
         int64_t x = 0, y = 0;
         rep.offs.push_back({ 0, 0 });
         for (uint64_t i = 1; i < count; ++i) {
-            if (general) { int64_t ddx, ddy; s.gdelta(ddx, ddy); x += ddx * grid; y += ddy * grid; }
-            else if (along_x) x += (int64_t)s.uint_() * grid;
-            else y += (int64_t)s.uint_() * grid;
+            if (general) { int64_t ddx, ddy; s.gdelta(ddx, ddy); x = s.add(x, s.mul(ddx, grid)); y = s.add(y, s.mul(ddy, grid)); }
+            else if (along_x) x = s.add(x, s.mul(s.u63(), grid));
+            else y = s.add(y, s.mul(s.u63(), grid));
             rep.offs.push_back({ x, y });
         }
     };
     switch (type) {
-    case 1: rep.cols = (int64_t)s.uint_() + 2; rep.rows = (int64_t)s.uint_() + 2;
-            rep.dx = (int64_t)s.uint_(); rep.rdy = (int64_t)s.uint_(); break;
-    case 2: rep.cols = (int64_t)s.uint_() + 2; rep.dx = (int64_t)s.uint_(); break;
-    case 3: rep.rows = (int64_t)s.uint_() + 2; rep.rdy = (int64_t)s.uint_(); break;
+    case 1: rep.cols = dim(); rep.rows = dim(); rep.dx = s.u63(); rep.rdy = s.u63(); break;
+    case 2: rep.cols = dim(); rep.dx = s.u63(); break;
+    case 3: rep.rows = dim(); rep.rdy = s.u63(); break;
     case 4: irregular(true, false, false); break;
     case 5: irregular(true, true, false); break;
     case 6: irregular(false, false, false); break;
     case 7: irregular(false, true, false); break;
-    case 8: rep.cols = (int64_t)s.uint_() + 2; rep.rows = (int64_t)s.uint_() + 2;
+    case 8: rep.cols = dim(); rep.rows = dim();
             s.gdelta(rep.dx, rep.dy); s.gdelta(rep.rdx, rep.rdy); break;
-    case 9: rep.cols = (int64_t)s.uint_() + 2; s.gdelta(rep.dx, rep.dy); break;
+    case 9: rep.cols = dim(); s.gdelta(rep.dx, rep.dy); break;
     case 10: irregular(false, false, true); break;
     case 11: irregular(false, true, true); break;
     default: s.fail("invalid repetition type " + std::to_string(type));
     }
+    if (rep.regular) {
+        // the farthest lattice corner must fit in int64 (then every position does: for_each
+        // is linear in the column and row index)
+        for (int64_t c : { (int64_t)0, rep.cols - 1 })
+            for (int64_t r : { (int64_t)0, rep.rows - 1 }) {
+                (void)s.add(s.mul(c, rep.dx), s.mul(r, rep.rdx));
+                (void)s.add(s.mul(c, rep.dy), s.mul(r, rep.rdy));
+            }
+    }
+}
+
+// CBLOCK sizes (11.4): DEFLATE expands at most ~1032:1, and a CBLOCK holds at most 4 GiB.
+// A larger uncomp-byte-count is rejected before anything is allocated for it.
+inline bool cblock_sizes_ok(uint64_t uncomp_len, uint64_t comp_len) {
+    const uint64_t cap = std::min<uint64_t>(4ull << 30, comp_len > (1ull << 52) ? (1ull << 62) : 1032 * comp_len + 64);
+    return uncomp_len <= cap;
 }
 
 // ---------------------------------------------------------------------------
@@ -153,6 +200,7 @@ inline void read_repetition(Reader& s, Repetition& rep) {
 inline void read_point_list(Reader& s, bool polygon, std::vector<Pt>& out) {
     out.clear();
     uint64_t type = s.uint_(), count = s.uint_();
+    if (count > s.n - s.off) s.fail("point-list count exceeds the record");   // >= 1 byte per point
     out.reserve((size_t)std::min<uint64_t>(count + 1, 1u << 20));
     int64_t x = 0, y = 0, dx = 0, dy = 0;
     switch (type) {
@@ -160,19 +208,19 @@ inline void read_point_list(Reader& s, bool polygon, std::vector<Pt>& out) {
         bool horizontal = (type == 0);
         for (uint64_t i = 0; i < count; ++i) {
             int64_t d = s.sint();
-            if (horizontal) x += d; else y += d;
+            if (horizontal) x = s.add(x, d); else y = s.add(y, d);
             out.push_back({ x, y });
             horizontal = !horizontal;
         }
         // A polygon in these forms omits the vertex that closes it at right angles.
         if (polygon) out.push_back(horizontal ? Pt{ 0, y } : Pt{ x, 0 });
     } break;
-    case 2: for (uint64_t i = 0; i < count; ++i) { s.delta2(dx, dy); x += dx; y += dy; out.push_back({ x, y }); } break;
-    case 3: for (uint64_t i = 0; i < count; ++i) { s.delta3(dx, dy); x += dx; y += dy; out.push_back({ x, y }); } break;
-    case 4: for (uint64_t i = 0; i < count; ++i) { s.gdelta(dx, dy); x += dx; y += dy; out.push_back({ x, y }); } break;
+    case 2: for (uint64_t i = 0; i < count; ++i) { s.delta2(dx, dy); x = s.add(x, dx); y = s.add(y, dy); out.push_back({ x, y }); } break;
+    case 3: for (uint64_t i = 0; i < count; ++i) { s.delta3(dx, dy); x = s.add(x, dx); y = s.add(y, dy); out.push_back({ x, y }); } break;
+    case 4: for (uint64_t i = 0; i < count; ++i) { s.gdelta(dx, dy); x = s.add(x, dx); y = s.add(y, dy); out.push_back({ x, y }); } break;
     case 5: {
         int64_t ax = 0, ay = 0;              // each delta is a change to the previous delta
-        for (uint64_t i = 0; i < count; ++i) { s.gdelta(dx, dy); ax += dx; ay += dy; x += ax; y += ay; out.push_back({ x, y }); }
+        for (uint64_t i = 0; i < count; ++i) { s.gdelta(dx, dy); ax = s.add(ax, dx); ay = s.add(ay, dy); x = s.add(x, ax); y = s.add(y, ay); out.push_back({ x, y }); }
     } break;
     default: s.fail("invalid point-list type " + std::to_string(type));
     }

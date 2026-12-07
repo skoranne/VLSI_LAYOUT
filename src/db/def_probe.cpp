@@ -21,6 +21,7 @@
 // come from its geometry and net properties (nx::def_probes in net_xcheck.cpp): the centre of every
 // wire / RECT box carrying DEF_NET, and of each metal of every via placement carrying DEF_NET.
 #include "net_xcheck.hpp"
+#include "ldb_guard.hpp"
 #include <zlib.h>
 #include <algorithm>
 #include <cmath>
@@ -362,7 +363,7 @@ extern "C" {
 // Load a DEF; `layers` lists the stack's routing layer names (DEF spelling) bottom-up,
 // separated by blanks. Returns a handle > 0, or 0 on error (fdef_error).
 int32_t fdef_open(const char* path, const char* layers, const char* lefs, int64_t* nprobe, int64_t* nnet,
-                  int64_t* nskip, int32_t* units) {
+                  int64_t* nskip, int32_t* units) { LDB_API_TRY
     // a DEF2OASIS data lake in place of the DEF: the probes come from its geometry and net properties
     {
         nx::Info info; std::string e;
@@ -447,16 +448,16 @@ int32_t fdef_open(const char* path, const char* layers, const char* lefs, int64_
     *units = d->units;
     g_defs.push_back(std::move(d));
     return (int32_t)g_defs.size();
-}
+ LDB_API_CATCH(0) }
 
-int32_t fdef_probes(int32_t h, int32_t* layer, int64_t* x, int64_t* y, int64_t* net, int32_t* kind) {
+int32_t fdef_probes(int32_t h, int32_t* layer, int64_t* x, int64_t* y, int64_t* net, int32_t* kind) { LDB_API_TRY
     if (h <= 0 || h > (int32_t)g_defs.size() || !g_defs[h - 1]) return 1;
     auto& P = g_defs[h - 1]->probes;
     for (size_t i = 0; i < P.size(); ++i) {
         layer[i] = P[i].layer; x[i] = P[i].x; y[i] = P[i].y; net[i] = P[i].net; kind[i] = P[i].kind;
     }
     return 0;
-}
+ LDB_API_CATCH(1) }
 
 // Aggregate. nid[i] = extracted net under probe i (0: no polygon). stats (int64[16]):
 //  0 probes  1 hit  2 missed  3 DEF nets  4 DEF nets probed  5 DEF nets clean (one extracted net,
@@ -465,7 +466,7 @@ int32_t fdef_probes(int32_t h, int32_t* layer, int64_t* x, int64_t* y, int64_t* 
 //  13 probes on layers outside the stack  14 special-net opens  15 special-net shorts
 // prefix != "": writes <prefix>_opens.csv, _shorts.csv, _misses.csv, _names.csv
 int32_t fdef_check(int32_t h, const int64_t* nid, int64_t n_ext, const char* prefix,
-                   const char* layer_names, int64_t* stats) {
+                   const char* layer_names, int64_t* stats) { LDB_API_TRY
     if (h <= 0 || h > (int32_t)g_defs.size() || !g_defs[h - 1]) return 1;
     DefData& d = *g_defs[h - 1];
     auto& P = d.probes;
@@ -610,35 +611,35 @@ int32_t fdef_check(int32_t h, const int64_t* nid, int64_t n_ext, const char* pre
                 " by the stack rule (stated layer + next routing layer)\n";
     if (d.n_polygon_skipped) d.report += "  special-net POLYGONs not probed: " + std::to_string(d.n_polygon_skipped) + "\n";
     return 0;
-}
+ LDB_API_CATCH(1) }
 
 // Label of extracted net e after fdef_check (length; 0 = no DEF net).
-int32_t fdef_label(int32_t h, int64_t e, char* buf, int32_t buflen) {
+int32_t fdef_label(int32_t h, int64_t e, char* buf, int32_t buflen) { LDB_API_TRY
     if (h <= 0 || h > (int32_t)g_defs.size() || !g_defs[h - 1]) return 0;
     auto& L = g_defs[h - 1]->labels;
     if (e <= 0 || e >= (int64_t)L.size()) { copy_str("", buf, buflen); return 0; }
     copy_str(L[e], buf, buflen);
     return (int32_t)std::min<size_t>(L[e].size(), (size_t)buflen - 1);
-}
+ LDB_API_CATCH(0) }
 
-int32_t fdef_report(int32_t h, char* buf, int32_t buflen) {
+int32_t fdef_report(int32_t h, char* buf, int32_t buflen) { LDB_API_TRY
     if (h <= 0 || h > (int32_t)g_defs.size() || !g_defs[h - 1]) return 0;
     copy_str(g_defs[h - 1]->report, buf, buflen);
     return (int32_t)std::min<size_t>(g_defs[h - 1]->report.size(), (size_t)buflen - 1);
-}
+ LDB_API_CATCH(0) }
 
-void fdef_close(int32_t h) {
+void fdef_close(int32_t h) { LDB_API_TRY
     if (h > 0 && h <= (int32_t)g_defs.size()) g_defs[h - 1].reset();
-}
+ LDB_API_CATCH_VOID }
 
-int32_t fdef_error(char* buf, int32_t buflen) {
+int32_t fdef_error(char* buf, int32_t buflen) { LDB_API_TRY
     copy_str(g_err, buf, buflen);
     return (int32_t)g_err.size();
-}
+ LDB_API_CATCH(0) }
 
 // Database units per micron of a GDSII (UNITS record) or OASIS (START unit) file, plain or
 // gzip. Returns 0 and sets *dbu, or 1 if the header cannot be read.
-int32_t fdef_layout_dbu(const char* path, double* dbu) {
+int32_t fdef_layout_dbu(const char* path, double* dbu) { LDB_API_TRY
     *dbu = 0;
     gzFile f = gzopen(path, "rb");
     if (!f) return 1;
@@ -701,6 +702,6 @@ int32_t fdef_layout_dbu(const char* path, double* dbu) {
         p += len;
     }
     return 1;
-}
+ LDB_API_CATCH(1) }
 
 }  // extern "C"

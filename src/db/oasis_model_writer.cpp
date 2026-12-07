@@ -1,6 +1,7 @@
 // C API over the streaming OASIS writer: write the in-memory model (ldb_write_oasis,
 // ldb_write_oasis_opts) and the synthetic gear test layout.
 #include "oasis_writer.hpp"
+#include "ldb_guard.hpp"
 #include "layoutdb_internal.hpp"
 #include <algorithm>
 #include <cmath>
@@ -17,7 +18,7 @@ using namespace oasis_writer;
 
 // Synthetic gear with circular cut-outs (sampled curves written as POLYGON
 // records) carrying cell properties: the 3DIC test layout.
-extern "C" int ldb_write_oasis_gear_multigon(const char* out_path, char* errbuf, size_t errbuf_sz) {
+extern "C" int ldb_write_oasis_gear_multigon(const char* out_path, char* errbuf, size_t errbuf_sz) { LDB_API_TRY
     if (errbuf && errbuf_sz) errbuf[0] = '\0';
     Writer w;
     Options o; o.unit = 1000;
@@ -51,13 +52,13 @@ extern "C" int ldb_write_oasis_gear_multigon(const char* out_path, char* errbuf,
     w.end_cell();
     if (!w.close()) { if (errbuf) snprintf(errbuf, errbuf_sz, "%s", w.error().c_str()); return -1; }
     return 0;
-}
+ LDB_API_CATCH_EB(-1, errbuf, errbuf_sz) }
 
-extern "C" void ldb_oasis_write_opts_default(ldb_oasis_write_opts_t* o) {
+extern "C" void ldb_oasis_write_opts_default(ldb_oasis_write_opts_t* o) { LDB_API_TRY
     if (!o) return;
     o->strict = 1; o->cblock_kb = 4096; o->repetitions = 1; o->validation = 1;
     o->reencode = 0; o->independent_cblocks = 0; o->deflate_level = 6;
-}
+ LDB_API_CATCH_VOID }
 
 // Write the in-memory model. A file read from OASIS is written back byte for byte unless
 // reencode is set; otherwise the model is encoded with the streaming writer: placements
@@ -65,15 +66,18 @@ extern "C" void ldb_oasis_write_opts_default(ldb_oasis_write_opts_t* o) {
 // boxes, grouped per layer with rectangle arrays found by RectArrays; cell and file
 // properties (standard S_* ones are regenerated, not copied).
 extern "C" int ldb_write_oasis_opts(const ldb_file_t* fh, const char* out_path, const ldb_oasis_write_opts_t* po,
-                                    char* errbuf, size_t errbuf_sz) {
+                                    char* errbuf, size_t errbuf_sz) { LDB_API_TRY
     auto* f = (const LdbFile*)fh; if (errbuf && errbuf_sz) errbuf[0] = '\0';
     if (!f) { if (errbuf) snprintf(errbuf, errbuf_sz, "null"); return -1; }
     ldb_oasis_write_opts_t def; ldb_oasis_write_opts_default(&def);
     const ldb_oasis_write_opts_t& o = po ? *po : def;
-    if (f->format == 2 && !f->oasis_raw.empty() && !o.reencode) {
+    const uint8_t* raw = !f->oasis_raw.empty() ? f->oasis_raw.data()
+                       : (f->oasis_raw_from_map && f->map) ? (const uint8_t*)f->map : nullptr;
+    const size_t raw_n = !f->oasis_raw.empty() ? f->oasis_raw.size() : f->size;
+    if (f->format == 2 && raw && !o.reencode) {
         FILE* fp = fopen(out_path, "wb");
         if (!fp) { if (errbuf) snprintf(errbuf, errbuf_sz, "open for write failed"); return -1; }
-        const bool ok = fwrite(f->oasis_raw.data(), 1, f->oasis_raw.size(), fp) == f->oasis_raw.size();
+        const bool ok = fwrite(raw, 1, raw_n, fp) == raw_n;
         fclose(fp);
         if (!ok) { if (errbuf) snprintf(errbuf, errbuf_sz, "write failed"); return -1; }
         return 0;
@@ -158,8 +162,8 @@ extern "C" int ldb_write_oasis_opts(const ldb_file_t* fh, const char* out_path, 
     }
     if (!w.close()) return fail();
     return 0;
-}
+ LDB_API_CATCH_EB(-1, errbuf, errbuf_sz) }
 
-extern "C" int ldb_write_oasis(const ldb_file_t* fh, const char* out_path, char* errbuf, size_t errbuf_sz) {
+extern "C" int ldb_write_oasis(const ldb_file_t* fh, const char* out_path, char* errbuf, size_t errbuf_sz) { LDB_API_TRY
     return ldb_write_oasis_opts(fh, out_path, nullptr, errbuf, errbuf_sz);
-}
+ LDB_API_CATCH_EB(-1, errbuf, errbuf_sz) }

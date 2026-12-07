@@ -1,4 +1,5 @@
 #include "flat_xform.hpp"
+#include "ldb_guard.hpp"
 #include <unordered_set>
 #include "layoutdb_internal.hpp"
 #include "compact_boxes.hpp"
@@ -14,6 +15,34 @@
 #include <functional>
 #include <string>
 #include <vector>
+#include <atomic>
+#include <spawn.h>
+#include <sys/wait.h>
+
+extern char** environ;
+
+// ---------------------------------------------------------------- last error (C API barrier)
+static thread_local std::string g_last_error;
+void ldb_set_last_error(const char* msg) { try { g_last_error = msg ? msg : ""; } catch (...) {} }
+extern "C" const char* ldb_last_error(void) { return g_last_error.c_str(); }
+
+// Directory for temporary files: $TMPDIR, else /tmp.
+static std::string ldb_tmpdir() {
+    const char* t = getenv("TMPDIR");
+    std::string d = (t && *t) ? t : "/tmp";
+    while (d.size() > 1 && d.back() == '/') d.pop_back();
+    return d;
+}
+// Create a unique temporary file (mkstemps) "<tmpdir>/<stem>XXXXXX<suffix>"; returns its fd
+// (open for writing, mode 0600) and the path, or -1.
+static int ldb_mktemp(const char* stem, const char* suffix, std::string& path) {
+    std::string t = ldb_tmpdir() + "/" + stem + "XXXXXX" + suffix;
+    std::vector<char> buf(t.begin(), t.end()); buf.push_back('\0');
+    int fd = ::mkstemps(buf.data(), (int)strlen(suffix));
+    if (fd < 0) return -1;
+    path.assign(buf.data());
+    return fd;
+}
 
 static bool map_file(LdbFile* f, const char* path, char* errbuf, size_t errbuf_sz) {
     f->fd = ::open(path, O_RDONLY);
@@ -38,18 +67,18 @@ bool parse_gdsii(LdbFile* f);
 int parse_oasis_stream(LdbFile* f, ldb_box_cb cb, void* ud);
 bool parse_oasis(LdbFile* f);
 
-static std::string make_spill_path(size_t idx){
-    static int seq = 0;
-    char buf[256];
-    snprintf(buf, sizeof(buf), "/tmp/ldb_boxes_%d_%d_%zu.bin", (int)getpid(), seq++, idx);
-    return std::string(buf);
-}
-
 static bool spill_compact_to_disk(LdbCell& c, size_t idx){
     if(c.boxes_compact.empty()) return false;
-    std::string path = make_spill_path(idx);
-    FILE* fp = fopen(path.c_str(), "wb");
-    if(!fp) return false;
+    // unique, unpredictable name (mkstemps) under $TMPDIR; the sequence number is atomic so
+    // concurrent opens in one process never share a stem either
+    static std::atomic<unsigned> seq{0};
+    char stem[96];
+    snprintf(stem, sizeof stem, "ldb_boxes_%d_%u_%zu_", (int)getpid(), seq.fetch_add(1), idx);
+    std::string path;
+    int fd = ldb_mktemp(stem, ".bin", path);
+    if(fd < 0) return false;
+    FILE* fp = fdopen(fd, "wb");
+    if(!fp){ ::close(fd); ::unlink(path.c_str()); return false; }
     size_t n = fwrite(c.boxes_compact.data(), 1, c.boxes_compact.size(), fp);
     fclose(fp);
     if(n != c.boxes_compact.size()){ ::unlink(path.c_str()); return false; }
@@ -129,18 +158,32 @@ static std::string find_klayout(){
     return "";
 }
 
+// Run KLayout in batch mode to convert `in` to `out`. No shell is involved: the program and
+// its arguments go to posix_spawnp as an argv vector, so paths with quotes, blanks or `$(...)`
+// are passed verbatim. The Ruby script is a mkstemps file under $TMPDIR; KLayout's output
+// goes to /dev/null.
 static bool run_klayout_convert(const std::string& kl, const char* in, const std::string& out){
-    // Write a tiny ruby script
-    char rbpath[256];
-    snprintf(rbpath, sizeof(rbpath), "/tmp/ldb_kl_%d.rb", (int)getpid());
-    FILE* fp = fopen(rbpath, "w");
-    if(!fp) return false;
-    fprintf(fp, "layout = RBA::Layout.new\nlayout.read($in)\nlayout.write($out)\n");
-    fclose(fp);
-    std::string cmd = "\"" + kl + "\" -zz -rd in=\"" + std::string(in) + "\" -rd out=\"" + out + "\" -r " + rbpath + " >/tmp/ldb_kl_out.log 2>&1";
-    int rc = system(cmd.c_str());
-    ::unlink(rbpath);
-    return rc == 0 && file_exists(out.c_str());
+    std::string rbpath;
+    int fd = ldb_mktemp("ldb_kl_", ".rb", rbpath);
+    if(fd < 0) return false;
+    static const char script[] = "layout = RBA::Layout.new\nlayout.read($in)\nlayout.write($out)\n";
+    const bool wrote = ::write(fd, script, sizeof(script) - 1) == (ssize_t)(sizeof(script) - 1);
+    ::close(fd);
+    if(!wrote){ ::unlink(rbpath.c_str()); return false; }
+    const std::string a_in = std::string("in=") + in, a_out = "out=" + out;
+    std::vector<char*> argv = { (char*)kl.c_str(), (char*)"-zz", (char*)"-rd", (char*)a_in.c_str(),
+                                (char*)"-rd", (char*)a_out.c_str(), (char*)"-r", (char*)rbpath.c_str(), nullptr };
+    posix_spawn_file_actions_t fa;
+    posix_spawn_file_actions_init(&fa);
+    posix_spawn_file_actions_addopen(&fa, 1, "/dev/null", O_WRONLY, 0);
+    posix_spawn_file_actions_adddup2(&fa, 1, 2);
+    pid_t pid = 0;
+    const int rc = posix_spawnp(&pid, kl.c_str(), &fa, nullptr, argv.data(), environ);
+    posix_spawn_file_actions_destroy(&fa);
+    int status = -1;
+    if(rc == 0){ while(::waitpid(pid, &status, 0) < 0 && errno == EINTR) {} }
+    ::unlink(rbpath.c_str());
+    return rc == 0 && WIFEXITED(status) && WEXITSTATUS(status) == 0 && file_exists(out.c_str());
 }
 
 static ldb_file_t* do_open_native(const char* path, const ldb_open_opts_t* opts, char* errbuf, size_t errbuf_sz) {
@@ -182,10 +225,12 @@ static ldb_file_t* do_open(const char* path, const ldb_open_opts_t* opts, char* 
     if(fmt == 2 && use_kl && use_kl[0] && use_kl[0] != '0'){
         std::string kl = find_klayout();
         if(!kl.empty()){
-            char outgds[256];
-            snprintf(outgds, sizeof(outgds), "/tmp/ldb_conv_%d.gds", (int)getpid());
+            std::string outgds_s;
+            const int ofd0 = ldb_mktemp("ldb_conv_", ".gds", outgds_s);
+            if(ofd0 >= 0) ::close(ofd0);
+            const char* outgds = outgds_s.c_str();
             // try conversion (works when klayout executable resolves)
-            bool conv = run_klayout_convert(kl, path, outgds);
+            bool conv = ofd0 >= 0 && run_klayout_convert(kl, path, outgds);
             if(!conv && kl.find('/') == std::string::npos){
                 // try common absolute paths if PATH lookup failed
                 const char* abs = "/Applications/KLayout/klayout.app/Contents/MacOS/klayout";
@@ -225,21 +270,26 @@ static ldb_file_t* do_open(const char* path, const ldb_open_opts_t* opts, char* 
                 }
                 // fall through to native on parse failure
             }
+            if(ofd0 >= 0) ::unlink(outgds);
             // fall through to native if conversion unavailable/failed
         }
     }
     return do_open_native(path, opts, errbuf, errbuf_sz);
 }
 
-extern "C" ldb_file_t* ldb_open(const char* path, char* errbuf, size_t errbuf_sz) {
-    return do_open(path, nullptr, errbuf, errbuf_sz);
-}
+extern "C" ldb_file_t* ldb_open(const char* path, char* errbuf, size_t errbuf_sz) { LDB_API_TRY
+    ldb_file_t* r = do_open(path, nullptr, errbuf, errbuf_sz);
+    if (!r) ldb_set_last_error(errbuf && errbuf_sz ? errbuf : "open failed");
+    return r;
+ LDB_API_CATCH_EB(nullptr, errbuf, errbuf_sz) }
 
-extern "C" ldb_file_t* ldb_open_opts(const char* path, const ldb_open_opts_t* opts, char* errbuf, size_t errbuf_sz) {
-    return do_open(path, opts, errbuf, errbuf_sz);
-}
+extern "C" ldb_file_t* ldb_open_opts(const char* path, const ldb_open_opts_t* opts, char* errbuf, size_t errbuf_sz) { LDB_API_TRY
+    ldb_file_t* r = do_open(path, opts, errbuf, errbuf_sz);
+    if (!r) ldb_set_last_error(errbuf && errbuf_sz ? errbuf : "open failed");
+    return r;
+ LDB_API_CATCH_EB(nullptr, errbuf, errbuf_sz) }
 
-extern "C" int ldb_attach_library(ldb_file_t* fh, ldb_file_t* libh) {
+extern "C" int ldb_attach_library(ldb_file_t* fh, ldb_file_t* libh) { LDB_API_TRY
     auto* f = (LdbFile*)fh;
     auto* lib = (LdbFile*)libh;
     if (!f || !lib || f == lib) return -1;
@@ -253,9 +303,9 @@ extern "C" int ldb_attach_library(ldb_file_t* fh, ldb_file_t* libh) {
     }
     f->external_libs.push_back(lib);
     return 0;
-}
+ LDB_API_CATCH(-1) }
 
-extern "C" void ldb_close(ldb_file_t* fh) {
+extern "C" void ldb_close(ldb_file_t* fh) { LDB_API_TRY
     auto* f = (LdbFile*)fh; if(!f) return;
     if (f->map && f->map!=MAP_FAILED) ::munmap(f->map, f->size);
     if (f->fd >= 0) ::close(f->fd);
@@ -265,36 +315,37 @@ extern "C" void ldb_close(ldb_file_t* fh) {
         }
     }
     delete f;
-}
-extern "C" int ldb_format(const ldb_file_t* fh){ return ((const LdbFile*)fh)->format; }
-extern "C" int ldb_is_strict(const ldb_file_t* fh){ return (fh && ((const LdbFile*)fh)->strict_mode) ? 1 : 0; }
+ LDB_API_CATCH_VOID }
+extern "C" int ldb_format(const ldb_file_t* fh){ LDB_API_TRY return ((const LdbFile*)fh)->format;  LDB_API_CATCH(0) }
+extern "C" int ldb_is_strict(const ldb_file_t* fh){ LDB_API_TRY return (fh && ((const LdbFile*)fh)->strict_mode) ? 1 : 0;  LDB_API_CATCH(0) }
 
-extern "C" int ldb_extent_whole(ldb_file_t* fh, ldb_extent_t* out) {
+extern "C" int ldb_extent_whole(ldb_file_t* fh, ldb_extent_t* out) { LDB_API_TRY
     auto* f=(LdbFile*)fh; if(!f||!out) return -1;
     ldb_extent_t e{0,0,0,0,0};
     for (auto& c: f->cells) ldb_extent_merge(e, c.cell_ext);
     *out = e; return e.valid?0:1;
-}
+ LDB_API_CATCH(-1) }
 
-extern "C" int ldb_extent_by_cell_layer(ldb_file_t* fh, ldb_cell_layer_cb cb, void* ud) {
+extern "C" int ldb_extent_by_cell_layer(ldb_file_t* fh, ldb_cell_layer_cb cb, void* ud) { LDB_API_TRY
     auto* f=(LdbFile*)fh; if(!f||!cb) return -1;
     for (auto& c: f->cells) {
         for (auto& kv: c.layer_ext) cb(ud, c.name.c_str(), kv.first.first, kv.first.second, kv.second);
     }
     return 0;
-}
+ LDB_API_CATCH(-1) }
 
 static void print_tree(LdbFile* f, const std::string& name, FILE* out, std::set<std::string>& visiting, int depth) {
     for(int i=0;i<depth;i++) fprintf(out,"  ");
     fprintf(out, "%s\n", name.c_str());
     auto it=f->cell_index.find(name); if(it==f->cell_index.end()) return;
     if (visiting.count(name)) return;
+    ldb_limits::check_depth(visiting.size(), "ldb_print_hierarchy", name);
     visiting.insert(name);
     for (auto& ch: f->cells[it->second].refs) print_tree(f,ch,out,visiting,depth+1);
     visiting.erase(name);
 }
 
-extern "C" int ldb_print_hierarchy(ldb_file_t* fh, void* out_fp) {
+extern "C" int ldb_print_hierarchy(ldb_file_t* fh, void* out_fp) { LDB_API_TRY
     auto* f=(LdbFile*)fh; FILE* out=(FILE*)out_fp; if(!f||!out) return -1;
     std::map<std::string,int> indeg;
     for(auto& c:f->cells) { indeg[c.name]; for(auto&r:c.refs) indeg[r]++; }
@@ -303,24 +354,24 @@ extern "C" int ldb_print_hierarchy(ldb_file_t* fh, void* out_fp) {
     for(auto& c:f->cells) if(indeg[c.name]==0){ print_tree(f,c.name,out,visiting,0); any=true; }
     if(!any) for(auto& c:f->cells){ print_tree(f,c.name,out,visiting,0); }
     return 0;
-}
+ LDB_API_CATCH(-1) }
 
-extern "C" int ldb_print_propnames(ldb_file_t* fh, void* out_fp) {
+extern "C" int ldb_print_propnames(ldb_file_t* fh, void* out_fp) { LDB_API_TRY
     auto* f=(LdbFile*)fh; FILE* out=(FILE*)out_fp; if(!f||!out) return -1;
     for (auto& kv: f->propnames) fprintf(out, "%d\t%s\n", kv.first, kv.second.c_str());
     return 0;
-}
+ LDB_API_CATCH(-1) }
 
-extern "C" int ldb_iterate_properties(ldb_file_t* fh, ldb_property_cb cb, void* ud) {
+extern "C" int ldb_iterate_properties(ldb_file_t* fh, ldb_property_cb cb, void* ud) { LDB_API_TRY
     auto* f=(LdbFile*)fh; if(!f||!cb) return -1;
     for(auto& p : f->file_properties) cb(ud, p.target_kind, p.cell.c_str(), p.name.c_str(), p.value.c_str());
     for(auto& c : f->cells){
         for(auto& p : c.properties) cb(ud, p.target_kind, p.cell.empty()?c.name.c_str():p.cell.c_str(), p.name.c_str(), p.value.c_str());
     }
     return 0;
-}
+ LDB_API_CATCH(-1) }
 
-extern "C" size_t ldb_memory_bytes(const ldb_file_t* fh){
+extern "C" size_t ldb_memory_bytes(const ldb_file_t* fh){ LDB_API_TRY
     auto* f=(const LdbFile*)fh; if(!f) return 0;
     size_t s = sizeof(LdbFile) + f->mem_bytes_extra;
     for(auto& c: f->cells){
@@ -331,26 +382,30 @@ extern "C" size_t ldb_memory_bytes(const ldb_file_t* fh){
         s += c.properties.size()*sizeof(LdbProperty);
     }
     return s;
-}
+ LDB_API_CATCH(0) }
 
 bool write_gdsii_model(const LdbFile* f, const char* path, std::string& err);   // gdsii.cpp
 
-extern "C" double ldb_dbu_per_micron(const ldb_file_t* fh){ return fh ? ((const LdbFile*)fh)->dbu_per_micron : 0.0; }
+extern "C" double ldb_dbu_per_micron(const ldb_file_t* fh){ LDB_API_TRY return fh ? ((const LdbFile*)fh)->dbu_per_micron : 0.0;  LDB_API_CATCH(0.0) }
 
-extern "C" int ldb_write_gdsii(const ldb_file_t* fh, const char* out_path, char* errbuf, size_t errbuf_sz){
+extern "C" int ldb_write_gdsii(const ldb_file_t* fh, const char* out_path, char* errbuf, size_t errbuf_sz){ LDB_API_TRY
     auto* f=(const LdbFile*)fh; if(errbuf&&errbuf_sz) errbuf[0]='\0';
     if(!f){ if(errbuf) snprintf(errbuf,errbuf_sz,"null"); return -1; }
-    if(f->format!=1 || f->gds_records.empty()){
+    if(f->format!=1 || (f->gds_records.empty() && (f->gds_raw_len == 0 || !f->map))){
         std::string err;
         if(!write_gdsii_model(f, out_path, err)){ if(errbuf) snprintf(errbuf,errbuf_sz,"%s",err.c_str()); return -1; }
         return 0;
     }
     FILE* fp=fopen(out_path,"wb"); if(!fp){ if(errbuf) snprintf(errbuf,errbuf_sz,"open for write failed"); return -1; }
+    if(f->gds_records.empty()){
+        // lossless: the original bytes up to ENDLIB, straight from the file mapping
+        if(fwrite(f->map,1,f->gds_raw_len,fp)!=f->gds_raw_len){ fclose(fp); if(errbuf) snprintf(errbuf,errbuf_sz,"write failed"); return -1; }
+    }
     for(auto& r: f->gds_records){ if(fwrite(r.bytes.data(),1,r.bytes.size(),fp)!=r.bytes.size()){ fclose(fp); if(errbuf) snprintf(errbuf,errbuf_sz,"write failed"); return -1; } }
     fclose(fp); return 0;
-}
+ LDB_API_CATCH_EB(-1, errbuf, errbuf_sz) }
 
-extern "C" int ldb_iterate_boxes(ldb_file_t* fh, ldb_box_cb cb, void* ud){
+extern "C" int ldb_iterate_boxes(ldb_file_t* fh, ldb_box_cb cb, void* ud){ LDB_API_TRY
     auto* f=(LdbFile*)fh; if(!f||!cb) return -1;
     for(auto& c: f->cells){
         if(!c.boxes.empty()){
@@ -362,7 +417,7 @@ extern "C" int ldb_iterate_boxes(ldb_file_t* fh, ldb_box_cb cb, void* ud){
         }
     }
     return 0;
-}
+ LDB_API_CATCH(-1) }
 
 // Top cells (indegree 0) of the file; all cells when there is none (a cycle).
 static std::vector<size_t> ldb_flat_roots(LdbFile* f){
@@ -376,28 +431,41 @@ static std::vector<size_t> ldb_flat_roots(LdbFile* f){
 
 // Walk the hierarchy below `cname` with the composed map `acc` (see flat_xform.hpp): `leaf` is
 // called for every cell reached, with the map of that cell into the root.
+// The cells on the current path (cycle guard and depth); a linear scan is cheaper than a
+// string set for real hierarchies (a few dozen levels) and the depth is capped (LDB_MAX_DEPTH).
+typedef std::vector<const LdbCell*> LdbWalkStack;
+
 template <class Leaf>
-static void ldb_flat_walk(LdbFile* f, const std::string& cname, const ldbflat::Affine& acc,
-                          std::unordered_set<std::string>& on_stack, Leaf& leaf){
-    LdbCell* cp = ldb_find_cell_with_libs(f, cname);
-    if(!cp || on_stack.count(cname)) return;      // missing or cycle guard
-    on_stack.insert(cname);
+static void ldb_flat_walk_cell(LdbFile* f, LdbCell* cp, const ldbflat::Affine& acc,
+                               LdbWalkStack& on_stack, Leaf& leaf){
+    if(!cp) return;                                                   // missing cell
+    for(const LdbCell* s: on_stack) if(s == cp) return;               // cycle guard
+    ldb_limits::check_depth(on_stack.size(), "flatten", cp->name);
+    on_stack.push_back(cp);
     leaf(*cp, acc);
     for(const auto& inst: cp->instances){
+        LdbCell* child = ldb_find_cell_with_libs(f, inst.ref_name);   // resolved once per instance
+        if(!child) continue;
         for(int64_t row=0; row<std::max<int64_t>(1,inst.tr.rows); row++)
             for(int64_t col=0; col<std::max<int64_t>(1,inst.tr.cols); col++)
-                ldb_flat_walk(f, inst.ref_name, ldbflat::compose(acc, ldbflat::from_placement(inst.tr, col, row)), on_stack, leaf);
+                ldb_flat_walk_cell(f, child, ldbflat::compose(acc, ldbflat::from_placement(inst.tr, col, row)), on_stack, leaf);
     }
-    on_stack.erase(cname);
+    on_stack.pop_back();
+}
+
+template <class Leaf>
+static void ldb_flat_walk(LdbFile* f, const std::string& cname, const ldbflat::Affine& acc,
+                          LdbWalkStack& on_stack, Leaf& leaf){
+    ldb_flat_walk_cell(f, ldb_find_cell_with_libs(f, cname), acc, on_stack, leaf);
 }
 
 // Flattened boxes from the top cell(s), labelled with the top cell name. Orthogonal
 // placements are exact; under a non-orthogonal one a box becomes rectangle strips of the
 // rotated rectangle (approximation; ldb_iterate_polygons_flat gives the exact outline).
-extern "C" int ldb_iterate_boxes_flat(ldb_file_t* fh, ldb_box_cb cb, void* ud){
+extern "C" int ldb_iterate_boxes_flat(ldb_file_t* fh, ldb_box_cb cb, void* ud){ LDB_API_TRY
     auto* f=(LdbFile*)fh; if(!f||!cb) return -1;
     int64_t approx = 0;
-    std::unordered_set<std::string> on_stack;
+    LdbWalkStack on_stack;
     std::vector<ldbgeom::Rect> strips;
     for(size_t root: ldb_flat_roots(f)){
         const char* top_cell = f->cells[root].name.c_str();
@@ -425,7 +493,7 @@ extern "C" int ldb_iterate_boxes_flat(ldb_file_t* fh, ldb_box_cb cb, void* ud){
         fprintf(stderr, "WARNING: ldb_iterate_boxes_flat: %lld boxes under non-orthogonal placements "
                 "approximated by rectangle strips\n", (long long)approx);
     return 0;
-}
+ LDB_API_CATCH(-1) }
 
 static void ldb_emit_poly_as_rect(ldb_poly_cb cb, void* ud, const char* cell,
                                   int layer,int datatype,int kind,
@@ -435,7 +503,7 @@ static void ldb_emit_poly_as_rect(ldb_poly_cb cb, void* ud, const char* cell,
     cb(ud, cell, layer, datatype, kind, 4, xs, ys);
 }
 
-extern "C" int ldb_iterate_polygons(ldb_file_t* fh, ldb_poly_cb cb, void* ud){
+extern "C" int ldb_iterate_polygons(ldb_file_t* fh, ldb_poly_cb cb, void* ud){ LDB_API_TRY
     auto* f=(LdbFile*)fh; if(!f||!cb) return -1;
     for(auto& c: f->cells){
         if(!c.polys.empty()){
@@ -456,15 +524,15 @@ extern "C" int ldb_iterate_polygons(ldb_file_t* fh, ldb_poly_cb cb, void* ud){
         }
     }
     return 0;
-}
+ LDB_API_CATCH(-1) }
 
 // Flattened exact shapes from the top cell(s), labelled with the top cell name. Every vertex
 // is mapped by the composed placement map and rounded once (flat_xform.hpp), so rotated,
 // mirrored and magnified placements give the exact transformed outline. Paths (kind 1) are
 // emitted as their outline polygons (ldbflat::path_outline), not as centrelines.
-extern "C" int ldb_iterate_polygons_flat(ldb_file_t* fh, ldb_poly_cb cb, void* ud){
+extern "C" int ldb_iterate_polygons_flat(ldb_file_t* fh, ldb_poly_cb cb, void* ud){ LDB_API_TRY
     auto* f=(LdbFile*)fh; if(!f||!cb) return -1;
-    std::unordered_set<std::string> on_stack;
+    LdbWalkStack on_stack;
     std::vector<int64_t> xs, ys;
     std::vector<std::vector<LdbPoint>> outl;
     for(size_t root: ldb_flat_roots(f)){
@@ -497,19 +565,19 @@ extern "C" int ldb_iterate_polygons_flat(ldb_file_t* fh, ldb_poly_cb cb, void* u
         ldb_flat_walk(f, f->cells[root].name, ldbflat::Affine(), on_stack, leaf);
     }
     return 0;
-}
+ LDB_API_CATCH(-1) }
 
-extern "C" int ldb_iterate_texts(ldb_file_t* fh, ldb_text_cb cb, void* ud) {
+extern "C" int ldb_iterate_texts(ldb_file_t* fh, ldb_text_cb cb, void* ud) { LDB_API_TRY
     auto* f = (LdbFile*)fh; if (!f || !cb) return -1;
     for (auto& c : f->cells)
         for (auto& t : c.texts)
             cb(ud, c.name.c_str(), t.layer, t.texttype, t.x, t.y, t.str.c_str());
     return 0;
-}
+ LDB_API_CATCH(-1) }
 
-extern "C" int ldb_iterate_texts_flat(ldb_file_t* fh, ldb_text_cb cb, void* ud) {
+extern "C" int ldb_iterate_texts_flat(ldb_file_t* fh, ldb_text_cb cb, void* ud) { LDB_API_TRY
     auto* f = (LdbFile*)fh; if (!f || !cb) return -1;
-    std::unordered_set<std::string> on_stack;
+    LdbWalkStack on_stack;
     for (size_t root : ldb_flat_roots(f)) {
         const char* top_cell = f->cells[root].name.c_str();
         auto leaf = [&](LdbCell& c, const ldbflat::Affine& acc) {
@@ -522,12 +590,12 @@ extern "C" int ldb_iterate_texts_flat(ldb_file_t* fh, ldb_text_cb cb, void* ud) 
         ldb_flat_walk(f, f->cells[root].name, ldbflat::Affine(), on_stack, leaf);
     }
     return 0;
-}
+ LDB_API_CATCH(-1) }
 
 // Flat streaming load: OASIS boxes go straight to cb while parsing, no in-memory copy of the
 // geometry. Returns 0 ok, 2 hierarchical file (use ldb_open + ldb_iterate_boxes*),
 // 3 format not supported for streaming (GDSII), -1 error (errbuf).
-extern "C" int ldb_stream_boxes(const char* path, ldb_box_cb cb, void* ud, char* errbuf, size_t errbuf_sz) {
+extern "C" int ldb_stream_boxes(const char* path, ldb_box_cb cb, void* ud, char* errbuf, size_t errbuf_sz) { LDB_API_TRY
     if (errbuf && errbuf_sz) errbuf[0] = '\0';
     auto* f = new LdbFile();
     if (!map_file(f, path, errbuf, errbuf_sz)) { delete f; return -1; }
@@ -539,4 +607,4 @@ extern "C" int ldb_stream_boxes(const char* path, ldb_box_cb cb, void* ud, char*
     }
     ldb_close((ldb_file_t*)f);
     return rc;
-}
+ LDB_API_CATCH_EB(-1, errbuf, errbuf_sz) }

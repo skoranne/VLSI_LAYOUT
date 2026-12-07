@@ -30,6 +30,11 @@ typedef struct {
     uint64_t large_cell_box_threshold; /* if >0, cells with more boxes than this use disk/on-demand storage in LOW_MEMORY mode */
 } ldb_open_opts_t;
 
+/* Message of the last failed call on this thread (every entry point catches C++ exceptions and
+   returns its error value instead; see ldb_guard.hpp). Limits (environment): LDB_MAX_DEPTH
+   (hierarchy depth, default 1000), LDB_MAX_SHAPES (shapes per load, repetitions expanded). */
+const char* ldb_last_error(void);
+
 ldb_file_t* ldb_open(const char* path, char* errbuf, size_t errbuf_sz);
 ldb_file_t* ldb_open_opts(const char* path, const ldb_open_opts_t* opts, char* errbuf, size_t errbuf_sz);
 /* Attach a previously opened layout file as an external cell library for `f`.
