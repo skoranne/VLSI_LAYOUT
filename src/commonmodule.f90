@@ -35,7 +35,7 @@ module CommonModule
   integer                        :: abort_on_assert_zero = 0
   logical                        :: profiling_enabled = .false.
   integer                        :: temporary_layers = K_TEMPORARY_LAYER_MEMORY
-  integer                        :: K_COMPRESSION_METHOD_TO_USE = 1 !> ZLIB
+  integer                        :: K_COMPRESSION_METHOD_TO_USE = 1 !> 1 = SNAPPY (box_codec.f90 COMPRESSION_METHOD_*: 1 snappy, 2 zlib, 3 zstd)
   integer                        :: CODEC_VERSION = 1
   integer(kind=int64), parameter  :: K_FRAME_THRESHOLD = 1024 !> does not make sense to send this to FRAME logic
 

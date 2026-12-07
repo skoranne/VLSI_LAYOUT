@@ -52,24 +52,22 @@ contains
 
   end subroutine populate_grid_from_layer
 
+  !> Only OR is implemented; any other opcode is a clear "not implemented" error (it used to
+  !> run OR and then error stop unconditionally). No caller uses it today.
   module subroutine PerformOperation( gA, gB, gO, opcode )
-    character(len=*), parameter :: functionName = "PerformOperation"
     type(Layer), intent(inout) :: gA, gB, gO
     integer                        :: opcode
 
     select case(opcode)
-    case(K_BOOST_CONTROL_OR)
+    case(int(K_BOOST_CONTROL_OR))
        call CalculateOR( gA, gB, gO )
     case default
-       error stop "ERROR: Unsupported OPCODE"
+       write(*,'(A,I0,A)') 'ERROR: PerformOperation: opcode ', opcode, ' is not implemented (only OR)'
+       error stop 'PerformOperation: opcode not implemented'
     end select
-    
-    
-    error stop "ERROR: Not implemented yet"
   end subroutine PerformOperation
 
   module subroutine populate_gridlayer_from_unit(this, base_layer)
-    character(len=*), parameter :: functionName = "PerformOperation"    
     type(Layer), intent(inout) :: this
     type(GridLayer), intent(inout) :: base_layer
     ! Dummies kept for interface compatibility (silences ifx remark #7712)
