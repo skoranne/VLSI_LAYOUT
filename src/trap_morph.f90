@@ -25,6 +25,7 @@ module TrapMorphModule
   use, intrinsic :: iso_c_binding
   use omp_lib
   use TrapezoidModule
+  use TrapOutCapiModule
   use TrapMergeModule
   use TrapPNumModule
   implicit none
@@ -37,38 +38,6 @@ module TrapMorphModule
      real(real64) :: t_loops = 0.0_real64, t_collar = 0.0_real64, t_bool = 0.0_real64, t_total = 0.0_real64
   end type TrapMorphStats
 
-  interface
-     function ldb_trapset_loops(n, rec, lab, np, stats) result(h) bind(c, name='ldb_trapset_loops')
-       import :: c_ptr, c_int64_t, Trapezoid
-       integer(c_int64_t), value :: n, np
-       type(Trapezoid), intent(in) :: rec(*)
-       integer(c_int64_t), intent(in) :: lab(*)
-       integer(c_int64_t), intent(out) :: stats(*)
-       type(c_ptr) :: h
-     end function ldb_trapset_loops
-     function ldb_trapset_polys(n, rec, stats) result(h) bind(c, name='ldb_trapset_polys')
-       import :: c_ptr, c_int64_t, Trapezoid
-       integer(c_int64_t), value :: n
-       type(Trapezoid), intent(in) :: rec(*)
-       integer(c_int64_t), intent(out) :: stats(*)
-       type(c_ptr) :: h
-     end function ldb_trapset_polys
-     function ldb_trapset_polys_count(h, nvert) result(n) bind(c, name='ldb_trapset_polys_count')
-       import :: c_ptr, c_int64_t
-       type(c_ptr), value :: h
-       integer(c_int64_t), intent(out) :: nvert
-       integer(c_int64_t) :: n
-     end function ldb_trapset_polys_count
-     subroutine ldb_trapset_polys_get(h, poff, xs, ys) bind(c, name='ldb_trapset_polys_get')
-       import :: c_ptr, c_int64_t
-       type(c_ptr), value :: h
-       integer(c_int64_t), intent(out) :: poff(*), xs(*), ys(*)
-     end subroutine ldb_trapset_polys_get
-     subroutine ldb_trapset_polys_free(h) bind(c, name='ldb_trapset_polys_free')
-       import :: c_ptr
-       type(c_ptr), value :: h
-     end subroutine ldb_trapset_polys_free
-  end interface
 
 contains
 

@@ -26,6 +26,7 @@ module TrapPNumModule
   use, intrinsic :: iso_c_binding, only: c_int, c_int32_t, c_int64_t, c_double
   use WideIntModule
   use TrapezoidModule
+  use TrapOutCapiModule
   use CompactLayerModule, only: CompactSortPairs
   implicit none
   private
@@ -56,19 +57,6 @@ module TrapPNumModule
 
   public :: TrapPNum, traps_touch, TrapPolyOutline, TrapRecords
 
-  interface
-     function ldb_trapset_measure(n, rec, lab, np, nvert, holes, perim, stats) result(rc) &
-          bind(c, name='ldb_trapset_measure')
-       import :: c_int, c_int64_t, c_double, Trapezoid
-       integer(c_int64_t), value :: n, np
-       type(Trapezoid), intent(in) :: rec(*)
-       integer(c_int64_t), intent(in) :: lab(*)
-       integer(c_int64_t), intent(out) :: nvert(*), holes(*)
-       real(c_double), intent(out) :: perim(*)
-       integer(c_int64_t), intent(out) :: stats(*)
-       integer(c_int) :: rc
-     end function ldb_trapset_measure
-  end interface
 
 contains
 
