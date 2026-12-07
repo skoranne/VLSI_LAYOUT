@@ -17,13 +17,15 @@
 ! at every seam row, so it does not depend on the band plan). Band results are exact partial sums:
 ! the global census is their sum, identical for any band height, any band order, any host.
 ! Band-local identities checked exactly: OR = AND + NOT + BNOTA, XOR = NOT + BNOTA,
-! A = AND + NOT, B = AND + BNOTA (areas), plus zero anomalies.
+! A = AND + NOT, B = AND + BNOTA (areas), plus zero anomalies (patterns mode sweeps only AND, NOT
+! and BNOTA and derives the other areas, so there only the anomaly count is checked).
 !
 ! No type-bound procedures, no class(): plain types (ifx RTTI hazard, AGENTS.md).
 module ReplTrapModule
   use iso_fortran_env, only: int32, int64, real64
   use iso_c_binding
   use omp_lib
+  use, intrinsic :: ieee_arithmetic, only: ieee_is_finite
   use TrapezoidModule
   use TrapMergeModule
   use WideIntModule
@@ -462,17 +464,25 @@ contains
        if (allocated(res(i)%t)) deallocate(res(i)%t)
     end do
     if (D%memo) R%ninst = D%nmemo
-    if (D%patterns) then                 ! derived areas: the identities hold by construction
+    if (D%patterns) then
+       ! OR, XOR, A and B are not swept in patterns mode: their areas are DEFINED by the identities
+       ! below, so checking the identities here would compare each derived value with its own
+       ! definition (it could never fail; the old code did exactly that). There is no independent
+       ! value to check against without sweeping those ops (A' and B' are the jointly snapped
+       ! operands, whose areas differ from the raw polygon areas), so patterns mode verifies only
+       ! the anomaly count; run without patterns to check the identities.
        R%a2(1) = i128_add(R%a2(2), i128_add(R%a2(3), R%a2(5)))
        R%a2(4) = i128_add(R%a2(3), R%a2(5))
        R%a2(6) = i128_add(R%a2(2), R%a2(3))
        R%a2(7) = i128_add(R%a2(2), R%a2(5))
+    else
+       ! exact band-local identities (areas): OR = AND+NOT+BNOTA, XOR = NOT+BNOTA, A = AND+NOT,
+       ! B = AND+BNOTA; all seven ops were swept independently
+       if (i128_cmp(R%a2(1), i128_add(R%a2(2), i128_add(R%a2(3), R%a2(5)))) /= 0 .or. &
+           i128_cmp(R%a2(4), i128_add(R%a2(3), R%a2(5))) /= 0 .or. &
+           i128_cmp(R%a2(6), i128_add(R%a2(2), R%a2(3))) /= 0 .or. &
+           i128_cmp(R%a2(7), i128_add(R%a2(2), R%a2(5))) /= 0) R%status = max(R%status, 2)
     end if
-    ! exact band-local identities (areas): OR = AND+NOT+BNOTA, XOR = NOT+BNOTA, A = AND+NOT, B = AND+BNOTA
-    if (i128_cmp(R%a2(1), i128_add(R%a2(2), i128_add(R%a2(3), R%a2(5)))) /= 0 .or. &
-        i128_cmp(R%a2(4), i128_add(R%a2(3), R%a2(5))) /= 0 .or. &
-        i128_cmp(R%a2(6), i128_add(R%a2(2), R%a2(3))) /= 0 .or. &
-        i128_cmp(R%a2(7), i128_add(R%a2(2), R%a2(5))) /= 0) R%status = max(R%status, 2)
     if (R%anomalies /= 0) R%status = max(R%status, 2)
     R%secs = omp_get_wtime() - t0
   end subroutine BandRunOne
@@ -567,14 +577,24 @@ contains
   !> (rotated cell rectangles, separating-axis test), so no hot pixel of one instance can touch
   !> another and the array's snap rounding (with instance-relative seams) is the leaf's, translated.
   !> status: 0 ok, 1 instances not disjoint (memo refused).
+  !>
+  !> Only nearby pairs are tested: instance i is bucketed by its offset projected on the two edge
+  !> directions of the rotated rectangle, (u, v) = (o . e1, o . e2), in cells of size
+  !> cu = wu + max(margin, 0) + slack (wu = the rectangle's extent along e1; cv likewise). Two
+  !> instances whose u (or v) cells differ by 2 or more have |du| > cu, so their projections on e1
+  !> are more than margin + slack apart and the pair test below separates them; slack (16 dbu plus
+  !> 1e-6 of the coordinate magnitude) dwarfs the rounding error of the floating-point projections,
+  !> so the skipped pairs are exactly those the all-pairs loop would have passed. The result is the
+  !> same as testing all pairs, in O(ninst log ninst) for any array of disjoint instances.
   subroutine ReplMemoize(D, margin, status)
     type(ReplDesign), intent(inout) :: D
     real(real64), intent(in) :: margin
     integer, intent(out) :: status
-    real(real64) :: qx(4), qy(4), cs, sn, ax(2), ay(2), p0, p1, q0, q1, dd
-    integer(int64) :: i, j
-    integer :: k, m
-    logical :: sep
+    real(real64) :: qx(4), qy(4), cs, sn, ax(2), ay(2), dd, wu, wv, cu, cv, big, slack, u, v
+    integer(int64), allocatable :: iu(:), iv(:), idx(:)
+    integer(int64) :: i, j, a, b, lo, hi, mid, n
+    integer :: k
+    logical :: bucketed
     real(real64), parameter :: PI = 3.14159265358979323846_real64
     status = 0
     cs = cos(D%angle * PI / 180); sn = sin(D%angle * PI / 180)
@@ -585,27 +605,126 @@ contains
        dd = cs*qx(k) - sn*qy(k); qy(k) = sn*qx(k) + cs*qy(k); qx(k) = dd
     end do
     ax = [cs, -sn]; ay = [sn, cs]                       ! the two edge normals of the rotated rectangle
-    do i = 1, D%ninst
-       do j = i + 1, D%ninst
-          sep = .false.
-          do m = 1, 2
-             p0 = huge(p0); p1 = -huge(p1); q0 = huge(q0); q1 = -huge(q1)
-             do k = 1, 4
-                dd = ax(m)*(qx(k) + D%ox(i)) + ay(m)*(qy(k) + D%oy(i)); p0 = min(p0, dd); p1 = max(p1, dd)
-                dd = ax(m)*(qx(k) + D%ox(j)) + ay(m)*(qy(k) + D%oy(j)); q0 = min(q0, dd); q1 = max(q1, dd)
-             end do
-             if (p1 + margin < q0 .or. q1 + margin < p0) sep = .true.
+    n = D%ninst
+    ! bucket sizes along e1 = (ax(1), ay(1)) and e2 = (ax(2), ay(2))
+    wu = maxval(ax(1)*qx + ay(1)*qy) - minval(ax(1)*qx + ay(1)*qy)
+    wv = maxval(ax(2)*qx + ay(2)*qy) - minval(ax(2)*qx + ay(2)*qy)
+    big = maxval(abs(qx)) + maxval(abs(qy)) + abs(margin)
+    if (n > 0) big = big + real(maxval(abs(D%ox(1:n))), real64) + real(maxval(abs(D%oy(1:n))), real64)
+    slack = 16 + 1.0e-6_real64 * big
+    cu = wu + max(margin, 0.0_real64) + slack; cv = wv + max(margin, 0.0_real64) + slack
+    ! all pairs when small, or when the bucket arithmetic is not trustworthy (NaN/inf, huge ratios)
+    bucketed = n >= 32 .and. ieee_is_finite(cu) .and. ieee_is_finite(cv) .and. ieee_is_finite(big)
+    if (bucketed) bucketed = big / cu < 1.0e15_real64 .and. big / cv < 1.0e15_real64
+    if (.not. bucketed) then
+       do i = 1, n
+          do j = i + 1, n
+             if (inst_overlap(D, i, j, qx, qy, ax, ay, margin)) then
+                status = 1; return
+             end if
           end do
-          if (.not. sep) then
-             status = 1; return
-          end if
        end do
-    end do
+    else
+       allocate(iu(n), iv(n), idx(n))
+       do i = 1, n
+          u = (ax(1)*real(D%ox(i), real64) + ay(1)*real(D%oy(i), real64)) / cu
+          v = (ax(2)*real(D%ox(i), real64) + ay(2)*real(D%oy(i), real64)) / cv
+          iu(i) = int(floor(u), int64); iv(i) = int(floor(v), int64); idx(i) = i
+       end do
+       call sort_cells(iu, iv, idx, n)                  ! by (iu, iv); idx = instance
+       do a = 1, n
+          ! same u cell: the following entries with iv <= iv(a) + 1
+          b = a + 1
+          do while (b <= n)
+             if (iu(b) /= iu(a) .or. iv(b) > iv(a) + 1) exit
+             if (inst_overlap(D, idx(a), idx(b), qx, qy, ax, ay, margin)) then
+                status = 1; return
+             end if
+             b = b + 1
+          end do
+          ! next u cell: entries with iv(a) - 1 <= iv <= iv(a) + 1 (first one by binary search)
+          lo = a + 1; hi = n + 1
+          do while (lo < hi)
+             mid = (lo + hi) / 2
+             if (iu(mid) < iu(a) + 1 .or. (iu(mid) == iu(a) + 1 .and. iv(mid) < iv(a) - 1)) then
+                lo = mid + 1
+             else
+                hi = mid
+             end if
+          end do
+          b = lo
+          do while (b <= n)
+             if (iu(b) /= iu(a) + 1 .or. iv(b) > iv(a) + 1) exit
+             if (inst_overlap(D, idx(a), idx(b), qx, qy, ax, ay, margin)) then
+                status = 1; return
+             end if
+             b = b + 1
+          end do
+       end do
+    end if
     D%memo = .true.; D%nmemo = D%ninst
     call move_alloc(D%ox, D%mtx); call move_alloc(D%oy, D%mty)
     allocate(D%ox(1), D%oy(1)); D%ox = 0; D%oy = 0; D%ninst = 1
     call ReplTotalRange(D, D%ymin, D%ymax)
   end subroutine ReplMemoize
+
+  !> Instances i and j (rotated cell rectangles qx/qy at their offsets) are NOT separated with
+  !> margin along either edge normal (separating-axis test; the pair test of ReplMemoize).
+  logical function inst_overlap(D, i, j, qx, qy, ax, ay, margin) result(ov)
+    type(ReplDesign), intent(in) :: D
+    integer(int64), intent(in) :: i, j
+    real(real64), intent(in) :: qx(4), qy(4), ax(2), ay(2), margin
+    real(real64) :: p0, p1, q0, q1, dd
+    integer :: k, m
+    logical :: sep
+    sep = .false.
+    do m = 1, 2
+       p0 = huge(p0); p1 = -huge(p1); q0 = huge(q0); q1 = -huge(q1)
+       do k = 1, 4
+          dd = ax(m)*(qx(k) + D%ox(i)) + ay(m)*(qy(k) + D%oy(i)); p0 = min(p0, dd); p1 = max(p1, dd)
+          dd = ax(m)*(qx(k) + D%ox(j)) + ay(m)*(qy(k) + D%oy(j)); q0 = min(q0, dd); q1 = max(q1, dd)
+       end do
+       if (p1 + margin < q0 .or. q1 + margin < p0) sep = .true.
+    end do
+    ov = .not. sep
+  end function inst_overlap
+
+  !> Sort (iu, iv) lexicographically, idx carried along (bottom-up merge sort, iterative).
+  subroutine sort_cells(iu, iv, idx, n)
+    integer(int64), intent(inout) :: iu(:), iv(:), idx(:)
+    integer(int64), intent(in) :: n
+    integer(int64), allocatable :: u2(:), v2(:), i2(:)
+    integer(int64) :: w, lo, mid, hi, a, b, r
+    logical :: tb
+    if (n < 2) return
+    allocate(u2(n), v2(n), i2(n))
+    w = 1
+    do while (w < n)
+       lo = 1
+       do while (lo + w <= n)
+          mid = lo + w - 1; hi = min(lo + 2 * w - 1, n)
+          a = lo; b = mid + 1; r = lo
+          do while (a <= mid .and. b <= hi)
+             tb = iu(b) < iu(a) .or. (iu(b) == iu(a) .and. iv(b) < iv(a))
+             if (tb) then
+                u2(r) = iu(b); v2(r) = iv(b); i2(r) = idx(b); b = b + 1
+             else
+                u2(r) = iu(a); v2(r) = iv(a); i2(r) = idx(a); a = a + 1
+             end if
+             r = r + 1
+          end do
+          do while (a <= mid)
+             u2(r) = iu(a); v2(r) = iv(a); i2(r) = idx(a); a = a + 1; r = r + 1
+          end do
+          do while (b <= hi)
+             u2(r) = iu(b); v2(r) = iv(b); i2(r) = idx(b); b = b + 1; r = r + 1
+          end do
+          iu(lo:hi) = u2(lo:hi); iv(lo:hi) = v2(lo:hi); idx(lo:hi) = i2(lo:hi)
+          lo = lo + 2 * w
+       end do
+       w = 2 * w
+    end do
+  end subroutine sort_cells
 
   !> The instance footprint: the cell bbox (mirrored, rotated as the leaf), relative to an
   !> instance offset; a convex quad.
