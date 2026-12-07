@@ -35,7 +35,7 @@ contains
   
   pure function stream_size(this) result(nbytes)
     class(BoxByteStream), intent(in) :: this
-    integer                         :: nbytes
+    integer(kind=int64)             :: nbytes   ! int64: streams may exceed 2 GiB
     nbytes = size(this%data, kind=int64)
   end function stream_size
 

@@ -15,7 +15,13 @@
 !               int32 nlayers { int64 len, bytes(len) } * nlayers
 !    response : 'MPRS' int32 status int64 elapsed_us int64 n_out int32 msglen msg(msglen)
 !               int64 len bytes(len)                 (len = 0: no layer returned)
-!  status: 0 ok, 1 unknown op, 2 bad input layer, 3 wrong number of layers.
+!  status: 0 ok, 1 unknown op, 2 bad input layer, 3 wrong number of layers,
+!          4 request too large (the layer bytes are read and discarded, the session goes on).
+!  Limits: one request's layers may total at most MAGPARSER_RPC_MAX_BYTES (default 8 GiB)
+!  and at most half of MemAvailable (/proc/meminfo, when readable). A short read anywhere in
+!  a request aborts the whole request and closes the session (the stream is out of sync).
+!  Module state that a CTR can change for the rest of a run (`var band_boxes`, the band
+!  heal-once switch) is reset before every request (BandResetState).
 !  Ops: PING QUIT | OR OR2 AND AND2 NOT FRAMENOT XOR BOOSTNOT SIZE2 d <topological ops> (2 layers) |
 !       GROW e n w s, SHRINK e [n w s], SIZE d, EXTENT, COPY, MERGE, GRID (1 layer).  Sizes in DBU.
 !  Tiles (the BandExecModule tile manager, driven by cluster/mp/mpcoord.jl for layers above
@@ -31,7 +37,7 @@ module RPCServerModule
   use CompactLayerModule, only: CompactLayer, CompactEncode, CompactPack, CompactRelease
   use CompactWireModule
   use DesignModule
-  use BandExecModule, only: TileApply, TileClip, TileOpCode
+  use BandExecModule, only: TileApply, TileClip, TileOpCode, BandResetState
   use version_mod, only: commit_hash
   implicit none
   private
@@ -69,7 +75,7 @@ module RPCServerModule
   end interface
 
   integer(c_int), parameter :: RPC_VERSION = 1
-  integer(int64), parameter :: MAX_LAYER_BYTES = 8_int64 * 1024_int64**3
+  integer(int64), parameter :: K_DEFAULT_MAX_BYTES = 8_int64 * 1024_int64**3
 
   type :: ByteBuf
      integer(int8), allocatable :: b(:)
@@ -135,6 +141,66 @@ contains
     v = transfer(b, 0_int64)
   end function recv_i64
 
+  !> Read and discard n bytes (an oversized layer), in 1 MiB pieces.
+  logical function drain(n) result(ok)
+    integer(int64), intent(in) :: n
+    integer(int8), allocatable :: tmp(:)
+    integer(int64) :: left, k
+    allocate(tmp(1048576))
+    left = n
+    ok = .true.
+    do while (left > 0 .and. ok)
+       k = min(left, 1048576_int64)
+       ok = recv_raw(tmp, k)
+       left = left - k
+    end do
+  end function drain
+
+  function itoa(v) result(s)
+    integer(int64), intent(in) :: v
+    character(len=:), allocatable :: s
+    character(len=24) :: b
+    write(b, '(I0)') v
+    s = trim(b)
+  end function itoa
+
+  !> Byte budget for one request: MAGPARSER_RPC_MAX_BYTES (default 8 GiB), capped at half of
+  !> MemAvailable when /proc/meminfo is readable.
+  integer(int64) function request_byte_limit() result(lim)
+    character(len=64) :: ev
+    character(len=256) :: line
+    integer :: evlen, evstat, ios, u
+    integer(int64) :: kb
+    lim = K_DEFAULT_MAX_BYTES
+    call get_environment_variable('MAGPARSER_RPC_MAX_BYTES', ev, evlen, evstat)
+    if (evstat == 0 .and. evlen > 0) then
+       read(ev, *, iostat=ios) kb
+       if (ios == 0 .and. kb >= 0) lim = kb
+    end if
+    open(newunit=u, file='/proc/meminfo', status='old', action='read', iostat=ios)
+    if (ios == 0) then
+       do
+          read(u, '(A)', iostat=ios) line
+          if (ios /= 0) exit
+          if (line(1:13) == 'MemAvailable:') then
+             read(line(14:), *, iostat=ios) kb
+             if (ios == 0 .and. kb > 0) lim = min(lim, (kb / 2) * 1024_int64)
+             exit
+          end if
+       end do
+       close(u)
+    end if
+  end function request_byte_limit
+
+  subroutine reply_error(status, msg)
+    integer(int32), intent(in) :: status
+    character(len=*), intent(in) :: msg
+    call send_str('MPRS'); call send_i32(status)
+    call send_i64(0_int64); call send_i64(0_int64)
+    call send_i32(int(len(msg), int32)); call send_str(msg)
+    call send_i64(0_int64)
+  end subroutine reply_error
+
   !--------------------------------------------------------------- server loop
   subroutine RPCServe(endpoint)
     character(len=*), intent(in) :: endpoint
@@ -143,9 +209,10 @@ contains
     integer :: colon, port, ios, toklen, tokstat, i
     integer(int8) :: magic(4), opb(32)
     integer(int32) :: ver, nparam, nl
-    integer(int64) :: params(8), ln
+    integer(int64) :: params(8), ln, total, max_bytes
     type(ByteBuf), allocatable :: inputs(:)
-    logical :: quit
+    logical :: quit, short, too_big
+    integer :: ast
 
     if (rpc_little_endian() /= 1) error stop "RPC: big-endian hosts are not supported"
     colon = index(endpoint, ':', back=.true.)
@@ -170,6 +237,8 @@ contains
           write(*,'(A)') 'RPC: bad request magic, closing'
           exit
        end if
+       ! any short read below means the peer is gone or the stream is out of sync:
+       ! abandon the whole request and the session (never run a half-received request)
        if (.not. recv_i32(ver)) exit
        if (.not. recv_raw(opb, 32_int64)) exit
        op = ''
@@ -178,20 +247,63 @@ contains
           op(i:i) = achar(opb(i))
        end do
        if (.not. recv_i32(nparam)) exit
+       short = .false.
        do i = 1, 8
-          if (.not. recv_i64(params(i))) exit
+          if (.not. recv_i64(params(i))) then
+             short = .true.; exit
+          end if
        end do
+       if (short) exit
        if (.not. recv_i32(nl)) exit
-       if (nl < 0 .or. nl > 8) exit
+       if (nl < 0 .or. nl > 8) then
+          write(*,'(A,I0,A)') 'RPC: bad layer count ', nl, ', closing'
+          exit
+       end if
        if (allocated(inputs)) deallocate(inputs)
        allocate(inputs(nl))
+       max_bytes = request_byte_limit()          ! per request: MemAvailable changes
+       total = 0; too_big = .false.
        do i = 1, nl
-          if (.not. recv_i64(ln)) exit
-          if (ln < 0 .or. ln > MAX_LAYER_BYTES) error stop "RPC: layer too large"
-          allocate(inputs(i)%b(max(ln, 1_int64)))
-          if (.not. recv_raw(inputs(i)%b, ln)) exit
-          if (ln < size(inputs(i)%b, kind=int64)) inputs(i)%b = inputs(i)%b(1:0)   ! zero-length layer
+          if (.not. recv_i64(ln)) then
+             short = .true.; exit
+          end if
+          if (ln < 0) then
+             write(*,'(A)') 'RPC: negative layer length, closing'
+             short = .true.; exit
+          end if
+          if (too_big .or. ln > max_bytes - total) then
+             ! over the limit: drain the bytes to keep the stream in sync, answer status 4
+             too_big = .true.
+             if (.not. drain(ln)) then
+                short = .true.; exit
+             end if
+             allocate(inputs(i)%b(0))
+             cycle
+          end if
+          total = total + ln
+          allocate(inputs(i)%b(ln), stat=ast)
+          if (ast /= 0) then
+             too_big = .true.
+             if (.not. drain(ln)) then
+                short = .true.; exit
+             end if
+             allocate(inputs(i)%b(0))
+             cycle
+          end if
+          if (.not. recv_raw(inputs(i)%b, ln)) then
+             short = .true.; exit
+          end if
        end do
+       if (short) then
+          write(*,'(A)') 'RPC: short read inside a request, closing'
+          exit
+       end if
+       call BandResetState()
+       if (too_big) then
+          call reply_error(4_int32, 'request too large (limit ' // itoa(max_bytes) // &
+               ' bytes; MAGPARSER_RPC_MAX_BYTES / MemAvailable)')
+          cycle
+       end if
        call handle(trim(adjustl(op)), nparam, params, inputs, quit)
     end do
     call rpc_close(sock)
@@ -212,6 +324,7 @@ contains
     logical :: ran
     character(len=:), allocatable :: msg
     integer(K_COORDINATE_KIND) :: iv(4)
+    character(len=128) :: why
 
     call system_clock(t0, rate)
     status = 0; n_out = 0; msg = ''
@@ -226,10 +339,10 @@ contains
     else if (size(inputs) /= need) then
        status = 3; msg = 'wrong number of layers for ' // op
     else
-       ok = load_layer(inputs(1)%b, A)
-       if (ok == 0 .and. need == 2) ok = load_layer(inputs(2)%b, B)
+       ok = load_layer(inputs(1)%b, A, why)
+       if (ok == 0 .and. need == 2) ok = load_layer(inputs(2)%b, B, why)
        if (ok /= 0) then
-          status = 2; msg = 'malformed CompactLayer input'
+          status = 2; msg = 'malformed CompactLayer input: ' // trim(why)
        else
           topo = topo_code(op)
           if (len(op) > 5) then
@@ -250,7 +363,7 @@ contains
           case ('AND2');     call CalculateFrameAND(A, B, C)
           case ('NOT');      call CalculateNOT(A, B, C)
           case ('FRAMENOT'); call CalculateFrameNOT(A, B, C)
-          case ('SIZE');     call CalculateBoostOperation(A, A, C, K_BOOST_CONTROL_SIZE, params(1))
+          case ('SIZE');     call CalculateBoostOperation(A, B, C, K_BOOST_CONTROL_SIZE, params(1))   ! B: empty (not A twice: aliasing)
           case ('SIZE2');    call CalculateBoostOperation(A, B, C, K_BOOST_CONTROL_SIZE, params(1))
           case ('GRID');     call CreateGRID(A, C, 10, 10, 10)
           case ('XOR');      call CalculateBoostOperation(A, B, C, K_BOOST_CONTROL_XOR, 0_int64)
@@ -315,14 +428,16 @@ contains
   end function topo_code
 
   !> CLW1 bytes -> Layer (Box form, R-tree built). 0 ok, else malformed.
-  integer function load_layer(buf, L) result(rc)
+  integer function load_layer(buf, L, why) result(rc)
     integer(int8), intent(in) :: buf(:)
     type(Layer), intent(inout), target :: L
+    character(len=*), intent(out) :: why
     integer(int64) :: nbox
     integer :: st
     rc = 1
+    why = 'zero-length layer'
     if (size(buf) == 0) return
-    call CompactFromWire(buf, L%compact, L%layer_boxes, nbox, st)
+    call CompactFromWire(buf, L%compact, L%layer_boxes, nbox, st, why)
     if (st < 0) return
     if (st == 2) then                              ! raw boxes
        L%n_used = nbox

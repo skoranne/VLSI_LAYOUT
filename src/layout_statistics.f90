@@ -114,7 +114,7 @@ contains
     if (alloc_stat /= 0) then
        print *, "CRITICAL ERROR: Out of Memory during Hash Table Rehash!"
        print *, "Attempted to allocate capacity: ", new_cap
-       stop 1
+       error stop 1
     end if
 
     do i = 1, ht%capacity
@@ -263,7 +263,7 @@ contains
 
        ! Linear probe
        idx = mod(idx, ht%capacity) + 1
-       if (idx == start_idx) stop "Hash table completely full."
+       if (idx == start_idx) error stop "Hash table completely full."
     end do
   end subroutine ht_insert
 

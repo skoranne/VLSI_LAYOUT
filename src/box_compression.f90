@@ -121,10 +121,10 @@ contains
     integer :: istat
     !newsize = max(needed, max(1024_int64, int(size(buf, kind=int64)*1.25), int64))
     newsize = max(needed, size(buf, kind=int64) * 2_int64)
-    write(*,*) 'Enlarging buffer from: ', int(size(buf),kind=int64), ' to: ', newsize
     allocate(tmp(newsize),stat=istat)
     if( istat /= 0 ) then
-       write(*,*) 'Allocation failed: ', newsize, ' istat = ', istat
+       write(*,*) 'ERROR: box stream buffer allocation of ', newsize, ' bytes failed, istat = ', istat
+       error stop 'BoxCompression: out of memory'
     end if
     if (allocated(buf)) then
        tmp(1:size(buf,kind=int64)) = buf
@@ -171,7 +171,7 @@ contains
     ! -----------------------------------------------------------------
     !  Number of boxes (unsigned VLQ)
     ! -----------------------------------------------------------------
-    call vlq_put(int(size(boxes, kind=K_COORDINATE_KIND), int64), stream%data, pos)
+    call vlq_put(size(boxes, kind=int64), stream%data, pos)
 
     prev_x1 = 0_K_COORDINATE_KIND
     prev_y1 = 0_K_COORDINATE_KIND
@@ -179,7 +179,6 @@ contains
     prev_y2 = 0_K_COORDINATE_KIND
 
     do i = 1_int64, size(boxes, kind=int64)
-       if( mod(i, 1000000_int64) == 0_int64 ) write(*,*) 'Writing ',i, ' / ', size(boxes, kind=int64)
        ! ---- delta ----------------------------------------------------
        u = zz_encode( int(boxes(i)%x1, K_COORDINATE_KIND) - int(prev_x1, K_COORDINATE_KIND) )
        call vlq_put(u, stream%data, pos)
@@ -222,7 +221,7 @@ contains
     ! -----------------------------------------------------------------
     !  Number of boxes (unsigned VLQ)
     ! -----------------------------------------------------------------
-    call vlq_put(int(size(boxes, kind=K_COORDINATE_KIND), int64), stream%data, pos)
+    call vlq_put(size(boxes, kind=int64), stream%data, pos)
 
     prev_x1 = 0_K_COORDINATE_KIND
     prev_y1 = 0_K_COORDINATE_KIND

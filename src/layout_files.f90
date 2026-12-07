@@ -27,6 +27,11 @@ module LayoutFilesModule
   use, intrinsic :: iso_c_binding
   use, intrinsic :: iso_fortran_env, only: int32, int64, real64
   use GeometryModule, only: Box
+  ! The ldb_* entry points shared with layoutdb_loader are declared once, in layoutdb_f_api.
+  use layoutdb_f_api, only: c_extent => ldb_extent_c, c_open_opts => ldb_open_opts_c_t, &
+       c_ldb_open_opts => ldb_open_opts_c, c_ldb_close => ldb_close_c, c_ldb_format => ldb_format_c, &
+       c_ldb_is_strict => ldb_is_strict_c, c_ldb_extent_whole_hier => ldb_extent_whole_hier_c, &
+       c_ldb_top_cell_count => ldb_top_cell_count_c, c_ldb_top_cell_name => ldb_top_cell_name_c
   implicit none
   private
 
@@ -127,49 +132,8 @@ module LayoutFilesModule
   end type LayoutSidecar
 
   ! ------------------------------------------------------------------ C interfaces
-  type, bind(C) :: c_extent
-     integer(c_int64_t) :: xmin, ymin, xmax, ymax
-     integer(c_int)     :: valid
-  end type c_extent
-  type, bind(C) :: c_open_opts
-     integer(c_int32_t) :: flags
-     integer(c_int64_t) :: large_cell_box_threshold
-  end type c_open_opts
 
   interface
-     type(c_ptr) function c_ldb_open_opts(path, opts, err, n) bind(C, name='ldb_open_opts')
-       import :: c_ptr, c_char, c_size_t, c_open_opts
-       character(kind=c_char), intent(in) :: path(*)
-       type(c_open_opts), intent(in) :: opts
-       character(kind=c_char), intent(inout) :: err(*)
-       integer(c_size_t), value :: n
-     end function
-     subroutine c_ldb_close(f) bind(C, name='ldb_close')
-       import :: c_ptr
-       type(c_ptr), value :: f
-     end subroutine
-     integer(c_int) function c_ldb_format(f) bind(C, name='ldb_format')
-       import :: c_ptr, c_int
-       type(c_ptr), value :: f
-     end function
-     integer(c_int) function c_ldb_is_strict(f) bind(C, name='ldb_is_strict')
-       import :: c_ptr, c_int
-       type(c_ptr), value :: f
-     end function
-     integer(c_int) function c_ldb_extent_whole_hier(f, top, ext) bind(C, name='ldb_extent_whole_hier')
-       import :: c_ptr, c_int, c_extent
-       type(c_ptr), value :: f, top
-       type(c_extent), intent(out) :: ext
-     end function
-     integer(c_int) function c_ldb_top_cell_count(f) bind(C, name='ldb_top_cell_count')
-       import :: c_ptr, c_int
-       type(c_ptr), value :: f
-     end function
-     type(c_ptr) function c_ldb_top_cell_name(f, i) bind(C, name='ldb_top_cell_name')
-       import :: c_ptr, c_int
-       type(c_ptr), value :: f
-       integer(c_int), value :: i
-     end function
      integer(c_int) function c_ldb_iterate_properties(f, cb, ud) bind(C, name='ldb_iterate_properties')
        import :: c_ptr, c_funptr, c_int
        type(c_ptr), value :: f, ud
@@ -441,7 +405,7 @@ contains
     e = 0
     if (present(valid)) valid = .false.
     if (.not. c_associated(this%h)) return
-    rc = c_ldb_extent_whole_hier(this%h, c_null_ptr, x)
+    rc = c_ldb_extent_whole_hier(this%h, [c_null_char], x)   ! "" = all top cells
     if (rc /= 0 .or. x%valid == 0) return
     e = [x%xmin, x%ymin, x%xmax, x%ymax]
     if (present(valid)) valid = .true.

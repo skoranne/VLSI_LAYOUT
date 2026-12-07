@@ -20,12 +20,13 @@
 !                   int64 packed(npacked) [, int64 sidpack(nsidpack) if wide]
 !    form 2 (raw) : int32 (x1,y1,x2,y2) * n  -- for layers CompactEncode cannot encode
 !  An empty layer is form 1 with n = nshape = nblk = 0.
-!  The per-block MBR index is not transmitted (it is not needed to expand a layer).
+!  The per-block MBR index is not transmitted; CompactFromWire rebuilds it after validating
+!  the whole buffer (CompactValidate), so a received layer supports block-level selection.
 module CompactWireModule
   use iso_fortran_env, only: int8, int32, int64
   use CommonModule, only: K_COORDINATE_KIND
   use GeometryModule, only: Box
-  use CompactLayerModule, only: CompactLayer, CompactRelease, K_CL_BLOCK
+  use CompactLayerModule, only: CompactLayer, CompactRelease, K_CL_BLOCK, CompactValidate
   use GeomBackendModule, only: gb_scheme_known
   implicit none
   private
@@ -167,33 +168,45 @@ contains
 
   !--------------------------------------------------------------- decode
   !> CLW1 bytes -> CompactLayer (form 0/1, status 0) or plain boxes (form 2, status 2).
-  !> status < 0: malformed buffer.
-  subroutine CompactFromWire(buf, cl, boxes, nbox, status)
+  !> status < 0: malformed buffer (-1 header, -2 sizes, -3 content; see CompactValidate).
+  !> Every header field is checked before it is used: counts are compared with the buffer
+  !> length by division (no 16*n overflow), the decoded layer is validated in full
+  !> (CompactValidate: ranges, bit offsets, sorted keys, shape ids) and its per-block MBR
+  !> index, which is not transmitted, is rebuilt. A malformed buffer never crashes the reader;
+  !> cl and boxes are left empty.
+  subroutine CompactFromWire(buf, cl, boxes, nbox, status, why)
     integer(int8), intent(in) :: buf(:)
     type(CompactLayer), intent(inout) :: cl
     type(Box), allocatable, intent(inout) :: boxes(:)
     integer(int64), intent(out) :: nbox
     integer, intent(out) :: status
-    integer(int64) :: p, nshape, nblk, npacked, nsid, wpad, need, i, nb
+    character(len=*), intent(out), optional :: why
+    integer(int64) :: p, nshape, nblk, npacked, nsid, wpad, i, nb, avail
     integer(int32) :: ver, form, flags
+    integer :: vst
+    character(len=128) :: reason
     call CompactRelease(cl)
-    nbox = 0; status = -1
+    nbox = 0; status = -1; reason = 'bad header'
     nb = size(buf, kind=int64)
-    if (nb < K_CLW_HEADER) return
-    if (any(buf(1:4) /= MAGIC)) return
+    if (nb < K_CLW_HEADER) goto 900
+    if (any(buf(1:4) /= MAGIC)) goto 900
     p = 4
     ver = get32(buf, p); form = get32(buf, p); flags = get32(buf, p)
-    if (ver /= 1) return
+    if (ver /= 1) goto 900
+    if (form /= K_CLW_HOT .and. form /= K_CLW_COLD .and. form /= K_CLW_RAW) goto 900
+    if (iand(flags, not(int(z'0000FF01', int32))) /= 0) goto 900     ! unknown flag bits
     cl%n = get64(buf, p); cl%n_input = get64(buf, p); cl%ox = get64(buf, p); cl%oy = get64(buf, p)
     cl%grid = get64(buf, p); cl%cbits = get32(buf, p); cl%sbits = get32(buf, p)
     nshape = get64(buf, p); nblk = get64(buf, p); npacked = get64(buf, p); nsid = get64(buf, p)
     cl%wide = btest(flags, 0)
     cl%scheme = ibits(flags, 8, 8)
-    if (.not. gb_scheme_known(cl%scheme)) return
-    if (cl%n < 0 .or. nshape < 0 .or. nblk < 0 .or. npacked < 0 .or. nsid < 0) return
+    if (.not. gb_scheme_known(cl%scheme)) goto 900
+    if (cl%n < 0 .or. cl%n_input < 0 .or. nshape < 0 .or. nblk < 0 .or. npacked < 0 .or. nsid < 0) goto 900
+    avail = nb - K_CLW_HEADER
+    status = -2; reason = 'counts exceed the buffer'
 
     if (form == K_CLW_RAW) then
-       if (nb < K_CLW_HEADER + 16*cl%n) return
+       if (cl%n > avail / 16) goto 900
        nbox = cl%n
        if (allocated(boxes)) deallocate(boxes)
        allocate(boxes(max(nbox, 1_int64)))
@@ -208,31 +221,38 @@ contains
     end if
 
     if (cl%n == 0) then                       ! empty layer
+       if (nshape /= 0 .or. nblk /= 0) goto 900
        call CompactRelease(cl)
        status = 0
        return
     end if
-    if (nshape < 1 .or. nblk /= (cl%n + K_CL_BLOCK - 1) / K_CL_BLOCK) return
+    if (nshape < 1 .or. nblk /= (cl%n + K_CL_BLOCK - 1) / K_CL_BLOCK) goto 900
+    if (nshape > avail / 8) goto 900
     cl%nblk = nblk
     p = K_CLW_HEADER
-    if (nb < p + 8*nshape) return
     allocate(cl%shape_w(nshape), cl%shape_h(nshape))
     cl%shape_w = transfer(buf(p+1:p+4*nshape), cl%shape_w, nshape); p = p + 4*nshape
     cl%shape_h = transfer(buf(p+1:p+4*nshape), cl%shape_h, nshape); p = p + 4*nshape
+    avail = nb - p
 
     if (form == K_CLW_HOT) then
-       need = p + 8*cl%n
-       if (cl%wide) need = need + 4*cl%n
-       if (nb < need) return
+       if (npacked /= 0 .or. nsid /= 0) goto 900
+       if (cl%wide) then
+          if (cl%n > avail / 12) goto 900
+       else
+          if (cl%n > avail / 8) goto 900
+       end if
        allocate(cl%keys(cl%n))
        cl%keys = transfer(buf(p+1:p+8*cl%n), cl%keys, cl%n); p = p + 8*cl%n
        if (cl%wide) then
           allocate(cl%sid(cl%n))
           cl%sid = transfer(buf(p+1:p+4*cl%n), cl%sid, cl%n)
        end if
-    else if (form == K_CLW_COLD) then
+    else
+       if (.not. cl%wide .and. nsid /= 0) goto 900
+       if (nblk > avail / 17 .or. npacked > avail / 8 .or. nsid > avail / 8) goto 900
        wpad = ((nblk + 7) / 8) * 8
-       if (nb < p + 8*nblk + 8*(nblk + 1) + wpad + 8*npacked + 8*nsid) return
+       if (8*nblk + 8*(nblk + 1) + wpad + 8*npacked + 8*nsid > avail) goto 900
        allocate(cl%blk_base(nblk), cl%blk_bitoff(nblk + 1), cl%blk_width(nblk), cl%packed(max(npacked, 1_int64)))
        cl%blk_base = transfer(buf(p+1:p+8*nblk), cl%blk_base, nblk); p = p + 8*nblk
        cl%blk_bitoff = transfer(buf(p+1:p+8*(nblk+1)), cl%blk_bitoff, nblk + 1); p = p + 8*(nblk + 1)
@@ -245,10 +265,19 @@ contains
           cl%sidpack = 0
           if (nsid > 0) cl%sidpack(1:nsid) = transfer(buf(p+1:p+8*nsid), cl%sidpack, nsid)
        end if
-    else
-       return
+    end if
+    call CompactValidate(cl, vst, reason)
+    if (vst /= 0) then
+       status = -3
+       goto 900
     end if
     status = 0
+    if (present(why)) why = ''
+    return
+900 continue
+    call CompactRelease(cl)
+    nbox = 0
+    if (present(why)) why = reason
   end subroutine CompactFromWire
 
 end module CompactWireModule
