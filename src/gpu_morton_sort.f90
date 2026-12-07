@@ -126,7 +126,20 @@ contains
       integer(c_int32_t) :: rc
       if (N <= 1) return
       rc = magparser_cpu_sort_boxes_morton(c_loc(Boxes(1)), N)
+      if (rc /= 0_c_int32_t) call host_sort_failed(Boxes, N, rc)
    end subroutine SortBoxesHost
+
+   !> The host Morton sort failed (rc /= 0: e.g. its 24 B/box scratch could not be allocated;
+   !> the boxes are untouched then). Fall back to the in-place OMT packing: a valid R-tree order,
+   !> though not the Morton order (box sets and op results are the same; only the order differs).
+   subroutine host_sort_failed(Boxes, N, rc)
+      type(Box), intent(inout) :: Boxes(:)
+      integer(kind=int64), intent(in) :: N
+      integer(c_int32_t), intent(in) :: rc
+      write(*,'(A,I0,A,I0,A)') 'WARNING: host Morton box sort failed (rc=', rc, ', n=', N, &
+           '); packing with omt_pack instead'
+      call omt_pack(Boxes(1:N), K_LEAF_CAPACITY)
+   end subroutine host_sort_failed
 
    !> Direct Sort: Physically sorts the array of Boxes based on Morton Code. Runs on the
    !> device when GpuSortAllowed, otherwise (or if the device call fails) on the host with
@@ -141,6 +154,7 @@ contains
          if (TrySortBoxesDirectGPU(Boxes, N)) return
       end if
       rc = magparser_cpu_sort_boxes_morton(c_loc(Boxes(1)), N)
+      if (rc /= 0_c_int32_t) call host_sort_failed(Boxes, N, rc)
    end subroutine SortBoxesDirect
 
    !> Indirect Sort: Leaves Boxes untouched, returns an array of sorted indices.
@@ -162,232 +176,22 @@ contains
          write(*,'(A,I0,A)') 'WARNING: GPU indirect box sort failed (rc=', rc, '); sorting on the host'
       end if
       rc = magparser_cpu_sort_boxes_morton_indirect(c_loc(Boxes(1)), c_loc(SortedIndices(1)), N)
-
+      if (rc /= 0_c_int32_t) then
+         !> a valid (identity) permutation rather than an undefined one
+         write(*,'(A,I0,A)') 'WARNING: host indirect Morton sort failed (rc=', rc, '); using the identity order'
+         block
+           integer(kind=int64) :: k
+           do k = 1, N
+              SortedIndices(k) = k
+           end do
+         end block
+      end if
    end subroutine SortBoxesIndirect
 
 
-   !> Direct Sort: Physically sorts the array of Boxes based on Morton Code
-   subroutine SortBoxesDirectOld(Boxes, N)
-      type(Box), intent(inout) :: Boxes(:)
-      integer(kind=int64), intent(in) :: N
-
-      integer(kind=int64) :: M, I, J, K
-      integer(kind=int64) :: I0, IXJ0
-      logical :: Dir
-
-      ! Device padded arrays (Bitonic sort strictly requires power-of-2 size)
-      type(Box), allocatable :: BoxesPad(:)
-      integer(kind=int64), allocatable :: MortonPad(:)
-
-      integer(kind=int64) :: TempM, CX, CY, MX, MY
-      type(Box) :: TempB
-
-      ! 1. Calculate next power of 2 for Bitonic Sort padding
-      M = 1
-      do while (M < N)
-         M = M * 2
-      end do
-
-      allocate(BoxesPad(M))
-      allocate(MortonPad(M))
-
-      ! Map data to GPU and persist it across all sorting phases
-      !$omp target enter data map(to: Boxes(1:N)) &
-      !$omp map(alloc: BoxesPad(1:M), MortonPad(1:M))
-      ! ==========================================
-      ! PHASE 1: Initialize Pads and Inline Morton
-      ! ==========================================
-      !$omp target teams distribute parallel do private(I, CX, CY, MX, MY)
-      do I = 1, M
-         if (I <= N) then
-            BoxesPad(I) = Boxes(I)
-
-            ! Use center of box for Morton Code (avoiding negative coordinate issues)
-            CX = (BoxesPad(I)%X1 + BoxesPad(I)%X2) / 2
-            CY = (BoxesPad(I)%Y1 + BoxesPad(I)%Y2) / 2
-
-            ! Inline Morton Code generation (Expand X)
-            MX = CX
-            MX = iand(ior(MX, ishft(MX, 16)), MASK1)
-            MX = iand(ior(MX, ishft(MX,  8)), MASK2)
-            MX = iand(ior(MX, ishft(MX,  4)), MASK3)
-            MX = iand(ior(MX, ishft(MX,  2)), MASK4)
-            MX = iand(ior(MX, ishft(MX,  1)), MASK5)
-
-            ! Inline Morton Code generation (Expand Y)
-            MY = CY
-            MY = iand(ior(MY, ishft(MY, 16)), MASK1)
-            MY = iand(ior(MY, ishft(MY,  8)), MASK2)
-            MY = iand(ior(MY, ishft(MY,  4)), MASK3)
-            MY = iand(ior(MY, ishft(MY,  2)), MASK4)
-            MY = iand(ior(MY, ishft(MY,  1)), MASK5)
-
-            ! Interleave
-            MortonPad(I) = ior(ishft(MY, 1), MX)
-         else
-            ! Pad out-of-bounds with maximum possible values
-            BoxesPad(I)%X1 = HUGE(1_K_COORDINATE_KIND)
-            BoxesPad(I)%Y1 = HUGE(1_K_COORDINATE_KIND)
-            BoxesPad(I)%X2 = HUGE(1_K_COORDINATE_KIND)
-            BoxesPad(I)%Y2 = HUGE(1_K_COORDINATE_KIND)
-            MortonPad(I)  = HUGE(1_int64)
-         end if
-      end do
-
-      ! ==========================================
-      ! PHASE 2: Parallel Bitonic Sort
-      ! ==========================================
-      ! Outer loops run on CPU, dispatching lightweight concurrent kernels to GPU.
-      ! This guarantees cross-block synchronization without device-side locks.
-      K = 2
-      do while (K <= M)
-         J = K / 2
-         do while (J > 0)
-
-            !$omp target teams distribute parallel do private(I, I0, IXJ0, Dir, TempM, TempB)
-            do I = 1, M
-               I0 = I - 1
-               IXJ0 = ieor(I0, J)
-
-               if (I0 < IXJ0) then
-                  ! Determine if we are in an ascending or descending bitonic block
-                  Dir = (iand(I0, K) == 0)
-
-                  ! Elegant logical equivalence to handle both asc and desc sorts
-                  if (Dir .eqv. (MortonPad(I) > MortonPad(IXJ0 + 1))) then
-                     ! Swap Morton Codes
-                     TempM = MortonPad(I)
-                     MortonPad(I) = MortonPad(IXJ0 + 1)
-                     MortonPad(IXJ0 + 1) = TempM
-
-                     ! Swap Boxes
-                     TempB = BoxesPad(I)
-                     BoxesPad(I) = BoxesPad(IXJ0 + 1)
-                     BoxesPad(IXJ0 + 1) = TempB
-                  end if
-               end if
-            end do
-
-            J = J / 2
-         end do
-         K = K * 2
-      end do
-
-      ! ==========================================
-      ! PHASE 3: Copy Back Valid Data
-      ! ==========================================
-      !$omp target teams distribute parallel do private(I)
-      do I = 1, N
-         Boxes(I) = BoxesPad(I)
-      end do
-      !$omp target exit data map(release:  Boxes(1:N)) map(delete: BoxesPad(1:M), MortonPad(1:M))    !> leave the boxes on the device
-      !$komp target exit data map(delete: Boxes(1:N), BoxesPad(1:M), MortonPad(1:M))
-
-      deallocate(BoxesPad)
-      deallocate(MortonPad)
-
-   end subroutine SortBoxesDirectOld
 
    !> Indirect Sort: Leaves Boxes untouched, returns an array of sorted indices.
    !> Ideal for keeping massive layout structures in immutable memory.
-   subroutine SortBoxesIndirectOld(Boxes, N, SortedIndices)
-      type(Box), intent(in) :: Boxes(:)
-      integer(kind=int64), intent(in) :: N
-      integer(kind=int64), intent(out) :: SortedIndices(:)
-
-      integer(kind=int64) :: M, I, J, K
-      integer(kind=int64) :: I0, IXJ0
-      logical :: Dir
-
-      integer(kind=int64), allocatable :: IndicesPad(:)
-      integer(kind=int64), allocatable :: MortonPad(:)
-
-      integer(kind=int64) :: TempM, TempIdx, CX, CY, MX, MY
-
-      M = 1
-      do while (M < N)
-         M = M * 2
-      end do
-
-      allocate(IndicesPad(M))
-      allocate(MortonPad(M))
-      !$omp target enter data map(to: Boxes(1:N)) &
-      !$omp map(alloc: SortedIndices(1:N)) map(alloc: IndicesPad(1:M), MortonPad(1:M))
-
-      !$omp target teams distribute parallel do private(I, CX, CY, MX, MY)
-      do I = 1, M
-         if (I <= N) then
-            IndicesPad(I) = I
-
-            CX = (Boxes(I)%X1 + Boxes(I)%X2) / 2
-            CY = (Boxes(I)%Y1 + Boxes(I)%Y2) / 2
-
-            MX = CX
-            MX = iand(ior(MX, ishft(MX, 16)), MASK1)
-            MX = iand(ior(MX, ishft(MX,  8)), MASK2)
-            MX = iand(ior(MX, ishft(MX,  4)), MASK3)
-            MX = iand(ior(MX, ishft(MX,  2)), MASK4)
-            MX = iand(ior(MX, ishft(MX,  1)), MASK5)
-
-            MY = CY
-            MY = iand(ior(MY, ishft(MY, 16)), MASK1)
-            MY = iand(ior(MY, ishft(MY,  8)), MASK2)
-            MY = iand(ior(MY, ishft(MY,  4)), MASK3)
-            MY = iand(ior(MY, ishft(MY,  2)), MASK4)
-            MY = iand(ior(MY, ishft(MY,  1)), MASK5)
-
-            MortonPad(I) = ior(ishft(MY, 1), MX)
-         else
-            IndicesPad(I) = HUGE(1_int64)
-            MortonPad(I)  = HUGE(1_int64)
-         end if
-      end do
-
-      K = 2
-      do while (K <= M)
-         J = K / 2
-         do while (J > 0)
-
-            !$omp target teams distribute parallel do private(I, I0, IXJ0, Dir, TempM, TempIdx)
-            do I = 1, M
-               I0 = I - 1
-               IXJ0 = ieor(I0, J)
-
-               if (I0 < IXJ0) then
-                  Dir = (iand(I0, K) == 0)
-
-                  if (Dir .eqv. (MortonPad(I) > MortonPad(IXJ0 + 1))) then
-                     ! Swap Morton Codes
-                     TempM = MortonPad(I)
-                     MortonPad(I) = MortonPad(IXJ0 + 1)
-                     MortonPad(IXJ0 + 1) = TempM
-
-                     ! Swap Indices
-                     TempIdx = IndicesPad(I)
-                     IndicesPad(I) = IndicesPad(IXJ0 + 1)
-                     IndicesPad(IXJ0 + 1) = TempIdx
-                  end if
-               end if
-            end do
-
-            J = J / 2
-         end do
-         K = K * 2
-      end do
-
-      !$omp target teams distribute parallel do private(I)
-      do I = 1, N
-         SortedIndices(I) = IndicesPad(I)
-      end do
-
-      !$omp target exit data map(from: SortedIndices(1:N)) &
-      !$omp map(release: Boxes(1:N)) map(delete: IndicesPad(1:M), MortonPad(1:M))
-      !> There is a good opportunity to keep the boxes on the GPU, then
-      !> do not delete these here
-      deallocate(IndicesPad)
-      deallocate(MortonPad)
-
-   end subroutine SortBoxesIndirectOld
    subroutine merge_sort_events_gpu(arr)
       ! Note: Removed 'pure' prefix as OpenMP target directives perform
       ! hardware level synchronization and memory allocations.

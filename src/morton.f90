@@ -8,7 +8,7 @@ module MortonSortModule
   use iso_fortran_env, only: int32, int64
   implicit none
   private
-  public :: Box, BoxWithMortonCode, morton_sort_boxes, MortonSort
+  public :: Box, BoxWithMortonCode, morton_sort_boxes, MortonSort, MortonKeyBox, morton2D
 
 
   !-----------------------------------------------------------------
@@ -75,36 +75,68 @@ contains
     type(BoxWithMortonCode), intent(out) :: aux(:)
 
     integer :: i, n_boxes
-    integer(kind=int32) :: cx, cy               ! centre coordinates
     integer(kind=int64) :: mc
 
     n_boxes = size(boxes)
-    !$omp parallel do default(none) shared(boxes, aux, n_boxes) private(i, cx, cy, mc)
+    !$omp parallel do default(none) shared(boxes, aux, n_boxes) private(i, mc)
     do i = 1, n_boxes
-       ! centre of the rectangle (integer division, truncates toward zero)
-       cx = (boxes(i)%x1 + boxes(i)%x2) / 2
-       cy = (boxes(i)%y1 + boxes(i)%y2) / 2
-
-       mc = morton2D(cx, cy)                  ! 64-bit Morton code
+       mc = MortonKeyBox(boxes(i))
        aux(i)%mortonCode = mc
        aux(i)%boxId      = i
     end do
     !$omp end parallel do
   end subroutine build_aux_array
 
+  !> The Morton key of a box, the same order as the C++/Thrust key (gpu_morton.cu morton_key):
+  !>   c = (x1 + x2) / 2 in int64 (the int32 sum overflowed), truncated toward zero;
+  !>   u = c XOR 2**31 (signed -> monotone unsigned 32-bit), interleaved with y in the odd bits.
+  !> The C++ key is an unsigned 64-bit integer; Fortran compares signed int64, so the key is
+  !> returned with its top bit flipped (key XOR 2**63), which maps unsigned order onto signed
+  !> order. Ties (equal centres) may come out in a different order than the stable C++ radix sort.
+  pure function MortonKeyBox(b) result(key)
+    type(Box), intent(in) :: b
+    integer(kind=int64) :: key
+    integer(kind=int64) :: cx, cy
+    cx = ieor( (int(b%x1, int64) + b%x2) / 2_int64, int(z'80000000', int64) )
+    cy = ieor( (int(b%y1, int64) + b%y2) / 2_int64, int(z'80000000', int64) )
+    cx = iand( cx, int(z'FFFFFFFF', int64) )
+    cy = iand( cy, int(z'FFFFFFFF', int64) )
+    key = ieor( morton2D_u32(cx, cy), ishft(1_int64, 63) )
+  end function MortonKeyBox
+
+  !> Interleave two 32-bit unsigned values (held in the low 32 bits of int64).
+  pure function morton2D_u32(xx_in, yy_in) result(code)
+    integer(kind=int64), intent(in) :: xx_in, yy_in
+    integer(kind=int64) :: code, xx, yy
+    xx = xx_in; yy = yy_in
+    xx = IAND( IOR( xx, SHIFTL(xx, 16) ), int(z'0000FFFF0000FFFF', kind=int64) )
+    xx = IAND( IOR( xx, SHIFTL(xx, 8) ),  int(z'00FF00FF00FF00FF', kind=int64) )
+    xx = IAND( IOR( xx, SHIFTL(xx, 4) ),  int(z'0F0F0F0F0F0F0F0F', kind=int64) )
+    xx = IAND( IOR( xx, SHIFTL(xx, 2) ),  int(z'3333333333333333', kind=int64) )
+    xx = IAND( IOR( xx, SHIFTL(xx, 1) ),  int(z'5555555555555555', kind=int64) )
+    yy = IAND( IOR( yy, SHIFTL(yy, 16) ), int(z'0000FFFF0000FFFF', kind=int64) )
+    yy = IAND( IOR( yy, SHIFTL(yy, 8) ),  int(z'00FF00FF00FF00FF', kind=int64) )
+    yy = IAND( IOR( yy, SHIFTL(yy, 4) ),  int(z'0F0F0F0F0F0F0F0F', kind=int64) )
+    yy = IAND( IOR( yy, SHIFTL(yy, 2) ),  int(z'3333333333333333', kind=int64) )
+    yy = IAND( IOR( yy, SHIFTL(yy, 1) ),  int(z'5555555555555555', kind=int64) )
+    code = IOR( xx, SHIFTL(yy, 1) )
+  end function morton2D_u32
+
      !--------------------------------------------------------------------
    !  2‑D Morton (Z‑order) code – interleaves the bits of x and y.
    !  Input  : x, y  – 32‑bit unsigned coordinates (stored in signed int32)
    !  Result : 64‑bit Morton code
    !--------------------------------------------------------------------
+   !  (Raw interleave of two non-negative int32 values; a negative input sign-extends and
+   !  scrambles the high bits: boxes are keyed with MortonKeyBox, which biases by 2**31.)
    pure function morton2D (x, y) result (code)
       integer(kind=int32), intent(in) :: x, y
       integer(kind=int64)             :: code
       integer(kind=int64) :: xx, yy, inter
 
-      ! promote to 64‑bit first
-      xx = int(x, kind=int64)
-      yy = int(y, kind=int64)
+      ! promote to 64‑bit first (low 32 bits: a negative value no longer sign-extends)
+      xx = iand( int(x, kind=int64), int(z'FFFFFFFF', int64) )
+      yy = iand( int(y, kind=int64), int(z'FFFFFFFF', int64) )
 
       ! ----- spread the bits of xx -------------------------------------------------
       xx = IOR( xx, SHIFTL(xx, 16) )

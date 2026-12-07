@@ -25,6 +25,7 @@
 #include <utility>
 #include <memory>
 #include <thread>
+#include <new>
 #if defined(__linux__)
 #include <sched.h>
 #include <unistd.h>
@@ -295,14 +296,38 @@ namespace magparser_sortpolicy
     }
 } // namespace magparser_sortpolicy
 
+// No exception may cross into Fortran: 1 = out of memory, 2 = any other C++ exception.
+// The scratch array is allocated before any box is written, so on failure the boxes are untouched.
 extern "C" int32_t magparser_cpu_sort_boxes_morton(void *h_boxes, int64_t n)
 {
-    magparser_sortpolicy::sort_boxes_morton((magparser_sortpolicy::PBox *)h_boxes, n, nullptr);
+    try
+    {
+        magparser_sortpolicy::sort_boxes_morton((magparser_sortpolicy::PBox *)h_boxes, n, nullptr);
+    }
+    catch (const std::bad_alloc &)
+    {
+        return 1;
+    }
+    catch (...)
+    {
+        return 2;
+    }
     return 0;
 }
 extern "C" int32_t magparser_cpu_sort_boxes_morton_indirect(void *h_boxes, int64_t *h_indices, int64_t n)
 {
-    magparser_sortpolicy::sort_boxes_morton((magparser_sortpolicy::PBox *)h_boxes, n, h_indices);
+    try
+    {
+        magparser_sortpolicy::sort_boxes_morton((magparser_sortpolicy::PBox *)h_boxes, n, h_indices);
+    }
+    catch (const std::bad_alloc &)
+    {
+        return 1;
+    }
+    catch (...)
+    {
+        return 2;
+    }
     return 0;
 }
 
