@@ -13,6 +13,23 @@ submodule (DesignModule) DesignTopoImplModule
 
 contains
 
+  !> Aliasing guard: `X = X op Y` (the output is one of the inputs). The body frees or
+  !> replaces the output while it still reads the inputs, so it computes into a scratch
+  !> layer that is then swapped into the output.
+  module subroutine CalculateTopologicalSelect(input_layer_A, input_layer_B, output_layer, topo_op)
+    type(Layer), intent(inout) :: input_layer_A, input_layer_B
+    type(Layer), intent(inout) :: output_layer
+    integer(kind=int64), intent(in) :: topo_op
+    type(Layer) :: scratch
+    if( LayersAliased( output_layer, input_layer_A ) .or. LayersAliased( output_layer, input_layer_B ) ) then
+       call topo_select_body(input_layer_A, input_layer_B, scratch, topo_op)
+       call swap_layer( output_layer, scratch, .false. )
+       call ClearLayer( scratch )
+    else
+       call topo_select_body(input_layer_A, input_layer_B, output_layer, topo_op)
+    end if
+  end subroutine CalculateTopologicalSelect
+
   !=================================================================
   !  Topological select: select boxes from A by relation to B.
   !  Semantics (box-level, consistent with complement/exclusion chains):
@@ -27,12 +44,14 @@ contains
   !    CUT           : A box has positive-area overlap with B but is not inside any B box
   !    NOT_CUT       : complement of CUT
   !=================================================================
-  module subroutine CalculateTopologicalSelect( input_layer_A, input_layer_B, output_layer, topo_op )
+  subroutine topo_select_body( input_layer_A, input_layer_B, output_layer, topo_op )
     type(Layer), intent(inout) :: input_layer_A, input_layer_B
     type(Layer), intent(inout) :: output_layer
     integer(kind=int64), intent(in) :: topo_op
     integer(kind=int64) :: i, j, k, numA, numB, nthreads, tid, root_idx
-    integer(kind=int64), parameter :: K_DFS_STACK = 256
+    !> DFS stack: the shared CPU bound (rtree.f90 K_RTREE_DFS_STACK, > the proven 226); a push
+    !> beyond it fails loudly (RTreeDfsOverflow), it never skips children silently
+    integer(kind=int64), parameter :: K_DFS_STACK = K_RTREE_DFS_STACK
     integer(kind=int64) :: dfs_stack(K_DFS_STACK)
     integer(kind=int64) :: sp, curr_idx, child_idx, c_end
     logical :: overlap_any, touch_any, inside_any, outside_all, select_it, early_done
@@ -243,10 +262,9 @@ contains
                       childNode = input_layer_B%tree%tree_nodes(child_idx)
                       if (abox%x1 <= childNode%mbr%x2 .and. abox%x2 >= childNode%mbr%x1 .and. &
                           abox%y1 <= childNode%mbr%y2 .and. abox%y2 >= childNode%mbr%y1) then
-                         if (sp < K_DFS_STACK) then
-                            sp = sp + 1
-                            dfs_stack(sp) = child_idx
-                         end if
+                         if (sp >= K_DFS_STACK) call RTreeDfsOverflow('CalculateTopologicalSelect')
+                         sp = sp + 1
+                         dfs_stack(sp) = child_idx
                       end if
                    end do
                 end if
@@ -306,7 +324,7 @@ contains
        output_layer%device_resident = .false.
        output_layer%layerState = LAYER_STATE_HEAL
     end if
-  end subroutine CalculateTopologicalSelect
+  end subroutine topo_select_body
 
   !-----------------------------------------------------------------
   ! Edge-selection topological ops (DE-9IM based for rectilinear layouts).
@@ -322,7 +340,9 @@ contains
     type(Layer), intent(inout) :: output_layer
     integer(kind=int64), intent(in) :: topo_op
     integer(kind=int64) :: i, k, numA, numB, nthreads, tid, root_idx
-    integer(kind=int64), parameter :: K_DFS_STACK = 256
+    !> DFS stack: the shared CPU bound (rtree.f90 K_RTREE_DFS_STACK, > the proven 226); a push
+    !> beyond it fails loudly (RTreeDfsOverflow), it never skips children silently
+    integer(kind=int64), parameter :: K_DFS_STACK = K_RTREE_DFS_STACK
     integer(kind=int64) :: dfs_stack(K_DFS_STACK)
     integer(kind=int64) :: sp, curr_idx, child_idx, c_end
     type(Layer), allocatable :: buffers(:)
@@ -655,7 +675,8 @@ contains
                 ox1=min(ex1,ex2); ox2=max(ex1,ex2); oy1=min(ey1,ey2); oy2=max(ey1,ey2)
                 if( ox1 <= childNode%mbr%x2 .and. ox2 >= childNode%mbr%x1 .and. &
                     oy1 <= childNode%mbr%y2 .and. oy2 >= childNode%mbr%y1 ) then
-                   if( sp < K_DFS_STACK ) then; sp=sp+1; dfs_stack(sp)=child_idx; end if
+                   if( sp >= K_DFS_STACK ) call RTreeDfsOverflow('classify_edge_against_B')
+                   sp=sp+1; dfs_stack(sp)=child_idx
                 end if
              end do
           end if
@@ -698,7 +719,8 @@ contains
           do child_idx=currNode%ChildStart,c_end
              childNode=B%tree%tree_nodes(child_idx)
              if( px >= childNode%mbr%x1 .and. px <= childNode%mbr%x2 .and. py >= childNode%mbr%y1 .and. py <= childNode%mbr%y2 ) then
-                if( sp < K_DFS_STACK ) then; sp=sp+1; dfs_stack(sp)=child_idx; end if
+                if( sp >= K_DFS_STACK ) call RTreeDfsOverflow('classify_point_against_B')
+                sp=sp+1; dfs_stack(sp)=child_idx
              end if
           end do
        end if

@@ -107,6 +107,14 @@ contains
     same_layer = c_associated( pa, pb )
   end function same_layer
 
+  !> Public form of same_layer: the Calculate* routines use it to detect `X = X op Y`
+  !> (output aliasing an input) and then compute into a scratch layer.
+  module function LayersAliased( A, B ) result( aliased )
+    type(Layer), intent(in), target :: A, B
+    logical :: aliased
+    aliased = same_layer( A, B )
+  end function LayersAliased
+
   !> Unpin the device copies pinned by LayerDeviceEnsure (they stay resident for reuse).
   module subroutine LayerDeviceDone( A, B )
     type(Layer), intent(inout), target :: A

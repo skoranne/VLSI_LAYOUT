@@ -105,8 +105,10 @@ contains
                    if (j <= i) cycle 
 
                    targetbox = sorted_boxes(j)
-                   overlapx = max(targetbox%X1, qbox%X1) < min(targetbox%X2, qbox%X2)
-                   overlapy = max(targetbox%Y1, qbox%Y1) < min(targetbox%Y2, qbox%Y2)
+                   !> closed test (touching boxes are connected), the same as production PNUM
+                   !> (PerformMerge / ComputeMergeEdgesGPU); this routine is only used by tests
+                   overlapx = max(targetbox%X1, qbox%X1) <= min(targetbox%X2, qbox%X2)
+                   overlapy = max(targetbox%Y1, qbox%Y1) <= min(targetbox%Y2, qbox%Y2)
 
                    if (overlapx .and. overlapy) then
                       tempBox%X1 = max(qbox%X1, targetbox%X1)
@@ -114,8 +116,9 @@ contains
                       tempBox%X2 = min(qbox%X2, targetbox%X2)
                       tempBox%Y2 = min(qbox%Y2, targetbox%Y2)
 
-                      w = max(0_int32, tempBox%X2 - tempBox%X1) !> TODO: find out how to use K_COORDINATE_KIND
-                      h = max(0_int32, tempBox%Y2 - tempBox%Y1) !> TODO: find out how to use K_COORDINATE_KIND
+                      !> widen before subtracting: x2 - x1 overflows int32 for boxes wider than 2**31
+                      w = real(max(0_int64, int(tempBox%X2, int64) - int(tempBox%X1, int64)), real64)
+                      h = real(max(0_int64, int(tempBox%Y2, int64) - int(tempBox%Y1, int64)), real64)
 
                       if ((w * h) > 0.0_real64) then
                          chunk_area = chunk_area + (w * h)

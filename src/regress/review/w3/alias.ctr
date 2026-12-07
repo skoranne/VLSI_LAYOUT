@@ -1,0 +1,43 @@
+# w3: in-place operations (output layer == an input layer). Each Calculate* routine owned by w3
+# (INTERACT and the other topological selectors, AND, NOT, GROW) now computes into a scratch
+# layer when the output aliases an input. Each in-place result is compared with the same
+# operation into a fresh layer (XOR must be empty).
+program w3_alias
+var temp_folder tmp/
+var temporary_layers 2
+var abort_on_assert_zero 2
+decl design d = ${W3_ROOT}/examples/INV.mag
+decl memory m = nothing
+# INTERACT
+exec run m:aa = d:poly + d:ndiff
+exec run m:bb = d:poly + d:ndiff
+exec run m:refint = m:bb INTERACT d:ndiff
+exec run m:aa = m:aa INTERACT d:ndiff
+exec run m:chkint = m:aa ^ m:refint
+exec run m:nothing = m:chkint ASSERT_ZERO nothing
+# AND (intersection)
+exec run m:pp = d:poly + d:ndiff
+exec run m:qq = d:poly + d:ndiff
+exec run m:refand = m:qq * d:ndiff
+exec run m:pp = m:pp * d:ndiff
+exec run m:chkand = m:pp ^ m:refand
+exec run m:nothing = m:chkand ASSERT_ZERO nothing
+# AND with the aliased operand second
+exec run m:p2 = d:poly + d:ndiff
+exec run m:refand2 = d:ndiff * m:qq
+exec run m:p2 = d:ndiff * m:p2
+exec run m:chkand2 = m:p2 ^ m:refand2
+exec run m:nothing = m:chkand2 ASSERT_ZERO nothing
+# NOT
+exec run m:nn = d:poly + d:ndiff
+exec run m:refnot = m:qq @ d:ndiff
+exec run m:nn = m:nn @ d:ndiff
+exec run m:chknot = m:nn ^ m:refnot
+exec run m:nothing = m:chknot ASSERT_ZERO nothing
+# GROW
+exec run m:gg = d:poly + d:ndiff
+exec run m:refgrow = m:qq GROW nothing 3 3 3 3
+exec run m:gg = m:gg GROW nothing 3 3 3 3
+exec run m:chkgrow = m:gg ^ m:refgrow
+exec run m:nothing = m:chkgrow ASSERT_ZERO nothing
+end

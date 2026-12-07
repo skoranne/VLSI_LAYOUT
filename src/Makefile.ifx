@@ -217,6 +217,13 @@ test_predicates.exe: test_predicates.o $(LIBRARY)
 test_measure.exe: test_measure.o $(LIBRARY)
 	$(FORTRAN_COMPILER) $(FCFLAGS) $^ -o $@ $(LDFLAGS) $(LDLIBS)
 
+# w3 review regressions (src/regress/review/w3/run.sh builds and runs them)
+W3_DIR = regress/review/w3
+test_box_predicates.exe: $(W3_DIR)/test_box_predicates.f90 $(LIBRARY)
+	$(FORTRAN_COMPILER) $(FCFLAGS) $^ -o $@ $(LDFLAGS) $(LDLIBS)
+test_w3_units.exe: $(W3_DIR)/test_w3_units.f90 $(LIBRARY) db/liblayoutdb.a
+	$(FORTRAN_COMPILER) $(FCFLAGS) $(W3_DIR)/test_w3_units.f90 $(LIBRARY) -o $@ $(LDFLAGS) $(LDLIBS)
+
 test_trapmerge.exe: test_trapmerge.o $(LIBRARY)
 	$(FORTRAN_COMPILER) $(FCFLAGS) $^ -o $@ $(LDFLAGS) $(LDLIBS)
 

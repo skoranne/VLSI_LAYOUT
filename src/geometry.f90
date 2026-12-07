@@ -12,9 +12,9 @@ module GeometryModule
 
   public :: Box, sat_coord32, CheckSortOrder, mbr_of_array, CheckBox, quicksort_boxes, box_scale, str_pack, omt_pack, MBRValid, &
        box_not_interact, box_interact, box_area, box_perimeter, calculate_union_area, get_sort_permutation, &
-       calculate_polygon_union_area, PolygonBooleanAND, heal_boxes3, sort_int_array, box_grow, is_square, &
+       calculate_polygon_union_area, PolygonBooleanAND, sort_int_array, box_grow, is_square, &
        calculate_union_area_fast, sort_events, Event, box_area_vectorized, box_grow_directional,&
-       ApplyTransform, box_overlap
+       ApplyTransform, box_overlap, box_not_overlap
   ! Enum-like constants for the sorting axis
   integer(kind=int64), parameter :: AXIS_X = 1
   integer(kind=int64), parameter :: AXIS_Y = 2
@@ -72,7 +72,7 @@ contains
   pure elemental logical function is_square(this)
     type(Box), intent(in) :: this
     is_square = ( (this%x1 < this%x2) .and. (this%y1 < this%y2) .and. &
-                  ((this%x2 - this%x1) == (this%y2 - this%y1)) )
+                  ((int(this%x2,int64) - this%x1) == (int(this%y2,int64) - this%y1)) )
   end function is_square
   pure elemental logical function MBRValid(this)
     type(Box), intent(in) :: this
@@ -95,11 +95,19 @@ contains
     is_eq = .not. box_equal( this, other )
   end function box_not_equal  
   !> Topological functions (non-polymorphic type(Box) for zero descriptor overhead & vectorization)
+  !> Touch semantics of the box predicates (pinned by test_box_predicates.f90):
+  !>   box_overlap      : interiors overlap (positive-area intersection)      x1 < x2' (strict)
+  !>   box_interact     : overlap OR a shared edge segment of positive length; a pure corner
+  !>                      (point) contact does NOT interact
+  !>   box_not_interact : exactly .not. box_interact (so a corner contact is "not interacting")
+  !>   box_not_overlap  : exactly .not. box_overlap
+  !> PNUM connectivity (PerformMerge, ComputeMergeEdgesGPU, FindSingletons*) is closed on both
+  !> axes (<=): boxes that meet only at a corner ARE the same polygon there, as in KLayout's
+  !> merged-polygon semantics for touching corners of a single layer (min-coherence off).
   pure elemental function box_not_interact(this, other) result(retval)
     type(Box), intent(in) :: this, other
     logical :: retval
-    retval = ( ( this%x1 > other%x2) .or. ( this%y1 > other%y2) .or. &
-         ( this%x2 < other%x1) .or. ( this%y2 < other%y1) )
+    retval = .not. box_interact( this, other )
   end function box_not_interact
   pure function box_interact(this, other) result(retval)
     type(Box), intent(in),value :: this, other
@@ -160,13 +168,15 @@ contains
     end do
   end function mbr_of_array
 
+  !> Scale by ascale/bscale in int64 (x*ascale overflowed int32), saturated to the coordinate range.
   pure subroutine box_scale(this, ascale, bscale)
     class(Box), intent(inout) :: this
     integer, intent(in) :: ascale, bscale
-    this%x1 = (this%x1*ascale)/bscale
-    this%x2 = (this%x2*ascale)/bscale
-    this%y1 = (this%y1*ascale)/bscale
-    this%y2 = (this%y2*ascale)/bscale    
+    if( bscale == 0 ) return
+    this%x1 = sat_coord32( (int(this%x1,int64)*ascale)/bscale )
+    this%x2 = sat_coord32( (int(this%x2,int64)*ascale)/bscale )
+    this%y1 = sat_coord32( (int(this%y1,int64)*ascale)/bscale )
+    this%y2 = sat_coord32( (int(this%y2,int64)*ascale)/bscale )
   end subroutine box_scale
   pure elemental subroutine box_grow(this, xgrow, ygrow)
     class(Box), intent(inout) :: this
@@ -184,15 +194,16 @@ contains
     integer(kind=K_COORDINATE_KIND) :: c
     c = int(max(int(-huge(c),int64), min(int(huge(c),int64), v)), K_COORDINATE_KIND)
   end function sat_coord32
+  !> Translate by (x, y) in int64, saturated to the coordinate range. An invalid box is left
+  !> unchanged (it used to `error stop` inside this pure elemental kernel).
   pure elemental subroutine ApplyTransform(this, x, y)
     class(Box), intent(inout) :: this
     integer, intent(in) :: x, y
-    if( .not. this%is_valid() ) error stop "INBOX NOT VALID3"
-    this%x1 = (this%x1+x)
-    this%x2 = (this%x2+x)
-    this%y1 = (this%y1+y)
-    this%y2 = (this%y2+y)
-    if( .not. this%is_valid() ) error stop "OUTBOX NOT VALID4"
+    if( .not. this%is_valid() ) return
+    this%x1 = sat_coord32( int(this%x1,int64) + x )
+    this%x2 = sat_coord32( int(this%x2,int64) + x )
+    this%y1 = sat_coord32( int(this%y1,int64) + y )
+    this%y2 = sat_coord32( int(this%y2,int64) + y )
   end subroutine ApplyTransform
   pure elemental subroutine box_grow_directional(this, gvar1, gvar2, gvar3, gvar4)
     class(Box), intent(inout) :: this
@@ -238,7 +249,7 @@ contains
     type(Box), intent(in) :: b
     real(kind=real64)     :: retval
     if( is_valid(b) ) then
-       retval = real(b%x2 - b%x1,real64) * real(b%y2 - b%y1,real64)
+       retval = real(int(b%x2,int64) - b%x1,real64) * real(int(b%y2,int64) - b%y1,real64)
     else
        retval = 0.0
     end if
@@ -247,7 +258,7 @@ contains
     type(Box), intent(in) :: b
     real(kind=real64)     :: retval
     if( is_valid(b) ) then
-       retval = real(b%x2 - b%x1,real64) * real(b%y2 - b%y1,real64)
+       retval = real(int(b%x2,int64) - b%x1,real64) * real(int(b%y2,int64) - b%y1,real64)
     else
        retval = 0.0
     end if
@@ -256,7 +267,7 @@ contains
     type(Box), intent(in) :: b
     real(kind=real64)     :: retval
     if( MBRValid(b) ) then !> because we can have interaction with line segment overlap
-       retval = 2*real(b%x2 - b%x1) + 2*real(b%y2 - b%y1)
+       retval = 2.0_real64*real(int(b%x2,int64) - b%x1,real64) + 2.0_real64*real(int(b%y2,int64) - b%y1,real64)
     else
        retval = 0.0
     end if
@@ -440,16 +451,16 @@ contains
 
     integer(kind=int64) :: i, j
     type(Box) :: key
-    real :: key_center, current_center
+    integer(kind=int64) :: key_center, current_center   !> 2 x centre, exact (was real32)
 
     do i = left + 1, right
        key = arr(i)
 
        ! Calculate the center of the key element being inserted
        if (axis == AXIS_X) then
-          key_center = (key%x1 + key%x2) * 0.5
+          key_center = (int(key%x1,int64) + key%x2)
        else
-          key_center = (key%y1 + key%y2) * 0.5
+          key_center = (int(key%y1,int64) + key%y2)
        end if
 
        j = i - 1
@@ -457,9 +468,9 @@ contains
        ! Shift elements that are greater than the key to the right
        shift_loop: do while (j >= left)
           if (axis == AXIS_X) then
-             current_center = (arr(j)%x1 + arr(j)%x2) * 0.5
+             current_center = (int(arr(j)%x1,int64) + arr(j)%x2)
           else
-             current_center = (arr(j)%y1 + arr(j)%y2) * 0.5
+             current_center = (int(arr(j)%y1,int64) + arr(j)%y2)
           end if
 
           ! If the sorted element is less than or equal to the key, we found the insertion point
@@ -474,78 +485,6 @@ contains
     end do
 
   end subroutine insertion_sort_boxes
-  recursive subroutine quicksort_boxes_STR_old(arr, left, right, axis)
-    type(Box), intent(inout), dimension(:) :: arr
-    integer(kind=int64), intent(in) :: left, right, axis
-    integer, parameter :: K_SMALL_THRESHOLD = 64 !> 16 was worse than 32
-    integer(kind=int64) :: i, j
-    real :: pivot_center, current_center
-    type(Box) :: temp
-
-    !if (left >= right) return
-    if (right - left <= K_SMALL_THRESHOLD) then
-       if (left < right) call insertion_sort_boxes(arr, left, right, axis)
-       return
-    end if
-    i = left
-    j = right
-
-    ! Calculate the center of the pivot element
-    if (axis == AXIS_X) then
-       pivot_center = (arr((left + right) / 2)%x1 + arr((left + right) / 2)%x2) * 0.5
-    else
-       pivot_center = (arr((left + right) / 2)%y1 + arr((left + right) / 2)%y2) * 0.5
-    end if
-
-    ! Standard Quicksort Partitioning
-    do while (i <= j)
-       ! Get center of element i
-       if (axis == AXIS_X) then
-          current_center = (arr(i)%x1 + arr(i)%x2) * 0.5
-       else
-          current_center = (arr(i)%y1 + arr(i)%y2) * 0.5
-       end if
-
-       do while (current_center < pivot_center)
-          i = i + 1
-          if (axis == AXIS_X) then
-             current_center = (arr(i)%x1 + arr(i)%x2) * 0.5
-          else
-             current_center = (arr(i)%y1 + arr(i)%y2) * 0.5
-          end if
-       end do
-
-       ! Get center of element j
-       if (axis == AXIS_X) then
-          current_center = (arr(j)%x1 + arr(j)%x2) * 0.5
-       else
-          current_center = (arr(j)%y1 + arr(j)%y2) * 0.5
-       end if
-
-       do while (current_center > pivot_center)
-          j = j - 1
-          if (axis == AXIS_X) then
-             current_center = (arr(j)%x1 + arr(j)%x2) * 0.5
-          else
-             current_center = (arr(j)%y1 + arr(j)%y2) * 0.5
-          end if
-       end do
-
-       if (i <= j) then
-          ! Swap
-          temp = arr(i)
-          arr(i) = arr(j)
-          arr(j) = temp
-          i = i + 1
-          j = j - 1
-       end if
-    end do
-
-    ! Recursive calls
-    if (left < j)  call quicksort_boxes_STR_old(arr, left, j, axis)
-    if (i < right) call quicksort_boxes_STR_old(arr, i, right, axis)
-
-  end subroutine quicksort_boxes_STR_old
   !> Fantastic observation that we only need selection not sorting
   subroutine quickselect_boxes_STR(arr, left_in, right_in, k, axis)
     type(Box), intent(inout), dimension(:) :: arr
@@ -554,7 +493,7 @@ contains
     integer(kind=int64), intent(in) :: axis  ! AXIS_X or AXIS_Y
 
     integer(kind=int64) :: left, right, i, j
-    integer(K_COORDINATE_KIND) :: pivot_sum
+    integer(kind=int64) :: pivot_sum   !> 2 x centre in int64: x1 + x2 overflows int32
     type(Box) :: temp
 
     ! Initialize working boundaries
@@ -568,17 +507,17 @@ contains
 
        do while (left < right)
           ! Choose the middle element as the pivot to avoid worst-case $O(N^2)$ on sorted data
-          pivot_sum = arr((left + right) / 2_int64)%x1 + arr((left + right) / 2_int64)%x2
+          pivot_sum = int(arr((left + right) / 2_int64)%x1,int64) + arr((left + right) / 2_int64)%x2
           i = left
           j = right
 
           ! Hoare Partitioning Scheme
           do while (i <= j)
-             do while (arr(i)%x1 + arr(i)%x2 < pivot_sum)
+             do while (int(arr(i)%x1,int64) + arr(i)%x2 < pivot_sum)
                 i = i + 1_int64
              end do
 
-             do while (arr(j)%x1 + arr(j)%x2 > pivot_sum)
+             do while (int(arr(j)%x1,int64) + arr(j)%x2 > pivot_sum)
                 j = j - 1_int64
              end do
 
@@ -611,16 +550,16 @@ contains
     else ! AXIS_Y
 
        do while (left < right)
-          pivot_sum = arr((left + right) / 2_int64)%y1 + arr((left + right) / 2_int64)%y2
+          pivot_sum = int(arr((left + right) / 2_int64)%y1,int64) + arr((left + right) / 2_int64)%y2
           i = left
           j = right
 
           do while (i <= j)
-             do while (arr(i)%y1 + arr(i)%y2 < pivot_sum)
+             do while (int(arr(i)%y1,int64) + arr(i)%y2 < pivot_sum)
                 i = i + 1_int64
              end do
 
-             do while (arr(j)%y1 + arr(j)%y2 > pivot_sum)
+             do while (int(arr(j)%y1,int64) + arr(j)%y2 > pivot_sum)
                 j = j - 1_int64
              end do
 
@@ -651,7 +590,7 @@ contains
 
     integer, parameter :: K_SMALL_THRESHOLD = 64
     integer(kind=int64) :: i, j
-    integer(K_COORDINATE_KIND) :: pivot_sum ! Replaced Real with pure Integer
+    integer(kind=int64) :: pivot_sum   !> 2 x centre in int64: x1 + x2 overflows int32
     type(Box) :: temp
 
     if (right - left <= K_SMALL_THRESHOLD) then
@@ -667,15 +606,15 @@ contains
     ! =======================================================
     if (axis == AXIS_X) then
        ! Use integer addition instead of floating point centers
-       pivot_sum = arr((left + right) / 2)%x1 + arr((left + right) / 2)%x2
+       pivot_sum = int(arr((left + right) / 2)%x1,int64) + arr((left + right) / 2)%x2
 
        do while (i <= j)
           ! No calculations needed, just inline integer checks
-          do while (arr(i)%x1 + arr(i)%x2 < pivot_sum)
+          do while (int(arr(i)%x1,int64) + arr(i)%x2 < pivot_sum)
              i = i + 1
           end do
 
-          do while (arr(j)%x1 + arr(j)%x2 > pivot_sum)
+          do while (int(arr(j)%x1,int64) + arr(j)%x2 > pivot_sum)
              j = j - 1
           end do
 
@@ -690,14 +629,14 @@ contains
 
     else ! AXIS_Y
        ! Exact same logic, but for Y
-       pivot_sum = arr((left + right) / 2)%y1 + arr((left + right) / 2)%y2
+       pivot_sum = int(arr((left + right) / 2)%y1,int64) + arr((left + right) / 2)%y2
 
        do while (i <= j)
-          do while (arr(i)%y1 + arr(i)%y2 < pivot_sum)
+          do while (int(arr(i)%y1,int64) + arr(i)%y2 < pivot_sum)
              i = i + 1
           end do
 
-          do while (arr(j)%y1 + arr(j)%y2 > pivot_sum)
+          do while (int(arr(j)%y1,int64) + arr(j)%y2 > pivot_sum)
              j = j - 1
           end do
 
@@ -1043,304 +982,6 @@ contains
 
   end function calculate_union_area
   !> box_count is the output count, since memory is recycled using move_alloc
-  pure subroutine old_heal_boxes(input_box_count, boxes, output_box_count)
-    integer(kind=int64), intent(in) :: input_box_count    
-    type(Box), allocatable, intent(inout) :: boxes(:)
-    integer(kind=int64), intent(out) :: output_box_count
-    type(Box), allocatable :: healed_boxes(:)
-
-    integer :: n, num_y, i, j
-    type(Event), allocatable :: events(:)
-    integer(kind=K_COORDINATE_KIND), allocatable :: y_vals(:), unique_y(:) ! Assuming 'K' is defined in module
-    integer, allocatable :: lap(:)
-    integer(kind=int64) :: current_x, next_x
-    integer :: j1, j2
-
-    ! --- Variables for Output Collection ---
-    type(Box), allocatable :: temp_boxes(:), resized_boxes(:)
-    integer :: max_boxes
-    logical :: in_segment
-    integer(kind=int64) :: y_start, y_end
-
-    n = input_box_count
-    if (n == 0) then
-       allocate(healed_boxes(0))
-       return
-    end if
-
-    ! 1. Collect and compress Y coordinates
-    allocate(y_vals(2*n))
-    do i = 1, n
-       y_vals(2*i - 1) = min(boxes(i)%y1, boxes(i)%y2)
-       y_vals(2*i)     = max(boxes(i)%y1, boxes(i)%y2)
-    end do
-
-    call sort_int_array(y_vals)
-
-    ! Remove duplicates to create our y-axis segments
-    allocate(unique_y(2*n))
-    num_y = 1
-    unique_y(1) = y_vals(1)
-    do i = 2, 2*n
-       if (y_vals(i) /= unique_y(num_y)) then
-          num_y = num_y + 1
-          unique_y(num_y) = y_vals(i)
-       end if
-    end do
-
-    ! 2. Create Event Queue
-    allocate(events(2*n))
-    do i = 1, n
-       events(2*i - 1)%x          = min(boxes(i)%x1, boxes(i)%x2)
-       events(2*i - 1)%y1         = min(boxes(i)%y1, boxes(i)%y2)
-       events(2*i - 1)%y2         = max(boxes(i)%y1, boxes(i)%y2)
-       events(2*i - 1)%lap_change = 1
-
-       events(2*i)%x              = max(boxes(i)%x1, boxes(i)%x2)
-       events(2*i)%y1             = min(boxes(i)%y1, boxes(i)%y2)
-       events(2*i)%y2             = max(boxes(i)%y1, boxes(i)%y2)
-       events(2*i)%lap_change     = -1
-    end do
-
-    call sort_events(events)
-
-    ! 3. Sweep Line Algorithm
-    allocate(lap(num_y - 1))
-    lap = 0
-
-    ! Initial allocation for output array (dynamically grows if needed)
-    max_boxes = max(100, 4 * n)
-    allocate(temp_boxes(max_boxes))
-    output_box_count = 0
-
-    current_x = int(events(1)%x, int64)
-
-    do i = 1, 2*n
-       next_x = int(events(i)%x, int64)
-
-       ! If the sweep line has moved right, process the active overlapping regions
-       if (next_x > current_x) then
-          in_segment = .false.
-
-          do j = 1, num_y - 1
-             if (lap(j) > 0 .and. .not. in_segment) then
-                ! Start of a newly merged contiguous segment
-                in_segment = .true.
-                y_start = unique_y(j)
-             else if (lap(j) == 0 .and. in_segment) then
-                ! End of the contiguous segment -> Generate a Box
-                in_segment = .false.
-                y_end = unique_y(j)
-
-                output_box_count = output_box_count + 1
-                ! Reallocate if we hit capacity
-                if (output_box_count > max_boxes) then
-                   allocate(resized_boxes(max_boxes * 2))
-                   resized_boxes(1:max_boxes) = temp_boxes
-                   call move_alloc(resized_boxes, temp_boxes)
-                   max_boxes = max_boxes * 2
-                end if
-
-                temp_boxes(output_box_count)%x1 = current_x
-                temp_boxes(output_box_count)%x2 = next_x
-                temp_boxes(output_box_count)%y1 = y_start
-                temp_boxes(output_box_count)%y2 = y_end
-             end if
-          end do
-
-          ! Catch the edge case where the union touches the absolute top boundary
-          if (in_segment) then
-             y_end = unique_y(num_y)
-             output_box_count = output_box_count + 1
-             if (output_box_count > max_boxes) then
-                allocate(resized_boxes(max_boxes * 2))
-                resized_boxes(1:max_boxes) = temp_boxes
-                call move_alloc(resized_boxes, temp_boxes)
-                max_boxes = max_boxes * 2
-             end if
-             temp_boxes(output_box_count)%x1 = current_x
-             temp_boxes(output_box_count)%x2 = next_x
-             temp_boxes(output_box_count)%y1 = y_start
-             temp_boxes(output_box_count)%y2 = y_end
-          end if
-
-          current_x = next_x
-       end if
-
-       ! Update scanline laps with current event
-       j1 = binary_search_y(unique_y, num_y, events(i)%y1)
-       j2 = binary_search_y(unique_y, num_y, events(i)%y2)
-
-       do j = j1, j2 - 1
-          lap(j) = lap(j) + events(i)%lap_change
-       end do
-    end do
-
-    ! 4. Finalize the correctly sized output collection
-    if( output_box_count == 0 ) error stop "PLEASE ANALYZE"
-    if( output_box_count > 0 .and. output_box_count < size(boxes) ) then
-       boxes(1:output_box_count) = temp_boxes(1:output_box_count)
-    else
-       allocate(healed_boxes(output_box_count))
-       if (output_box_count > 0) then
-          healed_boxes(1:output_box_count) = temp_boxes(1:output_box_count)
-       end if
-       call move_alloc(from=healed_boxes, to=boxes)
-    end if
-  end subroutine old_heal_boxes
-  pure subroutine heal_boxes3(input_box_count, boxes, output_box_count)
-    integer(kind=int64), intent(in) :: input_box_count  
-    type(Box), allocatable, intent(inout) :: boxes(:)
-    integer(kind=int64), intent(out) :: output_box_count
-
-    ! Internal variables
-    integer :: n, num_y, i, j
-    type(Event), allocatable :: events(:)
-    integer(kind=K_COORDINATE_KIND), allocatable :: y_vals(:) 
-    integer, allocatable :: lap(:)
-    integer(kind=int64) :: current_x, next_x
-    integer :: j1, j2
-
-    ! Output collection
-    type(Box), allocatable :: temp_boxes(:), resized_boxes(:), healed_boxes(:)
-    integer :: max_boxes
-    logical :: in_segment
-    integer(kind=int64) :: y_start, y_end
-
-    n = input_box_count
-
-    ! --- FIX 1: Properly handle n == 0 ---
-    if (n == 0) then
-       output_box_count = 0
-       allocate(healed_boxes(0))
-       call move_alloc(from=healed_boxes, to=boxes)
-       return
-    end if
-
-    ! 1. Collect, sort, and compress Y coordinates IN-PLACE
-    allocate(y_vals(2*n))
-    do i = 1, n
-       y_vals(2*i - 1) = min(boxes(i)%y1, boxes(i)%y2)
-       y_vals(2*i)     = max(boxes(i)%y1, boxes(i)%y2)
-    end do
-
-    call sort_int_array(y_vals)
-
-    ! --- FIX 2: In-place unique check (eliminates unique_y entirely) ---
-    num_y = 1
-    do i = 2, 2*n
-       if (y_vals(i) /= y_vals(num_y)) then
-          num_y = num_y + 1
-          y_vals(num_y) = y_vals(i)
-       end if
-    end do
-    ! Now y_vals(1:num_y) acts as our unique y-axis boundaries.
-
-    ! 2. Create Event Queue
-    allocate(events(2*n))
-    do i = 1, n
-       events(2*i - 1)%x          = min(boxes(i)%x1, boxes(i)%x2)
-       events(2*i - 1)%y1         = min(boxes(i)%y1, boxes(i)%y2)
-       events(2*i - 1)%y2         = max(boxes(i)%y1, boxes(i)%y2)
-       events(2*i - 1)%lap_change = 1
-
-       events(2*i)%x              = max(boxes(i)%x1, boxes(i)%x2)
-       events(2*i)%y1             = min(boxes(i)%y1, boxes(i)%y2)
-       events(2*i)%y2             = max(boxes(i)%y1, boxes(i)%y2)
-       events(2*i)%lap_change     = -1
-    end do
-
-    call sort_events(events)
-
-    ! 3. Sweep Line Algorithm
-    allocate(lap(num_y - 1))
-    lap = 0
-
-    ! --- FIX 3: Start with a sensible allocation, not 4*n ---
-    max_boxes = max(100, n) 
-    allocate(temp_boxes(max_boxes))
-    output_box_count = 0
-
-    current_x = int(events(1)%x, int64)
-
-    do i = 1, 2*n
-       next_x = int(events(i)%x, int64)
-
-       if (next_x > current_x) then
-          in_segment = .false.
-
-          do j = 1, num_y - 1
-             if (lap(j) > 0 .and. .not. in_segment) then
-                in_segment = .true.
-                y_start = y_vals(j)
-             else if (lap(j) == 0 .and. in_segment) then
-                in_segment = .false.
-                y_end = y_vals(j)
-
-                output_box_count = output_box_count + 1
-
-                ! --- FIX 4: 1.5x scaling to reduce reallocation memory spikes ---
-                if (output_box_count > max_boxes) then
-                   max_boxes = max_boxes + (max_boxes / 2) + 1 
-                   allocate(resized_boxes(max_boxes))
-                   resized_boxes(1:output_box_count-1) = temp_boxes
-                   call move_alloc(resized_boxes, temp_boxes)
-                end if
-
-                temp_boxes(output_box_count)%x1 = current_x
-                temp_boxes(output_box_count)%x2 = next_x
-                temp_boxes(output_box_count)%y1 = y_start
-                temp_boxes(output_box_count)%y2 = y_end
-             end if
-          end do
-
-          ! Catch edge case
-          if (in_segment) then
-             y_end = y_vals(num_y)
-             output_box_count = output_box_count + 1
-
-             if (output_box_count > max_boxes) then
-                max_boxes = max_boxes + (max_boxes / 2) + 1
-                allocate(resized_boxes(max_boxes))
-                resized_boxes(1:output_box_count-1) = temp_boxes
-                call move_alloc(resized_boxes, temp_boxes)
-             end if
-
-             temp_boxes(output_box_count)%x1 = current_x
-             temp_boxes(output_box_count)%x2 = next_x
-             temp_boxes(output_box_count)%y1 = y_start
-             temp_boxes(output_box_count)%y2 = y_end
-          end if
-
-          current_x = next_x
-       end if
-
-       ! Update scanline laps with current event using our compressed y_vals
-       j1 = binary_search_y(y_vals, num_y, events(i)%y1)
-       j2 = binary_search_y(y_vals, num_y, events(i)%y2)
-
-       do j = j1, j2 - 1
-          lap(j) = lap(j) + events(i)%lap_change
-       end do
-    end do
-
-    ! --- FIX 5: Explicitly free internals right before finalizing ---
-    deallocate(events)
-    deallocate(y_vals)
-    deallocate(lap)
-
-    ! 4. Finalize the correctly sized output collection
-    if( output_box_count == 0 ) error stop "PLEASE ANALYZE"
-    if( output_box_count > 0 .and. output_box_count < size(boxes) ) then
-       boxes(1:output_box_count) = temp_boxes(1:output_box_count)
-    else
-       allocate(healed_boxes(output_box_count))
-       if (output_box_count > 0) then
-          healed_boxes(1:output_box_count) = temp_boxes(1:output_box_count)
-       end if
-       call move_alloc(from=healed_boxes, to=boxes)
-    end if
-  end subroutine heal_boxes3
 
   pure function calculate_polygon_union_area(X, Y, poly_start, poly_end) result(area)
     integer(kind=int32), intent(in) :: X(:), Y(:)

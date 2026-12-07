@@ -20,12 +20,16 @@ module RTreeBuilderGPU
   private
 
   public :: prep_boxes, prep_nodes, prep_i64, prep_i8, prep_logical
-  public :: gpu_offload_enabled, ComputeInteractionsGPU, CertifyHealingGPU, &
-       ComputeANDPairsCountGPU, ComputeANDPairsFillGPU, ComputeANDPairsGPU, &
+  public :: gpu_offload_enabled, gpu_offload_mode, ComputeInteractionsGPU, CertifyHealingGPU, &
+       ComputeANDPairsGPU, &
        ComputeTopoSelectGPU, ComputeEdgeSelectGPU, ComputeMergeEdgesGPU, ComputeNOTGPU
 
   integer, parameter :: K_MAX_TREE_DEPTH = 1024
   integer(kind=int64), parameter, public :: K_GPU_MIN_BOXES = 4096_int64
+  !> gpu_offload_mode values; the cache is filled on first use
+  integer, parameter, public :: K_OFFLOAD_UNKNOWN = -1, K_OFFLOAD_OFF = 0, K_OFFLOAD_DEFAULT = 1, &
+       K_OFFLOAD_MANDATORY = 2
+  integer, save :: offload_mode_cache = K_OFFLOAD_UNKNOWN
   !> Per-thread DFS stack depth for R-tree traversal kernels. BuildRTree produces a balanced
   !> tree with fanout <= K_LEAF_CAPACITY (16); a DFS that pops one node and pushes at most 16
   !> children needs at most 1 + 15*L slots for L internal levels. 160 covers L <= 10, i.e.
@@ -113,16 +117,21 @@ contains
   end subroutine first_touch_i8
 
   !> Runtime GPU offload policy:
-  !> - Returns .false. on non-GPU builds, if no OpenMP target device exists, or if OMP_TARGET_OFFLOAD=DISABLED.
-  !> - Returns .true. for any n_work > 0 if OMP_TARGET_OFFLOAD=MANDATORY (ensures small regressions test GPU paths).
+  !> - Returns .false. on non-GPU builds, if no OpenMP target device exists, or if
+  !>   OMP_TARGET_OFFLOAD=DISABLED -- also inside host parallel regions (the frame-tile workers),
+  !>   so "CPU mode" really runs the CPU algorithms everywhere.
+  !> - Returns .true. for any n_work > 0 if OMP_TARGET_OFFLOAD=MANDATORY (ensures small regressions
+  !>   test GPU paths), except inside a host parallel region, where only tiles of at least
+  !>   max(threshold, K_GPU_MIN_BOXES) boxes are offloaded (thousands of tiny tiles each launching
+  !>   kernels from worker threads was slower than the CPU).
   !> - Otherwise requires n_work >= threshold to avoid H2D/launch overhead on tiny layers.
+  !> The environment and the device count are read once (gpu_offload_mode) and cached.
   logical function gpu_offload_enabled(n_work, threshold) result(use_gpu)
     integer(kind=int64), intent(in) :: n_work
     integer(kind=int64), intent(in), optional :: threshold
     integer(kind=int64) :: min_work
 #if defined(MAGPARSER_OFFLOAD)
-    character(len=32) :: offload_env
-    integer :: offload_len, offload_stat
+    integer :: mode
 #endif
 
     use_gpu = .false.
@@ -131,200 +140,63 @@ contains
     if (present(threshold)) min_work = threshold
 
 #if defined(MAGPARSER_OFFLOAD)
-    if (omp_get_num_devices() <= 0) return
-    ! Inside a host parallel region (per-tile workers of the frame functions) offload only
-    ! tiles big enough to pay for it, whatever OMP_TARGET_OFFLOAD says: thousands of tiny
-    ! tiles were each launching kernels from worker threads.
+    mode = gpu_offload_mode()
+    if (mode == K_OFFLOAD_OFF) return
     if (omp_in_parallel()) then
        use_gpu = (n_work >= max(min_work, K_GPU_MIN_BOXES))
        return
     end if
-    call get_environment_variable('OMP_TARGET_OFFLOAD', offload_env, length=offload_len, status=offload_stat)
-    if (offload_stat == 0 .and. offload_len > 0) then
-       if (trim(offload_env) == 'DISABLED' .or. trim(offload_env) == 'disabled') then
-          use_gpu = .false.
-          return
-       else if (trim(offload_env) == 'MANDATORY' .or. trim(offload_env) == 'mandatory') then
-          use_gpu = .true.
-          return
-       end if
+    if (mode == K_OFFLOAD_MANDATORY) then
+       use_gpu = .true.
+       return
     end if
     use_gpu = (n_work >= min_work)
 #endif
   end function gpu_offload_enabled
-#ifdef WORK_IN_PROGRESS
-  subroutine PerformMergeGPU_OMP(sorted_boxes, tree_nodes, root_index, max_expected_edges, &
-       overlap_area, overlap_perimeter, area_overlap_roots)
-    ! ... (Standard intent(in) declarations) ...
-    type(Box), intent(in)           :: sorted_boxes(:)
-    type(RTreeNode), intent(in)     :: tree_nodes(:)
-    integer(kind=int64), intent(in) :: root_index
-    integer(kind=int64), intent(in) :: max_expected_edges
 
-    real(kind=real64), intent(out)  :: overlap_area
-    real(kind=real64), intent(out)  :: overlap_perimeter
-    integer(kind=int64), allocatable, intent(out) :: area_overlap_roots(:)
-
-    ! --- Kernel-Local Variables ---
-    integer(kind=int64) :: num_boxes, tree_size, i, k, idx, unique_count, j
-
-    ! Keep stack small for GPU registers
-    integer(kind=int64), parameter :: K_MAX_DEPTH = 64
-    integer(kind=int64) :: Stack(K_MAX_DEPTH), StackPtr, curr_index, child_idx
-
-    logical         :: overlapx, overlapy
-    type(RTreeNode) :: currNode, childNode
-    type(Box)       :: tempBox, boxI, boxK
-
-    ! --- GPU Global Edge Buffers ---
-    integer(kind=int64), allocatable :: d_edge_i(:), d_edge_k(:)
-    integer(kind=int64) :: edge_count
-
-    ! CPU-side UnionFind
-    type(UnionFind) :: uf
-    integer(kind=int64), allocatable :: raw_roots(:)
-
-    num_boxes = size(sorted_boxes, kind=int64)
-    tree_size = size(tree_nodes, kind=int64)
-    overlap_area = 0.0_real64
-    overlap_perimeter = 0.0_real64
-    edge_count = 0
-
-    if(num_boxes <= 1) then
-       allocate(area_overlap_roots(0))
-       return
-    end if
-
-    ! 1. Pre-allocate the massive flat buffer
-    allocate(d_edge_i(max_expected_edges), d_edge_k(max_expected_edges))
-
-    ! 2. OpenMP Target Data Region
-    ! We explicitly map the array bounds to ensure the runtime copies the memory correctly to the device.
-    !$omp target data map(to: sorted_boxes(1:num_boxes), tree_nodes(1:tree_size)) &
-    !$omp map(alloc: d_edge_i(1:max_expected_edges), d_edge_k(1:max_expected_edges)) &
-    !$omp map(tofrom: edge_count)
-
-    ! 3. The Kernel: Map to GPU thread blocks/grids
-    ! teams distribute parallel do is the OpenMP equivalent of mapping to GPU streaming multiprocessors
-    !$omp target teams distribute parallel do &
-    !$omp private(Stack, StackPtr, curr_index, child_idx, boxI, boxK, tempBox, overlapx, overlapy, currNode, childNode, idx) &
-    !$omp reduction(+:overlap_area, overlap_perimeter) map(tofrom: overlap_area, overlap_perimeter)
-    do i = 1, num_boxes
-       boxI = sorted_boxes(i)
-
-       overlapx = max(tree_nodes(root_index)%mbr%x1, boxI%x1) <= min(tree_nodes(root_index)%mbr%x2, boxI%x2)
-       overlapy = max(tree_nodes(root_index)%mbr%y1, boxI%y1) <= min(tree_nodes(root_index)%mbr%y2, boxI%y2)
-
-       if (overlapx .and. overlapy) then
-          StackPtr = 1
-          Stack(StackPtr) = root_index
-
-          do while (StackPtr > 0)
-             curr_index = Stack(StackPtr)
-             StackPtr = StackPtr - 1
-             currNode = tree_nodes(curr_index)
-
-             if (currNode%IsLeaf) then
-                do k = currNode%ChildStart, currNode%ChildStart + currNode%NumChildren - 1
-                   if (k <= i) cycle
-                   boxK = sorted_boxes(k)
-
-                   overlapx = max(boxI%x1, boxK%x1) <= min(boxI%x2, boxK%x2)
-                   overlapy = max(boxI%y1, boxK%y1) <= min(boxI%y2, boxK%y2)
-
-                   if (overlapx .and. overlapy) then
-                      tempBox%x1 = max(boxI%x1, boxK%x1)
-                      tempBox%y1 = max(boxI%y1, boxK%y1)
-                      tempBox%x2 = min(boxI%x2, boxK%x2)
-                      tempBox%y2 = min(boxI%y2, boxK%y2)
-
-                      if (box_area(tempBox) > 0.0) then
-                         overlap_area = overlap_area + box_area(tempBox)
-
-                         ! --- THE GPU TRICK: OpenMP Atomic Capture ---
-                         ! Safely increments the global counter and captures it for this specific thread.
-                         !$omp atomic capture
-                         edge_count = edge_count + 1
-                         idx = edge_count
-                         !$omp end atomic
-
-                         ! Guard against buffer overflow
-                         if (idx <= max_expected_edges) then
-                            d_edge_i(idx) = i
-                            d_edge_k(idx) = k
-                         end if
-                      else
-                         overlap_perimeter = overlap_perimeter + box_perimeter(tempBox)
-                      end if
-                   end if
-                end do
-             else
-                do child_idx = currNode%ChildStart, currNode%ChildStart + currNode%NumChildren - 1
-                   childNode = tree_nodes(child_idx)
-                   overlapx = max(childNode%mbr%x1, boxI%x1) <= min(childNode%mbr%x2, boxI%x2)
-                   overlapy = max(childNode%mbr%y1, boxI%y1) <= min(childNode%mbr%y2, boxI%y2)
-
-                   if (overlapx .and. overlapy) then
-                      if (StackPtr < K_MAX_DEPTH) then 
-                         StackPtr = StackPtr + 1
-                         Stack(StackPtr) = child_idx
-                      end if
-                   end if
-                end do
-             end if
-          end do
-       end if
-    end do
-
-    ! 4. Retrieve edge count, then only the populated portion of edge buffers (minimize D2H)
-    !$omp target update from(edge_count)
-    edge_count = min(edge_count, max_expected_edges)
-    if (edge_count > 0) then
-       !$omp target update from(d_edge_i(1:edge_count), d_edge_k(1:edge_count))
-    end if
-
-    !$omp end target data
-
-    ! ---------------------------------------------------------
-    ! CPU Fallback: Fast Sparse Union-Find & Root Extraction
-    ! (Exactly the same logic as before)
-    ! ---------------------------------------------------------
-
-    if (abs(overlap_area) > K_SMALL_EPSILON) overlap_perimeter = 0.0
-
-    call uf%init(num_boxes)
-    do idx = 1, edge_count
-       call uf%merge(d_edge_i(idx), d_edge_k(idx))
-    end do
-
-    call uf%fullreduce()
-
-    if (edge_count > 0) then
-       allocate(raw_roots(edge_count * 2))
-
-       do idx = 1, edge_count
-          raw_roots(idx*2 - 1) = uf%arr(d_edge_i(idx))
-          raw_roots(idx*2)     = uf%arr(d_edge_k(idx))
-       end do
-
-       call sort_int64(raw_roots)
-
-       unique_count = 1
-       do j = 2, size(raw_roots, kind=int64)
-          if (raw_roots(j) /= raw_roots(unique_count)) then
-             unique_count = unique_count + 1
-             raw_roots(unique_count) = raw_roots(j)
+  !> The cached offload mode: K_OFFLOAD_OFF (no device, or OMP_TARGET_OFFLOAD=DISABLED),
+  !> K_OFFLOAD_MANDATORY or K_OFFLOAD_DEFAULT. Computed once, thread safe (atomic publish), and
+  !> logged once so a run shows which path its box kernels take.
+  integer function gpu_offload_mode() result(mode)
+    character(len=32) :: offload_env
+    integer :: offload_len, offload_stat, m
+    !$omp atomic read
+    mode = offload_mode_cache
+    if (mode /= K_OFFLOAD_UNKNOWN) return
+    !$omp critical (gpu_offload_mode_init)
+    !$omp atomic read
+    m = offload_mode_cache
+    if (m == K_OFFLOAD_UNKNOWN) then
+       m = K_OFFLOAD_DEFAULT
+       call get_environment_variable('OMP_TARGET_OFFLOAD', offload_env, length=offload_len, status=offload_stat)
+       if (offload_stat == 0 .and. offload_len > 0) then
+          if (trim(offload_env) == 'DISABLED' .or. trim(offload_env) == 'disabled') then
+             m = K_OFFLOAD_OFF
+          else if (trim(offload_env) == 'MANDATORY' .or. trim(offload_env) == 'mandatory') then
+             m = K_OFFLOAD_MANDATORY
           end if
-       end do
-
-       allocate(area_overlap_roots(unique_count))
-       area_overlap_roots(1:unique_count) = raw_roots(1:unique_count)
-    else
-       allocate(area_overlap_roots(0))
-    end if
-
-  end subroutine PerformMergeGPU_OMP
+       end if
+#if defined(MAGPARSER_OFFLOAD)
+       if (m /= K_OFFLOAD_OFF) then
+          if (omp_get_num_devices() <= 0) m = K_OFFLOAD_OFF
+       end if
+#else
+       m = K_OFFLOAD_OFF
 #endif
+       select case (m)
+       case (K_OFFLOAD_OFF)
+          write(*,'(A)') 'INFO: GPU offload off: box kernels take the CPU path'
+       case (K_OFFLOAD_MANDATORY)
+          write(*,'(A)') 'INFO: GPU offload mandatory: box kernels take the GPU path'
+       case default
+          write(*,'(A)') 'INFO: GPU offload on for large layers'
+       end select
+       !$omp atomic write
+       offload_mode_cache = m
+    end if
+    !$omp end critical (gpu_offload_mode_init)
+    mode = m
+  end function gpu_offload_mode
 #if defined(MAGPARSER_OFFLOAD)
   !$omp declare target
 #endif
@@ -466,135 +338,6 @@ contains
 
   end subroutine ComputeInteractionsGPU
 
-  !> GPU Offloaded Self checker
-  !function ComputeSelfCheckGPULayer( input_layer ) result( retval )
-  !  type(Layer), intent(inout) :: input_layer
-  !  integer(kind=int64)        :: self_check_count
-  !  logical                    :: retval
-  !  self_check_count = 0
-  !  call ComputeSelfCheckGPU( input_layer%tree%tree_nodes,size(input_layer%tree%tree_nodes,kind=int64),&
-  !       input_layer%layer_boxes, input_layer%n_used, input_layer%tree%root_index, self_check_count)
-  !  
-  !  retval = self_check_count == input_layer%n_used
-  !end function ComputeSelfCheckGPULayer
-  
-  subroutine ComputeSelfCheckGPU(TreeNodes, NumNodes, SortedBoxes, NumBoxes, RootIndex, KernelCount, OverflowFlag)
-    ! 1. The exact sizes MUST come first
-    integer(kind=int64), intent(in) :: NumNodes, NumBoxes
-
-    ! 2. Force Explicit-Shape (No colons allowed!)
-    type(RTreeNode), intent(in) :: TreeNodes(NumNodes)
-    type(Box), intent(in) :: SortedBoxes(NumBoxes)
-
-    integer(kind=int64), intent(in) :: RootIndex
-    integer(kind=int64), intent(out) :: KernelCount
-    !> Set to 1 if any traversal overflowed its stack (KernelCount then incomplete).
-    !> If absent and an overflow occurs, the routine stops rather than return a wrong count.
-    integer(kind=int32), intent(out), optional :: OverflowFlag
-    integer(kind=int32) :: StackOverflow
-
-    integer(kind=int64) :: I, J, K, ChildIdx, CurrNode
-
-    ! 3. Stack size of 512 is now massive overkill, which is a good thing.
-    integer(kind=int64), parameter :: K_STACK_SIZE = int(K_GPU_DFS_STACK, kind=int64)
-    integer(kind=int64) :: Stack(K_STACK_SIZE) 
-    integer(kind=int64) :: StackPtr
-
-    type(Box) :: QBox, NodeMbr, TargetBox
-    logical :: OverlapX, OverlapY
-
-    KernelCount = 0
-    StackOverflow = 0_int32
-    if (present(OverflowFlag)) OverflowFlag = 0_int32
-    if (NumBoxes <= 0_int64 .or. NumNodes <= 0_int64 .or. RootIndex <= 0_int64) return
-
-    ! Map the explicit bounds (no transfer if the layer is already device-resident)
-    call prep_nodes(TreeNodes, NumNodes); call prep_boxes(SortedBoxes, NumBoxes)
-    !$omp target enter data map(to: TreeNodes(1:NumNodes), SortedBoxes(1:NumBoxes))
-
-    ! Launch kernel (explicit tofrom so the flag is not firstprivate)
-    !$omp target teams distribute parallel do map(tofrom: StackOverflow) &
-    !$omp private(I, J, K, ChildIdx, CurrNode, Stack, StackPtr, &
-    !$omp         QBox, NodeMbr, TargetBox, OverlapX, OverlapY) &
-    !$omp reduction(+:KernelCount)
-    do I = 1, NumBoxes
-       QBox = SortedBoxes(I)
-
-       ! =======================================================
-       ! Pre-Check the Root Node so we don't push it blindly
-       ! =======================================================
-       NodeMbr = TreeNodes(RootIndex)%Mbr
-       OverlapX = max(NodeMbr%X1, QBox%X1) <= min(NodeMbr%X2, QBox%X2)
-       if (OverlapX) then
-          OverlapY = max(NodeMbr%Y1, QBox%Y1) <= min(NodeMbr%Y2, QBox%Y2)
-       else
-          OverlapY = .false.
-       end if
-
-       ! Prune immediately if the root itself does not overlap
-       if (.not. (OverlapX .and. OverlapY)) cycle
-
-       ! Initialize static stack
-       StackPtr = 1
-       Stack(StackPtr) = RootIndex
-
-       ! Iterative Depth-First Search
-       do while (StackPtr > 0)
-          CurrNode = Stack(StackPtr)
-          StackPtr = StackPtr - 1
-
-          ! Because we pre-check, we KNOW CurrNode already overlaps.
-          ! We no longer need to check its MBR here.
-
-          if (TreeNodes(CurrNode)%IsLeaf) then
-             ! Leaf Node: Check exact geometry intersections
-             do K = 0, TreeNodes(CurrNode)%NumChildren - 1
-                J = TreeNodes(CurrNode)%ChildStart + K
-
-                if (J == I) then
-                   KernelCount = KernelCount + 1
-                   cycle
-                end if
-             end do
-          else
-             ! =======================================================
-             ! Internal Node: ONLY push children that actually overlap!
-             ! =======================================================
-             do K = 0, TreeNodes(CurrNode)%NumChildren - 1
-                ChildIdx = TreeNodes(CurrNode)%ChildStart + K
-                NodeMbr = TreeNodes(ChildIdx)%Mbr
-
-                OverlapX = max(NodeMbr%X1, QBox%X1) <= min(NodeMbr%X2, QBox%X2)
-                if (OverlapX) then
-                   OverlapY = max(NodeMbr%Y1, QBox%Y1) <= min(NodeMbr%Y2, QBox%Y2)
-
-                   if (OverlapY) then
-                      ! Bounded push: never index past the private stack. On overflow the
-                      ! count is incomplete, so flag it (wrapper reports / stops).
-                      if (StackPtr < K_STACK_SIZE) then
-                         StackPtr = StackPtr + 1
-                         Stack(StackPtr) = ChildIdx
-                      else
-                         !$omp atomic write
-                         StackOverflow = 1_int32
-                      end if
-                   end if
-                end if
-             end do
-          end if
-       end do
-    end do
-    !$omp target exit data map(release:  TreeNodes(1:NumNodes), SortedBoxes(1:NumBoxes))
-    if (StackOverflow /= 0_int32) then
-       if (present(OverflowFlag)) then
-          OverflowFlag = 1_int32
-       else
-          error stop "GPU R-tree traversal stack overflow (K_GPU_DFS_STACK): result would be incomplete"
-       end if
-    end if
-
-  end subroutine ComputeSelfCheckGPU
-
   
   !> GPU Offloaded All-Query Interaction Generator (With Fast Abort)
   logical function CertifyHealingGPU(TreeNodes, NumNodes, SortedBoxes, NumBoxes, RootIndex) result(IsValid)
@@ -708,199 +451,6 @@ contains
     if (GlobalAbortFlag /= 0) IsValid = .false.
 
   end function CertifyHealingGPU
-
-  !> GPU-accelerated AND: count finite-area intersections of A boxes against B RTree.
-  !> Produces per-A counts and total count for exact output allocation.
-  subroutine ComputeANDPairsCountGPU(TreeNodes, NumNodes, SortedBoxesB, NumBoxesB, RootIndex, &
-       BoxesA, NumBoxesA, Counts, TotalCount)
-    integer(kind=int64), intent(in) :: NumNodes, NumBoxesB, NumBoxesA
-    type(RTreeNode), intent(in)     :: TreeNodes(NumNodes)
-    type(Box), intent(in)           :: SortedBoxesB(NumBoxesB)
-    integer(kind=int64), intent(in) :: RootIndex
-    type(Box), intent(in)           :: BoxesA(NumBoxesA)
-    integer(kind=int64), intent(out):: Counts(NumBoxesA)
-    integer(kind=int64), intent(out):: TotalCount
-
-    integer(kind=int64) :: I, J, K, ChildIdx, CurrNode, LocalCount
-    integer(kind=int64), parameter :: K_STACK_SIZE = int(K_GPU_DFS_STACK, kind=int64)
-    integer(kind=int64) :: Stack(K_STACK_SIZE)
-    integer(kind=int64) :: StackPtr
-    type(Box) :: QBox, NodeMbr, TargetBox
-    logical :: OverlapX, OverlapY
-    integer(kind=K_COORDINATE_KIND) :: ix1, iy1, ix2, iy2
-    integer(kind=int32) :: StackOverflow
-
-    StackOverflow = 0_int32
-    Counts = 0_int64
-    TotalCount = 0_int64
-    if (NumBoxesA <= 0 .or. NumBoxesB <= 0 .or. NumNodes <= 0) return
-
-    call prep_nodes(TreeNodes, NumNodes); call prep_boxes(SortedBoxesB, NumBoxesB)
-    call prep_boxes(BoxesA, NumBoxesA); call prep_i64(Counts, NumBoxesA)
-    !$omp target enter data map(to: TreeNodes(1:NumNodes), SortedBoxesB(1:NumBoxesB), BoxesA(1:NumBoxesA))
-    !$omp target enter data map(alloc: Counts(1:NumBoxesA))
-
-    !$omp target teams distribute parallel do map(tofrom: StackOverflow) &
-    !$omp private(I,J,K,ChildIdx,CurrNode,Stack,StackPtr,LocalCount,QBox,NodeMbr,TargetBox,OverlapX,OverlapY,ix1,iy1,ix2,iy2)
-    do I = 1, NumBoxesA
-       QBox = BoxesA(I)
-       LocalCount = 0_int64
-
-       NodeMbr = TreeNodes(RootIndex)%Mbr
-       OverlapX = max(NodeMbr%X1, QBox%X1) <= min(NodeMbr%X2, QBox%X2)
-       if (OverlapX) then
-          OverlapY = max(NodeMbr%Y1, QBox%Y1) <= min(NodeMbr%Y2, QBox%Y2)
-       else
-          OverlapY = .false.
-       end if
-
-       if (OverlapX .and. OverlapY) then
-          StackPtr = 1
-          Stack(StackPtr) = RootIndex
-          do while (StackPtr > 0)
-             CurrNode = Stack(StackPtr)
-             StackPtr = StackPtr - 1
-             if (TreeNodes(CurrNode)%IsLeaf) then
-                do K = 0, TreeNodes(CurrNode)%NumChildren - 1
-                   J = TreeNodes(CurrNode)%ChildStart + K
-                   TargetBox = SortedBoxesB(J)
-                   OverlapX = max(TargetBox%X1, QBox%X1) < min(TargetBox%X2, QBox%X2)
-                   if (OverlapX) then
-                      OverlapY = max(TargetBox%Y1, QBox%Y1) < min(TargetBox%Y2, QBox%Y2)
-                      if (OverlapY) then
-                         ix1 = max(TargetBox%X1, QBox%X1); iy1 = max(TargetBox%Y1, QBox%Y1)
-                         ix2 = min(TargetBox%X2, QBox%X2); iy2 = min(TargetBox%Y2, QBox%Y2)
-                         if (ix2 > ix1 .and. iy2 > iy1) LocalCount = LocalCount + 1_int64
-                      end if
-                   end if
-                end do
-             else
-                do K = 0, TreeNodes(CurrNode)%NumChildren - 1
-                   ChildIdx = TreeNodes(CurrNode)%ChildStart + K
-                   NodeMbr = TreeNodes(ChildIdx)%Mbr
-                   OverlapX = max(NodeMbr%X1, QBox%X1) <= min(NodeMbr%X2, QBox%X2)
-                   if (OverlapX) then
-                      OverlapY = max(NodeMbr%Y1, QBox%Y1) <= min(NodeMbr%Y2, QBox%Y2)
-                      if (OverlapY) then
-                         if (StackPtr < K_STACK_SIZE) then
-                            StackPtr = StackPtr + 1
-                            Stack(StackPtr) = ChildIdx
-                         else
-                            !$omp atomic write
-                            StackOverflow = 1_int32
-                         end if
-                      end if
-                   end if
-                end do
-             end if
-          end do
-       end if
-       Counts(I) = LocalCount
-    end do
-
-    !$omp target update from(Counts(1:NumBoxesA))
-    !$omp target exit data map(release: Counts(1:NumBoxesA))
-    !$omp target exit data map(release: TreeNodes(1:NumNodes), SortedBoxesB(1:NumBoxesB), BoxesA(1:NumBoxesA))
-
-    do I = 1, NumBoxesA
-       TotalCount = TotalCount + Counts(I)
-    end do
-    ! Stack overflow => counts incomplete; signal with a negative total (caller must use CPU path).
-    if (StackOverflow /= 0_int32) TotalCount = -1_int64
-  end subroutine ComputeANDPairsCountGPU
-
-  !> GPU-accelerated AND fill: generate intersection boxes using per-A offsets.
-  !> Offsets(I) must contain starting index-1 for A box I results (0-based in result array conceptually).
-  subroutine ComputeANDPairsFillGPU(TreeNodes, NumNodes, SortedBoxesB, NumBoxesB, RootIndex, &
-       BoxesA, NumBoxesA, Offsets, OutBoxes, OutCount)
-    integer(kind=int64), intent(in) :: NumNodes, NumBoxesB, NumBoxesA, OutCount
-    type(RTreeNode), intent(in)     :: TreeNodes(NumNodes)
-    type(Box), intent(in)           :: SortedBoxesB(NumBoxesB)
-    integer(kind=int64), intent(in) :: RootIndex
-    type(Box), intent(in)           :: BoxesA(NumBoxesA)
-    integer(kind=int64), intent(in) :: Offsets(NumBoxesA)
-    type(Box), intent(out)          :: OutBoxes(OutCount)
-
-    integer(kind=int64) :: I, J, K, ChildIdx, CurrNode, WriteIdx, Base
-    integer(kind=int64), parameter :: K_STACK_SIZE = int(K_GPU_DFS_STACK, kind=int64)
-    integer(kind=int64) :: Stack(K_STACK_SIZE)
-    integer(kind=int64) :: StackPtr
-    type(Box) :: QBox, NodeMbr, TargetBox
-    logical :: OverlapX, OverlapY
-    integer(kind=K_COORDINATE_KIND) :: ix1, iy1, ix2, iy2
-
-    if (OutCount <= 0 .or. NumBoxesA <= 0 .or. NumBoxesB <= 0 .or. NumNodes <= 0) return
-
-    call prep_nodes(TreeNodes, NumNodes); call prep_boxes(SortedBoxesB, NumBoxesB)
-    call prep_boxes(BoxesA, NumBoxesA); call prep_i64(Offsets, NumBoxesA); call prep_boxes(OutBoxes, OutCount)
-    !$omp target enter data map(to: TreeNodes(1:NumNodes), SortedBoxesB(1:NumBoxesB), BoxesA(1:NumBoxesA), Offsets(1:NumBoxesA))
-    !$omp target enter data map(alloc: OutBoxes(1:OutCount))
-
-    !$omp target teams distribute parallel do &
-    !$omp private(I,J,K,ChildIdx,CurrNode,Stack,StackPtr,Base,WriteIdx,QBox,NodeMbr,TargetBox,OverlapX,OverlapY,ix1,iy1,ix2,iy2)
-    do I = 1, NumBoxesA
-       QBox = BoxesA(I)
-       Base = Offsets(I)
-       WriteIdx = Base
-
-       NodeMbr = TreeNodes(RootIndex)%Mbr
-       OverlapX = max(NodeMbr%X1, QBox%X1) <= min(NodeMbr%X2, QBox%X2)
-       if (OverlapX) then
-          OverlapY = max(NodeMbr%Y1, QBox%Y1) <= min(NodeMbr%Y2, QBox%Y2)
-       else
-          OverlapY = .false.
-       end if
-
-       if (OverlapX .and. OverlapY) then
-          StackPtr = 1
-          Stack(StackPtr) = RootIndex
-          do while (StackPtr > 0)
-             CurrNode = Stack(StackPtr)
-             StackPtr = StackPtr - 1
-             if (TreeNodes(CurrNode)%IsLeaf) then
-                do K = 0, TreeNodes(CurrNode)%NumChildren - 1
-                   J = TreeNodes(CurrNode)%ChildStart + K
-                   TargetBox = SortedBoxesB(J)
-                   OverlapX = max(TargetBox%X1, QBox%X1) < min(TargetBox%X2, QBox%X2)
-                   if (OverlapX) then
-                      OverlapY = max(TargetBox%Y1, QBox%Y1) < min(TargetBox%Y2, QBox%Y2)
-                      if (OverlapY) then
-                         ix1 = max(TargetBox%X1, QBox%X1); iy1 = max(TargetBox%Y1, QBox%Y1)
-                         ix2 = min(TargetBox%X2, QBox%X2); iy2 = min(TargetBox%Y2, QBox%Y2)
-                         if (ix2 > ix1 .and. iy2 > iy1) then
-                            WriteIdx = WriteIdx + 1_int64
-                            if (WriteIdx <= OutCount) then
-                               OutBoxes(WriteIdx)%X1 = ix1; OutBoxes(WriteIdx)%Y1 = iy1
-                               OutBoxes(WriteIdx)%X2 = ix2; OutBoxes(WriteIdx)%Y2 = iy2
-                            end if
-                         end if
-                      end if
-                   end if
-                end do
-             else
-                do K = 0, TreeNodes(CurrNode)%NumChildren - 1
-                   ChildIdx = TreeNodes(CurrNode)%ChildStart + K
-                   NodeMbr = TreeNodes(ChildIdx)%Mbr
-                   OverlapX = max(NodeMbr%X1, QBox%X1) <= min(NodeMbr%X2, QBox%X2)
-                   if (OverlapX) then
-                      OverlapY = max(NodeMbr%Y1, QBox%Y1) <= min(NodeMbr%Y2, QBox%Y2)
-                      if (OverlapY) then
-                         if (StackPtr < K_STACK_SIZE) then
-                            StackPtr = StackPtr + 1
-                            Stack(StackPtr) = ChildIdx
-                         end if
-                      end if
-                   end if
-                end do
-             end if
-          end do
-       end if
-    end do
-
-    !$omp target update from(OutBoxes(1:OutCount))
-    !$omp target exit data map(release: OutBoxes(1:OutCount))
-    !$omp target exit data map(release: TreeNodes(1:NumNodes), SortedBoxesB(1:NumBoxesB), BoxesA(1:NumBoxesA), Offsets(1:NumBoxesA))
-  end subroutine ComputeANDPairsFillGPU
 
   !> Fused GPU-accelerated AND (single H2D upload of TreeNodes, SortedBoxesB, BoxesA for both count + fill).
   !> Uses int32(128) local traversal stack, skips zero-count boxes in pass 2, and reports stack overflow via OverflowFlag.

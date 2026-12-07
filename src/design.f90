@@ -51,11 +51,12 @@ module DesignModule
   public :: EnsureLayerHealed, EnsureLayerRTree
   public :: PerformUnion, PerformPolygonUnion, calculate_union_area_by_polygon, &
        PreprocessLayer, PreprocessLayerByPolygon, PreprocessLayerSL, &
-       BuildTree, MergeHealLayer, CertifyHealing, PerformMergeLayer, RemoveIdentical
+       BuildTree, MergeHealLayer, CertifyHealing, PerformMergeLayer
+  public :: LayersAliased
   public :: LayerIsAnyAngle
   public :: CalculateSingleLayerAND, CalculateAND, CalculateOR, CalculateNOT, CalculateXOR, &
        CalculateFrameAND, CalculateFrameNOT, CalculateBoostOperation, CalculateTopologicalSelect, &
-       CalculateGROWLayer, CalculateSHRINKLayer, CalculateSHRINKDirectional, CalculateOverlapCount, &
+       CalculateGROWLayer, CalculateSHRINKLayer, CalculateSHRINKDirectional, &
        CreateGRID, CreateEXTENT, FilterLayer, PerformOperation
   public :: SaveLayerToSnap, RestoreSnapToLayer, RestoreSnapToDLayer
   ! Re-exported from DataStructuresModule for existing callers.
@@ -138,6 +139,10 @@ module DesignModule
      !> trapezoid set traps(1:n_traps) (TrapMergeModule: exact, interior-disjoint, lattice-line
      !> sides) and layer_boxes is empty. Only operations that dispatch on LayerIsAnyAngle accept it.
      integer(kind=int64) :: n_traps = 0
+     !> Set when a heal (EnsureLayerHealed, MergeHealLayer, PerformPolygonUnion) merged boxes whose
+     !> interiors overlapped: the drawn self-overlap is gone, so the single-layer `AND` keyword
+     !> (CalculateSingleLayerAND) refuses such a layer instead of reporting an empty overlap.
+     logical :: overlap_merged = .false.
      type(Trapezoid), allocatable :: traps(:)
      !> cold (zstd) form of traps(1:n_traps) (trap_compact.f90): when is_tcold, traps is not
      !> allocated and n_traps keeps the count; TrapLayerWarm restores it before any access
@@ -320,25 +325,17 @@ module DesignModule
        integer(kind=K_COORDINATE_KIND), intent(in) :: ivar(4)
      end subroutine CalculateSHRINKDirectional
 
-     module function CalculateOverlapCount( input_layer_A ) result( interaction_count )
-       type(Layer), intent(inout) :: input_layer_A
-       integer(kind=int64) :: interaction_count
-     end function CalculateOverlapCount
-
-     module function CalculateSingletonCount( input_layer, is_singleton ) result( interaction_count )
-       type(Layer), intent(inout) :: input_layer
-       logical, allocatable, intent(out) :: is_singleton(:)
-       integer(kind=int64) :: interaction_count
-     end function CalculateSingletonCount
-
-     module subroutine RemoveIdentical(input_layer)
-       type(Layer), intent(inout) :: input_layer
-     end subroutine RemoveIdentical
-
-     module subroutine CalculateSingleLayerAND( input_layer_A, output_layer )
+     module subroutine CalculateSingleLayerAND( input_layer_A, output_layer, status )
        type(Layer), intent(inout) :: input_layer_A
        type(Layer), intent(inout) :: output_layer
+       integer, intent(out), optional :: status
      end subroutine CalculateSingleLayerAND
+
+     !> .true. when A and B are the same Layer object (an op writing into one of its inputs)
+     module function LayersAliased( A, B ) result( aliased )
+       type(Layer), intent(in), target :: A, B
+       logical :: aliased
+     end function LayersAliased
 
      module subroutine CreateGrid( input_layer, output_layer, rows, cols, GridOverlap )
        type(Layer),      intent(in)    :: input_layer
@@ -367,10 +364,13 @@ module DesignModule
        type(Layer), intent(inout) :: output_layer
      end subroutine CalculateFrameAND
      
-     module subroutine CalculateBoostOperation( input_layer_A, input_layer_B, output_layer, control_parameter, control_value )
+     module subroutine CalculateBoostOperation( input_layer_A, input_layer_B, output_layer, control_parameter, &
+          control_value, status )
        type(Layer), intent(inout) :: input_layer_A, input_layer_B
        type(Layer), intent(inout)   :: output_layer
        integer(kind=int64), intent(in) :: control_parameter, control_value
+       !> 0 = ok; nonzero = Boost.Polygon failed (output cleared). Absent: a failure stops the run.
+       integer, intent(out), optional :: status
      end subroutine CalculateBoostOperation
 
      module subroutine MergeBoxes( input_N, boxes, output_N )
@@ -513,6 +513,7 @@ contains
     input_layer_A%device_resident = .false.
     input_layer_A%layerState = LAYER_STATE_EVERYTHING
     input_layer_A%on_disk = .false.
+    input_layer_A%overlap_merged = .false.
   end subroutine ClearLayer
 
   !> Deep copy of the geometry and derived structures (not of the
@@ -562,6 +563,7 @@ contains
     output_layer%n_alloc = n
     output_layer%device_resident = .false.
     output_layer%layerState = input_layer_A%layerState
+    output_layer%overlap_merged = input_layer_A%overlap_merged
 
     if( allocated( output_layer%pnumtable%arr ) ) deallocate( output_layer%pnumtable%arr )
     if( allocated( input_layer_A%pnumtable%arr ) ) then
@@ -601,6 +603,7 @@ contains
     call swap_int( a%layerState, b%layerState )
     call swap_int( a%iunit, b%iunit )
     call swap_logical( a%device_resident, b%device_resident )
+    call swap_logical( a%overlap_merged, b%overlap_merged )
     call swap_int64( a%dev_gen, b%dev_gen )
     call swap_int( a%dev_boxes_id, b%dev_boxes_id )
     call swap_int( a%dev_tree_id, b%dev_tree_id )
@@ -821,19 +824,32 @@ contains
     end if
   end function box_area_i64
 
+  !> Sum of the box areas of the live boxes (counts overlaps twice): compared before/after a
+  !> heal it tells whether overlapping interiors were merged (Layer%overlap_merged).
+  function layer_raw_area_i64( L ) result(a)
+    type(Layer), intent(in) :: L
+    integer(kind=int64) :: a, i
+    a = 0_int64
+    do i = 1, L%n_used
+       a = a + box_area_i64( L%layer_boxes(i) )
+    end do
+  end function layer_raw_area_i64
+
   !------------------------------------------------------------------
   !  Healing (UNION)
   !------------------------------------------------------------------
   subroutine PerformUnion( input_layer )
     type(Layer), intent(inout) :: input_layer
-    integer(kind=int64) :: n, updated_box_count
+    integer(kind=int64) :: n, updated_box_count, raw_area
     if( input_layer%n_used == 0 ) return
     if( .not. NeedsHealing( input_layer ) ) return
+    raw_area = layer_raw_area_i64( input_layer )
     call heal_boxes( input_layer%n_used, input_layer%layer_boxes, updated_box_count )
     n = size( input_layer%layer_boxes, kind=int64 )
     if( .not. all_boxes_valid( input_layer%layer_boxes ) ) error stop "BOX NOT VALID"
     input_layer%n_used = n
     input_layer%n_alloc = n
+    if( layer_raw_area_i64( input_layer ) /= raw_area ) input_layer%overlap_merged = .true.
     call sort_layer_boxes( input_layer, use_morton=.false. )
     call rebuild_rtree( input_layer )
   end subroutine PerformUnion
@@ -920,6 +936,7 @@ contains
        has_overlap = bsearch_int64( polygon_number, area_overlap_roots ) /= 0
 
        if( has_overlap ) then
+          input_layer%overlap_merged = .true.
           call heal_boxes( box_count, polygon_boxes, healed_count )
           if( .not. all_boxes_valid( polygon_boxes(1:healed_count) ) ) error stop "ERROR: PUM INVALID BOX"
           healed_area = calculate_union_area_fast( polygon_boxes(1:healed_count) )
@@ -1028,7 +1045,7 @@ contains
   !------------------------------------------------------------------
   subroutine EnsureLayerHealed( input_layer )
     type(Layer), intent(inout) :: input_layer
-    integer(kind=int64) :: output_box_count
+    integer(kind=int64) :: output_box_count, raw_area
     real(kind=real64) :: tp
 
     if( input_layer%n_used == 0 ) then
@@ -1071,7 +1088,16 @@ contains
        output_box_count = input_layer%n_used
     else
        tp = PhaseBegin('pre.heal')
+       raw_area = layer_raw_area_i64( input_layer )
        call heal_boxes( input_layer%n_used, input_layer%layer_boxes, output_box_count )
+       block
+         integer(kind=int64) :: k, healed_area
+         healed_area = 0_int64
+         do k = 1, output_box_count
+            healed_area = healed_area + box_area_i64( input_layer%layer_boxes(k) )
+         end do
+         if( healed_area /= raw_area ) input_layer%overlap_merged = .true.
+       end block
        call PhaseEnd('pre.heal', tp, input_layer%n_used)
        input_layer%layerState = LAYER_STATE_HEAL !> the boxes changed: everything else is stale
     end if

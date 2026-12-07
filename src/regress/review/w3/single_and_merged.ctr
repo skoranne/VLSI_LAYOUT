@@ -1,0 +1,8 @@
+# w3: `X AND nothing` on a layer whose overlapping shapes were merged on load must fail the run
+# (exit != 0, clear ERROR) instead of returning a silently empty result.
+program w3_single_and_merged
+var temp_folder tmp/
+decl design d = ${W3_DIR}/w3_ovl.mag
+decl memory m = nothing
+exec run m:s = d:poly AND nothing
+end

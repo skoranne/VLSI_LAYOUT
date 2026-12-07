@@ -86,8 +86,9 @@ contains
     do i = 1, n
        associate( q => b(i) )
          if( q%x2 <= q%x1 .or. q%y2 <= q%y1 ) error stop "MeasureDisjointBoxes: invalid box"
-         m%area = m%area + int(q%x2 - q%x1, int64) * int(q%y2 - q%y1, int64)
-         m%perimeter = m%perimeter + 2_int64 * ( int(q%x2 - q%x1, int64) + int(q%y2 - q%y1, int64) )
+         !> widen before subtracting: x2 - x1 overflows int32 for boxes wider than 2**31
+         m%area = m%area + (int(q%x2, int64) - q%x1) * (int(q%y2, int64) - q%y1)
+         m%perimeter = m%perimeter + 2_int64 * ( (int(q%x2, int64) - q%x1) + (int(q%y2, int64) - q%y1) )
          call addp( st, int(q%x1,int64), int(q%y1,int64), Q_NE )
          call addp( st, int(q%x2,int64), int(q%y1,int64), Q_NW )
          call addp( st, int(q%x2,int64), int(q%y2,int64), Q_SW )

@@ -7,7 +7,8 @@ module RTReeBuilder
    use iso_fortran_env, only: int32, int64, real64
    implicit none
    private
-   public:: RTReeNode, CalculateTotalNodes, BuildRTree, SelfTestTheTree, SearchTree, SearchTreeRecursive, K_MAX_SEARCH_LEAVES
+   public:: RTReeNode, CalculateTotalNodes, BuildRTree, SelfTestTheTree
+   public:: K_RTREE_DFS_STACK, RTreeMbrMeets, RTreeQueryStart, RTreeQueryNextLeaf, RTreeDfsOverflow
    ! Compact spatial index node (32 bytes): mbr(16)+ChildStart(8)+NumChildren(4)+IsLeaf(4)
    type :: RTreeNode
       type(Box) :: mbr
@@ -15,7 +16,8 @@ module RTReeBuilder
       integer(kind=int32) :: NumChildren  ! Number of contiguous children
       logical             :: IsLeaf       ! Leaf flag
    end type RTreeNode
-   integer, parameter :: K_MAX_SEARCH_LEAVES = 16*4096
+   !> Depth of the explicit DFS stack of every CPU R-tree query (see RTreeQueryNextLeaf).
+   integer(kind=int64), parameter :: K_RTREE_DFS_STACK = 1024_int64
 contains
    pure function CalculateTotalNodes(NumBoxes, Capacity) result(TotalNodes)
       integer(kind=int64), intent(in) :: NumBoxes, Capacity
@@ -35,23 +37,6 @@ contains
       end do
    end function CalculateTotalNodes
 
-   pure function CalculateTotalNodesOld( n_boxes, capacity ) result(total_nodes)
-      integer(kind=int64), intent(in) :: n_boxes
-      integer(kind=int64), intent(in) :: capacity
-      integer(kind=int64) :: total_nodes
-      integer(kind=int64) :: current_level_nodes
-      total_nodes = 0
-      if (n_boxes == 0) return
-
-      ! 1. Calculate the total number of nodes needed for the flat array
-      total_nodes = 0
-      current_level_nodes = n_boxes
-      do while (current_level_nodes > 1)
-         ! Pure integer ceiling division: (A + B - 1) / B
-         current_level_nodes = (current_level_nodes + capacity - 1) / capacity
-         total_nodes = total_nodes + current_level_nodes
-      end do
-   end function CalculateTotalNodesOld
 
    subroutine BuildRTree(sorted_boxes, capacity, tree_nodes, root_index)
       type(Box), intent(in) :: sorted_boxes(:)
@@ -131,145 +116,123 @@ contains
       root_index = node_idx - 1
 
    end subroutine BuildRTree
-   pure recursive subroutine SearchTreeRecursive(tree_nodes, index, qbox, leafboxes, number_leaves)
-      type(RTreeNode), intent(in)        :: tree_nodes(:)
-      integer(kind=int64), intent(in)    :: index
-      type(Box), intent(in)              :: qbox
-      integer(kind=int64), intent(inout) :: leafboxes(K_MAX_SEARCH_LEAVES)
-      integer(kind=int64), intent(inout) :: number_leaves
-
-      integer(kind=int64) :: child_idx
-      logical             :: overlapx, overlapy
-      type(RTreeNode)     :: childNode
-
-      if( size(tree_nodes) == 0 ) then
-         leafboxes(1) = 1
-         number_leaves = 1
-         return
-      end if
-
-      ! 1. Initial check on the current node (Catches the root on first call)
-      overlapx = max(tree_nodes(index)%mbr%x1, qbox%x1) <= min(tree_nodes(index)%mbr%x2, qbox%x2)
-      if (overlapx) then
-         overlapy = max(tree_nodes(index)%mbr%y1, qbox%y1) <= min(tree_nodes(index)%mbr%y2, qbox%y2)
+   !> ---------------------------------------------------------------------------------
+   !> The CPU R-tree query (one DFS shared by every CPU traversal in the box engine).
+   !>
+   !>   call RTreeQueryStart( nodes, root, q, closed, stack, sp )
+   !>   do
+   !>      call RTreeQueryNextLeaf( nodes, q, closed, stack, sp, lo, hi, got, overflow )
+   !>      if( .not. got ) exit
+   !>      do k = lo, hi            ! boxes of one leaf whose MBR meets q
+   !>   end do
+   !>   if( overflow ) ...          ! report through RTreeDfsOverflow (fails loudly)
+   !>
+   !> closed = .true.  : a node is visited when its MBR meets q, touching included (<=).
+   !> closed = .false. : only when the interiors overlap (<).
+   !> The caller tests the boxes of each leaf itself (its own predicate).
+   !>
+   !> Stack bound: a LIFO DFS that pushes the matching children of each popped node holds at
+   !> most 1 + (h-1)*(F-1) entries (h levels, fan-out F). BuildRTree with capacity 16 and
+   !> n < 2**63 boxes has h <= 16, i.e. <= 226 entries; capacity 64 gives h <= 11, <= 631.
+   !> K_RTREE_DFS_STACK = 1024 therefore never overflows on a tree built here; a push that
+   !> would exceed it (a corrupt or foreign tree) ends the query with overflow = .true. and
+   !> the caller fails loudly (RTreeDfsOverflow). No CPU path skips children silently.
+   !> The GPU kernels keep their smaller per-thread stacks with a flag + CPU fallback.
+   !> ---------------------------------------------------------------------------------
+   pure logical function RTreeMbrMeets(m, q, closed) result(meets)
+      type(Box), intent(in) :: m, q
+      logical, intent(in)   :: closed
+      if (closed) then
+         meets = q%x1 <= m%x2 .and. q%x2 >= m%x1 .and. q%y1 <= m%y2 .and. q%y2 >= m%y1
       else
-         overlapy = .false.
+         meets = q%x1 < m%x2 .and. q%x2 > m%x1 .and. q%y1 < m%y2 .and. q%y2 > m%y1
       end if
+   end function RTreeMbrMeets
 
-      if (.not. (overlapx .and. overlapy)) return
-
-      ! 2. Process Leaf or Internal Node
-      if( tree_nodes(index)%IsLeaf ) then
-
-         !> We have found a leaf
-         number_leaves = number_leaves + 1
-         if( number_leaves > K_MAX_SEARCH_LEAVES ) then
-            error stop "ERROR: STR INCREASE NUMBER SEARCH LEAVES"
-         end if
-         leafboxes( number_leaves ) = tree_nodes(index)%ChildStart
-
-      else
-
-         !> Internal Node: Iterate over contiguous children
-         do child_idx = tree_nodes(index)%ChildStart, tree_nodes(index)%ChildStart + tree_nodes(index)%NumChildren - 1
-
-            childNode = tree_nodes(child_idx)
-
-            ! Inline short-circuit overlap check for the child
-            overlapx = max(childNode%mbr%x1, qbox%x1) <= min(childNode%mbr%x2, qbox%x2)
-            if (overlapx) then
-               overlapy = max(childNode%mbr%y1, qbox%y1) <= min(childNode%mbr%y2, qbox%y2)
-
-               ! Only recurse if the bounding boxes overlap
-               if (overlapy) then
-                  call SearchTreeRecursive( tree_nodes, child_idx, qbox, leafboxes, number_leaves )
-               end if
-            end if
-
-         end do
-
-      end if
-
-   end subroutine SearchTreeRecursive
-   pure subroutine SearchTree(tree_nodes, root_index, qbox, leafboxes, number_leaves)
+   pure subroutine RTreeQueryStart(tree_nodes, root_index, q, closed, stack, sp)
       type(RTreeNode), intent(in)        :: tree_nodes(:)
       integer(kind=int64), intent(in)    :: root_index
-      type(Box), intent(in)              :: qbox
-      integer(kind=int64), intent(inout) :: leafboxes(K_MAX_SEARCH_LEAVES)
-      integer(kind=int64), intent(inout) :: number_leaves
-
-      integer(kind=int64), parameter     :: K_STACK_SIZE = 256
-      ! Explicit Local Stack limits memory footprint per thread
-      integer(kind=int64) :: Stack(K_STACK_SIZE)
-      integer(kind=int64) :: StackPtr
-      integer(kind=int64) :: curr_index, child_idx
-      logical             :: overlapx, overlapy
-      type(RTreeNode)     :: currNode, childNode
-
-      number_leaves = 0
-
-      if( size(tree_nodes) == 0 ) then
-         leafboxes(1) = 1
-         number_leaves = 1
-         return
+      type(Box), intent(in)              :: q
+      logical, intent(in)                :: closed
+      integer(kind=int64), intent(inout) :: stack(K_RTREE_DFS_STACK)
+      integer(kind=int64), intent(out)   :: sp
+      sp = 0
+      if (root_index <= 0 .or. root_index > size(tree_nodes, kind=int64)) return
+      if (RTreeMbrMeets(tree_nodes(root_index)%mbr, q, closed)) then
+         sp = 1
+         stack(1) = root_index
       end if
+   end subroutine RTreeQueryStart
 
-      ! Initial check on the root node (inlined for performance)
-      overlapx = max(tree_nodes(root_index)%mbr%x1, qbox%x1) <= min(tree_nodes(root_index)%mbr%x2, qbox%x2)
-      if (overlapx) then
-         overlapy = max(tree_nodes(root_index)%mbr%y1, qbox%y1) <= min(tree_nodes(root_index)%mbr%y2, qbox%y2)
-      else
-         overlapy = .false.
-      end if
-
-      if (.not. (overlapx .and. overlapy)) return
-
-      ! Initialize the static stack
-      StackPtr = 1
-      Stack(StackPtr) = root_index
-
-      ! Iterative Depth-First Search
-      do while (StackPtr > 0)
-         ! Pop the current node off the stack
-         curr_index = Stack(StackPtr)
-         StackPtr = StackPtr - 1
-
-         currNode = tree_nodes(curr_index)
-
-         if( currNode%IsLeaf ) then
-            !> We have found a leaf
-            number_leaves = number_leaves + 1
-            if( number_leaves > K_MAX_SEARCH_LEAVES ) then
-               error stop "ERROR: ST INCREASE NUMBER SEARCH LEAVES"
-            end if
-            leafboxes( number_leaves ) = currNode%ChildStart
-         else
-            !> Internal Node: Check contiguous children and push valid ones to stack
-            do child_idx = currNode%ChildStart, currNode%ChildStart + currNode%NumChildren - 1
-               childNode = tree_nodes(child_idx)
-
-               ! Inline short-circuit overlap check
-               overlapx = max( childNode%mbr%x1, qbox%x1 ) <= min( childNode%mbr%x2, qbox%x2 )
-               if (overlapx) then
-                  overlapy = max( childNode%mbr%y1, qbox%y1 ) <= min( childNode%mbr%y2, qbox%y2 )
-
-                  ! Only push to stack if the bounding boxes overlap
-                  if( overlapy ) then
-                     StackPtr = StackPtr + 1
-
-                     ! Safety check to prevent memory corruption
-                     if (StackPtr > K_STACK_SIZE) then
-                        error stop "ERROR: EXPLICIT STACK OVERFLOW"
-                     end if
-
-                     Stack(StackPtr) = child_idx
+   pure subroutine RTreeQueryNextLeaf(tree_nodes, q, closed, stack, sp, lo, hi, found, overflow)
+      type(RTreeNode), intent(in)        :: tree_nodes(:)
+      type(Box), intent(in)              :: q
+      logical, intent(in)                :: closed
+      integer(kind=int64), intent(inout) :: stack(K_RTREE_DFS_STACK)
+      integer(kind=int64), intent(inout) :: sp
+      integer(kind=int64), intent(out)   :: lo, hi
+      logical, intent(out)               :: found
+      logical, intent(inout)             :: overflow
+      integer(kind=int64) :: curr, child, c_end
+      integer(kind=K_COORDINATE_KIND) :: qx1, qy1, qx2, qy2
+      logical :: meets
+      !> Hot loop (every CPU box query): the MBR test is written out here, with `closed`
+      !> hoisted, rather than calling RTreeMbrMeets per child -- nvfortran does not inline
+      !> across modules, and the call per child made PNUM/NOT ~2x slower.
+      found = .false.
+      lo = 1; hi = 0
+      qx1 = q%x1; qy1 = q%y1; qx2 = q%x2; qy2 = q%y2
+      do while (sp > 0)
+         curr = stack(sp)
+         sp = sp - 1
+         if (tree_nodes(curr)%IsLeaf) then
+            lo = tree_nodes(curr)%ChildStart
+            hi = lo + int(tree_nodes(curr)%NumChildren, kind=int64) - 1_int64
+            found = .true.
+            return
+         end if
+         c_end = tree_nodes(curr)%ChildStart + int(tree_nodes(curr)%NumChildren, kind=int64) - 1_int64
+         if (closed) then
+            do child = tree_nodes(curr)%ChildStart, c_end
+               meets = qx1 <= tree_nodes(child)%mbr%x2 .and. qx2 >= tree_nodes(child)%mbr%x1 .and. &
+                       qy1 <= tree_nodes(child)%mbr%y2 .and. qy2 >= tree_nodes(child)%mbr%y1
+               if (meets) then
+                  if (sp >= K_RTREE_DFS_STACK) then
+                     overflow = .true.
+                     sp = 0
+                     return
                   end if
+                  sp = sp + 1
+                  stack(sp) = child
+               end if
+            end do
+         else
+            do child = tree_nodes(curr)%ChildStart, c_end
+               meets = qx1 < tree_nodes(child)%mbr%x2 .and. qx2 > tree_nodes(child)%mbr%x1 .and. &
+                       qy1 < tree_nodes(child)%mbr%y2 .and. qy2 > tree_nodes(child)%mbr%y1
+               if (meets) then
+                  if (sp >= K_RTREE_DFS_STACK) then
+                     overflow = .true.
+                     sp = 0
+                     return
+                  end if
+                  sp = sp + 1
+                  stack(sp) = child
                end if
             end do
          end if
       end do
+   end subroutine RTreeQueryNextLeaf
 
-   end subroutine SearchTree
+   !> The single overflow policy of the CPU traversals: fail loudly (never return a result
+   !> with silently skipped subtrees). Unreachable for trees built by BuildRTree.
+   subroutine RTreeDfsOverflow(where)
+      character(len=*), intent(in) :: where
+      write(*,'(A,A,A,I0,A)') 'ERROR: ', where, ': R-tree DFS stack overflow (K_RTREE_DFS_STACK=', &
+           K_RTREE_DFS_STACK, '); the tree is corrupt or was not built by BuildRTree'
+      error stop "R-tree DFS stack overflow"
+   end subroutine RTreeDfsOverflow
+
    !+----------------------------------------------------------------------------------+
    !Layer: 1 gL67_D20 has 457108784 rects. |RTREE| = CPU 8137.33 secs. 187.95 REAL secs
    !+----------------------------------------------------------------------------------+
@@ -279,60 +242,39 @@ contains
       type(RTreeNode), intent(in)     :: tree_nodes(:)
       integer(kind=int64), intent(in) :: root_index
 
-      integer(kind=int64) :: num_boxes
-      logical             :: BIG_FAIL
-      integer(kind=int64) :: i, j, k
-      integer(kind=int64) :: leafboxes(K_MAX_SEARCH_LEAVES)
-      integer(kind=int64) :: number_leaves
-      logical             :: found
+      integer(kind=int64) :: num_boxes, i, k, lo, hi, sp
+      integer(kind=int64) :: stack(K_RTREE_DFS_STACK)
+      integer(kind=int64) :: n_missing, n_repeat
+      integer             :: hits
+      logical             :: got, overflow, any_overflow
 
-      BIG_FAIL = .false.
       num_boxes = size( sorted_boxes, kind=int64 )
+      if( size(tree_nodes) == 0 .and. (num_boxes <= capacity) ) return
 
-      if( size(tree_nodes) == 0 .and. (num_boxes <= capacity) ) then
-         return
+      n_missing = 0; n_repeat = 0; any_overflow = .false.
+      !> every box must be reached exactly once by a (closed) query with itself
+      !$omp parallel do private(k, lo, hi, sp, stack, got, overflow, hits) &
+      !$omp reduction(+:n_missing, n_repeat) reduction(.or.:any_overflow)
+      do i = 1, num_boxes
+         hits = 0
+         overflow = .false.
+         call RTreeQueryStart( tree_nodes, root_index, sorted_boxes(i), .true., stack, sp )
+         do
+            call RTreeQueryNextLeaf( tree_nodes, sorted_boxes(i), .true., stack, sp, lo, hi, got, overflow )
+            if( .not. got ) exit
+            do k = lo, min( hi, num_boxes )
+               if( k == i ) hits = hits + 1
+            end do
+         end do
+         if( overflow ) any_overflow = .true.
+         if( hits == 0 ) n_missing = n_missing + 1
+         if( hits > 1 ) n_repeat = n_repeat + 1
+      end do
+      if( any_overflow ) call RTreeDfsOverflow( 'SelfTestTheTree' )
+      if( n_missing > 0 .or. n_repeat > 0 ) then
+         write(*,*) 'SelfTestTheTree: boxes not found: ', n_missing, ' found more than once: ', n_repeat
+         error stop "ERROR: R-tree self test failed"
       end if
-
-      !$omp parallel do private(leafboxes, number_leaves, j, k, found) reduction(.or.:BIG_FAIL)
-      over_all_boxes: do i = 1, num_boxes
-         number_leaves = 0
-         !> no `leafboxes = 0`: SearchTree fills leafboxes(1:number_leaves) and only that
-         !> range is read; zeroing 64K int64 (512 KiB) per query box dominated the loop
-         found = .false.
-
-         call SearchTree( tree_nodes, root_index, sorted_boxes(i), leafboxes, number_leaves )
-
-         if( number_leaves > 0 ) then
-            outer: do j = 1, number_leaves
-               ! In the DOD tree, leafboxes(j) contains the ChildStart index.
-               ! The builder guarantees children are contiguous up to capacity.
-               over_leaves: do k = leafboxes(j), min(leafboxes(j) + capacity - 1, num_boxes)
-                  if( i == k ) then
-                     if( found ) then
-                        ! Prevent thread output from scrambling
-                        !$omp critical
-                        write(*,*) 'Index ', i, ' found repeated at ', k
-                        !$omp end critical
-                     end if
-                     found = .true.
-                  end if
-               end do over_leaves
-            end do outer
-
-            if( .not. found ) then
-               ! error stop gracefully halts all OpenMP threads
-               error stop "assertion failed: box not found at all"
-            end if
-         else
-            ! Safely flag the failure using the OpenMP reduction
-            BIG_FAIL = .true.
-         end if
-      end do over_all_boxes
-
-      if( BIG_FAIL ) then
-         error stop "ERROR: highly unusual - box found no overlapping leaves"
-      end if
-
    end subroutine SelfTestTheTree
 
 end module RTReeBuilder
