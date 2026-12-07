@@ -37,7 +37,7 @@ module BandExecModule
   use ProfilerModule, only: PhaseBegin, PhaseEnd
   implicit none
   private
-  public :: BandedEligible, BandedRun, LayerBoxCount, BandSetTarget, BandedSelect, OrbitSelect
+  public :: BandedEligible, BandedRun, LayerBoxCount, BandSetTarget, BandResetState, BandedSelect, OrbitSelect
   public :: TilePlan, TileExtract, TileApply, TileClip, TileCommit, TileOpCode
   public :: K_BAND_OR, K_BAND_AND, K_BAND_NOT, K_BAND_FRAMENOT, K_BAND_BOOSTNOT, K_BAND_XOR, &
        K_BAND_GROW, K_BAND_SIZE, K_BAND_INTERACT, K_BAND_SHRINK, LayerIsHealed
@@ -77,6 +77,14 @@ contains
        if (ios /= 0) merge_max = 400000000_int64
     end if
   end function merge_max
+
+  !> Forget per-run settings (CTR `var band_boxes`, cached MAGPARSER_BAND_HEAL_ONCE), so one
+  !> job's settings do not leak into the next in a long-lived process (RPC server; call it
+  !> also at the start of every CTR run).
+  subroutine BandResetState()
+    band_override = -1
+    heal_once_flag = -1
+  end subroutine BandResetState
 
   !> Band size in boxes for the rest of the run (0 disables banding).
   subroutine BandSetTarget(n)
@@ -397,7 +405,15 @@ contains
     case (K_BAND_NOT)
        call CalculateNOT(tA, tB, tC, preprocess_out=.false.)
     case (K_BAND_FRAMENOT)
+       ! Same algorithm as the unbanded `~` (CalculateFrameNOT): on every platform except
+       ! macOS/ifort CalculateFrameNOT *is* CalculateNOT (direct R-tree subtraction), called
+       ! here without the output preprocessing the band clip/encode makes redundant. On
+       ! macOS/ifort it is the Boost frame tiling, so call it there as well.
+#if defined(__APPLE__) && defined(__INTEL_COMPILER)
+       call CalculateFrameNOT(tA, tB, tC)
+#else
        call CalculateNOT(tA, tB, tC, preprocess_out=.false.)
+#endif
     case (K_BAND_BOOSTNOT)
        call CalculateBoostOperation(tA, tB, tC, K_BOOST_CONTROL_NOT, 0_int64)
     case (K_BAND_XOR)
@@ -419,10 +435,15 @@ contains
        tA%n_used = 0; tA%n_alloc = 0
        call EnsureLayerHealed(tC)
     case (K_BAND_SIZE)
+       ! SIZE reads only its first operand. Never pass tA as both operands (two intent(inout)
+       ! dummies associated with one actual is not allowed): without a real B use an empty layer.
        if (use_b) then
           call CalculateBoostOperation(tA, tB, tC, K_BOOST_CONTROL_SIZE, cval)
        else
-          call CalculateBoostOperation(tA, tA, tC, K_BOOST_CONTROL_SIZE, cval)
+          block
+            type(Layer) :: tEmpty
+            call CalculateBoostOperation(tA, tEmpty, tC, K_BOOST_CONTROL_SIZE, cval)
+          end block
        end if
     case default
        error stop 'TileApply: unsupported operation'
@@ -1294,6 +1315,16 @@ contains
     heal_once_enabled = heal_once_flag == 1
   end function heal_once_enabled
 
+  !> Heal-once rewrites the caller's input layer X in place: its boxes are replaced by a
+  !> healed (disjoint) decomposition of the same region, stored as compact parts, and X is
+  !> marked healed. This is deliberate (the point is to heal a large loaded layer once rather
+  !> than in every band of every op that reads it), and it is safe because every operation
+  !> that can take the banded path is a region operation whose result depends only on the
+  !> region of its inputs, not on their box decomposition. What does change is the box list
+  !> of X itself (e.g. a later `COPY` of X, or an `oasout` of X, emits the healed boxes).
+  !> regress/review/w2/band_vs_unbanded.ctr checks region equality of banded results
+  !> (including a second op on the healed input) against the unbanded ones and against the
+  !> original input. MAGPARSER_BAND_HEAL_ONCE=0 disables it.
   recursive subroutine heal_input_once(X)
     type(Layer), intent(inout), target :: X
     real(real64) :: tp

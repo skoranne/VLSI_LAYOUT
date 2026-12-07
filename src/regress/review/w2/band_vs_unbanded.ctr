@@ -1,0 +1,63 @@
+# W2 review regression: banded execution (var band_boxes tiny) must give the same regions as
+# the unbanded path for every banded op, and heal-once (which rewrites the input layers in
+# place) must not change the input regions or later results.  Self-checking: abort level 2.
+# Run by run.sh (W2TMP = a fresh scratch dir holding band.mag from gen_mag.py).
+# temporary_layers 2: an empty intermediate (a passing XOR) is read as empty (W1 owns the
+# general empty-operand fix).
+program band_vs_unbanded
+var temp_folder $W2TMP/
+var temporary_layers 2
+var abort_on_assert_zero 2
+var debug_verbosity 0
+decl design d1 = $W2TMP/band.mag
+decl memory m = nothing
+exec init m:nothing
+var band_boxes 0
+exec run m:p0 = d1:poly + d1:poly
+exec run m:q0 = d1:metal1 + d1:metal1
+exec run m:or0 = d1:poly + d1:metal1
+exec run m:an0 = d1:poly * d1:metal1
+exec run m:nt0 = d1:poly @ d1:metal1
+exec run m:fn0 = d1:poly ~ d1:metal1
+exec run m:bn0 = d1:poly ! d1:metal1
+exec run m:xr0 = d1:poly ^ d1:metal1
+exec run m:gr0 = d1:poly GROW nothing 0.05 0.02 0.03 0.01
+exec run m:sz0 = d1:metal1 SIZE nothing 0.02
+exec run m:sn0 = d1:metal1 SIZE nothing -0.01
+var band_boxes 40
+exec run m:or1 = d1:poly + d1:metal1
+exec run m:x = m:or1 ^ m:or0
+exec run m:z = m:x ASSERT_ZERO nothing
+exec run m:an1 = d1:poly * d1:metal1
+exec run m:x = m:an1 ^ m:an0
+exec run m:z = m:x ASSERT_ZERO nothing
+exec run m:nt1 = d1:poly @ d1:metal1
+exec run m:x = m:nt1 ^ m:nt0
+exec run m:z = m:x ASSERT_ZERO nothing
+exec run m:fn1 = d1:poly ~ d1:metal1
+exec run m:x = m:fn1 ^ m:fn0
+exec run m:z = m:x ASSERT_ZERO nothing
+exec run m:bn1 = d1:poly ! d1:metal1
+exec run m:x = m:bn1 ^ m:bn0
+exec run m:z = m:x ASSERT_ZERO nothing
+exec run m:xr1 = d1:poly ^ d1:metal1
+exec run m:x = m:xr1 ^ m:xr0
+exec run m:z = m:x ASSERT_ZERO nothing
+exec run m:gr1 = d1:poly GROW nothing 0.05 0.02 0.03 0.01
+exec run m:x = m:gr1 ^ m:gr0
+exec run m:z = m:x ASSERT_ZERO nothing
+exec run m:sz1 = d1:metal1 SIZE nothing 0.02
+exec run m:x = m:sz1 ^ m:sz0
+exec run m:z = m:x ASSERT_ZERO nothing
+exec run m:sn1 = d1:metal1 SIZE nothing -0.01
+exec run m:x = m:sn1 ^ m:sn0
+exec run m:z = m:x ASSERT_ZERO nothing
+var band_boxes 0
+exec run m:x = d1:poly ^ m:p0
+exec run m:z = m:x ASSERT_ZERO nothing
+exec run m:x = d1:metal1 ^ m:q0
+exec run m:z = m:x ASSERT_ZERO nothing
+exec run m:an2 = d1:poly * d1:metal1
+exec run m:x = m:an2 ^ m:an0
+exec run m:z = m:x ASSERT_ZERO nothing
+end
