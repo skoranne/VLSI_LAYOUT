@@ -1181,7 +1181,12 @@ contains
     case( N_NEG )
        a = eval( lam, lam%nodes(k)%a, ids, locals, t, pool )
        select case( a%kind )
-       case( PV_INT );   v = ival( -a%i )
+       case( PV_INT )
+          if( a%i == -huge(a%i) - 1_int64 ) then
+             v = ext_err( pool, 'INT overflow in unary -' )
+          else
+             v = ival( -a%i )
+          end if
        case( PV_FLOAT ); v = rval( -a%r )
        case( PV_ERROR ); v = a
        case default;     v = ext_err( pool, 'unary - needs a number' )
@@ -1311,18 +1316,27 @@ contains
     select case( code )
     case( B_ADD )
        if( both_int ) then
+          if( add_overflows( a%i, b%i ) ) then
+             v = ext_err( pool, 'INT overflow in +' ); return
+          end if
           v = ival( a%i + b%i )
        else
           v = rval( as_real(a) + as_real(b) )
        end if
     case( B_SUB )
        if( both_int ) then
+          if( sub_overflows( a%i, b%i ) ) then
+             v = ext_err( pool, 'INT overflow in -' ); return
+          end if
           v = ival( a%i - b%i )
        else
           v = rval( as_real(a) - as_real(b) )
        end if
     case( B_MUL )
        if( both_int ) then
+          if( mul_overflows( a%i, b%i ) ) then
+             v = ext_err( pool, 'INT overflow in *' ); return
+          end if
           v = ival( a%i * b%i )
        else
           v = rval( as_real(a) * as_real(b) )
@@ -1364,6 +1378,46 @@ contains
        v = ival( merge( 1_int64, 0_int64, r ) )
     end select
   end function binop
+
+  !> int64 overflow tests for + - * (FASCL INT arithmetic used to wrap around silently)
+  pure logical function add_overflows( x, y ) result(o)
+    integer(int64), intent(in) :: x, y
+    if( y > 0 ) then
+       o = x > huge(x) - y
+    else
+       o = x < -huge(x) - 1_int64 - y
+    end if
+  end function add_overflows
+
+  pure logical function sub_overflows( x, y ) result(o)
+    integer(int64), intent(in) :: x, y
+    if( y < 0 ) then
+       o = x > huge(x) + y
+    else
+       o = x < -huge(x) - 1_int64 + y
+    end if
+  end function sub_overflows
+
+  pure logical function mul_overflows( x, y ) result(o)
+    integer(int64), intent(in) :: x, y
+    integer(int64) :: lo
+    lo = -huge(x) - 1_int64
+    o = .false.
+    if( x == 0 .or. y == 0 ) return
+    if( x > 0 ) then
+       if( y > 0 ) then
+          o = x > huge(x) / y
+       else
+          o = y < lo / x
+       end if
+    else
+       if( y > 0 ) then
+          o = x < lo / y
+       else
+          o = x < huge(x) / y
+       end if
+    end if
+  end function mul_overflows
 
   recursive function call_builtin( lam, nd, ids, locals, t, pool ) result(v)
     type(Lambda), intent(in) :: lam
