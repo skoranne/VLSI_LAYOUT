@@ -1,0 +1,23 @@
+# Top-1: result written into its own operand must equal the non-aliased result.
+# m:aa = m:aa INTERACT d:ndiff segfaulted (design_topo_impl.f90:180).
+program t01_alias_interact
+var temp_folder ./spill
+var abort_on_assert_zero 2
+decl design d = w1.mag
+decl memory m = nothing
+exec init m:nothing
+exec run m:aa = d:poly COPY nothing
+exec run m:ref = d:poly INTERACT d:ndiff
+exec run m:aa = m:aa INTERACT d:ndiff
+exec run m:x = m:aa ^ m:ref
+exec run m:nothing = m:x ASSERT_ZERO m:nothing
+# the reference is not empty (2 of the 3 poly boxes touch ndiff): poly minus it is one box
+exec run m:rest = d:poly @ m:ref
+exec run m:y = m:rest ^ d:poly
+exec count m:aa m:ref m:y
+# NOT INTERACT in place as well
+exec run m:bb = d:poly COPY nothing
+exec run m:bb = m:bb NOT INTERACT d:ndiff
+exec run m:x2 = m:bb ^ m:rest
+exec run m:nothing = m:x2 ASSERT_ZERO m:nothing
+end

@@ -1,0 +1,42 @@
+program t06_parser_ok
+var temp_folder ./spill
+var abort_on_assert_zero 2
+decl   design  d  =  w1.mag
+decl memory t=nothing
+EXEC init t:nothing
+# keywords are case-insensitive, a TAB separates like a blank
+EXEC RUN t:a = d:poly + d:metal1
+exec	run	t:b	=	d:metal1	+	d:poly
+Exec run t:x1 = t:a ^ t:b
+exec run t:nothing = t:x1 ASSERT_ZERO t:nothing
+# "+" inside a numeric argument is not the OR operator
+exec run t:g1 = d:poly GROW nothing 1e+0
+exec run t:g2 = d:poly GROW nothing 1
+exec run t:g3 = d:poly GROW nothing 1 1 1 1
+exec run t:x2 = t:g1 ^ t:g2
+exec run t:nothing = t:x2 ASSERT_ZERO t:nothing
+exec run t:x3 = t:g3 ^ t:g2
+exec run t:nothing = t:x3 ASSERT_ZERO t:nothing
+# directional GROW keeps its 4 values (E only != all sides)
+exec run t:g4 = d:poly GROW nothing 0.001 0 0 0
+exec run t:g5 = d:poly GROW nothing 0.001 0.001 0.001 0.001
+exec run t:x4 = t:g4 ^ t:g5
+exec area t:g4 t:g5
+# "!=" in a predicate is a comparison, not the BOOSTNOT operator
+exec run t:p = d:poly VERTICES nothing != 4
+exec run t:nothing = t:p ASSERT_ZERO t:nothing
+exec run t:q = d:poly VERTICES nothing == 4
+exec run t:x5 = t:q ^ d:poly
+exec run t:nothing = t:x5 ASSERT_ZERO t:nothing
+# multi-word selector, any case
+exec run t:s1 = d:poly not interact d:ndiff
+exec run t:s2 = d:poly NOT_INTERACT d:ndiff
+exec run t:x6 = t:s1 ^ t:s2
+exec run t:nothing = t:x6 ASSERT_ZERO t:nothing
+# spacing variations around =
+exec run t:c1=d:poly COPY nothing
+exec run t:c2 =d:poly COPY nothing
+exec run t:x7 = t:c1 ^ t:c2
+exec run t:nothing = t:x7 ASSERT_ZERO t:nothing
+exec count t:g1 t:q
+end

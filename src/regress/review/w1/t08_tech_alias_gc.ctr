@@ -1,0 +1,15 @@
+# Top-4: DAG GC keyed on the spelled name freed d:met1 after its last use as "met1",
+# although it is the same layer as d:L68_20 used on the next lines (crash / empty layer).
+program t08_tech_alias_gc
+var temp_folder ./spill
+var abort_on_assert_zero 2
+var tech SKY130
+decl design d = tech_a.oas
+decl memory t = nothing
+exec init t:nothing
+exec run t:a = d:met1 + d:li1
+exec run t:b = d:L68_20 + d:li1
+exec run t:x = t:a ^ t:b
+exec run t:nothing = t:x ASSERT_ZERO t:nothing
+exec count d:L68_20 t:a t:b
+end

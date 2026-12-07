@@ -1,0 +1,14 @@
+# TRS: an `exec run PROPERTY:...` FASCL statement is not a layer op. The TRS front end used to
+# scan its lambda for + @ * ... and could rewrite the line (here "@ d:poly" inside a string made
+# it look like d:poly NOT d:poly = empty). run.sh runs this with MAGPARSER_TRS_RULES set.
+program t10_trs_property
+var temp_folder ./spill
+var abort_on_assert_zero 2
+decl design d = w1.mag
+decl memory m = nothing
+exec init m:nothing
+exec run PROPERTY:K = d:poly FASCL [ (id) K = "@ d:poly " ] nothing
+exec propinfo d:poly
+exec run m:z = d:poly @ d:poly
+exec run m:nothing = m:z ASSERT_ZERO m:nothing
+end

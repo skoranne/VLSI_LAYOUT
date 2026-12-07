@@ -1,0 +1,22 @@
+# Top-2 (part 2 of 2): same folder, t1:e is now empty. It must not be "restored" from a spill
+# file of an earlier run (run.sh also plants such a stale file under every old name).
+program t04b_spill_reader
+var temp_folder ./spill
+var temporary_layers 2
+var abort_on_assert_zero 2
+decl design d1 = w1.mag
+decl memory t1 = nothing
+exec init t1:nothing
+exec run t1:e = d1:poly @ d1:poly
+exec run t1:f = t1:e * d1:metal1
+exec run t1:nothing = t1:f ASSERT_ZERO t1:nothing
+exec run t1:f2 = t1:e + d1:pdiff
+exec run t1:x = t1:f2 ^ d1:pdiff
+exec run t1:nothing = t1:x ASSERT_ZERO t1:nothing
+# reassigning a flushed layer drops its spill file: the new value must win
+exec run t1:r = d1:poly COPY nothing
+flush
+exec run t1:r = d1:pdiff COPY nothing
+exec run t1:y = t1:r ^ d1:pdiff
+exec run t1:nothing = t1:y ASSERT_ZERO t1:nothing
+end

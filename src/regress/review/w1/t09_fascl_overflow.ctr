@@ -1,0 +1,8 @@
+# EXPECT: INT overflow in *
+# FASCL INT arithmetic wrapped around on int64 overflow; it is now a runtime error.
+program t09_fascl_overflow
+var temp_folder ./spill
+decl design d = w1.mag
+exec run PROPERTY:BIG = d:poly FASCL [ (id) BIG = NUM_BOXES(id) * 4611686018427387904 * 4 ] nothing
+exec propinfo d:poly
+end

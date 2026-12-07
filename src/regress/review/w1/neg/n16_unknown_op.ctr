@@ -1,0 +1,9 @@
+# EXPECT: UNKNOWN primary_operator
+program n16_unknown_op
+var temp_folder ./spill
+var abort_on_assert_zero 2
+decl design d = w1.mag
+decl memory t = nothing
+exec init t:nothing
+exec run t:a = d:poly - d:metal1
+end

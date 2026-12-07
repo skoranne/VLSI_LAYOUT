@@ -1,0 +1,30 @@
+# Top-1 on the banded path: compact (>= 65536 box) operands, small bands, result written into
+# an operand. run.sh generates big.mag (80000 boxes on m1, 20000 on m2).
+program t13_alias_banded
+var temp_folder ./spill
+var abort_on_assert_zero 2
+var band_boxes 20000
+decl design d = big.mag
+decl memory t = nothing
+exec init t:nothing
+exec run t:a = d:m1 + d:m2
+exec run t:a = t:a * d:m2
+exec run t:r = d:m1 + d:m2
+exec run t:r = d:m2 * t:r
+exec run t:r2 = d:m2 COPY nothing
+exec run t:x = t:a ^ t:r
+exec run t:nothing = t:x ASSERT_ZERO t:nothing
+exec run t:x2 = t:a ^ t:r2
+exec run t:nothing = t:x2 ASSERT_ZERO t:nothing
+exec run t:g = d:m1 GROW nothing 0.001
+exec run t:h = d:m1 COPY nothing
+exec run t:h = t:h GROW nothing 0.001
+exec run t:x3 = t:g ^ t:h
+exec run t:nothing = t:x3 ASSERT_ZERO t:nothing
+exec run t:s = d:m1 INTERACT d:m2
+exec run t:i = d:m1 COPY nothing
+exec run t:i = t:i INTERACT d:m2
+exec run t:x4 = t:s ^ t:i
+exec run t:nothing = t:x4 ASSERT_ZERO t:nothing
+exec count t:a t:r t:g t:s t:i
+end

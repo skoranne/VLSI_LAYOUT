@@ -1,0 +1,16 @@
+# Top-2: temp_folder without a trailing '/' (spill files went to ./spillt1_MTL_e, next to the
+# folder instead of into it); run.sh checks nothing is left outside ./spill and that this
+# run's spill files are deleted at exit.
+program t05_temp_folder_join
+var temp_folder ./spill
+var temporary_layers 2
+var abort_on_assert_zero 2
+decl design d1 = w1.mag
+decl memory t1 = nothing
+exec init t1:nothing
+exec run t1:e = d1:poly + d1:metal1
+flush
+exec run t1:u = d1:metal1 + d1:poly
+exec run t1:h = t1:e ^ t1:u
+exec run t1:nothing = t1:h ASSERT_ZERO t1:nothing
+end

@@ -1,0 +1,70 @@
+# Top-1: X = X GROW / X = X * Y / X = X + X must equal the non-aliased results
+# (t:e = t:e GROW nothing 0.01 gave area 400 instead of 6200 on INV.mag).
+program t02_alias_grow_and
+var temp_folder ./spill
+var abort_on_assert_zero 2
+decl design d = w1.mag
+decl memory t = nothing
+exec init t:nothing
+# GROW in place
+exec run t:e = d:poly COPY nothing
+exec run t:e = t:e GROW nothing 0.01
+exec run t:e2 = d:poly GROW nothing 0.01
+exec run t:x1 = t:e ^ t:e2
+exec run t:nothing = t:x1 ASSERT_ZERO t:nothing
+# SHRINK and SIZE in place
+exec run t:s = d:poly COPY nothing
+exec run t:s = t:s SHRINK nothing 0.002
+exec run t:s2 = d:poly SHRINK nothing 0.002
+exec run t:x2 = t:s ^ t:s2
+exec run t:nothing = t:x2 ASSERT_ZERO t:nothing
+exec run t:z = d:poly COPY nothing
+exec run t:z = t:z SIZE nothing 0.003
+exec run t:z2 = d:poly SIZE nothing 0.003
+exec run t:x3 = t:z ^ t:z2
+exec run t:nothing = t:x3 ASSERT_ZERO t:nothing
+# AND / NOT / XOR / OR with the result as first or second operand
+exec run t:pp = d:poly COPY nothing
+exec run t:pp = t:pp * d:ndiff
+exec run t:pr = d:poly * d:ndiff
+exec run t:x4 = t:pp ^ t:pr
+exec run t:nothing = t:x4 ASSERT_ZERO t:nothing
+exec run t:nn = d:ndiff COPY nothing
+exec run t:nn = d:poly @ t:nn
+exec run t:nr = d:poly @ d:ndiff
+exec run t:x5 = t:nn ^ t:nr
+exec run t:nothing = t:x5 ASSERT_ZERO t:nothing
+exec run t:oo = d:poly COPY nothing
+exec run t:oo = t:oo + d:metal1
+exec run t:or = d:poly + d:metal1
+exec run t:x6 = t:oo ^ t:or
+exec run t:nothing = t:x6 ASSERT_ZERO t:nothing
+# all three the same layer
+exec run t:xx = d:poly COPY nothing
+exec run t:xx = t:xx + t:xx
+exec run t:x7 = t:xx ^ d:poly
+exec run t:nothing = t:x7 ASSERT_ZERO t:nothing
+exec run t:yy = d:poly COPY nothing
+exec run t:yy = t:yy * t:yy
+exec run t:x8 = t:yy ^ d:poly
+exec run t:nothing = t:x8 ASSERT_ZERO t:nothing
+exec run t:ww = d:poly COPY nothing
+exec run t:ww = t:ww ^ t:ww
+exec run t:nothing = t:ww ASSERT_ZERO t:nothing
+exec run t:vv = d:poly COPY nothing
+exec run t:vv = t:vv @ t:vv
+exec run t:nothing = t:vv ASSERT_ZERO t:nothing
+# same operand twice, different result
+exec run t:u1 = d:poly + d:poly
+exec run t:x9 = t:u1 ^ d:poly
+exec run t:nothing = t:x9 ASSERT_ZERO t:nothing
+exec run t:u2 = d:poly * d:poly
+exec run t:x10 = t:u2 ^ d:poly
+exec run t:nothing = t:x10 ASSERT_ZERO t:nothing
+# a check in place leaves its operand alone
+exec run t:keep = d:poly COPY nothing
+exec run t:keep = t:keep MERGE nothing
+exec run t:x11 = t:keep ^ d:poly
+exec run t:nothing = t:x11 ASSERT_ZERO t:nothing
+exec area t:e t:e2 t:keep
+end

@@ -1,0 +1,14 @@
+# Top-2 (part 1 of 2): temporary_layers 2 run that flushes a non-empty t1:e to the spill folder.
+# Older builds left ./spill/t1_MTL_e behind, and t04b then read it as its (empty) t1:e.
+program t04a_spill_writer
+var temp_folder ./spill
+var temporary_layers 2
+decl design d1 = w1.mag
+decl memory t1 = nothing
+exec init t1:nothing
+exec run t1:e = d1:poly + d1:poly
+flush
+# used after the flush: restored from this run's own spill file
+exec run t1:g = t1:e ^ d1:poly
+exec run t1:nothing = t1:g ASSERT_ZERO t1:nothing
+end

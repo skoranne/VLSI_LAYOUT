@@ -1,0 +1,9 @@
+# EXPECT: is not a number
+program n04_size_nonnum
+var temp_folder ./spill
+var abort_on_assert_zero 2
+decl design d = w1.mag
+decl memory t = nothing
+exec init t:nothing
+exec run t:a = d:poly SIZE nothing 0.5x
+end

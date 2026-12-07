@@ -1,0 +1,9 @@
+# EXPECT: unexpected text after the file name
+program n12_decl_extra
+var temp_folder ./spill
+var abort_on_assert_zero 2
+decl design d = w1.mag
+decl memory t = nothing
+exec init t:nothing
+decl design e = w1.mag extra
+end

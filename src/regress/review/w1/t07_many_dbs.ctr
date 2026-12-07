@@ -1,0 +1,52 @@
+# Top-5: more than 32 design dbs (the 33rd decl wrote past the 32-entry table)
+program t07_many_dbs
+var temp_folder ./spill
+var abort_on_assert_zero 2
+decl design d = w1.mag
+decl memory m1 = nothing
+decl memory m2 = nothing
+decl memory m3 = nothing
+decl memory m4 = nothing
+decl memory m5 = nothing
+decl memory m6 = nothing
+decl memory m7 = nothing
+decl memory m8 = nothing
+decl memory m9 = nothing
+decl memory m10 = nothing
+decl memory m11 = nothing
+decl memory m12 = nothing
+decl memory m13 = nothing
+decl memory m14 = nothing
+decl memory m15 = nothing
+decl memory m16 = nothing
+decl memory m17 = nothing
+decl memory m18 = nothing
+decl memory m19 = nothing
+decl memory m20 = nothing
+decl memory m21 = nothing
+decl memory m22 = nothing
+decl memory m23 = nothing
+decl memory m24 = nothing
+decl memory m25 = nothing
+decl memory m26 = nothing
+decl memory m27 = nothing
+decl memory m28 = nothing
+decl memory m29 = nothing
+decl memory m30 = nothing
+decl memory m31 = nothing
+decl memory m32 = nothing
+decl memory m33 = nothing
+decl memory m34 = nothing
+decl memory m35 = nothing
+decl memory m36 = nothing
+decl memory m37 = nothing
+decl memory m38 = nothing
+decl memory m39 = nothing
+decl memory m40 = nothing
+exec init m40:nothing
+exec run m40:a = d:poly + d:metal1
+exec run m39:b = d:metal1 + d:poly
+exec run m38:x = m40:a ^ m39:b
+exec run m40:nothing = m38:x ASSERT_ZERO m40:nothing
+exec count m40:a
+end

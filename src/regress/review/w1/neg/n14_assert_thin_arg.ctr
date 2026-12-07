@@ -1,0 +1,9 @@
+# EXPECT: ASSERT_THIN needs an integer
+program n14_assert_thin_arg
+var temp_folder ./spill
+var abort_on_assert_zero 2
+decl design d = w1.mag
+decl memory t = nothing
+exec init t:nothing
+exec run t:a = d:poly ASSERT_THIN nothing 1.5
+end

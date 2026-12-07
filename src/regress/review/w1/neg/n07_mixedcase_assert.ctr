@@ -1,0 +1,9 @@
+# EXPECT: ASSERT_ZERO fail
+program n07_mixedcase_assert
+var temp_folder ./spill
+var abort_on_assert_zero 2
+decl design d = w1.mag
+decl memory t = nothing
+exec init t:nothing
+Exec run t:z = d:poly ASSERT_ZERO t:nothing
+end

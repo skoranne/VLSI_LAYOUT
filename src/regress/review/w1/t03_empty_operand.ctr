@@ -1,0 +1,19 @@
+# Top-2: an empty intermediate result is a valid operand (default temporary_layers 1:
+# it used to fail with "'OLD' specified for file which does not exist").
+program t03_empty_operand
+var temp_folder ./spill
+var abort_on_assert_zero 2
+decl design d1 = w1.mag
+decl memory t1 = nothing
+exec init t1:nothing
+exec run t1:e = d1:poly @ d1:poly
+exec run t1:f = t1:e + d1:metal1
+exec run t1:g = t1:f ^ d1:metal1
+exec run t1:nothing = t1:g ASSERT_ZERO t1:nothing
+exec run t1:h = t1:e * d1:metal1
+exec run t1:nothing = t1:h ASSERT_ZERO t1:nothing
+exec run t1:k = t1:e GROW nothing 0.01
+exec run t1:nothing = t1:k ASSERT_ZERO t1:nothing
+exec run t1:m = d1:poly INTERACT t1:e
+exec run t1:nothing = t1:m ASSERT_ZERO t1:nothing
+end
