@@ -34,6 +34,8 @@ program test_trapscan
   call t_window_without_seam(nfail)
   call t_stats(nfail)
   call t_reentrant(nfail)
+  call t_arena_toggle(nfail)
+  call t_thread_counts(nfail)
   if (nfail == 0) then
      write(*, '(a)') 'test_trapscan: PASS'
   else
@@ -427,5 +429,84 @@ contains
     ok = all(hs == h0)
     call check(ok, 'TrapMergePolygons inside a parallel region = serial result', nfail)
   end subroutine t_reentrant
+
+  ! ---------------------------------------------------------------- 9. arena capacity
+  !> Alternating 1-op merges and multi-op Booleans on the same sweep arenas: ensure2_* used to
+  !> double the arena rows on every change of the op count, so after ~40 alternations an
+  !> ALLOCATE of terabytes aborted the run (seen at 20+ threads in the full test, where the
+  !> thread-0 arena alternates most). One thread, 60 alternations: deterministic.
+  subroutine t_arena_toggle(nfail)
+    integer, intent(inout) :: nfail
+    integer(int64), allocatable :: poff(:), px(:), py(:), pb(:), xb(:), yb(:)
+    type(Trapezoid), allocatable :: tr(:)
+    type(TrapMergeStats) :: st
+    type(TrapList) :: res(4)
+    integer(int64) :: n, h0, hb0
+    integer :: status, it
+    logical :: ok
+    write(*, '(a)') 'arena capacity under alternating op counts'
+    call random_quads(200_int64, poff, px, py, 31_int64)
+    call random_quads(150_int64, pb, xb, yb, 37_int64)
+    call omp_set_num_threads(1)
+    ok = .true.; h0 = 0; hb0 = 0
+    do it = 1, 60
+       st = TrapMergeStats()
+       call TrapMergePolygons(200_int64, poff, px, py, tr, n, st, status, nbands=5)
+       if (it == 1) h0 = ordhash(tr, n)
+       if (status /= 0 .or. ordhash(tr, n) /= h0) ok = .false.
+       st = TrapMergeStats()
+       call TrapBooleanPolygons(200_int64, poff, px, py, 150_int64, pb, xb, yb, 4, &
+                                [TOP_OR, TOP_AND, TOP_NOT, TOP_XOR], res, st, status, nbands=5)
+       if (it == 1) hb0 = ordhash(res(4)%t, res(4)%n)
+       if (status /= 0 .or. ordhash(res(4)%t, res(4)%n) /= hb0) ok = .false.
+    end do
+    call omp_set_num_threads(nthr0)
+    call check(ok, '60 alternating merge / 4-op Boolean calls on one arena (no runaway growth)', nfail)
+  end subroutine t_arena_toggle
+
+  ! ---------------------------------------------------------------- 10. thread counts
+  !> The multi-op, banded and merge cases at 1, 2, 8, 20, 40 and 64 threads (more threads than
+  !> bands and than cores included): every run must give the 1-thread result, in the same order.
+  subroutine t_thread_counts(nfail)
+    integer, intent(inout) :: nfail
+    integer, parameter :: NTH(6) = [1, 2, 8, 20, 40, 64]
+    integer(int64), allocatable :: pa(:), xa(:), ya(:), pb(:), xb(:), yb(:)
+    type(Trapezoid), allocatable :: tr(:)
+    type(TrapList) :: r3(3), r2(2)
+    type(TrapMergeStats) :: st
+    integer(int64) :: n, h(6), h0(6)
+    integer :: status, it, k
+    logical :: ok
+    write(*, '(a)') 'thread counts 1/2/8/20/40/64'
+    call random_quads(400_int64, pa, xa, ya, 99_int64)
+    call random_quads(300_int64, pb, xb, yb, 5_int64)
+    ok = .true.; h0 = 0
+    do it = 1, size(NTH)
+       call omp_set_num_threads(NTH(it))
+       do k = 1, 2                                     ! twice per count: reused arenas
+          st = TrapMergeStats()
+          call TrapBooleanPolygons(400_int64, pa, xa, ya, 300_int64, pb, xb, yb, 3, [TOP_OR, TOP_AND, TOP_NOT], &
+                                   r3, st, status)
+          if (status /= 0 .or. st%anomalies /= 0) ok = .false.
+          h(1) = ordhash(r3(1)%t, r3(1)%n); h(2) = ordhash(r3(2)%t, r3(2)%n); h(3) = ordhash(r3(3)%t, r3(3)%n)
+          st = TrapMergeStats()
+          call TrapBooleanBanded(400_int64, pa, xa, ya, 300_int64, pb, xb, yb, 2, [TOP_OR, TOP_XOR], r2, st, status, &
+                                 seam=64_int64, band_rows=3_int64)
+          if (status /= 0 .or. st%anomalies /= 0) ok = .false.
+          h(4) = ordhash(r2(1)%t, r2(1)%n); h(5) = ordhash(r2(2)%t, r2(2)%n)
+          st = TrapMergeStats()
+          call TrapMergePolygons(400_int64, pa, xa, ya, tr, n, st, status)
+          if (status /= 0 .or. st%anomalies /= 0) ok = .false.
+          h(6) = ordhash(tr, n)
+          if (it == 1 .and. k == 1) h0 = h
+          if (any(h /= h0)) then
+             ok = .false.
+             write(*, '(a,i0,a,6(1x,l1))') '    threads=', NTH(it), ' differs:', h /= h0
+          end if
+       end do
+    end do
+    call omp_set_num_threads(nthr0)
+    call check(ok, 'multi-op / banded / merge results identical at 1..64 threads', nfail)
+  end subroutine t_thread_counts
 
 end program test_trapscan

@@ -3333,7 +3333,12 @@ contains
     integer(int64) :: m
     if (allocated(a)) then
        if (size(a, 1) == k .and. ubound(a, 2, kind=int64) >= n) return
-       m = max(n, 2_int64*ubound(a, 2, kind=int64)); deallocate(a)
+       ! grow geometrically only when the rows run out; a change of the op count k alone
+       ! keeps the capacity (doubling on every k change grew without bound when merges
+       ! (k = 1) and multi-op Booleans alternated on one arena: TB-sized ALLOCATE requests)
+       m = ubound(a, 2, kind=int64)
+       if (n > m) m = max(n, 2_int64*m)
+       deallocate(a)
     else
        m = max(n, 256_int64)
     end if
@@ -3347,7 +3352,12 @@ contains
     integer(int64) :: m
     if (allocated(a)) then
        if (size(a, 1) == k .and. ubound(a, 2, kind=int64) >= n) return
-       m = max(n, 2_int64*ubound(a, 2, kind=int64)); deallocate(a)
+       ! grow geometrically only when the rows run out; a change of the op count k alone
+       ! keeps the capacity (doubling on every k change grew without bound when merges
+       ! (k = 1) and multi-op Booleans alternated on one arena: TB-sized ALLOCATE requests)
+       m = ubound(a, 2, kind=int64)
+       if (n > m) m = max(n, 2_int64*m)
+       deallocate(a)
     else
        m = max(n, 256_int64)
     end if
@@ -3361,7 +3371,12 @@ contains
     integer(int64) :: m
     if (allocated(a)) then
        if (size(a, 1) == k .and. ubound(a, 2, kind=int64) >= n) return
-       m = max(n, 2_int64*ubound(a, 2, kind=int64)); deallocate(a)
+       ! grow geometrically only when the rows run out; a change of the op count k alone
+       ! keeps the capacity (doubling on every k change grew without bound when merges
+       ! (k = 1) and multi-op Booleans alternated on one arena: TB-sized ALLOCATE requests)
+       m = ubound(a, 2, kind=int64)
+       if (n > m) m = max(n, 2_int64*m)
+       deallocate(a)
     else
        m = max(n, 256_int64)
     end if
