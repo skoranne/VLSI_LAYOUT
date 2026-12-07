@@ -1,0 +1,278 @@
+% ============================================================================
+% MAGPARSER User Guide -- Part I, Chapter 1: Introduction, building, running
+% ============================================================================
+\lstdefinestyle{ctrstyle}{basicstyle=\ttfamily\footnotesize,backgroundcolor=\color{codebg},frame=single,rulecolor=\color{codeborder},breaklines=true,columns=fullflexible,keepspaces=true}
+
+\chapter{Introduction to MAGPARSER}\label{ch:ug-intro}
+
+\texttt{MAGPARSER} is a layout geometry engine written in modern Fortran (free-form
+Fortran~2008/2018 sources, preprocessed with \texttt{-fpp}), with a C++17 layout database
+library (\texttt{src/db}) and a small number of CUDA and C++ kernels. It reads VLSI layouts
+(Magic \texttt{.mag}, GDSII, OASIS and DXF), runs a program of geometric operations written in
+a small control language called \emph{CTR}, checks the results, and writes Magic, binary
+layer or OASIS output.
+
+This part of the guide describes how to build and run the engine and how to write CTR
+programs. Part~II describes the algorithms.
+
+\section{What MAGPARSER does}
+
+\begin{itemize}
+  \item \textbf{Booleans.} Two-layer OR, AND, NOT, XOR in several implementations (native
+    R-tree/PNum merge, frame-based, Boost.Polygon), plus a single-layer self-overlap AND
+    (Chapter~\ref{ch:ug-ctr}).
+  \item \textbf{Morphology.} \texttt{GROW} and \texttt{SHRINK} with separate east/north/west/south
+    distances, edge-offset \texttt{SIZE}, and the fused closing and opening operators
+    \texttt{OVERUNDER} and \texttt{UNDEROVER}.
+  \item \textbf{Topological selectors.} \texttt{INTERACT}, \texttt{INSIDE}, \texttt{OUTSIDE},
+    \texttt{TOUCH}, \texttt{CUT}, \texttt{MEET}, \texttt{OVERLAPS}, \texttt{COVERS},
+    \texttt{COVEREDBY}, \texttt{CONTAINS}, \texttt{EQUAL}, \texttt{DISJOINT}, the edge selectors
+    (\texttt{INSIDE\_EDGE}, \dots) and the \texttt{NOT\_} complement of each.
+  \item \textbf{Polygon predicates} such as \texttt{AREA}, \texttt{WIDTH},
+    \texttt{IS\_RECTANGLE} or \texttt{ENCLOSE\_\allowbreak{}RECTANGLE}, which select whole polygons by a
+    measured value.
+  \item \textbf{FASCL per-polygon properties.} A lambda language that attaches named values to
+    every polygon of a layer, writes them to CSV and to OASIS \texttt{PROPERTY} records
+    (Chapter~\ref{ch:ug-fascl}).
+  \item \textbf{Connectivity.} \texttt{CONNECT} builds nets across a routing/cut stack, with
+    built-in stacks for SKY130, ASAP7 and GT2N, and checks them against a DEF file or against
+    a DEF2OASIS data lake (\texttt{exec defcheck}, \texttt{exec netxcheck}).
+  \item \textbf{Two geometry engines.} The Manhattan engine stores every layer as
+    axis-parallel boxes. The any-angle engine stores non-Manhattan layers exactly as canonical
+    horizontal trapezoids with integer lattice sides, computed with exact 128-bit integer
+    predicates and snap rounding (Chapter~\ref{ch:ug-anyangle}).
+  \item \textbf{GPU acceleration.} OpenMP target offload (\texttt{!\$omp target}) and CUDA
+    kernels on NVIDIA hardware (nvfortran), with CPU fallbacks. The same CTR gives the same
+    results on the GPU and the CPU; the regression harness checks this
+    (Chapter~\ref{ch:ug-regress}).
+  \item \textbf{Large designs.} Compact (Morton-coded) layer storage, a memory budget that
+    compacts idle layers, banded execution that never expands a whole layer, liveness-based
+    freeing of dead layers, and streamed OASIS loading.
+\end{itemize}
+
+\section{Repository layout}
+
+\begin{center}
+\small
+\begin{tabular}{@{}p{4.2cm}p{10.6cm}@{}}
+\toprule
+\textbf{Path} & \textbf{Contents} \\
+\midrule
+\texttt{src/} & The Fortran engine, the makefiles, sample CTR files, and the regression harness
+  \texttt{src/\allowbreak{}regress/\allowbreak{}regress.py}. Most \texttt{make} targets are run from here. \\
+\texttt{src/db/} & The C++17 GDSII/OASIS/DEF/DXF library (\texttt{liblayoutdb.a},
+  \texttt{liblayoutdb.so}) and its stand-alone \texttt{db\_*} tools. \\
+\texttt{src/regress/} & Regression suites: \texttt{anyangle}, \texttt{rotation}, \texttt{curvi},
+  \texttt{dxf}, \texttt{stress}, \texttt{gpu\_study}. \\
+\texttt{src/\allowbreak{}db/\allowbreak{}regressions/\allowbreak{}} & Database and feature regressions (\texttt{fascl},
+  \texttt{defcheck}, \texttt{hier\_load}, \texttt{def2oas\_rt}, \dots). \\
+\texttt{trs/}, \texttt{lean/} & The term-rewriting optimizer's rule generators, checks and
+  Lean proofs. \\
+\texttt{Regressions/} & Boolean regressions and performance CTRs. \\
+\texttt{examples/}, \texttt{data/} & Small sample layouts and datasets. \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+Many sample \texttt{.oas} and \texttt{.gds} files in the repository are Git LFS pointer files,
+not real layouts. Many scripts and CTR files also contain absolute paths of the development
+machines (\texttt{/\allowbreak{}scratch1/\allowbreak{}\dots}, \texttt{/\allowbreak{}home/\allowbreak{}skoranne/\allowbreak{}\dots}); adjust them before use.
+
+\section{Building}\label{sec:ug-build}
+
+There is no top-level makefile. Each toolchain has its own makefile in \texttt{src/}:
+
+\begin{center}
+\small
+\begin{longtable}{@{}p{3.1cm}p{11.7cm}@{}}
+\toprule
+\textbf{Makefile} & \textbf{Toolchain and notes} \\
+\midrule
+\endhead
+\texttt{Makefile.nvf} & NVIDIA HPC SDK (\texttt{nvfortran}, \texttt{nvcc}), used on aarch64 hosts
+  such as the DGX Spark / GB10. Builds the OpenMP target-offload paths (\texttt{-mp=gpu},
+  \texttt{-DMAGPARSER\_\allowbreak{}OFFLOAD}) and the CUDA files. Knobs: \texttt{GPU\_CC} (default
+  \texttt{ccnative}; for example \texttt{GPU\_CC=cc121} for GB10), \texttt{GPU=0} for a CPU-only
+  nvfortran build, \texttt{APU=1} for an experimental unified-memory build, \texttt{DEBUG=1},
+  \texttt{STRICT=1}. nvCOMP is detected automatically through \texttt{db/nvcomp.mk}. \\
+\texttt{Makefile.ifx} & Intel \texttt{ifx} on x86\_64. The compiler must be loaded in the same
+  shell that runs \texttt{make}; on the development machine this is \texttt{source
+  \textasciitilde/\allowbreak{}LOAD\_\allowbreak{}IFX.sh}. CUDA files are compiled as CPU stubs. Knobs: \texttt{DEBUG=1},
+  \texttt{STRICT=1}, \texttt{PROFILE=1}, \texttt{COVERAGE=1}, \texttt{USE\_HDF5=1}; path overrides
+  \texttt{BOOST\_DIR}, \texttt{GLFW\_LIBDIR}, \texttt{LDLIBS}, \texttt{FORTRAN\_\allowbreak{}COMPILER}. \\
+\texttt{Makefile.gfortran} & CPU-only GNU Fortran build for hosts that can use neither nvfortran
+  nor ifx. Build it serially (\texttt{make -f Makefile.gfortran MAGPARSER.exe}). \\
+\texttt{Makefile.mac} & macOS with the Intel classic \texttt{ifort} 2022.2.1. It links
+  \texttt{db/\allowbreak{}liblayoutdb.a}, which you build separately, and does not relink when that archive
+  changes. \\
+\texttt{Makefile.amd} & AMD Instinct / APU build with \texttt{amdflang} (ROCm), using the same
+  vendor-neutral \texttt{-DMAGPARSER\_\allowbreak{}OFFLOAD} target regions; \texttt{APU=1} and
+  \texttt{GFX=gfx950} select variants. \\
+\bottomrule
+\end{longtable}
+\end{center}
+
+Typical commands, run from \texttt{src/}:
+
+\begin{lstlisting}[style=ctrstyle]
+# aarch64 DGX / GB10 (NVIDIA HPC SDK on PATH)
+make -f Makefile.nvf all
+
+# x86_64 with Intel ifx (the environment must be sourced in the same shell)
+bash -lc 'source ~/LOAD_IFX.sh && cd src && make -f Makefile.ifx all'
+bash -lc 'source ~/LOAD_IFX.sh && cd src && make -f Makefile.ifx DEBUG=1 all'
+
+# the C++ layout library and its tools (plain g++, zlib; NVCOMP=0 disables nvCOMP)
+make -C src/db all
+\end{lstlisting}
+
+\paragraph{The database library.} \texttt{make -C src/\allowbreak{}db} builds \texttt{liblayoutdb.a},
+\texttt{liblayoutdb.so}, the \texttt{db\_*} tools and \texttt{MPW\_MERGE}. The Linux makefiles
+treat \texttt{db/\allowbreak{}liblayoutdb.a} as a \texttt{FORCE} dependency, so every \texttt{MAGPARSER.exe}
+link re-runs \texttt{make -C db}. \texttt{Makefile.mac} does not: delete
+\texttt{MAGPARSER.exe} after changing the library.
+
+\paragraph{Module dependencies.} \texttt{src/\allowbreak{}DEPENDENCIES.txt} is included by the makefiles.
+It defines \texttt{LIB\_OBJS} (the objects of \texttt{libmagparser.a}) and the module
+dependency edges. When a Fortran module gains a new \texttt{use}, add the edge, or the build
+order breaks. The list is not complete, so a parallel \texttt{make -j} can race on
+\texttt{.mod} files: build serially, or repeat \texttt{make -k -j} and finish with a serial
+\texttt{make}. Several \texttt{*\_impl.f90} files are submodules of \texttt{design.f90} or
+\texttt{geometry.f90}; a changed interface must be edited in both the parent and the
+submodule. \texttt{version\_\allowbreak{}mod.f90} is generated from the git commit and must not be edited;
+the commit hash is printed as \texttt{Release:} when the program starts.
+
+\paragraph{Targets.} The most useful targets are:
+
+\begin{center}
+\small
+\begin{longtable}{@{}p{4.2cm}p{10.6cm}@{}}
+\toprule
+\textbf{Target} & \textbf{What it builds} \\
+\midrule
+\endhead
+\texttt{all}, \texttt{MAGPARSER.exe} & The CTR interpreter. \\
+\texttt{unit\_test} & Unit-test executables (\texttt{test\_\allowbreak{}contour.exe}, \texttt{test\_\allowbreak{}morton.exe},
+  \texttt{test\_\allowbreak{}boxmerge.exe}, \texttt{test\_\allowbreak{}skiplist.exe}, \texttt{test\_\allowbreak{}compact\_\allowbreak{}layer.exe},
+  \texttt{test\_\allowbreak{}wide\_\allowbreak{}int.exe}, \texttt{test\_\allowbreak{}predicates.exe}, \texttt{test\_\allowbreak{}trapmerge.exe},
+  \texttt{test\_\allowbreak{}trapbool.exe}, \texttt{test\_\allowbreak{}trapoverlap.exe}, \dots; the exact list differs
+  slightly between makefiles). \\
+\texttt{TRAPMERGE.exe} & Stand-alone any-angle single-layer merge (Chapter~\ref{ch:ug-anyangle}). \\
+\texttt{TRAPBOOL.exe} & Stand-alone any-angle two-layer Booleans. \\
+\texttt{RICTCMP.exe} & Differential test of the TRAP and RICT any-angle Boolean kernels. \\
+\texttt{TRAPCENSUS.exe}, \texttt{TRAPFIG.exe} & Banded census of a rotated array; dump of the
+  pipeline stages for figures and the snap-rounding regression. \\
+\texttt{TRS\_OPT.exe} & The stand-alone CTR term-rewriting optimizer. \\
+\texttt{MAGVIEWER.exe} & The GLFW/OpenGL layout viewer. \\
+\texttt{test\_\allowbreak{}trapmorph.exe}, \texttt{test\_\allowbreak{}trappred.exe}, \dots & Further any-angle unit tests. \\
+\texttt{ALL\_EXE} & \texttt{CONVERT.exe}, \texttt{test\_\allowbreak{}interaction.exe},
+  \texttt{test\_\allowbreak{}repetition.exe}, \texttt{BOOST\_\allowbreak{}XOR\_\allowbreak{}CHECKER.exe}, \texttt{generate\_\allowbreak{}bin.exe},
+  \texttt{test\_\allowbreak{}contour.exe}. \\
+\texttt{clean} & Removes \texttt{*.o *.mod *.a *.exe} in \texttt{src/}. \\
+\bottomrule
+\end{longtable}
+\end{center}
+
+\section{Running}\label{sec:ug-run}
+
+\texttt{MAGPARSER.exe} takes exactly two arguments:
+
+\begin{lstlisting}[style=ctrstyle]
+./MAGPARSER.exe file.ctr 64          # CTR file, max_layers
+./run_magparser.sh file.ctr 64       # the same with platform OpenMP settings
+./MAGPARSER.exe --rpc-serve HOST:PORT   # RPC server mode (token in MAGPARSER_RPC_TOKEN)
+\end{lstlisting}
+
+The second argument, \texttt{max\_layers}, is the number of layer slots per loaded design. A
+design with more layers keeps the first \texttt{max\_layers} and drops the rest with a
+\texttt{WARNING: \dots{} layer(s) not loaded} line; an operation that later names a dropped
+layer stops with \texttt{layer beyond max\_\allowbreak{}layers}. Use 64 (or more) for real PDK designs.
+
+\paragraph{\texttt{run\_\allowbreak{}magparser.sh}} (in \texttt{src/}) sets \texttt{OMP\_\allowbreak{}PROC\_\allowbreak{}BIND=TRUE},
+\texttt{OMP\_\allowbreak{}PLACES=cores} and, unless already set, \texttt{OMP\_\allowbreak{}NUM\_\allowbreak{}THREADS} to the number
+of processors. It finds the executable through \texttt{MAGPARSER\_\allowbreak{}EXE}, then
+\texttt{src/\allowbreak{}MAGPARSER.exe}, then \texttt{\$INSTALL\_\allowbreak{}PATH/\allowbreak{}bin}, then \texttt{bin/} of the
+repository, then \texttt{PATH}, and adds the NVIDIA HPC SDK, Intel and (on macOS) Homebrew
+library directories to the library path. The older \texttt{runmag.sh} runs a fixed install path
+and also sets \texttt{NVCOMPILER\_\allowbreak{}ACC\_\allowbreak{}MEM\_\allowbreak{}MANAGE=0} (the NVHPC device memory cache grows by
+gigabytes per operation on the unified-memory GB10).
+
+\paragraph{GPU or CPU.} On an offload build, \texttt{OMP\_\allowbreak{}TARGET\_\allowbreak{}OFFLOAD=MANDATORY} forces the
+GPU paths and \texttt{OMP\_\allowbreak{}TARGET\_\allowbreak{}OFFLOAD=DISABLED} forces the CPU paths. Both must produce the
+same layer digests (Section~\ref{sec:ug-digest}).
+
+\paragraph{macOS.} \texttt{MAGPARSER} on macOS needs \texttt{ulimit -s 65532},
+\texttt{OMP\_\allowbreak{}STACKSIZE=1G} and a \texttt{DYLD\_\allowbreak{}LIBRARY\_\allowbreak{}PATH} that contains the Intel Python
+environment's \texttt{lib} directory and the zstd library directory. Set that
+\texttt{DYLD\_\allowbreak{}LIBRARY\_\allowbreak{}PATH} only for \texttt{MAGPARSER}; Python and Julia crash with it.
+
+\paragraph{Output.} \texttt{MAGPARSER} writes its log to standard output: the m4-expanded CTR,
+one \texttt{Getting ready to execute} or \texttt{INFO} line per operation, a timing line
+(\texttt{\dots{} CPU seconds. \dots{} REAL seconds.}) per timed step, and the results of
+\texttt{exec measure}, \texttt{exec count}, \texttt{ASSERT\_ZERO} and the other checks. With
+\texttt{MAGPARSER\_\allowbreak{}PHASE\_\allowbreak{}TIMERS=1} a wall-clock phase table is printed at the end, and with
+\texttt{MAGPARSER\_\allowbreak{}GPU\_\allowbreak{}RESIDENCY\_\allowbreak{}STATS=1} a GPU residency summary.
+
+\section{The processing pipeline}\label{sec:ug-pipeline}
+
+\begin{figure}[ht]
+\centering
+\begin{tikzpicture}[node distance=0.55cm and 0.5cm]
+  \node[datanode] (ctr) {\texttt{file.ctr}};
+  \node[stage, right=of ctr] (m4) {m4 expansion};
+  \node[stage, right=of m4] (trs) {TRS optimizer\\(optional)};
+  \node[stage, below=of trs] (dag) {liveness scan\\(DAG)};
+  \node[stage, left=of dag] (run) {line-by-line\\interpreter};
+  \node[datanode, left=of run] (out) {outputs\\(\texttt{flush}, \texttt{oasout})};
+  \draw[flow] (ctr) -- (m4);
+  \draw[flow] (m4) -- (trs);
+  \draw[flow] (trs) -- (dag);
+  \draw[flow] (dag) -- (run);
+  \draw[flow] (run) -- (out);
+\end{tikzpicture}
+\caption{How \texttt{ParseControlFile} (\texttt{src/\allowbreak{}controlparser.f90}) processes a CTR file.}
+\label{fig:ug-pipeline}
+\end{figure}
+
+\texttt{mainmagparser.f90} calls \texttt{ParseControlFile} in \texttt{src/\allowbreak{}controlparser.f90},
+which processes the CTR file in four stages (Figure~\ref{fig:ug-pipeline}):
+
+\begin{enumerate}
+  \item \textbf{m4.} Every CTR file is run through \texttt{m4}, whether or not it uses macros. The
+    expanded text goes to a temporary file \texttt{/\allowbreak{}tmp/\allowbreak{}MAGPARSER/\allowbreak{}magparser\_\allowbreak{}m4\_\allowbreak{}ctr\_\allowbreak{}XXXXXX}
+    and is echoed to the log between \texttt{--- BEGIN M4-EXPANDED CONTROL FILE} and
+    \texttt{--- END M4-EXPANDED CONTROL FILE} markers. If \texttt{m4} fails, the run stops. m4 is
+    run in the current directory, so \texttt{include} paths are relative to where
+    \texttt{MAGPARSER.exe} is started. Because of this stage, the m4 quote characters
+    (\texttt{\textasciigrave} and \texttt{\textquotesingle}) and lower-case m4 built-in names (\texttt{len}, \texttt{index},
+    \texttt{eval}, \texttt{substr}, \dots) must be avoided in CTR text outside comments.
+  \item \textbf{TRS.} If a rules file is named by \texttt{var trs\_\allowbreak{}rules \textit{file}} in the CTR
+    or by the environment variable \texttt{MAGPARSER\_\allowbreak{}TRS\_\allowbreak{}RULES}, the term-rewriting optimizer
+    (\texttt{src/\allowbreak{}trs\_\allowbreak{}optimizer.f90}) rewrites the program and writes
+    \texttt{\textit{expanded}.trs.ctr}, which is echoed and then executed instead. A failed
+    optimization prints a warning and the unoptimized program runs (Section~\ref{sec:ug-trs}).
+  \item \textbf{Liveness scan.} The program is scanned once to record the last line that uses
+    each \texttt{db:layer}. This drives freeing of dead layers (\texttt{var dag\_gc}), loading
+    only the layers a design actually needs, and the choice of which layers to compact when the
+    memory budget is exceeded.
+  \item \textbf{Interpretation.} The program is then executed line by line in immediate mode:
+    each \texttt{decl} loads its file when it is read, each \texttt{exec run} computes its result
+    at once, and \texttt{flush} writes the outputs. Reading stops at \texttt{end} or at the end of
+    the file; the expanded temporary file is deleted.
+\end{enumerate}
+
+Coordinates are integers (database units). Distances written in a CTR (for \texttt{GROW},
+\texttt{SIZE}, \texttt{SHRINK}, \dots) are multiplied by a fixed precision of 1000 and rounded,
+so for the usual 1000~dbu/\textmu m grid they are in microns.
+
+Each \texttt{exec run} chooses one of three execution paths (details in Part~II):
+\begin{enumerate}
+  \item \textbf{Banded} (\texttt{src/\allowbreak{}band\_\allowbreak{}exec.f90}): large compact layers are processed in
+    y-bands and never fully expanded. Band size is set by \texttt{var band\_\allowbreak{}boxes} or
+    \texttt{MAGPARSER\_\allowbreak{}BAND\_\allowbreak{}BOXES}.
+  \item \textbf{Expanded}: both operands are expanded to box arrays with an R-tree and processed
+    by a \texttt{Calculate*} routine (native merge, frame grid, Boost.Polygon, GPU kernels).
+  \item \textbf{Any-angle}: if an operand holds trapezoids (or for
+    \texttt{OVERUNDER}/\texttt{UNDEROVER}), the operation goes to the exact trapezoid engine
+    (\texttt{src/\allowbreak{}anyangle\_\allowbreak{}ops.f90}).
+\end{enumerate}

@@ -1,0 +1,165 @@
+% ============================================================================
+% MAGPARSER User Guide -- Part I, Chapter 5: Using the any-angle engine
+% Sources: src/controlparser.f90, src/anyangle_ops.f90, src/trap_*.f90, src/regress/anyangle
+% ============================================================================
+\chapter{Using the Any-Angle Engine}\label{ch:ug-anyangle}
+
+The box engine of the earlier chapters handles Manhattan (axis-parallel) geometry. Rotated,
+45-degree and curved shapes are handled by a separate exact engine built on trapezoids and
+snap rounding. This chapter covers how to use it from a CTR and from its stand-alone tools.
+The algorithms are described in Part II, and the RICT kernel in Chapter~\ref{ch:rict}.
+
+\section{Turning it on}\label{sec:ug-aa-on}
+
+\begin{lstlisting}[style=ctrstyle]
+var anyangle 1                    # or MAGPARSER_ANYANGLE=1 in the environment
+decl design d1 = rotated.oas      # non-Manhattan layers are now loaded exactly
+\end{lstlisting}
+
+\begin{itemize}
+  \item \texttt{var anyangle 1} applies to the designs declared \emph{after} it.
+  \item A GDSII/OASIS design is first loaded as usual. Each layer that contains non-Manhattan
+    shapes and is named \texttt{L\textit{n}\_\allowbreak{}D\textit{m}} is then re-read exactly as trapezoids.
+    Manhattan layers keep their boxes. A non-Manhattan layer under another name keeps the strip
+    approximation, with a \texttt{WARNING}.
+  \item \texttt{decl design d = f.dxf} always loads exact any-angle layers and turns the engine
+    on (Chapter~\ref{ch:ug-io}).
+  \item \texttt{decl arraydesign} with \texttt{ROT} builds rotated arrays of a cell; with the
+    engine on, the extent must stay inside $|c|\le 2^{30}-1$.
+  \item Without \texttt{var anyangle 1}, non-Manhattan shapes are approximated by rectangle strips
+    when loaded (the C++ loader; \texttt{LDB\_\allowbreak{}SLANT\_\allowbreak{}STRIPS}, default 4 strips, sets how many).
+\end{itemize}
+
+\section{Which layer is any-angle}
+
+A layer is \emph{any-angle} when it holds trapezoids. When an operation reads an any-angle
+operand, the whole operation runs in the trapezoid engine and its result is any-angle,
+except that a result made only of axis-parallel rectangles is stored as boxes again. Manhattan
+operands are converted exactly. The output of every operation is snap-rounded to the integer
+grid, so results are within half a dbu of the exact result (the gold regression checks
+$H_\infty\le\tfrac12$~dbu).
+
+\texttt{MAGPARSER\_\allowbreak{}FORCE\_\allowbreak{}TRAP=1} sends Manhattan Booleans and \texttt{CONNECT} through the
+trapezoid engine too, which is useful to compare the two engines on the same data.
+
+\section{Operator support}\label{sec:ug-aa-ops}
+
+\begin{center}
+\small
+\begin{longtable}{@{}>{\raggedright\arraybackslash}p{5.2cm}>{\raggedright\arraybackslash}p{9.6cm}@{}}
+\toprule
+\textbf{Operation} & \textbf{On any-angle operands} \\
+\midrule
+\endhead
+\texttt{+}, \texttt{OR}, \texttt{OR2} & Union. \\
+\texttt{*}, \texttt{AND2}, \texttt{FRAMEAND} & Intersection. \\
+\texttt{@}, \texttt{\textasciitilde}, \texttt{!}, \texttt{NOT}, \texttt{FRAMENOT}, \texttt{ANDNOT} &
+  Difference (all the same operation). \\
+\texttt{\^{}}, \texttt{XOR} & Symmetric difference; \texttt{abort\_\allowbreak{}on\_\allowbreak{}xor} applies. \\
+\texttt{AND nothing} & Self-overlap of the layer. \\
+\texttt{COPY}, \texttt{MERGE}, \texttt{EXTENT} & Copy, merge, bounding box. \\
+\texttt{GROW}, \texttt{SHRINK}, \texttt{SIZE} & Exact Minkowski sum and difference with an
+  axis-parallel rectangle; \texttt{SIZE} $d$ is \texttt{GROW} or \texttt{SHRINK} by $|d|$. \\
+\texttt{OVERUNDER}, \texttt{UNDEROVER} & Closing and opening; always run in this engine, also
+  for Manhattan inputs. \\
+Selectors (\texttt{INTERACT}, \dots, \texttt{NOT\_\allowbreak{}\textit{SEL}}) & Polygon-level and exact: whole
+  polygons of $A$ are selected by their relation to the polygons of $B$. \\
+Predicates (\texttt{AREA}, \texttt{WIDTH}, \texttt{IS\_\allowbreak{}ROTATED\_\allowbreak{}RECTANGLE}, \dots) & Polygon
+  measures (Section~\ref{sec:ug-predicates}); also usable on Manhattan layers. \\
+\texttt{ASSERT\_ZERO} & Fails when the layer has any trapezoid. \\
+\texttt{ASSERT\_\allowbreak{}THIN nothing k} & Passes when \texttt{SHRINK} $k$ of the layer is empty. \\
+\texttt{CONNECT}, FASCL & Supported; \texttt{AREA} is exact, \texttt{PERIMETER} and
+  \texttt{VERTICES} come from the exact outline; \texttt{LINE\_END\_*} are an error. \\
+\midrule
+\texttt{GRID}, \texttt{WORMHOLE}, the \texttt{*\_EDGE} selectors & Refused: \texttt{ERROR}, and
+  the result is cleared. With \texttt{var abort\_\allowbreak{}on\_\allowbreak{}assert\_\allowbreak{}zero} $\ge1$ the run stops. \\
+\texttt{\%} & Not implemented (on any layer). \\
+\bottomrule
+\end{longtable}
+\end{center}
+
+\paragraph{Snap rounding and identities.} Every Boolean rounds its output. An identity checked
+through a chain of Booleans (for example $((A+B)\,!\,(A*B))\oplus(A\oplus B)$) can therefore
+leave slivers of about one dbu. Check such identities with \texttt{ASSERT\_\allowbreak{}THIN nothing 1}, and
+keep \texttt{ASSERT\_ZERO} for results that must be exactly empty.
+
+\section{Writing any-angle results}\label{sec:ug-aa-out}
+
+Write any-angle layers with \texttt{exec oasout}, which traces their exact polygons:
+
+\begin{lstlisting}[style=ctrstyle]
+exec oasout t1:grow grow.oas 68 20
+exec oasout t1 all.oas [
+  and=100:0
+  xor=101:0
+]
+\end{lstlisting}
+
+The \texttt{flush} path and \texttt{decl output \dots .oas} write only the box part of a layer,
+so a layer held as trapezoids is skipped there. \texttt{MAGPARSER\_\allowbreak{}OAS\_\allowbreak{}LOOPS=1} writes the
+boundary loops instead (outer loops on datatype $D$, holes on $D+1$), for debugging.
+
+\section{Example}
+
+The CTR used by \texttt{src/\allowbreak{}regress/\allowbreak{}curvi/\allowbreak{}rational/\allowbreak{}run\_\allowbreak{}rational.sh} checks the morphology
+operators on curved shapes (two-step \texttt{GROW}/\texttt{SHRINK} against the fused
+\texttt{OVERUNDER}/\texttt{UNDEROVER}); the following program uses the same statements:
+
+\begin{lstlisting}[style=ctrstyle]
+program curvi_morph
+var temp_folder /tmp/curvi_
+var temporary_layers 2
+var anyangle 1
+var abort_on_assert_zero 1
+decl design x = shapes.oas
+decl memory m = nothing
+exec init m:nothing
+exec run m:g   = x:1:0 GROW m:nothing 0.05
+exec run m:ou  = m:g SHRINK m:nothing 0.05
+exec run m:fou = x:1:0 OVERUNDER m:nothing 0.05
+# the closing contains the input
+exec run m:d   = x:1:0 @ m:fou
+exec run m:nothing = m:d ASSERT_THIN m:nothing 1
+exec measure x:1:0 m:g m:fou
+exec oasout m:g g.oas 1 0
+exec oasout m:fou fou.oas 1 0
+end
+\end{lstlisting}
+
+\section{Stand-alone tools}\label{sec:ug-aa-tools}
+
+The any-angle engine is also built into small programs that work directly on OASIS files
+(targets of the same makefiles as \texttt{MAGPARSER.exe}).
+
+\begin{center}
+\small
+\begin{longtable}{@{}>{\raggedright\arraybackslash}p{6.6cm}>{\raggedright\arraybackslash}p{8.2cm}@{}}
+\toprule
+\textbf{Usage} & \textbf{Purpose} \\
+\midrule
+\endhead
+\texttt{TRAPMERGE.exe IN OUT.oas L/\allowbreak{}D [L/\allowbreak{}D \dots] [-b NBANDS] [-round]} & Merges the shapes of the
+  listed layers into disjoint trapezoids and writes them. \\
+\texttt{TRAPBOOL.exe IN OUT.oas LA/\allowbreak{}DA LB/\allowbreak{}DB [-ops OR,AND,NOT,XOR,BNOTA,A,B] [-b N] [-out L]
+  [-pnum PREFIX]} & Runs the listed Booleans on two layers; results go to layer $1000+k-1$
+  (or from \texttt{-out}), with identity checks. \\
+\texttt{RICTCMP.exe IN LA/\allowbreak{}DA LB/\allowbreak{}DB [-ops \dots] [-seeds K] [-rict-only] [-trap-only]} & Compares
+  the RICT kernel (Chapter~\ref{ch:rict}) with the trapezoid engine; the exit status is the number
+  of mismatches. RICT is not used by CTR programs. \\
+\texttt{TRAPCENSUS.exe LIB.oas CELL|- COLS ROWS GAP ROT LA/\allowbreak{}DA LB/\allowbreak{}DB \dots} & Census of a rotated
+  array with trapezoid deduplication. \\
+\texttt{TRAPFIG.exe polys.txt [seam]} or \texttt{TRAPFIG.exe IN.oas LA/\allowbreak{}DA LB/\allowbreak{}DB x0 y0 x1 y1 [seam]}
+  & Draws the trapezoids of a small clip (figures, snap-round regression). \\
+\texttt{test\_\allowbreak{}trapmerge.exe [ncases] [seed]}, \texttt{test\_\allowbreak{}trapbool.exe [ncases] [seed] [offset]
+  [npmax]} & Randomized unit tests. \\
+\bottomrule
+\end{longtable}
+\end{center}
+
+\section{Any-angle regressions}
+
+The suites under \texttt{src/regress/} validate the engine against KLayout and against exact
+references. Chapter~\ref{ch:ug-regress} lists their commands; the main ones are
+\texttt{regress/\allowbreak{}anyangle} (merge and Boolean sweeps, gold clips), \texttt{regress/\allowbreak{}rotation}
+(rotated designs against \texttt{db\_rotcheck}), \texttt{regress/\allowbreak{}anyangle/\allowbreak{}snapround},
+\texttt{regress/curvi} and \texttt{regress/dxf}.

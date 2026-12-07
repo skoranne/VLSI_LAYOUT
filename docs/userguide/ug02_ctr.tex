@@ -1,0 +1,651 @@
+% ============================================================================
+% MAGPARSER User Guide -- Part I, Chapter 2: The CTR control language
+% Ground truth: src/controlparser.f90 (ParseControlFile, RunPropertyCommand),
+%               src/anyangle_ops.f90 (any-angle dispatch and predicates).
+% ============================================================================
+\chapter{The CTR Control Language}\label{ch:ug-ctr}
+
+A CTR file is a program for \texttt{MAGPARSER}. It declares the layout databases to read and
+write, sets run-time options, and lists operations, each computing one layer from one or two
+others. This chapter is a reference for the language as implemented by
+\texttt{ParseControlFile} in \texttt{src/\allowbreak{}controlparser.f90}.
+
+\section{Lexical structure}\label{sec:ug-lex}
+
+\begin{itemize}
+  \item A CTR file is first expanded by \texttt{m4} (Section~\ref{sec:ug-m4}), then read one line at
+    a time. Every line is one statement; there are no continuation lines (one exception: the
+    block form of \texttt{exec oasout}, Section~\ref{sec:ug-oasout-block}).
+  \item Leading blanks are ignored and empty lines are skipped. The first blank-delimited word is
+    the statement keyword. Keywords and sub-keywords (\texttt{decl}, \texttt{design},
+    \texttt{exec}, \texttt{run}, \dots) are lower case and case sensitive; operator names such as
+    \texttt{GROW} or \texttt{INTERACT} are converted to upper case and may be written in either.
+  \item A comment line starts with \texttt{\#} followed by a blank. (A word such as \texttt{\#foo}
+    is taken as an unknown keyword; the line is reported as \texttt{Unknown command} and skipped.)
+  \item Lines may be up to 4096 characters long (1024 when the TRS optimizer is enabled).
+  \item In \texttt{decl} statements write exactly one blank on each side of the \texttt{=}
+    (\texttt{decl design d1 = file.oas}). In \texttt{exec run} the \texttt{=} must be followed by
+    a blank.
+  \item File names in \texttt{decl design}, \texttt{decl hierdesign}, \texttt{decl arraydesign} and
+    \texttt{decl output}, and the arguments of \texttt{exec oasout}, \texttt{propdump},
+    \texttt{propinfo}, \texttt{netinfo}, \texttt{netxcheck}, \texttt{defcheck} and \texttt{tech},
+    may use environment variables: \texttt{\$NAME}, \texttt{\$\{NAME\}} and
+    \texttt{\$\{NAME:-default\}}. Values of \texttt{var} statements are \emph{not} expanded.
+\end{itemize}
+
+\section{Statements}\label{sec:ug-statements}
+
+\begin{center}
+\small
+\begin{longtable}{@{}>{\raggedright\arraybackslash}p{4.4cm}>{\raggedright\arraybackslash}p{10.4cm}@{}}
+\toprule
+\textbf{Statement} & \textbf{Meaning} \\
+\midrule
+\endhead
+\texttt{program \textit{name}} & Starts the program: initializes the system information and the
+  program timer. \\
+\texttt{systeminfo} & Prints host, memory and device information. \\
+\texttt{info} & Prints a timing and resident-memory line (\texttt{info}). \\
+\texttt{var \textit{name} \textit{value}} & Sets a run-time option (Section~\ref{sec:ug-var}).
+  Unknown names give \texttt{WARNING: line N: unknown var "\dots" ignored}. \\
+\texttt{decl \textit{kind} \textit{db} = \textit{file}} & Declares a database handle
+  (Section~\ref{sec:ug-decl}). \\
+\texttt{exec \textit{command} \dots} & Runs a command; \texttt{exec run} computes a layer
+  (Sections~\ref{sec:ug-exec} and~\ref{sec:ug-run-ops}). \\
+\texttt{flush} & Writes every output database, and with \texttt{var temporary\_\allowbreak{}layers 2} also
+  every memory database, to its backing files (Chapter~\ref{ch:ug-io}). \\
+\texttt{delete \textit{db}} & Deletes a whole database; any later use of the handle is an error. \\
+\texttt{delete \textit{db}:\textit{layer}} & Clears one layer (frees its memory). \\
+\texttt{end} & Stops reading the file. Lines after \texttt{end} are ignored. \\
+\texttt{CONNECT \dots} & Builds nets across a layer stack (Section~\ref{sec:ug-ctr-connect},
+  Chapter~\ref{ch:ug-fascl}). \\
+\texttt{PROPERTY:\textit{NAMES} = \dots{} FASCL [ \dots{} ] \dots} & Computes per-polygon properties
+  (Chapter~\ref{ch:ug-fascl}). The same statement may be written after \texttt{exec run}. \\
+\bottomrule
+\end{longtable}
+\end{center}
+
+\section{Databases and layers}\label{sec:ug-decl}
+
+\subsection{Database declarations}
+
+A program can declare up to 32 database handles. Each \texttt{decl} is executed when it is read,
+so a design is loaded at its \texttt{decl} line.
+
+\begin{center}
+\small
+\begin{longtable}{@{}>{\raggedright\arraybackslash}p{5.6cm}>{\raggedright\arraybackslash}p{9.2cm}@{}}
+\toprule
+\textbf{Declaration} & \textbf{Meaning} \\
+\midrule
+\endhead
+\texttt{decl design \textit{d} = \textit{file}} & Input design. The loader is chosen by the file
+  extension (case-insensitive): \texttt{.gds}, \texttt{.gdsii}, \texttt{.oas}, \texttt{.oasis}
+  through the layout database (hierarchy flattened from the top cells); \texttt{.dxf} as exact
+  any-angle layers; anything else as a Magic \texttt{.mag} file. With \texttt{var anyangle 1},
+  non-Manhattan GDSII/OASIS layers are re-read exactly (Chapter~\ref{ch:ug-anyangle}). \\
+\texttt{decl hierdesign \textit{d} = [\textit{lib} \dots] \textit{top}} & Hierarchical
+  GDSII/OASIS input flattened from the last file; the earlier files are libraries through which
+  cells of the top file are resolved. \\
+\texttt{decl arraydesign \textit{d} = \textit{LIB.oas} [CELL \textit{name}] COLS \textit{c} ROWS
+  \textit{r} [STEP \textit{sx sy}] [GAP \textit{g}] [ROT \textit{deg}] [ORIGIN \textit{x y}]
+  [MIRROR] [WRITE \textit{wrapper.oas}] [DRYRUN]} & Writes a wrapper OASIS that places
+  \texttt{CELL} $c\times r$ times (rotated by any angle), then loads it as
+  \texttt{decl hierdesign d = LIB.oas wrapper.oas}. \texttt{STEP} defaults to the cell's flat
+  bounding box plus \texttt{GAP} (dbu); the wrapper defaults to
+  \texttt{\textit{temp\_\allowbreak{}folder}\textit{d}\_\allowbreak{}array.oas}. The extent is checked against the 32-bit
+  box range and, with \texttt{var anyangle 1}, against the trapezoid range $|c|\le 2^{30}-1$. \\
+\texttt{decl output \textit{o} = \textit{file}} & Output database. If the file exists it is read
+  first: a Magic \texttt{.mag} \emph{template} names the backing file of every output layer
+  (Chapter~\ref{ch:ug-io}). If the file is an \texttt{.oas}/\texttt{.oasis} name, \texttt{flush}
+  writes all its non-empty layers into one OASIS file. A missing file starts an empty database. \\
+\texttt{decl memory \textit{t} = nothing} & In-memory scratch database. The backing store must be
+  \texttt{nothing}. \\
+\bottomrule
+\end{longtable}
+\end{center}
+
+A legacy form \texttt{exec modedesign \textit{d} = \textit{file.mag}} also loads a Magic file as
+an input design; use \texttt{decl design} instead.
+
+\subsection{Layer references}\label{sec:ug-layer-names}
+
+A layer is written \texttt{\textit{db}:\textit{layer}}; the reference is split at the
+\emph{first} colon. The layer names available depend on how the design was loaded:
+
+\begin{itemize}
+  \item \textbf{Magic \texttt{.mag}}: the section names (\texttt{<< poly >>} gives
+    \texttt{d1:poly}).
+  \item \textbf{GDSII/OASIS}: each layer/datatype pair is registered under four aliases:
+    \texttt{L66\_D20}, \texttt{L66\_20}, \texttt{66:20} and \texttt{66\_20}. Because the split
+    is at the first colon, \texttt{d1:66:20} names layer 66/20 of \texttt{d1}.
+  \item \textbf{DXF}: \texttt{L\textit{n}\_\allowbreak{}D\textit{m}}.
+  \item \textbf{Technology names}: after \texttt{var tech}, \texttt{exec tech} or
+    \texttt{CONNECT STACK}, the stack layer names (\texttt{met1}, \texttt{M3}, \texttt{BV0},
+    \dots) are added as aliases (Chapter~\ref{ch:ug-fascl}).
+  \item \textbf{Computed layers}: any name written on the left of \texttt{exec run}.
+\end{itemize}
+
+The pseudo-layer \texttt{nothing} is the dummy second operand of unary operations. The bare
+word \texttt{nothing} needs no declaration. A reference such as \texttt{t1:nothing} must exist
+as a layer, which is why most programs start with \texttt{exec init t1:nothing}.
+
+\section{Run-time options: \texttt{var}}\label{sec:ug-var}
+
+Each \texttt{var} takes effect from its line onwards.
+
+\begin{center}
+\small
+\begin{longtable}{@{}>{\raggedright\arraybackslash}p{3.5cm}>{\raggedright\arraybackslash}p{2.6cm}>{\raggedright\arraybackslash}p{1.6cm}>{\raggedright\arraybackslash}p{7.1cm}@{}}
+\toprule
+\textbf{Name} & \textbf{Values} & \textbf{Default} & \textbf{Meaning} \\
+\midrule
+\endhead
+\texttt{temp\_folder} & path & empty & Prefix of the backing-store file names of new layers
+  (\textit{prefix}\textit{db}\texttt{\_MTL\_}\textit{layer}) and of the \texttt{arraydesign}
+  wrapper. It is concatenated directly, so end it with \texttt{/}. \\
+\texttt{temporary\_\allowbreak{}layers} & 1, 2 & 1 & 1: layers of memory databases stay in memory. 2: a layer
+  whose backing file does not exist is read as empty, and \texttt{flush} also writes memory
+  databases to their backing files. \\
+\texttt{band\_boxes} & integer & 48M & Target input boxes per band of banded operations (same as
+  \texttt{MAGPARSER\_\allowbreak{}BAND\_\allowbreak{}BOXES}; 0 disables banding). \\
+\texttt{anyangle} & 0, 1 & 0 & 1: designs declared afterwards keep non-Manhattan layers exactly as
+  trapezoids (or \texttt{MAGPARSER\_\allowbreak{}ANYANGLE=1}). \\
+\texttt{tech} & \texttt{SKY130}, \texttt{ASAP7}, \texttt{GT2N}, \texttt{GT2N\_BS},
+  \texttt{GT2N\_FULL} & none & Adds the stack's layer names as aliases in designs declared
+  afterwards. An unknown name stops the run. \\
+\texttt{netxcheck} & 0, 1, \texttt{strict} & 1 & Cross-check \texttt{CONNECT} on a DEF2OASIS file
+  against its net properties; \texttt{strict} stops on shorts or opens. \\
+\texttt{abort\_\allowbreak{}on\_\allowbreak{}assert\_\allowbreak{}zero} & 0, 1, 2 & 0 & Level, not a flag. A failed \texttt{ASSERT\_ZERO}
+  or \texttt{ASSERT\_THIN} is always printed; at 2 it stops the run. At 1 or more an operator
+  that is not supported on any-angle layers stops the run instead of clearing its result. \\
+\texttt{abort\_\allowbreak{}on\_\allowbreak{}xor} & integer & 0 & $>0$: stop when the result of \texttt{\^} or \texttt{XOR}
+  is not empty. \\
+\texttt{dag\_gc} & 0, 1 & 1 & Free each layer after its last use in the program, and load only
+  the referenced layers of input designs (default from \texttt{MAGPARSER\_\allowbreak{}DAG\_\allowbreak{}GC}). \\
+\texttt{debug\_\allowbreak{}verbosity} & integer & 0 & Values above 1 print extra diagnostics. \\
+\texttt{oasis\_strict} & 0, 1 & 1 & OASIS strict mode (name tables and offsets). \\
+\texttt{oasis\_cblock} & 0, 1 & 1 & Deflate-compressed \texttt{CBLOCK}s. \\
+\texttt{oasis\_\allowbreak{}repetition} & 0, 1 & 1 & Detect and write OASIS repetitions. \\
+\texttt{oasis\_\allowbreak{}cblock\_\allowbreak{}bytes} & integer & 0 & Uncompressed bytes per CBLOCK; 0 = writer default
+  (4 MiB). \\
+\texttt{oasis\_\allowbreak{}cblock\_\allowbreak{}backend} & \texttt{cpu}/\texttt{zlib}/0, \texttt{nvcomp}/\texttt{gpu}/1,
+  \texttt{auto}/2 & \texttt{auto} & Compressor used for CBLOCKs. \\
+\texttt{trs\_rules} & file, \texttt{none}, \texttt{off} & none & Rules file of the TRS optimizer;
+  read before execution (Section~\ref{sec:ug-trs}). \\
+\texttt{trs\_enable} & 0, 1 & 1 & Freezes (0) or re-enables (1) TRS rewriting for the following
+  lines. \\
+\texttt{cluster\_\allowbreak{}tile\_\allowbreak{}boxes}, \texttt{cluster\_\allowbreak{}tiles} & integer & & Read by the cluster front
+  end (\texttt{cluster/\allowbreak{}mp/\allowbreak{}mpcoord.jl --ctr}); no effect in \texttt{MAGPARSER} itself. \\
+\bottomrule
+\end{longtable}
+\end{center}
+
+\section{\texttt{exec} commands}\label{sec:ug-exec}
+
+\begin{center}
+\small
+\begin{longtable}{@{}>{\raggedright\arraybackslash}p{6.0cm}>{\raggedright\arraybackslash}p{8.8cm}@{}}
+\toprule
+\textbf{Command} & \textbf{Meaning} \\
+\midrule
+\endhead
+\texttt{exec init \textit{db}:\textit{layer}} & Creates (or resets) an empty layer. \\
+\texttt{exec run \textit{dst} = \textit{A} \textit{op} \textit{B} [\textit{args}]} & Computes a
+  layer (Section~\ref{sec:ug-run-ops}). \\
+\texttt{exec measure \textit{db}:\textit{layer} \dots} & Heals each layer and prints
+  \texttt{MEASURE line= layer= boxes= polygons= holes= vertices= area= perimeter= time=}.
+  Polygons are connected components of the closed set (corner contact connects). \\
+\texttt{exec count \textit{db}:\textit{layer} \dots} & Prints \texttt{COUNT \dots{} count=} (boxes,
+  or trapezoids for any-angle layers). \\
+\texttt{exec area \textit{db}:\textit{layer} \dots} & Prints \texttt{AREA \dots{} area=} in
+  dbu$^2$. \\
+\texttt{exec bbox \textit{db}:\textit{layer} \dots} & Prints \texttt{BBOX \dots{} (x1,y1)-(x2,y2)} or
+  \texttt{empty}. \\
+\texttt{exec hierextent \textit{db}} & Prints the design extent (\texttt{INFO: HIER\_\allowbreak{}EXTENT}). \\
+\texttt{exec hierinfo \textit{db}} & Prints the layer count and extent. \\
+\texttt{exec oasout \textit{db}|\textit{db}:\textit{layer} \textit{file.oas} [\dots]} & Writes OASIS
+  with per-polygon properties (Chapter~\ref{ch:ug-io}). \\
+\texttt{exec propinfo \textit{db}:\textit{layer}} & Summary of the layer's property table. \\
+\texttt{exec propdump \textit{db}:\textit{layer} \textit{file.csv}} & Writes the property table as
+  CSV. \\
+\texttt{exec netinfo \textit{db}:\textit{layer}} & Net summary of a \texttt{CONNECT} member. \\
+\texttt{exec defcheck \textit{db}:\textit{layer} \textit{def}|\textit{lake.oas}|self
+  [\textit{prefix}|-] [strict] [lef=\textit{a.lef},\dots]} & Checks the nets of the layer's
+  \texttt{CONNECT} against a DEF or a DEF2OASIS data lake. \\
+\texttt{exec netxcheck \textit{db} [\textit{errors.oas}|-] [csv=\textit{file}] [strict]} &
+  Shape-level check of a DEF2OASIS design against its own net properties. \\
+\texttt{exec tech list} & Lists the built-in stacks. \\
+\texttt{exec tech \textit{db} \textit{TECH}} & Adds the stack's layer-name aliases to a loaded
+  design. \\
+\bottomrule
+\end{longtable}
+\end{center}
+
+\section{Operations: \texttt{exec run}}\label{sec:ug-run-ops}
+
+\subsection{Syntax}
+
+There are two forms:
+
+\begin{lstlisting}[style=ctrstyle]
+exec run DST = A c B                     # c is one of  +  *  @  ~  !  ^
+exec run DST = A KEYWORD B [ARGS ...]    # B is a layer or nothing
+\end{lstlisting}
+
+After \texttt{A}, the rest of the line is scanned for one of the characters
+\texttt{+ @ * \% \^{} \textasciitilde{} !}. If one is found, the line is a single-character
+operation; otherwise the next word is the operator keyword. Consequently a keyword operation
+must not contain any of these characters in its arguments (in particular, write \texttt{/=},
+not \texttt{!=}, in predicate comparisons).
+
+\paragraph{The destination.} The database of \texttt{DST} must be declared. If the layer does
+not exist it is created, with backing file
+\texttt{\textit{temp\_\allowbreak{}folder}\textit{db}\_\allowbreak{}MTL\_\allowbreak{}\textit{name}}. Overwriting an existing layer of a
+memory database prints a \texttt{MEMORY LEAK: Reusing LHS Layer name} notice (except for
+\texttt{nothing}). Layers of an output database normally come from its \texttt{.mag} template.
+
+\paragraph{Units.} Distances (\texttt{GROW}, \texttt{SHRINK}, \texttt{SIZE},
+\texttt{OVERUNDER}, \texttt{UNDEROVER}) and predicate values are given in user units: the
+number is multiplied by 1000 and rounded to database units, so they are microns on a
+1000~dbu/\textmu m grid. \texttt{ASSERT\_THIN} takes an integer number of dbu.
+
+\paragraph{Execution.} Section~\ref{sec:ug-pipeline} lists the three execution paths. Every
+operation prints its timing. With \texttt{MAGPARSER\_\allowbreak{}LAYER\_\allowbreak{}DIGEST=1}, it also prints a
+\texttt{LAYER\_DIGEST} line for its result (Section~\ref{sec:ug-digest}).
+
+\subsection{Single-character Boolean operators}
+
+\begin{center}
+\small
+\begin{longtable}{@{}>{\raggedright\arraybackslash}p{1.2cm}>{\raggedright\arraybackslash}p{2.6cm}>{\raggedright\arraybackslash}p{7.4cm}>{\raggedright\arraybackslash}p{3.4cm}@{}}
+\toprule
+\textbf{Op} & \textbf{Name} & \textbf{Result and implementation} & \textbf{Any-angle} \\
+\midrule
+\endhead
+\texttt{+} & OR & $A\cup B$ (Boost.Polygon). & exact \\
+\texttt{*} & AND & $A\cap B$, intersection (\texttt{CalculateAND}). & exact \\
+\texttt{@} & NOT & $A\setminus B$ (native, GPU-accelerated). & exact \\
+\texttt{\textasciitilde} & FRAMENOT & $A\setminus B$ (frame/grid algorithm). & exact (same as NOT) \\
+\texttt{!} & BOOSTNOT & $A\setminus B$ (Boost.Polygon). & exact (same as NOT) \\
+\texttt{\^{}} & XOR & $A\oplus B$ (Boost.Polygon); stops when non-empty if
+  \texttt{abort\_\allowbreak{}on\_\allowbreak{}xor} $>0$. & exact \\
+\texttt{\%} & -- & Reserved; stops with \texttt{operator \% is not implemented}. & -- \\
+\bottomrule
+\end{longtable}
+\end{center}
+
+The three NOT operators compute the same region with different algorithms; their results
+are checked against each other by the regressions. All six operators run banded on large
+compact operands.
+
+\subsection{Keyword operators}
+
+In the following table, \texttt{nothing} means that the second operand must be
+\texttt{nothing} (or \texttt{\textit{db}:nothing}); for the operators marked so, any other
+layer stops the run. ``Any-angle'' tells what happens when an operand holds trapezoids:
+\emph{exact} means the operation is computed by the any-angle engine; \emph{refused} means the
+result is cleared with an \texttt{ERROR: operator \dots{} is not supported on any-angle layers}
+message (and the run stops when \texttt{abort\_\allowbreak{}on\_\allowbreak{}assert\_\allowbreak{}zero} $\ge 1$).
+
+\begin{center}
+\small
+\begin{longtable}{@{}>{\raggedright\arraybackslash}p{3.9cm}>{\raggedright\arraybackslash}p{8.0cm}>{\raggedright\arraybackslash}p{2.7cm}@{}}
+\toprule
+\textbf{Form} & \textbf{Result} & \textbf{Any-angle} \\
+\midrule
+\endhead
+\multicolumn{3}{@{}l}{\textit{Two-layer Booleans}} \\
+\texttt{A OR2 B} & $A\cup B$ (native OR; banded when eligible). & exact \\
+\texttt{A AND2 B} & $A\cap B$ (frame algorithm; banded when eligible). & exact \\
+\texttt{A NOT B} & $A\setminus B$, same as \texttt{@}. & exact \\
+\texttt{A FRAMENOT B} & $A\setminus B$, same as \texttt{\textasciitilde}. & exact \\
+\texttt{A ANDNOT B} & $A\setminus B$, same as \texttt{!}. & exact \\
+\texttt{A XOR B} & $A\oplus B$, same as \texttt{\^{}} (including \texttt{abort\_\allowbreak{}on\_\allowbreak{}xor}). & exact \\
+\texttt{A OR B}, \texttt{A FRAMEAND B} & $A\cup B$ and $A\cap B$; recognized only by the any-angle
+  engine. On Manhattan operands they stop with \texttt{UNKNOWN primary\_\allowbreak{}operator}. & exact \\
+\midrule
+\multicolumn{3}{@{}l}{\textit{Single-layer operations}} \\
+\texttt{A AND nothing} & Self-overlap: the region covered by at least two shapes of $A$. Not
+  intersection: that is \texttt{*} or \texttt{AND2}. On Manhattan layers $A$ must still be
+  unhealed (as loaded); on a healed layer an \texttt{ERROR} is printed and nothing is
+  computed. & exact \\
+\texttt{A COPY nothing} & Copy of $A$, including its property table. & exact \\
+\texttt{A MERGE nothing} & Copy of $A$ healed into disjoint merged boxes. & exact \\
+\texttt{A EXTENT nothing} & The bounding box of $A$ as one box (empty for an empty layer). & exact \\
+\texttt{A GRID nothing} & The bounding box of $A$ cut into a fixed $10\times10$ grid of tiles with
+  10~dbu overlap (a test operation). & refused \\
+\texttt{A WORMHOLE B \dots} & Parsed and reported, but computes nothing. & refused \\
+\midrule
+\multicolumn{3}{@{}l}{\textit{Morphology}} \\
+\texttt{A GROW nothing e n w s} or \texttt{A GROW nothing d} & Dilation by an axis-parallel
+  rectangle: each box grows by $e,n,w,s$ to the east, north, west and south (one value: all
+  four). & exact (Minkowski collar) \\
+\texttt{A SHRINK nothing e n w s} or \texttt{\dots{} d} & Erosion, the dual of \texttt{GROW}. & exact \\
+\texttt{A SIZE nothing d} & Edge-offset sizing by $d$ (negative shrinks), Boost.Polygon. On
+  any-angle layers: \texttt{GROW} $d$ for $d\ge0$, \texttt{SHRINK} $|d|$ otherwise. & exact \\
+\texttt{A OVERUNDER nothing d} & Closing, $\mathrm{SHRINK}(\mathrm{GROW}(A,d),d)$, $d\ge 0$. & always
+  computed by the any-angle engine (fused) \\
+\texttt{A UNDEROVER nothing d} & Opening, $\mathrm{GROW}(\mathrm{SHRINK}(A,d),d)$, $d\ge 0$. &
+  same \\
+\midrule
+\multicolumn{3}{@{}l}{\textit{Self-checks}} \\
+\texttt{t:nothing = A ASSERT\_\allowbreak{}ZERO nothing} & Fails if $A$ is not empty: prints
+  \texttt{************ ASSERT\_\allowbreak{}ZERO fail on layer. Line: N}; stops when
+  \texttt{abort\_\allowbreak{}on\_\allowbreak{}assert\_\allowbreak{}zero} $=2$. & exact (trapezoid count) \\
+\texttt{t:nothing = A ASSERT\_\allowbreak{}THIN nothing k} & $k\ge1$ (dbu). Passes if $A$ consists only of
+  slivers thinner than $2k$, i.e.\ $A$ \texttt{SHRINK} $k$ is empty. On box layers it is the same
+  as \texttt{ASSERT\_ZERO}. & exact \\
+\bottomrule
+\end{longtable}
+\end{center}
+
+\texttt{OVERUNDER} and \texttt{UNDEROVER} use a finer intermediate grid (controlled by
+\texttt{MAGPARSER\_\allowbreak{}MORPH\_\allowbreak{}FUSE\_\allowbreak{}K}, default 1024; 1 gives the plain two-step chain) to avoid
+rounding the intermediate result. \texttt{ASSERT\_THIN} exists because chained Booleans on
+rotated data are snap-rounded once per level, so an exact identity of depth $k$ can leave
+slivers; exact identities should keep using \texttt{ASSERT\_ZERO}.
+
+\subsection{Topological selectors}\label{sec:ug-selectors}
+
+A selector \texttt{DST = A SEL B} copies to \texttt{DST} the parts of $A$ that stand in a given
+relation to $B$. Every selector has a complement \texttt{NOT\_SEL} (written
+\texttt{NOT\_INTERACT} or as two words, \texttt{NOT INTERACT}). The edge selectors may also be
+written in words: \texttt{INSIDE EDGE}, \texttt{NOT OUTSIDE EDGE},
+\texttt{COINCIDENT INSIDE EDGE}, \texttt{NOT COINCIDENT OUTSIDE EDGE}, \dots
+
+\paragraph{On Manhattan layers the selectors are box-level.} $A$ is healed into disjoint boxes,
+and each box $a$ of $A$ is kept or dropped as a whole according to its relations with the
+individual boxes $b$ of $B$ (closed boxes; implementation \texttt{design\_\allowbreak{}topo\_\allowbreak{}impl.f90}). The
+result therefore depends on how $A$ and $B$ are cut into boxes; this matters when comparing with
+polygon-based tools, and it is why the TRS optimizer treats selectors specially.
+
+\begin{center}
+\small
+\begin{longtable}{@{}>{\raggedright\arraybackslash}p{2.6cm}>{\raggedright\arraybackslash}p{9.6cm}>{\raggedright\arraybackslash}p{2.4cm}@{}}
+\toprule
+\textbf{Selector} & \textbf{Box $a$ of $A$ is selected when} & \textbf{Any-angle} \\
+\midrule
+\endhead
+\texttt{INTERACT} & $a$ overlaps some $b$ with positive area. & exact \\
+\texttt{INSIDE} & $a$ lies inside one single $b$ (boundary contact allowed). & exact \\
+\texttt{OUTSIDE} & $a$ meets no $b$ at all, not even at an edge or a corner. & exact \\
+\texttt{DISJOINT} & Same as \texttt{OUTSIDE}. & exact \\
+\texttt{TOUCH} & $a$ shares an edge segment with some $b$ and overlaps none. & exact \\
+\texttt{MEET} & $a$ shares an edge segment or a corner with some $b$ and overlaps none. & exact \\
+\texttt{CUT} & $a$ overlaps some $b$ but lies inside no single $b$. & exact \\
+\texttt{OVERLAPS} & $a$ overlaps some $b$ with positive area and neither contains the other. & exact \\
+\texttt{EQUAL} & Some $b$ is identical to $a$. & exact \\
+\texttt{CONTAINS} & $a$ contains some $b$. & exact \\
+\texttt{COVERS} & $a$ contains some $b$ that reaches $a$'s boundary. & exact \\
+\texttt{COVEREDBY} & $a$ lies inside some $b$ and reaches its boundary. & exact \\
+\texttt{INSIDE\_EDGE} & Output: the edges of the boxes of $A$ that lie purely inside $B$. & refused \\
+\texttt{OUTSIDE\_EDGE} & Edges of the boxes of $A$ purely outside $B$. & refused \\
+\texttt{COINCIDENT\_\allowbreak{}INSIDE\_\allowbreak{}EDGE} & Edges shared with $B$ where both interiors are on the same
+  side. & refused \\
+\texttt{COINCIDENT\_\allowbreak{}OUTSIDE\_\allowbreak{}EDGE} & Edges shared with $B$ where the interiors are on opposite
+  sides. & refused \\
+\texttt{NOT\_\allowbreak{}\textit{SEL}} & The boxes (edges) of $A$ that \texttt{SEL} does not select. & as
+  \texttt{SEL} \\
+\bottomrule
+\end{longtable}
+\end{center}
+
+The edge selectors write each selected edge as a marker box one dbu thick, shortened by one dbu
+at each end.
+
+\paragraph{On any-angle layers the selectors are polygon-level.} When either operand holds
+trapezoids, the polygons of $A$ (connected components, numbered by PNUM) are selected by their
+exact relation with the polygons of $B$ (\texttt{TrapTopoModule}); see
+Chapter~\ref{ch:ug-anyangle}.
+
+\subsection{Polygon predicates}\label{sec:ug-predicates}
+
+A predicate selects the whole polygons of $A$ (connected components) whose measured value
+satisfies a comparison:
+
+\begin{lstlisting}[style=ctrstyle]
+exec run t:big    = d1:met1 AREA nothing > 0.5            # area > 0.5 um^2
+exec run t:mid    = d1:met1 WIDTH nothing >= 0.14 < 0.3   # 0.14 <= width < 0.3
+exec run t:range  = d1:met1 LENGTH nothing 1 10           # closed range [1, 10]
+exec run t:rects  = d1:met1 IS_RECTANGLE nothing
+exec run t:others = d1:met1 NOT IS_RECTANGLE nothing
+exec run t:fit    = d1:met1 ENCLOSE_RECTANGLE nothing 0.2 0.5   # W H
+\end{lstlisting}
+
+Predicates work on any layer: a Manhattan operand is first converted exactly to trapezoids, and a
+Manhattan result is stored as boxes again. The arguments after \texttt{nothing} are: nothing (for
+the Boolean predicates), one comparison \texttt{op v}, two comparisons forming a range
+(\texttt{> v1 < v2}, in either order, open or closed ends), two bare numbers (closed range), or
+one bare number (equality). Comparison operators: \texttt{>}, \texttt{>=}, \texttt{<},
+\texttt{<=}, \texttt{==} (or \texttt{=}), \texttt{/=}. (\texttt{!=} is also understood by the
+predicate parser, but the line scanner takes the \texttt{!} as the BOOSTNOT operator, so use
+\texttt{/=}.) Lengths are in user units and areas in user units squared. Every predicate has a
+\texttt{NOT\_} complement (\texttt{NOT\_AREA}, or \texttt{NOT AREA}).
+
+\begin{center}
+\small
+\begin{longtable}{@{}>{\raggedright\arraybackslash}p{5.4cm}>{\raggedright\arraybackslash}p{9.4cm}@{}}
+\toprule
+\textbf{Predicate} & \textbf{Measured value or condition} \\
+\midrule
+\endhead
+\texttt{AREA} & Polygon area (holes subtracted). \\
+\texttt{PERIMETER} & Boundary length, holes included. \\
+\texttt{VERTEX}, \texttt{VERTICES} & Number of vertices. \\
+\texttt{HOLES} & Number of holes. \\
+\texttt{WIDTH}, \texttt{LENGTH} & Short and long side of the minimum-area bounding rectangle (any
+  orientation). \\
+\texttt{ASPECT\_RATIO} & \texttt{LENGTH}/\texttt{WIDTH}. \\
+\texttt{DIAMETER} & Largest distance between two points (convex hull). \\
+\texttt{COMPACTNESS}, \texttt{CIRCULARITY} & $4\pi A/P^2$. \\
+\texttt{SOLIDITY}, \texttt{CONVEXITY} & Area over convex-hull area. \\
+\texttt{CONVEX\_\allowbreak{}CRITERIA}, \texttt{IS\_CONVEX}, \texttt{CONVEX} & The polygon is convex. \\
+\texttt{CONCAVE\_\allowbreak{}CRITERIA}, \texttt{IS\_CONCAVE}, \texttt{CONCAVE} & The polygon is concave. \\
+\texttt{IS\_\allowbreak{}RECTANGLE\_\allowbreak{}WITH\_\allowbreak{}ROTATION}, \texttt{IS\_\allowbreak{}ROTATED\_\allowbreak{}RECTANGLE} & A rectangle in any
+  orientation. \\
+\texttt{IS\_\allowbreak{}SQUARE\_\allowbreak{}WITH\_\allowbreak{}ROTATION}, \texttt{IS\_\allowbreak{}ROTATED\_\allowbreak{}SQUARE} & A square in any orientation. \\
+\texttt{IS\_RECTANGLE}, \texttt{IS\_SQUARE} & An axis-parallel rectangle or square. \\
+\texttt{IS\_\allowbreak{}RECTILINEAR}, \texttt{IS\_\allowbreak{}ORTHOGONAL} & All edges axis-parallel. \\
+\texttt{IS\_45}, \texttt{IS\_OCTAGONAL} & All edges at multiples of 45 degrees. \\
+\texttt{NOTCH} & Smallest exterior notch gap within the polygon (holes excluded). \\
+\texttt{ENCLOSE\_\allowbreak{}RECTANGLE W [H]} & A $W\times H$ rectangle fits inside the polygon in some
+  orientation ($H=W$ if omitted). \\
+\bottomrule
+\end{longtable}
+\end{center}
+
+\section{Self-checking programs}\label{sec:ug-selfcheck}
+
+Most regression CTRs check themselves. An identity is computed into a layer that must be
+empty, and the layer is asserted:
+
+\begin{lstlisting}[style=ctrstyle]
+var abort_on_assert_zero 2
+exec run t1:chk = t1:or_ab ! t1:and          # (A + B) - (A * B)
+exec run t1:id  = t1:chk ^ t1:xor            # must equal A ^ B
+exec run t1:nothing = t1:id ASSERT_ZERO t1:nothing
+\end{lstlisting}
+
+Use \texttt{var abort\_\allowbreak{}on\_\allowbreak{}assert\_\allowbreak{}zero 2} to stop at the first failure, or 1 to report every
+failure and continue (and still stop on an operator refused on any-angle layers, which would
+otherwise make a later \texttt{ASSERT\_ZERO} pass on a cleared layer). The regression harness
+treats a log containing \texttt{ASSERT\_\allowbreak{}ZERO fail} or \texttt{Aborting RUN} as a failure.
+
+\section{Connectivity and properties}\label{sec:ug-ctr-connect}
+
+These statements are described in Chapter~\ref{ch:ug-fascl}; their syntax is:
+
+\begin{lstlisting}[style=ctrstyle]
+CONNECT d1:li1 d1:mcon d1:met1 d1:via d1:met2      # routing cut routing [cut routing ...]
+CONNECT STACK SKY130 d1 [lo hi]                      # built-in stack, optional slice
+PROPERTY:NET = d1:met1 FASCL [ (id) NET = NET_ID(id) ] d1:nothing
+exec run PROPERTY:A,B = d1:met1 FASCL [ (id) A = AREA(id); B = PERIMETER(id) ] nothing
+\end{lstlisting}
+
+\section{m4 templates}\label{sec:ug-m4}
+
+Because every CTR goes through \texttt{m4}, a program can define and include macros.
+\texttt{src/\allowbreak{}op\_\allowbreak{}template.m4} provides:
+
+\begin{itemize}
+  \item \texttt{\_\_USER\_\_}, \texttt{\_\_HOME\_\_}, \texttt{\_\_PWD\_\_}: values from the
+    environment;
+  \item \texttt{mkTempFolder}: creates a directory \texttt{MTL\_\allowbreak{}TEMP\_\allowbreak{}XXX} with \texttt{mktemp -d}
+    and expands to its name followed by \texttt{/}, for \texttt{var temp\_\allowbreak{}folder};
+  \item \texttt{RUN\_\allowbreak{}LOOP(\textit{macro}, \textit{db}, \textit{design}, \textit{layer1},
+    \textit{value1}, \textit{layer2}, \textit{value2}, \dots)}: applies \textit{macro} to every
+    (layer, value) pair;
+  \item \texttt{OP1(\textit{db}, \textit{design}, \textit{layer}, \textit{d})}: grows and sizes
+    the layer by $d$, forms the outer and inner rings with \texttt{\textasciitilde}, and asserts
+    that the ring intersections are empty.
+\end{itemize}
+
+m4 runs in the directory where \texttt{MAGPARSER.exe} is started, so the
+\texttt{include} path must be valid from there. Use \texttt{dnl} to suppress the newline after a
+macro definition. Avoid the characters \texttt{\textasciigrave} and \texttt{\textquotesingle}
+and lower-case m4 built-in names (\texttt{len}, \texttt{index}, \texttt{eval}, \texttt{substr},
+\dots) in ordinary CTR text.
+
+\section{The TRS optimizer}\label{sec:ug-trs}
+
+The term-rewriting optimizer (\texttt{src/\allowbreak{}trs\_\allowbreak{}optimizer.f90}) analyzes the CTR as a DAG of
+operations and applies proven algebraic rewrite rules (the rules file
+\texttt{relations\_\allowbreak{}trs.rules} at the repository root; relations listed in
+\texttt{RELATIONS.md}, proofs in \texttt{lean/}). It runs after m4 and before execution.
+
+\begin{itemize}
+  \item Enable it with \texttt{var trs\_\allowbreak{}rules \textit{path}} in the CTR, or with the
+    environment variable \texttt{MAGPARSER\_\allowbreak{}TRS\_\allowbreak{}RULES=\textit{path}}. The CTR setting wins.
+  \item \texttt{var trs\_\allowbreak{}rules none} (or \texttt{off}) disables it for one CTR even when the
+    environment variable is set.
+  \item \texttt{var trs\_\allowbreak{}enable 0} \dots{} \texttt{var trs\_\allowbreak{}enable 1} freezes a region: layers
+    defined there are never rewritten or removed.
+  \item The optimized program is written to \texttt{\textit{expanded}.trs.ctr} and printed between
+    \texttt{--- BEGIN TRS OPTIMIZATION} and \texttt{--- END TRS OPTIMIZATION}.
+  \item The same pass is available as a stand-alone program:
+    \texttt{TRS\_\allowbreak{}OPT.exe relations\_\allowbreak{}trs.rules input.ctr output.ctr}.
+\end{itemize}
+
+Selectors keep whole boxes, so their result depends on the box decomposition; the optimizer
+never replaces a value that later reaches a selector operand by a geometrically equal but
+differently decomposed one. Rewrites to the empty layer are always safe.
+
+\section{Worked examples}\label{sec:ug-examples}
+
+\subsection{Example 1: an m4 ring self-check on a Magic design}
+
+This is the example of the repository \texttt{README.md}. For each layer, \texttt{OP1} grows
+the layer by $d$ and sizes it by $-d$, forms the outer ring (grown minus original) and the inner
+ring (original minus shrunk), and asserts that the outer ring does not intersect the original
+layer or the inner ring.
+
+\begin{lstlisting}[style=ctrstyle]
+# Control file for MAGPARSER
+include(`./src/op_template.m4')dnl
+program square
+systeminfo
+var temp_folder mkTempFolder
+var abort_on_assert_zero 1
+var temporary_layers 2
+decl design d1 = INV.mag
+decl memory t1 = nothing
+info
+exec init t1:nothing
+RUN_LOOP(`OP1',`t1',`d1',`poly',`0.001',`li1',`0.001',`met1',`0.001',`met2',`0.001')dnl
+flush
+end
+\end{lstlisting}
+
+The \texttt{RUN\_LOOP} line expands, for \texttt{poly}, into:
+
+\begin{lstlisting}[style=ctrstyle]
+exec run t1:poly_1 = d1:poly GROW t1:nothing 0.001 0.001 0.001 0.001
+exec run t1:poly_2 = d1:poly SIZE t1:nothing -0.001
+exec run t1:poly_outer_ring = t1:poly_1 ~ d1:poly
+exec run t1:poly_inner_ring = d1:poly ~ t1:poly_2
+exec run t1:poly_ring_and1  = t1:poly_outer_ring * d1:poly
+exec run t1:poly_ring_intersection  = t1:poly_outer_ring * t1:poly_inner_ring
+exec run t1:nothing = t1:poly_ring_and1 ASSERT_ZERO t1:nothing
+exec run t1:nothing = t1:poly_ring_intersection ASSERT_ZERO t1:nothing
+\end{lstlisting}
+
+\subsection{Example 2: OASIS input, Booleans, selectors and OASIS output}
+
+The design is read from OASIS, so its layers are named by number. The program computes the
+transistor gates, checks two identities, selects the metal-1 shapes that touch a contact, and
+writes the results with explicit layer numbers.
+
+\begin{lstlisting}[style=ctrstyle]
+program gates
+var temp_folder /tmp/gates_
+var temporary_layers 2
+var abort_on_assert_zero 2
+# keep t1's layers alive for the whole-database oasout at the end (see Chapter 3)
+var dag_gc 0
+decl design d1 = ${DESIGNS}/SDT_16.oas
+decl memory t1 = nothing
+exec init t1:nothing
+exec measure d1:66:20 d1:65:20
+# Booleans: poly 66/20, diff 65/20
+exec run t1:gate = d1:66:20 * d1:65:20
+exec run t1:gate2 = d1:66:20 AND2 d1:65:20
+exec run t1:sd = d1:65:20 ! d1:66:20
+exec run t1:sd_at = d1:65:20 @ d1:66:20
+# identities: both AND forms, both NOT forms, and sd + gate = diff
+exec run t1:id1 = t1:gate ^ t1:gate2
+exec run t1:id2 = t1:sd ^ t1:sd_at
+exec run t1:diff2 = t1:sd + t1:gate
+exec run t1:id3 = t1:diff2 ^ d1:65:20
+exec run t1:nothing = t1:id1 ASSERT_ZERO t1:nothing
+exec run t1:nothing = t1:id2 ASSERT_ZERO t1:nothing
+exec run t1:nothing = t1:id3 ASSERT_ZERO t1:nothing
+# selectors (box-level): met1 boxes overlapping a mcon, and the others
+exec run t1:m1_con = d1:68:20 INTERACT d1:67:44
+exec run t1:m1_free = d1:68:20 NOT INTERACT d1:67:44
+exec measure t1:gate t1:sd t1:m1_con t1:m1_free
+# outputs
+exec oasout t1:gate gate.oas 100 0
+exec oasout t1 all_results.oas [
+  gate=100:0
+  sd=101:0
+  m1_con=102:0
+  m1_free=103:0
+]
+end
+\end{lstlisting}
+
+The OASIS block form maps each named layer of \texttt{t1} to a layer/datatype; every listed
+name must exist in the database (Chapter~\ref{ch:ug-io}).
+
+\subsection{Example 3: any-angle Booleans, morphology and predicates}
+
+With \texttt{var anyangle 1}, rotated shapes are kept exactly. This program is modelled on
+\texttt{src/\allowbreak{}regress/\allowbreak{}rotation/\allowbreak{}rot\_\allowbreak{}ops.ctr.in} as run by \texttt{run\_\allowbreak{}mag\_\allowbreak{}rot.sh}.
+
+\begin{lstlisting}[style=ctrstyle]
+program ROT030
+var temp_folder /tmp/rot030_
+var temporary_layers 2
+var anyangle 1
+var abort_on_assert_zero 1
+decl design d1 = SDT16S_R030.oas
+decl memory t1 = nothing
+exec init t1:nothing
+exec run t1:and = d1:66:20 * d1:65:20
+exec run t1:xor = d1:66:20 XOR d1:65:20
+exec run t1:or_ab = d1:66:20 + d1:65:20
+exec run t1:sym = t1:or_ab ! t1:and
+exec run t1:id_sym = t1:sym ^ t1:xor
+# chained Booleans are snap-rounded per level: allow 1 dbu slivers
+exec run t1:nothing = t1:id_sym ASSERT_THIN t1:nothing 1
+# morphology on met1 (microns)
+exec run t1:grow = d1:68:20 GROW t1:nothing 0.05
+exec run t1:close = d1:68:20 OVERUNDER t1:nothing 0.05
+# polygon predicates
+exec run t1:small = d1:68:20 AREA t1:nothing < 0.1
+exec run t1:rects = d1:68:20 IS_ROTATED_RECTANGLE t1:nothing
+exec measure t1:and t1:xor t1:grow t1:close t1:small t1:rects
+exec oasout t1:grow grow.oas 68 20
+end
+\end{lstlisting}

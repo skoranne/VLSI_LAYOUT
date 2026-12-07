@@ -1,0 +1,271 @@
+% ============================================================================
+% MAGPARSER User Guide -- Part I, Chapter 4: FASCL properties, CONNECT, tech stacks
+% Sources: src/FASCL.md, src/fascl.f90, src/fascl_connect.f90, src/tech_stacks.f90
+% ============================================================================
+\chapter{Per-Polygon Properties, Nets and DEF Checks}\label{ch:ug-fascl}
+
+FASCL (``FASt Calculation of Lambdas on Coupling Length'') attaches named values to the polygons
+of a layer. A CTR statement runs a small lambda once for every polygon; the values can be
+printed, dumped to CSV, written to OASIS as \texttt{PROPERTY} records, and used by later
+lambdas. \texttt{CONNECT} adds net numbers to the same tables, and \texttt{exec defcheck} names
+the nets from a DEF file.
+
+\section{Polygons and property tables}\label{sec:ug-prop-tables}
+
+Every layer can carry a property table (\texttt{property\_\allowbreak{}table.f90}), an OASIS-like
+\texttt{NAME}~$\rightarrow$~value map per polygon.
+
+\begin{itemize}
+  \item \textbf{Polygons} are the connected components of the layer's boxes, as numbered by the
+    PNum pass. Boxes that touch at a corner belong to the same polygon. The PNum label is the
+    \texttt{id} a lambda receives (\texttt{POLYGON\_ID}).
+  \item \textbf{The ordinal} (\texttt{POLYGON\_\allowbreak{}NUMBER}) is a canonical index $1..N$: polygons
+    sorted by their smallest box in $(x_1,y_1,x_2,y_2)$ order. It does not depend on box order,
+    thread count, or whether the CPU or the GPU numbered the polygons. On any-angle layers the
+    polygons are numbered by the any-angle PNUM (lowest, then leftmost vertex).
+  \item \textbf{Value types}: \texttt{INT} (64-bit), \texttt{FLOAT} (double), \texttt{STRING} and
+    \texttt{STRUCT} (one level of named INT/FLOAT/STRING fields). A column is STRING if any value is
+    a string, else FLOAT if any value is a float, else INT. Mixing strings and numbers, or
+    STRUCTs and scalars, is an error.
+  \item \textbf{Validity}: a table remembers the geometry it was computed on (box count and an
+    order-independent hash). Re-sorting or compacting the layer keeps it; overwriting the layer
+    drops it with a warning. \texttt{COPY} carries the table to the output layer.
+\end{itemize}
+
+\section{The \texttt{PROPERTY:} statement}\label{sec:ug-property}
+
+\begin{lstlisting}[style=ctrstyle]
+PROPERTY:PNUM = d1:met1 FASCL [ (id) PNUM = POLYGON_NUMBER(id) ] d1:nothing
+exec run PROPERTY:A,B = d1:met1 FASCL [ (id) a = AREA(id); A = a / 1e6; B = IF(a > 1e6, "big", "small") ] nothing
+PROPERTY:INFO = d1:met1 FASCL [ (id) INFO = STRUCT(w = BBOX_WIDTH(id), h = BBOX_HEIGHT(id)); INFO.tag = "m1" ] d1:nothing
+PROPERTY:BIG = d1:met1 FASCL [ (id) WHEN AREA(id) > 1000000; BIG = 1 ] d1:nothing
+PROPERTY:ROWY = d1:met1 FASCL [ (id) BBOX_Y1(id) ] d1:nothing
+\end{lstlisting}
+
+\begin{itemize}
+  \item The comma-separated names after \texttt{PROPERTY:} are the properties the statement
+    defines on the first operand layer. The lambda must assign every one of them; other assigned
+    names are locals. A lambda that is a single expression defines the single named property.
+  \item The second operand is reserved for a coming two-polygon (coupling) stage. It must be
+    \texttt{nothing} or \texttt{\textit{db}:nothing}; a real layer is rejected.
+  \item The statement may stand alone or follow \texttt{exec run}.
+  \item The polygon loop runs in parallel (OpenMP). A runtime error (type mismatch, division by
+    zero, missing property) stops the run and reports the ordinal and id of the first failing
+    polygon.
+  \item Because every CTR passes through \texttt{m4}, do not use the quote characters
+    \texttt{\textasciigrave} and \texttt{\textquotesingle} or lower-case m4 built-in names in
+    lambdas.
+\end{itemize}
+
+\subsection{Lambda syntax}
+
+\begin{lstlisting}[style=ctrstyle]
+lambda := '[' '(' param {',' param} ')' stmt {';' stmt} ']'
+stmt   := NAME '=' expr | NAME '.' FIELD '=' expr | 'WHEN' expr | expr
+expr   := operators  || && == != < <= > >= + - * / %  unary - !  and parentheses
+          literals   123  1.5  2.0e-3  "text"   (backslash escapes the next character)
+          NAME, NAME.field, f(args), STRUCT(f = expr, ...)
+\end{lstlisting}
+
+\texttt{/} always gives a FLOAT; \texttt{\%} is integer modulo; \texttt{+} concatenates when either
+side is a STRING; comparisons give INT 0 or 1. \texttt{WHEN \textit{c}} drops the polygon (no value
+for any defined property) unless $c$ is true.
+
+\subsection{Built-in functions}
+
+\begin{center}
+\small
+\begin{longtable}{@{}>{\raggedright\arraybackslash}p{5.2cm}>{\raggedright\arraybackslash}p{9.6cm}@{}}
+\toprule
+\textbf{Function} & \textbf{Result} \\
+\midrule
+\endhead
+\texttt{POLYGON\_\allowbreak{}NUMBER(id)} & Canonical ordinal $1..N$. \\
+\texttt{POLYGON\_\allowbreak{}ID(id)} & The PNum id itself. \\
+\texttt{AREA(id)} & Area in dbu$^2$, INT. On any-angle layers exact: INT when twice the area is
+  even, otherwise FLOAT. \\
+\texttt{NUM\_\allowbreak{}BOXES(id)}, \texttt{NUM\_\allowbreak{}RECTS(id)} & Number of boxes (pieces) in the polygon. \\
+\texttt{BBOX\_X1}, \texttt{BBOX\_Y1}, \texttt{BBOX\_X2}, \texttt{BBOX\_Y2}, \texttt{BBOX\_WIDTH},
+  \texttt{BBOX\_HEIGHT} \texttt{(id)} & Bounding box in dbu. \\
+\texttt{PERIMETER(id)} & Boundary length in dbu, holes included. \\
+\texttt{VERTICES(id)}, \texttt{NUM\_\allowbreak{}VERTICES(id)} & Corners of the outer contour and of every hole
+  (collinear points dropped). \\
+\texttt{LINE\_\allowbreak{}END\_\allowbreak{}DIR(id)} & Outward direction \texttt{"N"}, \texttt{"S"}, \texttt{"E"} or
+  \texttt{"W"} of the narrowest line end, \texttt{""} if none. Manhattan layers only. \\
+\texttt{LINE\_\allowbreak{}END\_\allowbreak{}WIDTH(id)} & Length of that end edge (0 if none). Manhattan only. \\
+\texttt{LINE\_\allowbreak{}END\_\allowbreak{}LENGTH(id)} & The shorter of the two edges next to the end (0 if none).
+  Manhattan only. \\
+\texttt{NET\_ID(id)} & Net number from the layer's \texttt{CONNECT}. \\
+\texttt{NET\_NAME(id)} & DEF net name of that net after \texttt{exec defcheck}; \texttt{"a|b"} for a
+  short, \texttt{""} if unnamed. \\
+\texttt{INT}, \texttt{FLOAT}, \texttt{STRING} & Conversions (\texttt{STRING} of a FLOAT uses 17
+  digits). \\
+\texttt{ABS}, \texttt{SQRT}, \texttt{POW(a,b)}, \texttt{MIN(a,b)}, \texttt{MAX(a,b)},
+  \texttt{IF(c,a,b)} & Arithmetic; \texttt{IF} evaluates only one branch. \\
+\texttt{\textit{NAME}(id)}, \texttt{\textit{NAME}.\textit{field}(id)} & An existing property (or
+  STRUCT field) of this layer. \\
+\bottomrule
+\end{longtable}
+\end{center}
+
+A \emph{line end} is an outline edge whose two corners are both convex and which is strictly
+shorter than both neighbouring edges. The narrowest one is reported; ties go to the lowest
+endpoint, then the direction, so a straight horizontal wire reports its W end and a vertical
+wire its S end. Outline measures are computed once per layer on first use and cached until the
+geometry changes. On any-angle layers \texttt{PERIMETER} and \texttt{VERTICES} come from the exact
+trapezoid outline; \texttt{LINE\_END\_*} report an error.
+
+\subsection{Inspecting and writing properties}
+
+\begin{lstlisting}[style=ctrstyle]
+exec propinfo d1:met1                  # summary of the table
+exec propdump d1:met1 met1_props.csv   # ordinal,id,nboxes,area,x1,y1,x2,y2,<properties>
+exec oasout d1 out.oas                 # every non-empty layer of d1, with properties
+exec oasout d1:met1 met1.oas 68 20     # one layer
+\end{lstlisting}
+
+In OASIS each property becomes a \texttt{PROPERTY} record after its polygon, named through
+\texttt{PROPNAME}: INT as a signed integer, FLOAT as an IEEE double, STRING through
+\texttt{PROPSTRING}, and a STRUCT as one property whose value list is
+\texttt{[field-name, value, \dots]}. A record identical to the previous one is written as
+\texttt{PROPERTY-REPEAT}. Polygons that differ in any property value are never merged into one
+repetition.
+
+\section{Nets: \texttt{CONNECT} and \texttt{NET\_ID}}\label{sec:ug-connect}
+
+\begin{lstlisting}[style=ctrstyle]
+CONNECT d1:li1 d1:mcon d1:met1 d1:via d1:met2
+PROPERTY:NET = d1:met1 FASCL [ (id) NET = NET_ID(id) ] d1:nothing
+exec netinfo d1:met1
+\end{lstlisting}
+
+\begin{itemize}
+  \item The operands are routing / cut / routing triples: odd positions are routing layers, even
+    positions the cut layers between them. An odd number ($\ge 3$) of distinct layers from any
+    databases is required.
+  \item Within a layer a net element is a polygon. Across layers, a cut polygon connects the
+    routing polygons below and above it that it \emph{overlaps with positive area}; touching edges
+    or corners do not connect, and two routing layers never connect without a cut.
+  \item Nets are global over the stack and numbered $1..N$ by first appearance over (stack
+    position, polygon ordinal): net 1 contains polygon 1 of the first layer. The numbering does not
+    depend on thread count or box order.
+  \item Each member layer stores its nets in its property table. A layer belongs to at most one live
+    \texttt{CONNECT}; a later \texttt{CONNECT} that lists it supersedes the earlier one, and
+    \texttt{NET\_ID} on the other layers of the superseded record is then an error.
+  \item If a member layer changes, the nets are recomputed automatically the next time
+    \texttt{NET\_ID}, \texttt{netinfo} or \texttt{defcheck} needs them. A \texttt{COPY} of a member
+    does not carry its nets.
+  \item All members must use one database grid (coordinates are compared as integers).
+  \item If any member is an any-angle layer, all members go through the exact trapezoid path
+    (\texttt{MAGPARSER\_\allowbreak{}FORCE\_\allowbreak{}TRAP=1} forces this path for testing).
+  \item When the first member's database was read from a DEF2OASIS data lake, the nets are
+    cross-checked against the file's net properties (\texttt{var netxcheck},
+    Section~\ref{sec:ug-datalake}).
+\end{itemize}
+
+\section{Built-in technology stacks}\label{sec:ug-tech}
+
+\begin{lstlisting}[style=ctrstyle]
+var tech SKY130                    # layer names for designs loaded from here on
+decl design d1 = SDT_16.oas
+CONNECT STACK SKY130 d1            # li1 mcon met1 via met2 via2 met3 via3 met4 via4 met5
+CONNECT STACK GT2N d2 M1 M5        # a slice, by layer name
+exec tech d3 ASAP7                 # names for a design that is already loaded
+exec tech list                     # print the stacks
+\end{lstlisting}
+
+\begin{center}
+\small
+\begin{longtable}{@{}>{\raggedright\arraybackslash}p{2.6cm}>{\raggedright\arraybackslash}p{10.0cm}>{\raggedright\arraybackslash}p{2.0cm}@{}}
+\toprule
+\textbf{Stack} & \textbf{Layers (GDS layer/datatype)} & \textbf{Default} \\
+\midrule
+\endhead
+\texttt{SKY130} (also \texttt{SKYWATER130}, \texttt{SKY130A}, \texttt{SKY130B}, \texttt{SKY130HD},
+  \texttt{SKYWATER}) & poly 66/20, licon1 66/44, li1 67/20, mcon 67/44, met1 68/20, via 68/44, met2
+  69/20, via2 69/44, met3 70/20, via3 70/44, met4 71/20, via4 71/44, met5 72/20 & li1..met5 \\
+\texttt{ASAP7} & M1 19/0, V1 21/0, M2 20/0, V2 25/0, M3 30/0, V3 35/0, \dots, M9 90/0 & all \\
+\texttt{GT2N} (also \texttt{GT2}) & front side: M0 20/0, V0 22/0, M1 25/0, \dots, M13 85/0, V13 87/0,
+  RDL 90/0 & all \\
+\texttt{GT2N\_BS} & backside: BPR 8/0, BV0 910/0, BM1 920/0, BV1 930/0, \dots, BM4 980/0, BV4 990/0,
+  BRDL 1000/0 & all \\
+\texttt{GT2N\_FULL} & backside, VBPR 9/0, then the front side (backside power up into the front) & all \\
+\bottomrule
+\end{longtable}
+\end{center}
+
+The layer numbers are those of the PDKs' own layer maps. SKY130 \texttt{diff} is left out on
+purpose: it runs under the gates and would short source and drain; \texttt{poly} and
+\texttt{licon1} are available as an explicit slice (\texttt{CONNECT STACK SKY130 d1 poly met5}).
+The ASAP7 stack starts at M1, because V0 joins M1 to both LIG and LISD.
+
+\begin{itemize}
+  \item \texttt{var tech}, \texttt{exec tech \textit{db} \textit{TECH}} and \texttt{CONNECT STACK}
+    add the stack's layer names, as written and in lower and upper case (plus \texttt{via1} for
+    SKY130 \texttt{via} and \texttt{licon} for \texttt{licon1}), as aliases of the
+    \texttt{L\textit{layer}\_\allowbreak{}\textit{datatype}} layers present in the design.
+  \item \texttt{CONNECT STACK \textit{TECH} \textit{db} [\textit{lo} \textit{hi}]} connects the stack
+    layers present in the design. Absent layers at either end are dropped; an absent layer inside
+    the slice is an error (load with enough \texttt{max\_layers}). A slice starts and ends on
+    routing layers.
+  \item The \texttt{CONNECT} record remembers the stack, so \texttt{exec defcheck} knows the DEF
+    layer names. For a plain \texttt{CONNECT} the names are found by matching its layers against
+    the stack of \texttt{var tech}, or against every stack if no technology is set (the match must
+    be unambiguous).
+\end{itemize}
+
+\section{DEF cross-check: \texttt{exec defcheck}}\label{sec:ug-defcheck}
+
+\begin{lstlisting}[style=ctrstyle]
+exec defcheck d1:met1 SDT_16.def [report_prefix|-] [strict] [lef=tech.lef[,more.lef]]
+PROPERTY:NET,NAME = d1:met1 FASCL [ (id) NET = NET_ID(id) ; NAME = NET_NAME(id) ] d1:nothing
+\end{lstlisting}
+
+\texttt{exec defcheck} checks the nets of the \texttt{CONNECT} that the layer belongs to against
+the DEF (\texttt{.def} or \texttt{.def.gz}) the layout was made from:
+
+\begin{itemize}
+  \item The routing of every regular and special net becomes probe points on the stack's routing
+    layers: the midpoint of every wire segment, the centre of every \texttt{RECT}, and every via
+    point on the via's bottom and top metal. Via layers come from the DEF \texttt{VIAS} section,
+    then from \texttt{VIA} blocks of the \texttt{lef=} files; for an unknown via the stated layer and
+    the next routing layer are probed (right for OpenROAD/LibreLane DEFs; pass the tech LEF for
+    other tools). Probes on layers outside the \texttt{CONNECT} are counted, not checked.
+  \item Each probe looks up the polygon under it and its \texttt{NET\_ID}. An \textbf{open} is a DEF
+    net whose probes land on more than one extracted net; a \textbf{short} is an extracted net with
+    probes of more than one DEF net; a \textbf{miss} is a probe with no polygon under it.
+  \item DEF coordinates are scaled to the layout grid read from the layout file; DEF escapes are
+    removed (\texttt{bus\textbackslash[3\textbackslash]} is the net \texttt{bus[3]}).
+  \item The extracted nets get the DEF names (\texttt{NET\_NAME}); a short gives
+    \texttt{"a|b|\dots"} (at most 8 names), an unnamed net \texttt{""}. Recomputing the nets drops the
+    names.
+  \item \texttt{report\_\allowbreak{}prefix} writes \texttt{\textit{prefix}\_\allowbreak{}opens.csv}, \texttt{\_shorts.csv},
+    \texttt{\_misses.csv} and \texttt{\_names.csv}; \texttt{strict} makes any open, short or miss a
+    CTR error. The summary ends with \texttt{DEFCHECK RESULT: opens=N shorts=N misses=N}.
+  \item In place of a DEF, a DEF2OASIS data lake (\texttt{lake.oas}, or \texttt{self} for the
+    database's own file) can be given; its net properties then take the place of the DEF, and the
+    shape-level \texttt{netxcheck} runs as well.
+\end{itemize}
+
+\section{Example}
+
+The following program (after \texttt{src/\allowbreak{}db/\allowbreak{}regressions/\allowbreak{}defcheck/\allowbreak{}defcheck.ctr}) extracts the nets
+of a SKY130 design, checks them against its DEF, and dumps net numbers and names of the met1
+polygons:
+
+\begin{lstlisting}[style=ctrstyle]
+program defcheck_demo
+var temp_folder /tmp/
+decl design t1 = tiny_soc.oas
+CONNECT STACK SKY130 t1
+exec netinfo t1:met1
+exec defcheck t1:met1 tiny_soc.def.gz tiny lef=sky130_fd_sc_hd__nom.tlef strict
+PROPERTY:NET,NAME = t1:met1 FASCL [ (id) NET = NET_ID(id) ; NAME = NET_NAME(id) ] t1:nothing
+PROPERTY:W,P = t1:met1 FASCL [ (id) W = BBOX_WIDTH(id); P = PERIMETER(id) ] t1:nothing
+exec propdump t1:met1 tiny_m1.csv
+exec oasout t1:met1 tiny_m1.oas 68 20
+end
+\end{lstlisting}
+
+Here \texttt{t1:nothing} is accepted as the second FASCL operand without an \texttt{exec init},
+because a FASCL operand of the form \texttt{\textit{db}:nothing} is treated as \texttt{nothing}.

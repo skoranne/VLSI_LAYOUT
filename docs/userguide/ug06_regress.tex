@@ -1,0 +1,185 @@
+% ============================================================================
+% MAGPARSER User Guide -- Part I, Chapter 6: Testing and regressions
+% Sources: src/regress/regress.py, src/controlparser.f90 (PrintLayerDigest),
+%          the run_* scripts and READMEs under src/regress and src/db/regressions
+% ============================================================================
+\chapter{Testing and Regressions}\label{ch:ug-regress}
+
+There is no single test runner. A change is validated with the suite that covers the area it
+touches: the digest harness for the engine, the database suites for readers and writers, and
+the any-angle and stress suites for the trapezoid engine. All suites report through the exit
+status (0 means pass), and all ground truth is independent: KLayout for geometry, exact
+references for snap rounding, \texttt{db\_rotcheck} for rotations.
+
+\section{Layer digests}\label{sec:ug-digest}
+
+With \texttt{MAGPARSER\_\allowbreak{}LAYER\_\allowbreak{}DIGEST} set (to anything not starting with \texttt{0}), every
+\texttt{exec run} prints a digest of its result:
+
+\begin{lstlisting}[style=ctrstyle]
+LAYER_DIGEST line=42 layer=t1:gate n=118734 area=9183340544 hsum=187204931672113 hxor=3121880417
+LAYER_DIGEST line=57 layer=t1:xor traps=20431 hsum=...
+\end{lstlisting}
+
+For a box layer, \texttt{n} is the box count, \texttt{area} the summed box area in dbu$^2$, and
+\texttt{hsum} and \texttt{hxor} are the sum (modulo $2^{48}$) and the exclusive or of a 32-bit hash
+of every box. Sum and xor do not depend on box order, so the digest is the same for any thread
+count, for the CPU and the GPU paths, and for expanded and compact (decoded block by block)
+storage, as long as the boxes are the same. An any-angle layer prints its trapezoid count and an
+any-angle digest instead. Two runs agree when every \texttt{LAYER\_DIGEST} line (keyed by CTR
+line and layer) agrees.
+
+\section{The digest harness: \texttt{regress.py}}\label{sec:ug-regress-py}
+
+\begin{lstlisting}[style=ctrstyle]
+cd src
+python3 regress/regress.py run --tier quick --modes cpu --bin-dir . --out OUT_BASE
+python3 regress/regress.py run --tier quick --modes cpu --bin-dir /tmp/newbuild --out OUT_NEW
+python3 regress/regress.py compare OUT_BASE/results.json OUT_NEW/results.json
+python3 regress/regress.py run --only sdt_oasis --modes gpu,cpu      # one case
+\end{lstlisting}
+
+\begin{center}
+\small
+\begin{longtable}{@{}>{\raggedright\arraybackslash}p{5.2cm}>{\raggedright\arraybackslash}p{9.6cm}@{}}
+\toprule
+\textbf{Option} & \textbf{Meaning} \\
+\midrule
+\endhead
+\texttt{--tier} & \texttt{quick}, \texttt{full} (quick + full), \texttt{large} (all),
+  \texttt{full-only}, \texttt{large-only}. \\
+\texttt{--bin-dir DIR} & Directory with \texttt{MAGPARSER.exe} and the other executables. \\
+\texttt{--out DIR} & Logs, rewritten CTRs and \texttt{results.json}. \\
+\texttt{--modes} & Comma list of \texttt{gpu} (\texttt{OMP\_\allowbreak{}TARGET\_\allowbreak{}OFFLOAD=MANDATORY}), \texttt{cpu}
+  (\texttt{DISABLED}) and \texttt{check} (\texttt{MANDATORY} with
+  \texttt{MAGPARSER\_\allowbreak{}GPU\_\allowbreak{}RESIDENCY\_\allowbreak{}CHECK=1}); default \texttt{gpu,cpu}. \\
+\texttt{--oasis-backends} & CBLOCK backends for the OASIS extent cases. \\
+\texttt{--only SUBSTR} & Run only cases whose name contains \texttt{SUBSTR}. \\
+\texttt{--env K=V} & Extra environment for the runs. \\
+\texttt{--timeout} & Per-case timeout in seconds (default 7200). \\
+\texttt{compare BASE NEW [--time]} & Digest comparison of two runs (and timings). \\
+\bottomrule
+\end{longtable}
+\end{center}
+
+\begingroup\sloppy
+\begin{itemize}
+  \item Every MAGPARSER case runs with \texttt{MAGPARSER\_\allowbreak{}LAYER\_\allowbreak{}DIGEST=1} and
+    \texttt{MAGPARSER\_\allowbreak{}GPU\_\allowbreak{}RESIDENCY\_\allowbreak{}STATS=1}. A case fails on a non-zero exit status or when its
+    log contains \texttt{ASSERT\_\allowbreak{}ZERO fail}, \texttt{Aborting RUN}, \texttt{STALE DEVICE},
+    \texttt{Error termination}, \texttt{Segmentation fault}, \texttt{illegal memory access} or
+    \texttt{FATAL ERROR}. When both \texttt{gpu} and \texttt{cpu} modes run, their digests must
+    agree.
+  \item CTRs that refer to absolute design paths are rewritten through the \texttt{PATH\_MAP} table
+    of \texttt{regress.py}; output \texttt{.mag} templates must exist.
+  \item The exit status of \texttt{run} and \texttt{compare} is the number of failures.
+  \item The quick tier contains \texttt{boolean\_ops}, \texttt{coverage\_\allowbreak{}fast}, the
+    \texttt{topo\_*} selector CTRs, \texttt{ovlp\_sq\_gds}, \texttt{hier\_ovlp},
+    \texttt{hier\_fft16}, \texttt{sdt\_oasis}, \texttt{db\_\allowbreak{}xor\_\allowbreak{}quick}, \texttt{oasis\_extent},
+    \texttt{snapround\_\allowbreak{}quick}, \texttt{dxf\_mems}, \texttt{dxf\_engine} and \texttt{persian\_\allowbreak{}quick}.
+    The full tier adds the larger Magic and OASIS designs and the full snap-round and database
+    suites; the large tier adds timing runs.
+  \item Known failures at the time of writing: \texttt{ovlp\_sq\_gds}, \texttt{hier\_ovlp} and
+    \texttt{hier\_fft16} (\texttt{Design EXTENT is not valid}).
+\end{itemize}
+\endgroup
+
+\paragraph{A/B testing a change.} Build the modified engine out of tree, run the same tier with
+\texttt{--bin-dir} pointing to each build, and \texttt{compare} the two \texttt{results.json}
+files: a correct refactoring reproduces every digest.
+
+\section{Self-checking CTRs}
+
+A single CTR can be run directly: \texttt{./\allowbreak{}MAGPARSER.exe file.ctr 64}. Self-checking CTRs
+(Section~\ref{sec:ug-selfcheck}) compute identities and assert them with \texttt{ASSERT\_ZERO},
+\texttt{ASSERT\_THIN} or \texttt{var abort\_\allowbreak{}on\_\allowbreak{}xor}. Look for \texttt{ASSERT\_\allowbreak{}ZERO fail} in the
+log, or set \texttt{var abort\_\allowbreak{}on\_\allowbreak{}assert\_\allowbreak{}zero 2} to stop at the first failure.
+
+\section{Database and feature suites}
+
+\begin{center}
+\small
+\begin{longtable}{@{}>{\raggedright\arraybackslash}p{7.0cm}>{\raggedright\arraybackslash}p{7.8cm}@{}}
+\toprule
+\textbf{Command (from \texttt{src/})} & \textbf{Checks} \\
+\midrule
+\endhead
+\texttt{bash db/\allowbreak{}regressions/\allowbreak{}xor\_\allowbreak{}regression.sh [--quick]} & Read/write/read of GDSII and OASIS
+  through the library, XOR against KLayout. \\
+\texttt{db/\allowbreak{}db\_\allowbreak{}oasis\_\allowbreak{}selftest OUTDIR} & OASIS codec conformance. \\
+\texttt{db/\allowbreak{}regressions/\allowbreak{}fascl/\allowbreak{}run\_\allowbreak{}fascl\_\allowbreak{}regression.sh [exe] [dir]} & FASCL properties and OASIS
+  property output, against KLayout. \\
+\texttt{db/\allowbreak{}regressions/\allowbreak{}defcheck/\allowbreak{}run\_\allowbreak{}defcheck\_\allowbreak{}regression.sh [exe] [dir]} & \texttt{CONNECT},
+  \texttt{NET\_ID} and \texttt{exec defcheck}. \\
+\texttt{db/\allowbreak{}regressions/\allowbreak{}hier\_\allowbreak{}load/\allowbreak{}run\_\allowbreak{}hier\_\allowbreak{}load\_\allowbreak{}regression.sh} & Hierarchical loading. \\
+\texttt{db/\allowbreak{}regressions/\allowbreak{}def2oas\_\allowbreak{}rt/\allowbreak{}run\_\allowbreak{}roundtrip.sh [--klayout]} & DEF $\leftrightarrow$ OASIS data
+  lake round trip. \\
+\texttt{make -f Makefile.ifx unit\_\allowbreak{}test}, or one \texttt{test\_*.exe} & Fortran unit tests. \\
+\bottomrule
+\end{longtable}
+\end{center}
+
+See \texttt{src/\allowbreak{}db/\allowbreak{}regressions/\allowbreak{}README.md} for the inputs each suite needs.
+
+\section{Any-angle, rotation and stress suites}
+
+\begin{center}
+\small
+\begin{longtable}{@{}>{\raggedright\arraybackslash}p{7.0cm}>{\raggedright\arraybackslash}p{7.8cm}@{}}
+\toprule
+\textbf{Command (from \texttt{src/regress/})} & \textbf{Checks} \\
+\midrule
+\endhead
+\texttt{anyangle/\allowbreak{}run\_\allowbreak{}merge.sh TAG ["ANGLES"]}, \texttt{summarize.py} & \texttt{TRAPMERGE.exe} on
+  rotated designs, area and XOR against KLayout. \\
+\texttt{anyangle/\allowbreak{}run\_\allowbreak{}bool.sh TAG ["ANGLES"]}, \texttt{summarize\_\allowbreak{}bool.py} & \texttt{TRAPBOOL.exe}
+  Booleans against KLayout (env \texttt{PAIRS}, \texttt{OPS}, \texttt{SKIP\_KL}). \\
+\texttt{anyangle/\allowbreak{}run\_\allowbreak{}mag\_\allowbreak{}rot.sh TAG ["R000 \dots"]}, \texttt{compare\_\allowbreak{}mag\_\allowbreak{}kl.py} & MAGPARSER CTR
+  runs on rotated designs against KLayout (env \texttt{MAGPARSER}, \texttt{ROT\_DIR},
+  \texttt{FORCE\_TRAP}). \\
+\texttt{anyangle/\allowbreak{}gold/\allowbreak{}run\_\allowbreak{}gold.sh [clip.oas \dots]}, \texttt{gold\_\allowbreak{}check.py --assert} & Gold clips:
+  Hausdorff distance to the exact result at most $\tfrac12$~dbu. \\
+\texttt{anyangle/\allowbreak{}snapround/\allowbreak{}run\_\allowbreak{}snapround.sh [--quick]} & Snap rounding equals the exact reference
+  and has the Guibas--Marimont properties; exit status = failing cases. \\
+\texttt{rotation/\allowbreak{}run\_\allowbreak{}rotation.sh TAG ["ANGLES"]}, \texttt{compare.py out/\allowbreak{}TAG --detail} & Rotation
+  invariance: \texttt{db\_\allowbreak{}rotcheck --mode poly|box}, MAGPARSER on \texttt{rot\_\allowbreak{}ops.ctr.in}, KLayout
+  measures. \\
+\texttt{curvi/\allowbreak{}run\_\allowbreak{}morph.sh}, \texttt{curvi/\allowbreak{}run\_\allowbreak{}persian.sh [--quick]},
+  \texttt{curvi/\allowbreak{}rational/\allowbreak{}run\_\allowbreak{}rational.sh} & Morphology on curved shapes. \\
+\texttt{dxf/\allowbreak{}run\_\allowbreak{}dxf\_\allowbreak{}regression.sh [--no-klayout]}, \texttt{dxf/\allowbreak{}run\_\allowbreak{}dxf\_\allowbreak{}engine.sh} & DXF reader
+  and DXF through the engine. \\
+\texttt{stress/\allowbreak{}accept.sh [quick|full|rot400|large|all] [exe] [outdir]} & Acceptance stress suite;
+  \texttt{quick} before every acceptance run, \texttt{full} and \texttt{rot400} nightly,
+  \texttt{large} weekly. \\
+\bottomrule
+\end{longtable}
+\end{center}
+
+Each directory has a \texttt{README.md} with inputs and pass criteria.
+
+\section{KLayout ground truth}\label{sec:ug-klayout}
+
+Geometric results are validated against KLayout: the XOR of the two results must be empty and
+the areas must match. The checking scripts next to each regression are KLayout Python macros,
+run in batch mode:
+
+\begin{lstlisting}[style=ctrstyle]
+klayout -b -r script.py -rd NAME=value ...     # each script documents its -rd names
+\end{lstlisting}
+
+Use a KLayout build with Python support (the repository's notes name 0.30.3 under
+\texttt{/\allowbreak{}scratch1/\allowbreak{}skoranne/\allowbreak{}OSS\_\allowbreak{}EDA\_\allowbreak{}TOOLS/\allowbreak{}}, which needs \texttt{LD\_\allowbreak{}LIBRARY\_\allowbreak{}PATH}); an older
+system KLayout that only runs Ruby macros cannot execute these scripts. On macOS, where KLayout
+is not installed, \texttt{gdstk} serves as the independent reader.
+
+\section{Practical notes}
+
+\begin{itemize}
+  \item Large runs share the host's memory with the GPU. Run them one at a time and watch memory
+    (the rotation and stress scripts have a memory watchdog, \texttt{MIN\_\allowbreak{}AVAIL\_\allowbreak{}GB} and
+    \texttt{memwatch.py}).
+  \item Many CTRs refer to designs outside the repository, or to Git LFS files. Use
+    \texttt{\$VAR} expansion in \texttt{decl} lines to keep a CTR portable.
+  \item \texttt{MAGPARSER\_\allowbreak{}PHASE\_\allowbreak{}TIMERS=1} adds a phase table to a log, and
+    \texttt{regress.py compare --time} compares timings of two runs.
+\end{itemize}

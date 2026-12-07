@@ -1,0 +1,131 @@
+% app_c_review.tex -- code review of the all-angle scanline kernel (December 2026)
+\chapter{Code Review of the All-Angle Scanline Kernel}
+\label{app:review}
+
+This appendix records a detailed review of the trapezoid scanline in \texttt{master}
+(\texttt{src/trap\_merge.f90}, \texttt{trapezoid.f90}, \texttt{exact\_predicates.f90},
+\texttt{wide\_int.f90}). Every finding marked \emph{confirmed} was traced through the code and
+reproduced with a small stand-alone gfortran harness. The harness linked the real kernel modules
+and a stub sort.
+
+\section{Verified properties}
+\begin{itemize}
+  \item \textbf{Integer ranges under I0.}
+    \begin{itemize}
+      \item The orientation determinants, \texttt{x\_cmp\_int} and the rational intersection
+        numerators and denominators stay at or below $2^{63}-2^{34}$.
+      \item The \texttt{i128\_mul64} limb sums stay below $2^{63}$, and \texttt{i128\_divmod}
+        floors correctly for negative numerators.
+      \item Seam numerators and pixel keys $(y+K)2^{31}+(x+K)$ cannot overflow.
+    \end{itemize}
+  \item \textbf{Rounding.} Crossings and seam points round to the half-open pixel.
+    \texttt{pixel\_hits\_segment} implements the corner rule, and a chain never collects hits
+    outside its own $y$-range.
+  \item \textbf{No hot-pixel centre inside a fragment (P4).} This follows from convexity:
+    fragments join consecutive hit-pixel centres. So overlapping fragments are always identical,
+    and \texttt{merge\_identical} (which sums their windings) is sufficient.
+  \item \textbf{Packed winding.} \texttt{wunpack} handles the borrow for negative $w_A$ exactly
+    while $|w_A| < 2^{31}$.
+  \item \textbf{Sweep.} The treap order is exact: a real64 filter with a $10^{-3}$ margin falls
+    back to i128. No continuing fragment can lie inside an event cluster after snap rounding, and
+    band seams are consistent.
+  \item \textbf{Band independence.} Invariant I3 holds as a \emph{set}: 64 and 24 bands gave the
+    same set hash.
+\end{itemize}
+No exactness bug was found in the snap-rounding or sweep kernels.
+
+\section{Findings}
+\begin{longtable}{@{}p{0.11\linewidth}p{0.86\linewidth}@{}}
+\toprule
+Severity & Finding \\
+\midrule
+\endhead
+\textbf{Bug} (confirmed) &
+\textbf{Self-intersecting input polygons} (\texttt{TrapBuildEdges}, \texttt{poly\_scan}).
+\begin{itemize}
+  \item A polygon is normalised by the sign of its net shoelace area.
+  \item With zero net area it is dropped silently, with status 0 and no anomaly: the bow-tie
+    $(0,0),(20,20),(20,0),(0,20)$ yields no trapezoids.
+  \item Otherwise the minority lobe keeps winding $-1$ and cancels other operands. A shape $Q$
+    inside the clockwise lobe of a figure-eight $P$ is punched out of $P\cup Q$: area2 1904
+    instead of 2000.
+\end{itemize}
+\emph{Fix:} detect self-intersection (or a zero net area with at least 3 edges) and report it.
+Better, resolve each self-intersecting polygon on its own (snap round and sweep it with the
+nonzero rule) and re-emit it with winding $+1$. \\
+\textbf{Risk} (confirmed) &
+\textbf{Output order varies between runs.}
+\begin{itemize}
+  \item Bands run under \texttt{schedule(dynamic,1)} and raw trapezoids are gathered per thread,
+    in completion order. \texttt{stitch} keeps that order, and \texttt{store\_traps} does not
+    sort.
+  \item Four runs at 8 threads gave four different order hashes, with the same set hash.
+  \item Layer contents and OASIS bytes therefore vary from run to run. The regressions do not
+    notice, because their digests are order-independent.
+\end{itemize}
+\emph{Fix:} gather by band index, or \texttt{trap\_sort} the final result. \\
+\textbf{Perf} (confirmed) &
+\textbf{Quadratic interval matching} in \texttt{process\_cluster}.
+\begin{itemize}
+  \item Every new interval scans all old intervals.
+  \item A long horizontal boundary shared by many shapes (corner-touching stripes) forms one huge
+    cluster: 8k/16k/32k stripe pairs take 0.53/1.57/7.55~s.
+\end{itemize}
+\emph{Fix:} both lists are sorted by $x$, so use a two-pointer merge or a hash on the two
+lines. \\
+\textbf{Perf} (confirmed) &
+\textbf{Snap rounding is $O(k^2)$ per grid cell.}
+\begin{itemize}
+  \item The cell size is uniform, $\sqrt{\text{bbox area}/n}$.
+  \item $N$ identical copies of one quadrilateral (duplicates are common in flattened GDS) cost
+    $t_\text{cross}=9/22/73$~s for 5k/10k/20k copies.
+  \item Dense clusters inside a sparse bounding box behave the same way.
+\end{itemize}
+\emph{Fix:} remove identical source segments before snap rounding (summing their windings), and
+split heavy cells adaptively. \\
+\textbf{Perf} &
+\textbf{Band mode.}
+\begin{itemize}
+  \item The seam-pixel loop walks every seam row of an edge before it checks the band window
+    (CPU and GPU paths), which is quadratic for long edges.
+  \item \texttt{TrapBooleanBanded} rescans the whole edge set twice per band.
+\end{itemize}
+\emph{Fix:} clamp the seam range to the window, and bucket edges by band once. \\
+\textbf{Risk} &
+\textbf{Not reentrant.} \texttt{TrapSweepMulti} uses a module-level arena (\texttt{g\_sw}), so a
+call from inside an OpenMP parallel region would race. Today's callers are serial. Assert
+\texttt{.not.\ omp\_in\_parallel()} or use local arenas. \\
+\textbf{Nit} &
+\textbf{Statistics.} The multi-operator path never fills the per-operator anomaly, raw-count and
+box fields, so \texttt{TRAPBOOL} prints \texttt{anomalies=0} per operator even when the global
+counter is nonzero. \texttt{stitch} overwrites \texttt{st\%boxes} for each operator. \\
+\textbf{Nit} &
+\textbf{Silent paths.}
+\begin{itemize}
+  \item A ``cannot happen'' non-monotone fragment gets $w=0$ and no anomaly is counted.
+  \item The public \texttt{TrapSnapRound} accepts a row window without a seam, and its chains then
+    stop short of the window rows. That combination should be rejected.
+\end{itemize} \\
+\textbf{Nit} &
+\textbf{32-bit indices.} Edge, hot-pixel and treap-node ids, and the index arrays in
+\texttt{merge\_identical}, \texttt{stitch} and \texttt{TrapStitchSeams}, are int32. They wrap
+silently above $2^{31}$ elements in a single call. Add a guard before the $10^{11}$-trapezoid
+streaming work. \\
+\textbf{Nit} &
+\textbf{nvfortran.} \texttt{stitch}'s internal procedures read assumed-shape dummies through
+host association inside an OpenMP loop. This is the same class of construct as the known
+nvfortran host-association miscompiles, so pass the arrays explicitly. \\
+\bottomrule
+\end{longtable}
+
+\section{RICT notes}
+Reading \texttt{src/rict.f90} for Chapter~\ref{ch:rict} found no correctness issue. Points for
+later work:
+\begin{itemize}
+  \item \texttt{seg\_side} returns 0 for collinear overlaps, and the walk then goes right. This
+    is correct only in S-mode, where overlaps cannot occur, so an explicit assertion would
+    document the precondition.
+  \item The DAG walk's visited set is essential: without it a walk costs $O(\sqrt n)$ visits per
+    segment. Keep it covered by a performance test.
+  \item RICT inherits finding~1, because it consumes the same \texttt{TrapBuildEdges} output.
+\end{itemize}

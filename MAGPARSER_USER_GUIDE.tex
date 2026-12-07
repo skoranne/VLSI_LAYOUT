@@ -1,0 +1,213 @@
+\documentclass[11pt,letterpaper,oneside]{report}
+
+\usepackage[margin=1in]{geometry}
+\usepackage[T1]{fontenc}
+\usepackage[utf8]{inputenc}
+\usepackage{lmodern}
+\usepackage{microtype}
+\usepackage{amsmath,amssymb,amsthm}
+\usepackage{booktabs}
+\usepackage{longtable}
+\usepackage{array}
+\usepackage{xcolor}
+\usepackage{graphicx}
+\usepackage{fancyhdr}
+\usepackage{listings}
+\usepackage{tikz}
+\usetikzlibrary{arrows.meta,positioning,shapes.geometric,shapes.multipart,fit,calc,backgrounds,decorations.pathreplacing,patterns}
+\usepackage[hidelinks,bookmarks=true,bookmarksopen=true]{hyperref}
+
+% --- Color palette ---
+\definecolor{navy}{RGB}{20,45,90}
+\definecolor{slate}{RGB}{65,85,115}
+\definecolor{tealaccent}{RGB}{15,115,120}
+\definecolor{amberaccent}{RGB}{185,110,15}
+\definecolor{crimson}{RGB}{165,35,45}
+\definecolor{codebg}{RGB}{247,248,250}
+\definecolor{codeborder}{RGB}{210,216,224}
+\definecolor{kwcolor}{RGB}{15,65,155}
+\definecolor{cmtcolor}{RGB}{85,115,85}
+\definecolor{strcolor}{RGB}{155,45,35}
+
+% --- Header / Footer ---
+\pagestyle{fancy}
+\fancyhf{}
+\fancyhead[L]{\small\color{slate}\nouppercase{\leftmark}}
+\fancyhead[R]{\small\color{slate}MAGPARSER User Guide}
+\fancyfoot[C]{\small\color{slate}\thepage}
+\renewcommand{\headrulewidth}{0.4pt}
+
+% --- Listings configuration ---
+\lstdefinestyle{fortranstyle}{
+  language=[90]Fortran,
+  basicstyle=\ttfamily\footnotesize,
+  backgroundcolor=\color{codebg},
+  frame=single,
+  rulecolor=\color{codeborder},
+  keywordstyle=\color{kwcolor}\bfseries,
+  commentstyle=\color{cmtcolor}\itshape,
+  stringstyle=\color{strcolor},
+  numbers=left,
+  numberstyle=\tiny\color{slate},
+  numbersep=6pt,
+  breaklines=true,
+  breakatwhitespace=true,
+  showstringspaces=false,
+  tabsize=2,
+  captionpos=b,
+  morekeywords={int8,int32,int64,real64,c_ptr,c_int32_t,c_int64_t,c_double,bind,value,import,omp,pure,elemental,allocatable,intent,associate,block,error,stop,move_alloc,contiguous}
+}
+
+\lstdefinestyle{cppstyle}{
+  language=C++,
+  basicstyle=\ttfamily\footnotesize,
+  backgroundcolor=\color{codebg},
+  frame=single,
+  rulecolor=\color{codeborder},
+  keywordstyle=\color{kwcolor}\bfseries,
+  commentstyle=\color{cmtcolor}\itshape,
+  stringstyle=\color{strcolor},
+  numbers=left,
+  numberstyle=\tiny\color{slate},
+  numbersep=6pt,
+  breaklines=true,
+  breakatwhitespace=true,
+  showstringspaces=false,
+  tabsize=2,
+  captionpos=b,
+  morekeywords={int8_t,int32_t,int64_t,uint64_t,size_t,override,constexpr,auto,nullptr}
+}
+
+\lstdefinestyle{ctrstyle}{
+  basicstyle=\ttfamily\footnotesize,
+  backgroundcolor=\color{codebg},
+  frame=single,
+  rulecolor=\color{codeborder},
+  commentstyle=\color{cmtcolor}\itshape,
+  morecomment=[l]{\#},
+  numbers=left,
+  numberstyle=\tiny\color{slate},
+  numbersep=6pt,
+  breaklines=true,
+  showstringspaces=false,
+  captionpos=b
+}
+
+\lstset{style=fortranstyle}
+
+% --- Theorems / Invariants ---
+\newtheorem{invariant}{Invariant}[chapter]
+\newtheorem{theorem}{Theorem}[chapter]
+\newtheorem{definition}{Definition}[chapter]
+
+% --- TikZ common styles ---
+\tikzset{
+  stage/.style={rectangle, rounded corners=3pt, draw=navy, fill=blue!6, thick, minimum width=2.8cm, minimum height=0.85cm, align=center, font=\small\sffamily},
+  datanode/.style={rectangle, draw=tealaccent, fill=teal!7, thick, minimum width=2.5cm, minimum height=0.75cm, align=center, font=\small\sffamily},
+  warnnode/.style={rectangle, rounded corners=3pt, draw=crimson, fill=red!6, thick, minimum width=2.8cm, minimum height=0.8cm, align=center, font=\small\sffamily},
+  flow/.style={-{Stealth[length=2.4mm]}, thick, color=navy},
+  dflow/.style={-{Stealth[length=2.2mm]}, thick, dashed, color=slate}
+}
+
+\usepackage{bookmark}
+\setcounter{tocdepth}{1}
+
+\begin{document}
+
+\begin{titlepage}
+\centering
+\vspace*{1.5cm}
+{\scshape\Large VLSI Layout Verification \& Geometry Processing \par}
+\vspace{1.2cm}
+\rule{\linewidth}{1.5pt}\\[0.5cm]
+{\Huge\bfseries\color{navy} MAGPARSER User Guide\par}
+\vspace{0.4cm}
+{\Large\color{slate} The CTR Language, Inputs and Outputs, Properties and Nets, and the
+All-Angle Geometry Engine: Trapezoid Scanline and RICT Trapezoidal-Map Algorithms\par}
+\vspace{0.3cm}
+\rule{\linewidth}{1.5pt}\\[1.4cm]
+\begin{tikzpicture}[scale=0.92]
+  \draw[step=0.5,gray!25,very thin] (0,0) grid (12,3.2);
+  \fill[blue!15, draw=navy, thick] (1.0,0.5) -- (3.5,0.5) -- (4.5,1.5) -- (2.0,1.5) -- cycle;
+  \fill[teal!18, draw=tealaccent, thick] (2.0,1.5) -- (4.5,1.5) -- (5.0,2.5) -- (1.5,2.5) -- cycle;
+  \fill[amberaccent!20, draw=amberaccent, thick] (6.2,0.5) -- (8.8,0.5) -- (9.8,1.5) -- (7.2,1.5) -- cycle;
+  \fill[crimson!15, draw=crimson, thick] (7.2,1.5) -- (9.8,1.5) -- (8.8,2.5) -- (6.2,2.5) -- cycle;
+  \draw[dashed, slate] (0.5,0.5) -- (11.5,0.5);
+  \draw[dashed, slate] (0.5,1.5) -- (11.5,1.5);
+  \draw[dashed, slate] (0.5,2.5) -- (11.5,2.5);
+  \node[font=\scriptsize\sffamily, color=navy] at (3.25,1.0) {scanline trapezoids};
+  \node[font=\scriptsize\sffamily, color=tealaccent] at (3.25,2.0) {canonical, exact};
+  \node[font=\scriptsize\sffamily, color=amberaccent] at (8.0,1.0) {RICT trapezoidal map};
+  \node[font=\scriptsize\sffamily, color=crimson] at (8.0,2.0) {snap rounding};
+\end{tikzpicture}
+\vspace{1.2cm}
+
+{\large\textbf{Repository:} \texttt{VLSI\_LAYOUT} (\texttt{master})\\[0.3cm]
+\textbf{Driver:} \texttt{MAGPARSER.exe file.ctr max\_layers}\par}
+\vfill
+{\large December 2026\par}
+\end{titlepage}
+
+\begin{abstract}
+\texttt{MAGPARSER} is a Modern Fortran layout-processing engine. It reads Magic, GDSII and
+(hierarchical) OASIS layouts and runs layer Booleans, morphology, topological selections,
+per-polygon properties (FASCL), connectivity (\texttt{CONNECT}/\texttt{NET\_ID}) and DEF
+cross-checks. The engine is driven by \emph{CTR} control files, with GPU acceleration through
+OpenMP target offload and CUDA.
+
+Part~I is the user guide: building and running, the CTR language and its operators, inputs,
+outputs and tools, properties and nets, using the any-angle engine, and the regression suites.
+
+Part~II explains the all-angle geometry engine:
+\begin{itemize}
+  \item exact integer-lattice trapezoids;
+  \item joint snap rounding of both operands followed by a band-parallel \emph{trapezoid
+    scanline} (treap sweep);
+  \item an independent \emph{RICT} kernel, a randomized incremental trapezoidal map with a
+    history DAG, which reproduces the scanline result bit for bit;
+  \item canonical polygon numbering, morphology, polygon-level topologicals and predicates;
+  \item OASIS output;
+  \item the verification methodology, including the exact rational gold check.
+\end{itemize}
+
+Part~III covers engineering topics: Fortran versus C++, memory behaviour and compressed
+geometry. The MAGVIEWER chapter covers the interactive viewer.
+\end{abstract}
+
+\tableofcontents
+\clearpage
+
+\part{Using MAGPARSER}
+\input{docs/userguide/ug01_intro}
+\input{docs/userguide/ug02_ctr}
+\input{docs/userguide/ug03_io}
+\input{docs/userguide/ug04_fascl}
+\input{docs/userguide/ug05_anyangle_usage}
+\input{docs/userguide/ug06_regress}
+\input{docs/magviewer/ch_magviewer}
+
+\part{The All-Angle Geometry Engine}
+\input{docs/anyangle/ch01_arch}
+\input{docs/anyangle/ch02_trapezoid}
+\input{docs/anyangle/ch03_merge_bool}
+\input{docs/anyangle/ch03d_rict}
+\input{docs/anyangle/ch03b_visual}
+\input{docs/anyangle/ch03c_snapround_validation}
+\input{docs/anyangle/ch04_pnum_morph}
+\input{docs/anyangle/ch04b_morph_validation}
+\input{docs/anyangle/ch05_topo_pred}
+\input{docs/anyangle/ch06_oasis_props}
+\input{docs/datalake/ch_def_oasis_datalake}
+\input{docs/anyangle/ch07_verification}
+
+\part{Engineering Notes}
+\input{docs/anyangle/ch08_fortran_vs_cpp}
+\input{docs/anyangle/ch09_memory_consing}
+\input{docs/anyangle/ch10_group_compression}
+
+\appendix
+\input{docs/anyangle/app_a_gpu}
+\input{docs/anyangle/app_b_ref}
+\input{docs/anyangle/app_c_review}
+
+\end{document}
