@@ -154,7 +154,7 @@ subroutine test_bitonic()
   do i = 1, N - 1
      if (my_boxes(my_idx(i))%x1 > my_boxes(my_idx(i+1))%x1) then
         print *, 'Verification: FAILURE at index ', i
-        stop
+        error stop 'test_bitonic: not sorted'
      end if
   end do
   print *, 'Verification: SUCCESS'
@@ -168,14 +168,22 @@ program test_bitonic_padded
   implicit none
 
   ! Define your real size and your padded size (power of 2)
-  integer, parameter :: REAL_N = 503489064
-  integer, parameter :: PAD_N  = 536870912  
+  ! Default sizes as before (benchmark, ~20 GB); `test_bitonic_padded.exe REAL_N PAD_N` (PAD_N a
+  ! power of two >= REAL_N) for a small check run.
+  integer :: REAL_N = 503489064
+  integer :: PAD_N  = 536870912  
+  character(len=32) :: arg
 
   type(Box), allocatable :: my_boxes(:)
   integer, allocatable   :: my_idx(:)
   integer :: i
   real    :: t0, t1
 
+  if (command_argument_count() >= 2) then
+     call get_command_argument(1, arg); read(arg, *) REAL_N
+     call get_command_argument(2, arg); read(arg, *) PAD_N
+  end if
+  if (PAD_N < REAL_N .or. iand(PAD_N, PAD_N - 1) /= 0) error stop 'test_bitonic_padded: PAD_N must be a power of two >= REAL_N'
   ! 1. Allocate arrays to the FULL PADDED SIZE
   allocate(my_boxes(PAD_N))
   allocate(my_idx(PAD_N))
@@ -208,6 +216,13 @@ program test_bitonic_padded
   ! 5. You are done! 
   ! Your perfectly sorted real data is now accessible via my_idx(1) through my_idx(REAL_N).
   ! You can safely ignore everything from my_idx(REAL_N + 1) onwards.
+  do i = 1, PAD_N - 1
+     if (my_boxes(my_idx(i))%x1 > my_boxes(my_idx(i+1))%x1) error stop 'test_bitonic_padded: not sorted'
+  end do
+  do i = 1, REAL_N
+     if (my_idx(i) > REAL_N) error stop 'test_bitonic_padded: a padding box sorted before real data'
+  end do
+  print *, 'test_bitonic_padded: PASS'
 
   deallocate(my_boxes, my_idx)
 end program test_bitonic_padded

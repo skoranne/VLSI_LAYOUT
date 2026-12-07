@@ -150,10 +150,14 @@ program test_qs
   use gpu_qs_mod
   implicit none
 
-  integer, parameter :: N = 20000000
+  integer :: N = 20000000          ! first command argument overrides (make check: small)
   real(wp), allocatable :: a(:), a_ref(:)
   real :: t0, t1, t_cpu, t_gpu
 
+  block
+     character(len=32) :: arg
+     if (command_argument_count() >= 1) then; call get_command_argument(1, arg); read(arg, *) N; end if
+  end block
   allocate (a(N), a_ref(N))
   call random_number(a)
   a_ref = a
@@ -177,6 +181,7 @@ program test_qs
      print *, 'Verification : SUCCESS'
   else
      print *, 'Verification : FAILURE'
+     error stop 'test_qs: GPU and CPU sorts differ'
   end if
 
   print *, 'Speed-up (CPU / GPU) = ', t_cpu / t_gpu

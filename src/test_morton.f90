@@ -12,6 +12,7 @@ program demo_morton_sort
   type(BoxWithMortonCode) :: aux_sorted(nbox)
   real    :: val
   integer :: i
+  logical :: seen(nbox)
 
   !--------------------------------------------------------------
   !  1) Create a few test boxes (random coordinates for demo)
@@ -57,4 +58,17 @@ program demo_morton_sort
      end associate
   end do
 
+  !--------------------------------------------------------------
+  !  4) Checks: codes non-decreasing, box ids a permutation of 1..nbox
+  !--------------------------------------------------------------
+  seen = .false.
+  do i = 1, nbox
+     if (aux_sorted(i)%boxId < 1 .or. aux_sorted(i)%boxId > nbox) error stop 'test_morton: box id out of range'
+     if (seen(aux_sorted(i)%boxId)) error stop 'test_morton: box id repeated'
+     seen(aux_sorted(i)%boxId) = .true.
+     if (i > 1) then
+        if (aux_sorted(i)%mortonCode < aux_sorted(i-1)%mortonCode) error stop 'test_morton: codes not sorted'
+     end if
+  end do
+  print *, 'test_morton: PASS'
 end program demo_morton_sort

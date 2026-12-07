@@ -1,6 +1,6 @@
 ! --- Mock SearchTree Implementation ---
 function SearchTree(root_b_ptr, qbox) result(overlaps)
-    use rtree_boolean_mod
+    use RectBooleanModule
     implicit none
     integer(8), intent(in) :: root_b_ptr 
     type(Box), intent(in) :: qbox
@@ -21,14 +21,15 @@ end function SearchTree
 
 ! --- Main Program ---
 program test_a_not_b
-    use rtree_boolean_mod
+    use RectBooleanModule
     use rtree_parallel_mod
     implicit none
 
     type(RTreeNode), allocatable :: tree_a(:)
     type(Vector_Box) :: final_result
-    integer :: i
+    integer :: i, j
     type(Box) :: f
+    integer(kind=8) :: area
     
     ! Build a simple 2-node Tree A for testing
     allocate(tree_a(2))
@@ -60,6 +61,23 @@ program test_a_not_b
         print *, "Fragment ", i, ": (", f%x1, ",", f%y1, ") to (", f%x2, ",", f%y2, ")"
     end do
     
+    ! Checks: A NOT B covers 10*10 - 6*6 = 64, the fragments are disjoint and avoid the hole
+    area = 0
+    do i = 1, final_result%count
+        f = final_result%elements(i)
+        if (f%x2 <= f%x1 .or. f%y2 <= f%y1) error stop 'test_rectboolean: empty fragment'
+        area = area + int(f%x2 - f%x1, 8) * int(f%y2 - f%y1, 8)
+        if (.not. (f%x2 <= 2 .or. f%x1 >= 8 .or. f%y2 <= 2 .or. f%y1 >= 8)) error stop 'test_rectboolean: fragment overlaps B'
+        do j = i + 1, final_result%count
+            associate (g => final_result%elements(j))
+                if (.not. (f%x2 <= g%x1 .or. f%x1 >= g%x2 .or. f%y2 <= g%y1 .or. f%y1 >= g%y2)) &
+                    error stop 'test_rectboolean: fragments overlap'
+            end associate
+        end do
+    end do
+    if (area /= 64) error stop 'test_rectboolean: A NOT B area /= 64'
+    print *, "test_rectboolean: PASS"
+
     ! Cleanup
     deallocate(tree_a(1)%child_indices)
     deallocate(tree_a)
