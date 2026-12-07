@@ -27,6 +27,7 @@ program test_trappred
   call test_large_coords(nfail)
   call test_wide_comb_enclose(nfail)
   call test_arg_parser(nfail)
+  call test_rect_rot_sweep(nfail)
 
   if (nfail == 0) then
      write(*, '(A)') 'test_trappred: PASS'
@@ -182,6 +183,74 @@ contains
     call check_sel('OCT_CONVEX',      45, T, ntrap, TPRED_CONVEX, TCMP_NONE, 0d0, 0d0, 2_int64, nfail)
     call check_sel('OCT_IS_RECT_ROT', 45, T, ntrap, TPRED_IS_RECT_ROT, TCMP_NONE, 0d0, 0d0, 1_int64, nfail)
   end subroutine test_exact_45_octagon
+
+  ! Review 2026-12 (Top-8): IS_RECTANGLE/IS_SQUARE_WITH_ROTATION must reject chamfered squares
+  ! (octagons; the old area test accepted them) and keep accepting rotated rectangles at every
+  ! angle, also snap-rounded ones (a rectangle built as the union of two overlapping rotated
+  ! halves, whose sides cross at sub-dbu angles and get snap-rounded kinks).
+  subroutine test_rect_rot_sweep(nfail)
+    integer, intent(inout) :: nfail
+    integer(int64) :: poff(4), px(16), py(16), ntrap, k
+    real(real64) :: ox(8), oy(8), ax(4), ay(4), bx(4), by(4), cx(4), cy(4), th, c, sn
+    type(Trapezoid), allocatable :: T(:)
+    type(TrapMergeStats) :: mst
+    integer :: status, ia, i, nbad0
+    nbad0 = nfail
+    ! octagon of the review (100 x 100, 10-dbu chamfers) and a 1000 x 1000 one with 50-dbu chamfers
+    ox = [10d0, 90d0, 100d0, 100d0, 90d0, 10d0, 0d0, 0d0]
+    oy = [0d0, 0d0, 10d0, 90d0, 100d0, 100d0, 90d0, 10d0]
+    do ia = 0, 12
+       th = real(ia, real64) * 7.5_real64 * PI / 180.0_real64
+       c = cos(th); sn = sin(th)
+       do k = 1, 2
+          do i = 1, 8
+             px(i) = nint(c * ox(i) * (1 + 9 * (k - 1)) - sn * oy(i) * (1 + 9 * (k - 1)), int64) + 5000
+             py(i) = nint(sn * ox(i) * (1 + 9 * (k - 1)) + c * oy(i) * (1 + 9 * (k - 1)), int64) + 5000
+          end do
+          poff(1:2) = [1_int64, 9_int64]
+          mst = TrapMergeStats()
+          call TrapMergePolygons(1_int64, poff(1:2), px(1:8), py(1:8), T, ntrap, mst, status)
+          if (status /= 0 .or. mst%anomalies /= 0) error stop 'octagon sweep build failed'
+          call check_sel('OCTAGON_NOT_RECT_ROT', ia, T, ntrap, TPRED_IS_RECT_ROT, TCMP_NONE, 0d0, 0d0, 0_int64, nfail)
+          call check_sel('OCTAGON_NOT_SQ_ROT',   ia, T, ntrap, TPRED_IS_SQ_ROT,   TCMP_NONE, 0d0, 0d0, 0_int64, nfail)
+       end do
+    end do
+    ! rectangles 2000 x 1000 and 300 x 40, square 500 x 500 (plain), and a 3000 x 800 rectangle as
+    ! the union of two overlapping halves (snap-rounded), every 7.5 degrees from 0 to 90
+    ax = [0d0, 2000d0, 2000d0, 0d0]; ay = [0d0, 0d0, 1000d0, 1000d0]
+    bx = [0d0, 300d0, 300d0, 0d0];   by = [0d0, 0d0, 40d0, 40d0]
+    cx = [0d0, 500d0, 500d0, 0d0];   cy = [0d0, 0d0, 500d0, 500d0]
+    do ia = 0, 12
+       th = real(ia, real64) * 7.5_real64 * PI / 180.0_real64
+       c = cos(th); sn = sin(th)
+       do i = 1, 4
+          px(i) = nint(c * ax(i) - sn * ay(i), int64);                py(i) = nint(sn * ax(i) + c * ay(i), int64)
+          px(4 + i) = nint(c * bx(i) - sn * by(i), int64) + 4000;     py(4 + i) = nint(sn * bx(i) + c * by(i), int64)
+          px(8 + i) = nint(c * cx(i) - sn * cy(i), int64) + 8000;     py(8 + i) = nint(sn * cx(i) + c * cy(i), int64)
+       end do
+       poff = [1_int64, 5_int64, 9_int64, 13_int64]
+       mst = TrapMergeStats()
+       call TrapMergePolygons(3_int64, poff, px(1:12), py(1:12), T, ntrap, mst, status)
+       if (status /= 0 .or. mst%anomalies /= 0) error stop 'rect sweep build failed'
+       call check_sel('SWEEP_IS_RECT_ROT', ia, T, ntrap, TPRED_IS_RECT_ROT, TCMP_NONE, 0d0, 0d0, 3_int64, nfail)
+       call check_sel('SWEEP_IS_SQ_ROT',   ia, T, ntrap, TPRED_IS_SQ_ROT,   TCMP_NONE, 0d0, 0d0, 1_int64, nfail)
+       ! two halves [0,1800] and [1200,3000] x [0,800], rotated separately (rounded separately)
+       do i = 1, 4
+          ax(i) = merge(0d0, 1800d0, i == 1 .or. i == 4); ay(i) = merge(0d0, 800d0, i <= 2)
+       end do
+       do i = 1, 4
+          px(i) = nint(c * ax(i) - sn * ay(i), int64);  py(i) = nint(sn * ax(i) + c * ay(i), int64)
+          px(4 + i) = nint(c * (ax(i) + 1200d0) - sn * ay(i), int64);  py(4 + i) = nint(sn * (ax(i) + 1200d0) + c * ay(i), int64)
+       end do
+       poff(1:3) = [1_int64, 5_int64, 9_int64]
+       mst = TrapMergeStats()
+       call TrapMergePolygons(2_int64, poff(1:3), px(1:8), py(1:8), T, ntrap, mst, status)
+       if (status /= 0 .or. mst%anomalies /= 0) error stop 'two-halves build failed'
+       call check_sel('HALVES_IS_RECT_ROT', ia, T, ntrap, TPRED_IS_RECT_ROT, TCMP_NONE, 0d0, 0d0, 1_int64, nfail)
+       ax = [0d0, 2000d0, 2000d0, 0d0]; ay = [0d0, 0d0, 1000d0, 1000d0]
+    end do
+    if (nfail == nbad0) write(*, '(A)') 'test_rect_rot_sweep: ok (octagons rejected, rectangles 0..90 deg accepted)'
+  end subroutine test_rect_rot_sweep
 
   ! Regression for IS_RECT_ROT false positives: small right triangle, thin triangle, notched square.
   subroutine test_non_rectangles(nfail)
