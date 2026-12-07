@@ -1,0 +1,14 @@
+magic
+tech sky130A
+timestamp 1733796373
+<< poly >>
+rect 0 0 100 100
+rect 50 50 150 150
+rect 60 60 120 80
+rect 300 300 400 400
+rect 500 500 600 600
+rect 600 600 700 700
+<< ndiff >>
+rect 0 0 100 100
+rect 580 580 620 620
+<< end >>

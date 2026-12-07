@@ -1,0 +1,9 @@
+# w3: a failing Boost.Polygon operation (forced with MAGPARSER_BOOST_FAIL=1 by run.sh) must stop
+# the run with a clear ERROR (exit != 0). It must never let a C++ exception reach Fortran
+# (std::terminate / abort) or return a silently empty layer.
+program w3_boost_fail
+var temp_folder tmp/
+decl design d = ${W3_ROOT}/examples/INV.mag
+decl memory m = nothing
+exec run m:x = d:poly ^ d:ndiff
+end

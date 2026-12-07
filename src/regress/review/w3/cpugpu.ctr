@@ -1,0 +1,24 @@
+# w3: CPU and GPU paths must give identical digests (run.sh runs this with
+# OMP_TARGET_OFFLOAD=DISABLED and =MANDATORY and compares the LAYER_DIGEST lines). The CPU run
+# must also log that its box kernels take the CPU path. Covers the operators whose GPU kernels
+# w3 touched: AND, NOT, INTERACT / selectors, merge (heal), GROW, frame NOT.
+program w3_cpugpu
+var temp_folder tmp/
+var temporary_layers 2
+decl design d = ${W3_ROOT}/examples/INV.mag
+decl design o = ${W3_DIR}/w3_ovl.mag
+decl memory m = nothing
+exec run m:or = d:poly + d:ndiff
+exec run m:and = d:poly * d:ndiff
+exec run m:not = d:poly @ d:ndiff
+exec run m:fnot = d:poly ~ d:ndiff
+exec run m:bnot = d:poly ! d:ndiff
+exec run m:xor = d:poly ^ d:ndiff
+exec run m:int = m:or INTERACT d:ndiff
+exec run m:ins = d:ndiff INSIDE m:or
+exec run m:g = d:poly GROW nothing 2 2 2 2
+exec run m:o1 = o:poly + o:ndiff
+exec run m:o2 = o:poly * o:ndiff
+exec run m:o3 = o:poly @ o:ndiff
+exec run m:o4 = o:poly INTERACT o:ndiff
+end

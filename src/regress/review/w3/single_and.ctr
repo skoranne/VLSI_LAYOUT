@@ -1,0 +1,18 @@
+# w3: the single-layer AND keyword (`X AND nothing` = region covered by >= 2 shapes of X).
+# Every layer reaching an operator through the interpreter is healed (on load in PNumLoop, and
+# by PreprocessLayer after OR/OR2), so its self-overlap is already gone. Before the fix the
+# keyword printed a warning and silently returned an empty layer (exit 0) even when the layer
+# HAD overlapping shapes. Now:
+#   - a layer that never had overlaps (d:ndiff) gives an empty result, no error (this file);
+#   - a layer whose overlaps were merged (d:poly) is a hard error (single_and_merged.ctr;
+#     run.sh checks exit != 0 and the message).
+# The computing path (unhealed input) is covered by test_w3_units.f90.
+program w3_single_and
+var temp_folder tmp/
+var temporary_layers 2
+var abort_on_assert_zero 2
+decl design d = ${W3_DIR}/w3_ovl.mag
+decl memory m = nothing
+exec run m:s = d:ndiff AND nothing
+exec run m:nothing = m:s ASSERT_ZERO nothing
+end
