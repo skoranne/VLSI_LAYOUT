@@ -50,17 +50,17 @@ include DEPENDENCIES.txt
 LIB_OBJS += omp_target_host.o
 
 # --- Phony ---
-.PHONY: all clean unit_test
+.PHONY: all clean unit_test FORCE
+FORCE:
 
 all: MAGPARSER.exe
 
 # git rev-parse: in a git worktree .git is a file, not a directory
 GIT_DIR_PATH := $(shell git rev-parse --git-dir 2>/dev/null)
-version_mod.f90: $(wildcard $(GIT_DIR_PATH)/HEAD)
-	@printf 'module version_mod\n' > $@
-	@printf '  implicit none\n' >> $@
-	@printf "  character(len=*), parameter :: commit_hash = '$(GIT_HASH)'\n" >> $@
-	@printf 'end module version_mod\n' >> $@
+# version_mod.f90: `git describe --always --dirty`, rewritten only when the text changes
+# (tools/gen_version_mod.sh), so its users are not recompiled after every git index update.
+version_mod.f90: FORCE
+	@sh tools/gen_version_mod.sh $@
 
 # --- Pattern rules ---
 %.o: %.f90

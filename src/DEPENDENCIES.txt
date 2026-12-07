@@ -15,7 +15,8 @@ box_compression.o: boxbytestream.o snappy_apif.o
 box_codec.o: commonmodule.o snappy_apif.o
 snappy_apif.o: snappy_api.o
 serialization.o: box_codec.o
-systeminfo.o: commonmodule.o version_mod.o
+# (systeminfo does not use version_mod: no edge, or every commit would rebuild everything)
+systeminfo.o: commonmodule.o
 hashtable.o: systeminfo.o
 geometry.o: hashtable.o
 boost_polygon_apif.o: boost_polygon_api.o geometry.o
@@ -110,3 +111,17 @@ rictcmp_main.o: rict.o trap_merge.o trapezoid.o wide_int.o
 pnum_cc.o: device_registry.o
 trap_dedup.o: trapezoid.o trap_compact.o compact_layer.o geom_backend.o
 test_trap_dedup.o: trap_dedup.o trapezoid.o trap_compact.o trap_merge.o repl_trap.o wide_int.o
+
+# Module edges found by tools/check_deps.py (review 2026-12); `make check` runs that script.
+RLEMerge.o: datastructures.o rtree.o
+ascii_plot.o: commonmodule.o geometry.o
+box_codec.o: design.o geometry.o
+box_compression.o: geometry.o
+design_impl.o: kldata.o
+diskdesign_impl.o: kldata.o
+gpu_pnummerge.o: datastructures.o rtree.o
+gridlayer.o: kldata.o
+interaction.o: datastructures.o rtree.o
+layout_statistics.o: commonmodule.o geometry.o
+serialization.o: design.o geometry.o
+snappy_apif.o: commonmodule.o geometry.o

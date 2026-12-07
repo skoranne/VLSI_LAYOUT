@@ -77,7 +77,11 @@ endif
 #FCFLAGS = -g -O3 -Mpreprocess -Minfo=accel -fopenmp -mp=gpu
 # --- Linker Variables ---
 #LDFLAGS = -L/scratch1/skoranne/INTELCOMPILERS/lib/
-LDFLAGS = -L/scratch1/skoranne/NVCOMPILERS/lib/
+# Host-specific paths: override on the command line (make -f Makefile.nvf EXTRA_LIBDIR=... BOOST_DIR=...).
+# A library directory that does not exist is left out of the link line.
+EXTRA_LIBDIR ?= /scratch1/skoranne/NVCOMPILERS/lib/
+BOOST_DIR ?= /scratch1/skoranne/OSS_EDA_TOOLS/boost/boost
+LDFLAGS = $(if $(wildcard $(EXTRA_LIBDIR)),-L$(EXTRA_LIBDIR))
 # ZSTD_LIBS: override where only the runtime libzstd.so.1 exists, e.g. ZSTD_LIBS=-l:libzstd.so.1
 ZSTD_LIBS ?= -lzstd
 LDLIBS = db/liblayoutdb.a -lz -lstdc++ -lsnappy $(ZSTD_LIBS) -lpthread
@@ -111,11 +115,10 @@ all: MAGPARSER.exe
 # This target writes a small .f90 module containing the hash
 # git rev-parse: in a git worktree .git is a file, not a directory
 GIT_DIR_PATH := $(shell git rev-parse --git-dir 2>/dev/null)
-version_mod.f90: $(wildcard $(GIT_DIR_PATH)/HEAD $(GIT_DIR_PATH)/index)
-	@echo "module version_mod" > $@
-	@echo "  implicit none" >> $@
-	@echo "  character(len=*), parameter :: commit_hash = '$(GIT_HASH)'" >> $@
-	@echo "end module version_mod" >> $@
+# version_mod.f90: `git describe --always --dirty`, rewritten only when the text changes
+# (tools/gen_version_mod.sh), so its users are not recompiled after every git index update.
+version_mod.f90: FORCE
+	@sh tools/gen_version_mod.sh $@
 
 unit_test: test_contour.exe test_morton.exe test_polygonfracture.exe test_boxmerge.exe \
 	   test_skiplist.exe test_compact_layer.exe test_geom_backend.exe test_viewer_index.exe \
@@ -184,7 +187,7 @@ test_interaction.exe:	test_interaction.f90 $(LIBRARY)
 test_repetition.exe:	test_repetition.f90 $(LIBRARY)
 	$(FORTRAN_COMPILER) $(FCFLAGS) $^ -o $@ $(LDFLAGS) $(LDLIBS)
 BOOST_XOR_CHECKER.exe: boost_xor_checker.cpp
-		       g++ -O3 -funroll-loops -I /scratch1/skoranne/OSS_EDA_TOOLS/boost/boost boost_xor_checker.cpp -o BOOST_XOR_CHECKER.exe
+		       g++ -O3 -funroll-loops -I $(BOOST_DIR) boost_xor_checker.cpp -o BOOST_XOR_CHECKER.exe
 rpc_socket.o: rpc_socket.c
 		       $(CC) -O2 -Wall -c rpc_socket.c -o $@
 systeminfo_macos.o: systeminfo_macos.c
@@ -192,7 +195,7 @@ systeminfo_macos.o: systeminfo_macos.c
 snappy_api.o:	       snappy_api.cpp
 		       g++ -O3 -Wall -c snappy_api.cpp -o snappy_api.o
 boost_polygon_api.o:   boost_polygon_api.cpp
-		       g++ -O3 -funroll-loops -I /scratch1/skoranne/OSS_EDA_TOOLS/boost/boost boost_polygon_api.cpp -c
+		       g++ -O3 -funroll-loops -I $(BOOST_DIR) boost_polygon_api.cpp -c
 ifeq ($(GPU),0)
 event_sorter.o:	       event_sorter.cu
 		       g++ -x c++ -O3 -c event_sorter.cu
@@ -307,3 +310,9 @@ TRAPCENSUS.exe: trapcensus_main.o repl_trap.o trap_dedup.o $(LIBRARY) db/liblayo
 # TRAPFIG.exe: stage dumps of the any-angle Boolean pipeline for docs/anyangle/figs/make_figs.py
 TRAPFIG.exe: trapfig_main.o $(LIBRARY) db/liblayoutdb.a
 	$(FORTRAN_COMPILER) $(FCFLAGS) trapfig_main.o $(LIBRARY) -o $@ $(LDFLAGS) $(LDLIBS)
+
+# nvfortran 26.1 cannot compile test_qsortgpu.f90 ("Missing branch target block" in its
+# target region); test_qsortgpu2.f90 covers the same sort.
+CHECK_UNIT_SKIP ?= test_qsortgpu.exe
+# make check: dependency check, unit tests (built and run), db fuzz/bombs, review regressions
+include check.mk
