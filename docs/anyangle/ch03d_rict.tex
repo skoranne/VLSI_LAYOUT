@@ -1,0 +1,318 @@
+% ch03d_rict.tex -- RICT: randomized incremental trapezoidal map kernel
+\chapter{RICT: The Randomized Incremental Trapezoidal-Map Kernel}
+\label{ch:rict}
+
+The trapezoid engine of Chapter~\ref{ch:merge_bool} computes a Boolean in two steps:
+\begin{enumerate}
+  \item snap rounding (SR) of the joint arrangement of both operands;
+  \item a \emph{plane sweep} (scanline) that turns the snapped fragments into canonical maximal
+    trapezoids.
+\end{enumerate}
+\texttt{src/rict.f90} (\texttt{RictModule}) is a second, independent implementation of step~2.
+It builds the \emph{trapezoidal map} of the fragments by Seidel/Mulmuley randomized incremental
+construction (RIC) with a history DAG, and then selects the result trapezoids from the map. The
+two kernels share nothing after snap rounding, yet they must produce \emph{bit-identical} output.
+That makes RICT a strong differential check of the sweep, and the reverse.
+
+This chapter describes the algorithm as implemented, its data layout, the band-parallel driver,
+and the validation and performance numbers.
+
+\section{Why a second kernel}
+\begin{itemize}
+  \item \textbf{Differential verification.} The sweep (event queue, treap status, prefix
+    windings, \texttt{same\_line} stitching) and RIC (point location in a DAG, trapezoid splitting
+    and merging, winding propagation over a graph) fail in unrelated ways. If both agree on every
+    trapezoid of a 55-million-trapezoid result, a shared bug can only sit in the common front end:
+    edge building, snap rounding, \texttt{TrapInside} and \texttt{TrapCanonicalize}.
+  \item \textbf{A searchable structure.} The history DAG is a point-location structure with
+    $O(\log n)$ expected query time. It is the basis of planned incremental work: locating
+    repeated cells, translate-and-refine of an already decomposed cell at integer offsets
+    (Chapter~\ref{ch:snapround}: snap rounding commutes with integer translations), and
+    batch point location on the GPU.
+  \item \textbf{Order independence as a test.} The trapezoidal map of a fixed segment set does
+    not depend on the insertion order; only the DAG does. Running RIC with several seeds and
+    getting identical output exercises many different split and merge sequences.
+\end{itemize}
+
+\section{Input: the snap-rounded fragments (S-mode)}
+RICT runs in \emph{S-mode}: its input is the fragment set $F$ that \texttt{TrapSnapRound}
+produces from the joint edge set of $A$ and $B$ (Chapter~\ref{ch:snapround}). By the
+Hobby/Hershberger guarantees:
+\begin{itemize}
+  \item fragments have integer endpoints with $|c|\le 2^{30}-1$ (invariant I0), so they are
+    stored as \texttt{int32};
+  \item fragments do not cross, and two fragments meet only at common endpoints (no T-junctions,
+    no collinear overlaps);
+  \item every fragment carries a packed winding $w = w_A + 2^{32} w_B$, the change of
+    $(W_A, W_B)$ when crossing it from left to right.
+\end{itemize}
+Every predicate RICT needs is therefore an \emph{exact integer orientation test}
+(\texttt{orient2d} of \texttt{ExactPredicatesModule}) or a lexicographic comparison of lattice
+points. No rational arithmetic is required.
+
+\paragraph{Horizontal fragments and the symbolic shear.} Horizontal fragments are dropped: a
+horizontal line at a non-integer height crosses none of them, so windings are well defined
+without them. Points with equal $y$ are ordered lexicographically by $x$:
+\[ p \prec q \iff p_y < q_y \;\lor\; (p_y = q_y \land p_x < q_x), \]
+which is the symbolic shear $(x,y)\mapsto(x, y+\varepsilon x)$. The shear preserves orientation,
+so all tests stay consistent. It does create \emph{zero-height} trapezoids between points of the
+same row; these are never selected.
+
+\section{The trapezoidal map and the history DAG}
+Each trapezoid $\Delta$ is described by four integers:
+\begin{itemize}
+  \item $\mathit{bot}(\Delta)$ and $\mathit{top}(\Delta)$: the point ids defining its lower and
+    upper walls;
+  \item $\mathit{left}(\Delta)$ and $\mathit{right}(\Delta)$: the bounding segment ids, where 0
+    means unbounded.
+\end{itemize}
+Point ids are encoded so that every corner of the map is a segment endpoint: id $2s-1$ and $2s$
+are the lower and upper endpoints of segment $s$, and $0$ and $-1$ stand for
+$(-\infty,-\infty)$ and $(+\infty,+\infty)$ (sentinel $2^{62}$).
+The history DAG has three node kinds:
+\begin{description}
+  \item[X node] (a point $r$): the query goes to \emph{below} if it is $\prec r$, otherwise
+    \emph{above};
+  \item[Y node] (a segment $t$): the query goes \emph{left} or \emph{right} of $t$;
+  \item[leaf] one live trapezoid.
+\end{description}
+
+\begin{table}[ht]
+\centering\small
+\begin{tabular}{@{}lll@{}}
+\toprule
+Array & Type & Meaning \\
+\midrule
+\texttt{cx1,cy1,cx2,cy2} & int32 & segment endpoints, upward ($p\prec q$) \\
+\texttt{sw}, \texttt{sgid} & int64, int32 & packed winding; fragment index in $F$ \\
+\texttt{tb,tt,tl,tr} & int32 & trapezoid bottom/top point id, left/right segment \\
+\texttt{tnode}, \texttt{talive} & int32, logical & DAG leaf of the trapezoid; live flag \\
+\texttt{nk,nref,nlo,nhi} & int8, int32$\times3$ & DAG node kind, point/segment/trapezoid ref, children \\
+\texttt{vkey,vused} & int32 & per-insertion visited set (open addressing) \\
+\bottomrule
+\end{tabular}
+\caption{\texttt{RictMap} structure-of-arrays layout (all growable). After the build,
+\texttt{RictDropDag} frees the DAG and packs the live trapezoids. Live trapezoids are about a
+third of those created.}
+\label{tab:rict-layout}
+\end{table}
+
+\section{Randomized incremental insertion}
+\texttt{RictBuild} copies the non-horizontal fragments, shuffles them with a seeded
+Fisher--Yates/xorshift64 permutation, and inserts them one by one into a map that starts as a
+single unbounded trapezoid. \texttt{insert\_segment}$(s)$ for $s=\overline{pq}$ has four steps:
+
+\begin{enumerate}
+  \item \textbf{Locate every trapezoid met by $s$} with a stack walk of the DAG from the root. The
+    walk needs no neighbour pointers.
+    \begin{itemize}
+      \item At an X node with point $r$: go below only if $q \preceq r$; above only if
+        $p \succeq r$; otherwise go both ways.
+      \item At a Y node with segment $t$: go to the side \texttt{seg\_side}$(s,t)$. This tests an
+        endpoint of $t$ that lies strictly inside $s$'s sheared $y$-range against $s$, or else an
+        endpoint of $s$ against $t$. Non-crossing makes the answer the same for every such
+        point.
+    \end{itemize}
+    The history is a DAG, not a tree, so a node can be reached along several paths. A hashed
+    visited set expands each node once per insertion. Without it the walk revisits shared
+    subtrees, costing about $\sqrt n$ visits per segment instead of about 130.
+  \item \textbf{Order the hits along $s$} by bottom point. The trapezoids met by $s$ form a
+    chain, and consecutive ones share a wall: \emph{top} of $\Delta_{j-1}$ = \emph{bottom} of
+    $\Delta_j$.
+  \item \textbf{Split and merge.}
+    \begin{itemize}
+      \item Each hit $\Delta_j$ is cut by $s$ into a left part and a right part.
+      \item Neighbouring left parts are merged when the wall between them lies right of $s$
+        (\texttt{orient2d}$(p,q,\mathit{wall})<0$), because $s$ cuts that wall off; right parts
+        are merged symmetrically.
+      \item Both pieces start at $p$. Each time a wall lies on the opposite side, the current piece
+        closes and a new one opens at that wall point.
+    \end{itemize}
+  \item \textbf{Remainders and DAG update.}
+    \begin{itemize}
+      \item If $p$ is not the bottom point of $\Delta_1$, the part of $\Delta_1$ below $p$ becomes
+        trapezoid $A$; if $q$ is not the top of $\Delta_k$, the part of $\Delta_k$ above $q$
+        becomes $B$.
+      \item Every old leaf is rewritten in place into the root of a small subtree:
+        \[
+          \underbrace{X(p)}_{\text{if }A}\;\to\;\underbrace{X(q)}_{\text{if }B}\;\to\;
+          Y(s)\,[\text{left piece},\ \text{right piece}].
+        \]
+      \item Old leaves are marked dead.
+    \end{itemize}
+\end{enumerate}
+
+\begin{figure}[ht]
+\centering
+\begin{tikzpicture}[scale=0.9, >=Stealth]
+  % three trapezoids met by s (walls at y=1 and y=2)
+  \draw[thick, slate] (0,0) -- (1.0,3.0);            % left boundary segment
+  \draw[thick, slate] (6,0) -- (5.2,3.0);            % right boundary segment
+  \draw[dashed, slate] (0.33,1) -- (5.73,1);          % wall from a point at (4.6,1)
+  \draw[dashed, slate] (0.67,2) -- (2.0,2);           % wall from a point at (2.0,2), left of s
+  \fill[slate] (4.6,1) circle (1.6pt) node[below right, font=\scriptsize] {wall right of $s$};
+  \fill[slate] (2.0,2) circle (1.6pt) node[above left, font=\scriptsize] {wall left of $s$};
+  \draw[very thick, crimson, ->] (2.4,0.3) -- (3.6,2.7) node[right, font=\small] {$s=\overline{pq}$};
+  \fill[crimson] (2.4,0.3) circle (1.8pt) node[below, font=\scriptsize] {$p$};
+  \fill[crimson] (3.6,2.7) circle (1.8pt) node[above, font=\scriptsize] {$q$};
+  \node[font=\scriptsize, tealaccent] at (1.4,1.5) {$L_1$};
+  \node[font=\scriptsize, tealaccent] at (1.6,2.55) {$L_2$};
+  \node[font=\scriptsize, amberaccent] at (4.5,0.6) {$R_1$};
+  \node[font=\scriptsize, amberaccent] at (4.6,2.0) {$R_2$};
+\end{tikzpicture}
+\caption{Insertion of $s$ through three trapezoids. The wall at the point right of $s$ is cut
+off on the left, so the left piece $L_1$ continues through it. The wall at the point left of
+$s$ survives, so the left side becomes $L_1, L_2$. The right side splits at the first wall into
+$R_1, R_2$.}
+\label{fig:rict-insert}
+\end{figure}
+
+\paragraph{Expected costs.} For a random insertion order and $n$ non-crossing segments:
+\begin{itemize}
+  \item the expected number of trapezoids created is $O(n)$ (each insertion changes $O(1)$
+    trapezoids in expectation);
+  \item the expected DAG size is $O(n)$, its expected depth is $O(\log n)$, and the expected
+    total build time is $O(n\log n)$.
+\end{itemize}
+The measured constants (Table~\ref{tab:rict-mw}) per segment are:
+\begin{itemize}
+  \item trapezoids created: 6.7 at R000 and 5.3 at R030;
+  \item DAG nodes: 11.7 and 9.2;
+  \item live trapezoids: 2.5 and 1.75;
+  \item DAG visits per insertion: about 130--140.
+\end{itemize}
+
+\section{Windings over the map}
+After the build (and \texttt{RictDropDag}), \texttt{RictRawMulti} assigns every trapezoid its
+packed winding $W$ by breadth-first propagation:
+\begin{enumerate}
+  \item Trapezoids unbounded on the left have $W=0$.
+  \item For a trapezoid $t$ with right segment $s$, every positive-height trapezoid $u$ whose left
+    segment is $s$ and whose $y$-range overlaps $t$'s (open intervals) gets $W(u) = W(t)+w(s)$.
+    This is the \texttt{TrapBuildEdges} convention.
+  \item Candidates are found by binary search in the trapezoids grouped by left segment and
+    sorted by bottom point.
+\end{enumerate}
+A trapezoid reached twice with different windings is anomaly type~4. A positive-height trapezoid
+never reached is anomaly type~5. Both are counted, printed and fail \texttt{RICTCMP}. In a valid
+map they cannot occur, because the winding is a function of position.
+
+\section{Selection and output}
+For every operator \texttt{op}, the selection works in three steps.
+\begin{enumerate}
+  \item \textbf{Bounding fragments.} A fragment bounds the result iff the selection differs on its
+    two sides:
+    \[ \mathit{bnd}(s) = \texttt{TrapInside}(\mathit{op}, W_L(s)) \ne
+       \texttt{TrapInside}(\mathit{op}, W_L(s)+w(s)). \]
+    Windings are constant along a fragment because fragments do not cross, so this is well
+    defined.
+  \item \textbf{Raw rows.} From every selected trapezoid whose left segment is bounding, a stack
+    walk follows the run of selected trapezoids to the right until it meets a bounding segment.
+    The walk keeps the $y$-interval common to the run and splits it where the run's span changes.
+    Each finished run is one \emph{raw row}: $(y_1, y_2, \text{left fragment}, \text{right
+    fragment})$.
+  \item \textbf{Encoding and canonical form.}
+    \begin{itemize}
+      \item Raw rows are stored as LEB128 varints of zigzag deltas, about 6--9 bytes per row
+        instead of 32.
+      \item The rows go to the sweep's own \texttt{TrapCanonicalize}, which merges vertically
+        adjacent rows on the same lines into maximal trapezoids. The output is therefore the same
+        canonical set as \texttt{TrapSweepUnion}/\texttt{TrapSweepMulti}, trapezoid for
+        trapezoid.
+    \end{itemize}
+\end{enumerate}
+
+\section{Band-parallel RICT}
+A single map over tens of millions of segments is serial and memory-bound: 24.5M segments
+(SDT16S R015 li1/met1) needed 476~s and more than 40~GB. \texttt{rict\_banded} instead cuts the
+$y$-range at integer rows into bands.
+\begin{enumerate}
+  \item \textbf{Cutting.} A 65{,}536-bin histogram of fragment endpoints chooses the band
+    boundaries so that each band holds about the same number of endpoints.
+    \texttt{MAGPARSER\_RICT\_BANDS} sets the band count; the default is 8 per OpenMP thread, and
+    1 means one map.
+  \item \textbf{Membership.} Each non-horizontal fragment is listed in every band whose open slab
+    $(y_b, y_{b+1})$ it meets.
+  \item \textbf{Per-band work.} The bands run as an OpenMP \texttt{dynamic} loop. Each band builds
+    its own map over its fragments with a band-specific seed, drops the DAG, propagates windings
+    and emits raw rows clipped to its slab. Inside the open slab the band's map contains every
+    fragment of $F$, so its windings there are exact.
+  \item \textbf{Joining.} The raw rows of all bands are concatenated per operator in band order and
+    canonicalised once. \texttt{TrapCanonicalize} joins rows across band boundaries by their
+    lines, exactly as it joins rows across sweep bands.
+\end{enumerate}
+The result does not depend on the band count, nor on the seeds. Only the maps of bands in flight
+are alive at any time, roughly $n_\text{threads}\cdot n/n_b$ segments. On 20 cores with 160
+bands, the 24.5M-segment case takes 43~s and 16~GB peak.
+
+\section{Validation}
+\begin{description}
+  \item[\texttt{RictValidate}] (single-map mode) checks every live trapezoid:
+    \begin{itemize}
+      \item its bottom precedes its top;
+      \item its left and right segments span its $y$-range;
+      \item its corners lie on the correct side of both bounding segments.
+    \end{itemize}
+    With \texttt{MAGPARSER\_RICT\_CHECK=1} it also checks, in floating point, that no other
+    segment passes through a trapezoid's interior. The build then additionally counts proper
+    crossings, overlaps and T-junctions in $F$, all of which must be 0 in S-mode; this costs
+    $O(n^2)$, so use it on small inputs only.
+  \item[Anomaly counters] \texttt{atype(1..7)}:
+    \begin{enumerate}
+      \item no trapezoid hit;
+      \item the chain does not cover $s$;
+      \item a wall point on $s$;
+      \item inconsistent winding;
+      \item an unreached trapezoid;
+      \item a selected trapezoid with an unbounded side;
+      \item a gap in the chain.
+    \end{enumerate}
+    They are summed into the stats line, and any nonzero value is a failure.
+  \item[\texttt{RICTCMP.exe}] (\texttt{src/rictcmp\_main.f90}) is the differential driver.
+    \begin{itemize}
+      \item Usage: \texttt{RICTCMP.exe IN.(oas|gds) LA/DA LB/DB [-ops OR,AND,NOT,XOR,BNOTA,A,B]
+        [-seeds K] [-rict-only] [-trap-only]}.
+      \item It runs \texttt{TrapBooleanPolygons} (sweep) and \texttt{RictBooleanPolygons} (RICT,
+        with $K$ seeds) on the same input, and compares per operator the trapezoid count,
+        digests, exact $2A$ and full equality.
+      \item It ends with \texttt{RICTCMP RESULT mismatches=}$m$, where 0 means pass.
+    \end{itemize}
+\end{description}
+
+\begin{table}[ht]
+\centering\small
+\begin{tabular}{@{}lrrrrrrr@{}}
+\toprule
+Design / angle & segments & trapezoids (all ops) & sweep [s] & RICT [s] & visits/seg & B/seg & mismatches \\
+\midrule
+MW R000 & 33.3M & 55.3M & 20.1 & 38.6 & 129.8 & 321 & 0 \\
+MW R030 & 66.2M & 164.5M & 41.8 & 94.8 & 139.6 & 259 & 0 \\
+\bottomrule
+\end{tabular}
+\caption{RICT against the sweep on \texttt{MW} (poly 66/20 against diff 65/20, all seven
+operators) on one GB10 (20 cores, 160 bands). RICT time is the mean of three insertion orders.
+Every seed gave identical output and 0 anomalies.}
+\label{tab:rict-mw}
+\end{table}
+
+\section{Complexity, memory and outlook}
+\begin{itemize}
+  \item \textbf{Time.} Expected $O(n\log n)$ build plus $O(n + k\log k)$ selection, where $k$ is
+    the number of raw rows. RICT is about 2$\times$ slower than the sweep on the same fragments.
+    Its pointer chasing through a growing DAG is latency-bound, while the sweep streams sorted
+    events.
+  \item \textbf{Memory.} About 260--320 bytes per segment during the build:
+    \begin{itemize}
+      \item segments, 28~B;
+      \item trapezoids, 21~B each, 5--7 per segment;
+      \item DAG nodes, 13~B each, 9--12 per segment;
+      \item the visited set and the work stacks.
+    \end{itemize}
+    The DAG is freed before selection, which leaves about 2.5 live trapezoids per segment.
+  \item \textbf{GPU.} Incremental insertion, with its data-dependent splits and DAG growth, does
+    not map to OpenMP target offload. The GPU is better used by running the sweep and RICT
+    concurrently, or for batch point location in a finished DAG, for example to classify the
+    pieces of repeated cells.
+  \item \textbf{Planned uses:} translate-and-refine of decomposed cells at integer offsets, and
+    incremental updates (insert or delete a fragment set) for ECO flows.
+\end{itemize}

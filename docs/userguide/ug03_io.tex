@@ -1,0 +1,361 @@
+% ============================================================================
+% MAGPARSER User Guide -- Part I, Chapter 3: Inputs, outputs, tools, environment
+% ============================================================================
+\chapter{Inputs, Outputs and Tools}\label{ch:ug-io}
+
+This chapter describes the file formats \texttt{MAGPARSER} reads and writes, the stand-alone
+tools of the layout database library \texttt{src/db}, and the environment variables that
+change the engine's behaviour.
+
+\section{Input formats}\label{sec:ug-inputs}
+
+\begin{center}
+\small
+\begin{longtable}{@{}>{\raggedright\arraybackslash}p{3.2cm}>{\raggedright\arraybackslash}p{11.6cm}@{}}
+\toprule
+\textbf{Format} & \textbf{How it is loaded} \\
+\midrule
+\endhead
+Magic \texttt{.mag} & Read by \texttt{parseMagicLayoutFile} (\texttt{src/\allowbreak{}magparser.f90}). Each
+  \texttt{<< \textit{name} >>} section is a layer; \texttt{rect x1 y1 x2 y2} lines add boxes;
+  \texttt{KLBIN \textit{file}}, \texttt{SNAP \textit{file}} and \texttt{DSNAP \textit{file}} lines
+  attach a binary payload (below); \texttt{magscale} sets the scale; \texttt{<< labels >>} is
+  skipped and \texttt{<< end >>} stops reading. More sections than \texttt{max\_layers} are
+  skipped with a warning. \\
+\texttt{.bin} (KLBIN) & Uncompressed binary box list of one layer, named by a \texttt{KLBIN} line of
+  a \texttt{.mag} file. Helper scripts \texttt{src/\allowbreak{}gds2bin.sh}, \texttt{src/\allowbreak{}bin2gds.sh} and
+  \texttt{src/\allowbreak{}binall2gds.sh} convert with KLayout. \\
+\texttt{.snap} & Compressed (snappy/zstd) box stream of one layer, written by
+  \texttt{MAGPARSER} for memory layers and \texttt{.snap} outputs. \\
+GDSII, OASIS & Read through the C++ layout database (\texttt{src/db}, Fortran interface
+  \texttt{layoutdb\_\allowbreak{}loader.f90}). Hierarchy (SREF/AREF, OASIS placements and repetitions,
+  rotation, mirroring) is flattened from the top cell(s). A flat OASIS file is streamed
+  directly from the parser into the layer store. Layers are named \texttt{L\textit{n}\_\allowbreak{}D\textit{m}},
+  \texttt{L\textit{n}\_\allowbreak{}\textit{m}}, \texttt{\textit{n}:\textit{m}} and
+  \texttt{\textit{n}\_\allowbreak{}\textit{m}}. Without \texttt{var anyangle 1}, non-Manhattan shapes become
+  rectangle strips (an approximation). \\
+DXF & \texttt{decl design d = f.dxf}: every DXF layer becomes an exact any-angle layer
+  \texttt{L\textit{n}\_\allowbreak{}D\textit{m}}; curves are flattened to a chord sagitta of at most
+  \texttt{MAGPARSER\_\allowbreak{}DXF\_\allowbreak{}TOL} dbu; loops keep their nesting orientation, so clockwise holes
+  subtract. Loading a DXF turns the any-angle engine on for the rest of the run. \\
+\bottomrule
+\end{longtable}
+\end{center}
+
+\paragraph{Hierarchical inputs.} \texttt{decl design} flattens a hierarchical GDSII/OASIS file
+from its top cells. \texttt{decl hierdesign d = LIB1.oas LIB2.oas TOP.oas} flattens the last
+file and resolves its cell references through the earlier library files (for example a
+wrapper file that only places cells of a library). \texttt{decl arraydesign} builds such a
+wrapper itself (Section~\ref{sec:ug-decl}).
+
+\paragraph{Layer limit.} Only the first \texttt{max\_layers} layer/datatype pairs of a design are
+loaded; the others are counted and reported in a \texttt{WARNING} table. Raise the second
+command-line argument if a layer you need is missing.
+
+\paragraph{Memory.} By default layers are kept in a compact Morton-coded form
+(\texttt{MAGPARSER\_\allowbreak{}COMPACT\_\allowbreak{}LAYERS}, on by default) and expanded only when an operation needs
+them; the expanded working set is kept under \texttt{MAGPARSER\_\allowbreak{}COMPACT\_\allowbreak{}BUDGET\_\allowbreak{}GB} (default
+16~GB) by compacting the expanded layer whose next use in the program is farthest away. With
+\texttt{var dag\_gc 1} (the default) an input design loads only the layers that the program
+references, and each layer is freed after its last use.
+
+\section{Outputs}\label{sec:ug-outputs}
+
+\subsection{\texttt{flush} and output databases}
+
+\texttt{flush} writes every database declared with \texttt{decl output}:
+
+\begin{itemize}
+  \item \textbf{A \texttt{.mag} template.} The output \texttt{.mag} file must exist before the run:
+    it lists the output layers and the file each one is written to, for example
+\begin{lstlisting}[style=ctrstyle]
+magic
+tech sky130A
+timestamp 0
+<< gate >>
+KLBIN MW_4x4_gate_L1000_D10.bin
+<< met1 >>
+KLBIN met1_L68_D20.oas
+<< end >>
+\end{lstlisting}
+    The program then computes \texttt{o1:gate} and \texttt{o1:met1}. Each layer is written according
+    to the extension of its file: \texttt{.bin} (KLBIN), \texttt{.snap} (compressed) or
+    \texttt{.oas} (a one-layer OASIS file with per-polygon properties; the layer/datatype comes from
+    the file name, then from the layer name). Layers that are not in the template get a backing
+    name without one of these extensions and cannot be flushed.
+  \item \textbf{An OASIS output database.} \texttt{decl output o = results.oas} writes all non-empty
+    layers of \texttt{o} into one OASIS file, cell name = the database handle. The layer/datatype of
+    each layer comes from its name (\texttt{L68\_20}, \texttt{68:20},
+    \texttt{\dots\_\allowbreak{}L68\_\allowbreak{}D20\dots}), else from its backing file name, else the layer index and
+    datatype 0 (with a warning).
+\end{itemize}
+
+With \texttt{var temporary\_\allowbreak{}layers 2}, \texttt{flush} also writes memory databases to their
+backing files in \texttt{temp\_folder}. With liveness GC on, a layer of an output database whose
+file has a \texttt{.bin}, \texttt{.oas} or \texttt{.snap} extension is written as soon as the
+program has passed its last use, if the program contains a \texttt{flush}.
+
+\subsection{\texttt{exec oasout}}\label{sec:ug-oasout}
+
+\texttt{exec oasout} writes SEMI P39 OASIS with the per-polygon properties of
+Chapter~\ref{ch:ug-fascl}. It works on any database and on any-angle layers.
+
+\begin{lstlisting}[style=ctrstyle]
+exec oasout d1:met1 met1.oas               # one layer; L/D from the name or file name, else 1/0
+exec oasout d1:met1 met1.oas 68 20         # one layer, explicit layer and datatype
+exec oasout o out.oas                      # every non-empty layer of database o
+exec oasout o out.oas gate=100:0 sd=101:0  # explicit mapping (name=L:D, name=L/D or name L D)
+\end{lstlisting}
+
+\paragraph{Block form.}\label{sec:ug-oasout-block} When the line contains \texttt{[} without a
+closing \texttt{]}, the following lines up to the line with \texttt{]} are mapping lines (blank
+lines and \texttt{\#} comments allowed). This form has no line-length limit and suits designs
+with thousands of layers:
+
+\begin{lstlisting}[style=ctrstyle]
+exec oasout o out.oas [
+  diff_or_poly=100:0
+  diff_and_poly=101:0
+  diff_not_poly=102:0
+]
+\end{lstlisting}
+
+A duplicate layer name or a duplicate layer/datatype in the mapping is an error, and so is a
+mapped name that is not found among the non-empty layers of the database. The cell name is the
+database handle (or \texttt{TOP}). For a database that is not an input design, each layer is
+freed once it has been written.
+
+\paragraph{Whole-database output and liveness GC.} The whole-database forms do not name the
+individual layers, so the liveness scan does not see them as uses. With \texttt{var dag\_gc 1}
+(the default) a layer of a memory database has already been freed if its last explicit use came
+earlier. Write such layers one by one (\texttt{exec oasout db:layer \dots}), or set
+\texttt{var dag\_gc 0} for the program.
+
+\paragraph{Encoding.} Every polygon is one element: a \texttt{RECTANGLE} or a Manhattan
+\texttt{POLYGON} traced from the healed boxes, with holes joined to the outer contour by
+zero-width cuts; any-angle polygons are written exactly. Each element is followed by one
+\texttt{PROPERTY} record per property. Polygons with the same shape and the same properties are
+grouped into OASIS repetitions; the cell body is deflated into \texttt{CBLOCK}s; strict mode
+writes the name tables and table offsets. The \texttt{var oasis\_*} options of
+Section~\ref{sec:ug-var} switch these features.
+
+\subsection{Other outputs}
+
+\begin{itemize}
+  \item \texttt{exec propdump db:layer file.csv} writes the property table:
+    \texttt{ordinal,\allowbreak{}id,\allowbreak{}nboxes,\allowbreak{}area,\allowbreak{}x1,\allowbreak{}y1,\allowbreak{}x2,\allowbreak{}y2,\allowbreak{}\textit{properties}} (Chapter~\ref{ch:ug-fascl}).
+  \item \texttt{exec defcheck} report files \texttt{\textit{prefix}\_\allowbreak{}opens.csv},
+    \texttt{\_shorts.csv}, \texttt{\_misses.csv}, \texttt{\_names.csv}; \texttt{exec netxcheck}
+    error markers in an OASIS file (layer 1000).
+  \item Log lines: \texttt{MEASURE}, \texttt{COUNT}, \texttt{AREA}, \texttt{BBOX},
+    \texttt{LAYER\_DIGEST}, \texttt{DEFCHECK RESULT}, timing lines.
+  \item Temporary files: the m4-expanded CTR in \texttt{/\allowbreak{}tmp/\allowbreak{}MAGPARSER/\allowbreak{}} (deleted at the end),
+    and spilled layers in \texttt{temp\_folder}. Directories named \texttt{MTL\_TEMP\_*} in
+    \texttt{src/} are left over from the \texttt{mkTempFolder} macro.
+\end{itemize}
+
+\section{Database tools (\texttt{src/db})}\label{sec:ug-dbtools}
+
+\texttt{make -C src/\allowbreak{}db} builds the library and the following command-line tools (one tool can be
+built alone, e.g.\ \texttt{make -C src/\allowbreak{}db db\_\allowbreak{}oas\_\allowbreak{}stats}). The usage lines are those the tools
+print.
+
+\begin{center}
+\small
+\begin{longtable}{@{}>{\raggedright\arraybackslash}p{5.8cm}>{\raggedright\arraybackslash}p{9.0cm}@{}}
+\toprule
+\textbf{Tool and usage} & \textbf{Purpose} \\
+\midrule
+\endhead
+\texttt{db\_\allowbreak{}oas\_\allowbreak{}stats [--flat|--no-flat] file.gds|file.oas} & Line-oriented statistics:
+  \texttt{FILE}, \texttt{FORMAT}, \texttt{UNITS\_\allowbreak{}PER\_\allowbreak{}MICRON}, \texttt{TOP}, \texttt{EXTENT}, one
+  \texttt{LAYER \textit{l d name count bbox}} line per layer, \texttt{TEXT}, \texttt{PROPERTY},
+  \texttt{END}. \\
+\texttt{oas\_\allowbreak{}stats\_\allowbreak{}to\_\allowbreak{}ctr.py \textit{stats} --design \textit{file.oas} [-o \textit{out.ctr}]
+  [--out-mag \textit{name}]} & Turns \texttt{db\_\allowbreak{}oas\_\allowbreak{}stats} output (or \texttt{-} for standard input)
+  into a self-checking \texttt{hierdesign} CTR: Booleans, identities with \texttt{ASSERT\_ZERO},
+  morphology, selectors and edge selectors. \\
+\texttt{bin2oas in.mag out.oas} or \texttt{bin2oas out.oas L:D file.bin \dots} & Writes the KLBIN
+  layers named in a \texttt{.mag} as one flat, strict, compact OASIS cell (options
+  \texttt{--rep-min}, \texttt{--cblock-mb}, \texttt{--no-rep}, \texttt{--grid}, \texttt{--dedup},
+  \texttt{--cell}, \texttt{--tile}, \dots). \\
+\texttt{db\_\allowbreak{}oasinfo [--verify-strict] file.oas} & Reads only the OASIS name tables: unit, top cell,
+  layer names, cell offsets and bounding boxes. \\
+\texttt{db\_extent}, \texttt{db\_\allowbreak{}hier\_\allowbreak{}extent \textit{file} [top]},
+  \texttt{db\_\allowbreak{}extent\_\allowbreak{}by\_\allowbreak{}cell\_\allowbreak{}layer}, \texttt{db\_hierarchy}, \texttt{db\_propnames} & Extents,
+  hierarchy and property names of a GDSII/OASIS file. \\
+\texttt{db\_\allowbreak{}roundtrip convert in out [--no-rep] [--no-strict] [--no-cblock] [--independent]
+  [--checksum]} & Re-encodes GDSII or OASIS through the in-memory model. \\
+\texttt{db\_\allowbreak{}rotcheck [--mode poly|box] [--angle A] BASE ROTATED} & Checks that the flattened shapes
+  of a rotated file equal those of the base file rotated by $A$ (rotation regression). \\
+\texttt{db\_\allowbreak{}dxf2oas IN.dxf [OUT.oas] [--tol dbu] [--dbu um] [--unit um] [--layermap f] [--curvi OUT]
+  [--loops OUT]} & DXF to OASIS through the DXF reader used by \texttt{MAGPARSER}. \\
+\texttt{db\_\allowbreak{}mvi build|info|check|bench file.oas} & Builds and tests the \texttt{.mvi} sidecar index
+  used by MAGVIEWER. \\
+\texttt{db\_\allowbreak{}oasis\_\allowbreak{}selftest OUTDIR} & OASIS conformance self-test (codec, CRC, every record type). \\
+\texttt{db\_\allowbreak{}defcheck [--lef F]\dots{} [--stack SPEC] [--top CELL] design.def[.gz] layout.\{oas,gds\}}
+  & Layout versus DEF: die area, components, routing probes, per-layer XOR, LEF pins. \\
+\texttt{db\_\allowbreak{}def2oas [--lef F]\dots{} [--cells lib]\dots{} \dots{} design.def[.gz] out.oas} & DEF to
+  hierarchical OASIS with component names and DEF properties (one-way). \\
+\texttt{db\_\allowbreak{}def2oasis in.def[.gz] out.oas --lef \dots{} --cells lib.gds --map \textit{map}} and
+  \texttt{db\_\allowbreak{}oasis2def in.oas out.def [--lef-dir DIR]} & Lossless LEF/DEF $\leftrightarrow$ OASIS
+  data lake (schema in \texttt{src/\allowbreak{}db/\allowbreak{}DEF\_\allowbreak{}OASIS\_\allowbreak{}SCHEMA.md}). \\
+\texttt{db\_\allowbreak{}netxcheck in.oas [errors.oas] [--csv f] [--max-per-pair N] [--max N] [--lines N]} &
+  Geometric nets of a data lake against its net properties; exit 0 clean, 1 errors, 2 failure. \\
+\texttt{MPW\_\allowbreak{}MERGE [--verify] -o out.oas [--report f] [--json f] --dir DIR} & Merges the per-slot
+  OASIS files of an MPW shuttle with scribe lanes and content-hash cell sharing. \\
+\bottomrule
+\end{longtable}
+\end{center}
+
+\section{DEF2OASIS data lakes and the net cross-check}\label{sec:ug-datalake}
+
+\texttt{db\_def2oasis} turns a DEF, its LEFs and the library GDS into one OASIS file that keeps
+every LEF/DEF statement as a typed property; \texttt{db\_oasis2def} rebuilds the DEF and LEFs.
+Every such file carries the global file property \texttt{DEF2OASIS} (schema version, writer,
+design, \dots). \texttt{MAGPARSER} recognizes these files and checks connectivity against them:
+
+\begin{lstlisting}[style=ctrstyle]
+decl design bs = mkBubblesort.oas
+var netxcheck 1                          # 0 off, 1 report (default), strict: stop on errors
+CONNECT STACK SKY130 bs                  # prints DEFCHECK and NETXCHECK results
+exec netxcheck bs bs_errors.oas csv=bs_errors.csv
+exec defcheck bs:met1 self bsd           # the db's own file in place of the DEF
+\end{lstlisting}
+
+\begin{itemize}
+  \item After a \texttt{CONNECT} on layers of a data lake, the extracted nets are checked against
+    the file's own net properties (as \texttt{exec defcheck} with the file as the DEF), then by
+    the shape-level check of \texttt{db/\allowbreak{}net\_\allowbreak{}xcheck.cpp}.
+  \item \texttt{exec netxcheck \textit{db} [\textit{errors.oas}|-] [csv=\textit{f}] [strict]}
+    runs the shape-level check alone. Shorts are marked at the overlap of the two shapes, with
+    both net names; opens piece by piece, with the gap. The markers go to layer 1000 of
+    \texttt{\textit{errors.oas}} (default \texttt{\textit{db}\_\allowbreak{}netxcheck.oas}, \texttt{-} for none)
+    with a \texttt{NETX\_ERROR} property. \texttt{strict} makes shorts, opens and pin conflicts an
+    error. The database must have been read from a DEF2OASIS file.
+  \item \texttt{exec defcheck \textit{db:layer} self} uses the database's own file as the DEF.
+  \item View the markers with \texttt{MAGVIEWER.exe design.oas --errors errors.oas}.
+\end{itemize}
+
+\section{Environment variables}\label{sec:ug-env}
+
+The following \texttt{MAGPARSER\_*} variables are read by the Fortran sources
+(\texttt{src/*.f90}). A boolean variable is on when it is set to a value that does not start
+with \texttt{0}, unless stated otherwise. Most are debugging or tuning switches; the ones a
+user normally needs are \texttt{MAGPARSER\_\allowbreak{}LAYER\_\allowbreak{}DIGEST}, \texttt{MAGPARSER\_\allowbreak{}PHASE\_\allowbreak{}TIMERS},
+\texttt{MAGPARSER\_\allowbreak{}TRS\_\allowbreak{}RULES}, \texttt{MAGPARSER\_\allowbreak{}ANYANGLE} and
+\texttt{MAGPARSER\_\allowbreak{}COMPACT\_\allowbreak{}BUDGET\_\allowbreak{}GB}.
+
+\begin{center}
+\footnotesize
+\begin{longtable}{@{}>{\raggedright\arraybackslash}p{5.6cm}>{\raggedright\arraybackslash}p{9.2cm}@{}}
+\toprule
+\textbf{Variable} & \textbf{Meaning (source file)} \\
+\midrule
+\endhead
+\multicolumn{2}{@{}l}{\textit{Run control and diagnostics}} \\
+\texttt{MAGPARSER\_\allowbreak{}LAYER\_\allowbreak{}DIGEST} & Print an order-independent digest of every \texttt{exec run}
+  result (\texttt{controlparser.f90}). \\
+\texttt{MAGPARSER\_\allowbreak{}PHASE\_\allowbreak{}TIMERS} & Announce each operation before it runs and print a wall-clock
+  phase table at the end (\texttt{systeminfo.f90}, \texttt{profiler.f90}). \\
+\texttt{MAGPARSER\_\allowbreak{}MEM\_\allowbreak{}REPORT} & Per-line memory census of all layers (\texttt{MEMREPORT}
+  lines). \\
+\texttt{MAGPARSER\_\allowbreak{}TRS\_\allowbreak{}RULES} & Rules file of the TRS optimizer (\texttt{trs\_\allowbreak{}optimizer.f90}). \\
+\texttt{MAGPARSER\_\allowbreak{}DAG\_\allowbreak{}GC} & \texttt{0} disables liveness-based freeing and filtered loading
+  (default on). \\
+\texttt{MAGPARSER\_\allowbreak{}RPC\_\allowbreak{}TOKEN} & Token for \texttt{--rpc-serve} mode (\texttt{rpc\_\allowbreak{}server.f90}). \\
+\texttt{MAGPARSER\_\allowbreak{}CONTROL\_\allowbreak{}SELFTEST\_\allowbreak{}TREE} & If set (any value), self-test every R-tree after it is
+  built (\texttt{magparser.f90}). \\
+\midrule
+\multicolumn{2}{@{}l}{\textit{Memory, compact layers and loading}} \\
+\texttt{MAGPARSER\_\allowbreak{}COMPACT\_\allowbreak{}LAYERS} & Compact layer storage; default on, \texttt{0} disables
+  (\texttt{design.f90}). \\
+\texttt{MAGPARSER\_\allowbreak{}COMPACT\_\allowbreak{}BUDGET\_\allowbreak{}GB} & Budget for expanded layers, default 16
+  (\texttt{controlparser.f90}); idle trapezoid layers are also moved to a cold form above it. \\
+\texttt{MAGPARSER\_\allowbreak{}ENTROPY\_\allowbreak{}BUDGET\_\allowbreak{}GB} & At-rest budget for compact layers in computable form,
+  default 2; negative disables the entropy tier. \\
+\texttt{MAGPARSER\_\allowbreak{}ENTROPY\_\allowbreak{}LEVEL}, \texttt{MAGPARSER\_\allowbreak{}ENTROPY\_\allowbreak{}PAGE} & zstd level (default 3) and
+  page size in blocks (default 256) of the entropy tier (\texttt{compact\_\allowbreak{}entropy.f90}). \\
+\texttt{MAGPARSER\_\allowbreak{}TC\_\allowbreak{}LEVEL} & zstd level of cold trapezoid layers, default 1
+  (\texttt{trap\_\allowbreak{}compact.f90}). \\
+\texttt{MAGPARSER\_\allowbreak{}COMPACT\_\allowbreak{}FORCE\_\allowbreak{}WIDE} & Testing: use the wide compact layout for every layer. \\
+\texttt{MAGPARSER\_\allowbreak{}STREAM\_\allowbreak{}LOAD} & \texttt{0} reads every KLBIN layer at load time instead of
+  deferring it (\texttt{magparser.f90}). \\
+\texttt{MAGPARSER\_\allowbreak{}OASIS\_\allowbreak{}STREAM} & \texttt{0} disables direct streaming of flat OASIS files
+  (\texttt{layoutdb\_\allowbreak{}loader.f90}). \\
+\texttt{MAGPARSER\_\allowbreak{}STREAM\_\allowbreak{}PART\_\allowbreak{}BOXES} & Part size of streaming compaction, default 0 (off). \\
+\midrule
+\multicolumn{2}{@{}l}{\textit{Banded execution}} \\
+\texttt{MAGPARSER\_\allowbreak{}BAND\_\allowbreak{}BOXES} & Input boxes per band, default 48M; \texttt{0} disables banding
+  (\texttt{band\_\allowbreak{}exec.f90}). \\
+\texttt{MAGPARSER\_\allowbreak{}BAND\_\allowbreak{}MERGE\_\allowbreak{}MAX} & Banded outputs above this many boxes stay multi-part,
+  default 400M. \\
+\texttt{MAGPARSER\_\allowbreak{}BAND\_\allowbreak{}HEAL\_\allowbreak{}ONCE} & Heal-once behaviour of banded operations (default 1). \\
+\texttt{MAGPARSER\_\allowbreak{}ORBIT}, \texttt{MAGPARSER\_\allowbreak{}ORBIT\_\allowbreak{}MIN\_\allowbreak{}BOXES} & Experimental orbit execution of
+  selectors on arrayed data (off by default; minimum size default 4M boxes). \\
+\midrule
+\multicolumn{2}{@{}l}{\textit{Manhattan kernels and GPU}} \\
+\texttt{MAGPARSER\_\allowbreak{}KERNEL\_\allowbreak{}IMPL} & \texttt{omp} (default), \texttt{native} or \texttt{serial}
+  implementation of the PNum connected-component kernel (\texttt{pnum\_cc.f90}) and related
+  kernels. \\
+\texttt{MAGPARSER\_\allowbreak{}CONTROL\_\allowbreak{}PREPROCESS\_\allowbreak{}LAYER\_\allowbreak{}BY\_\allowbreak{}POLYGON} & If set, heal layers polygon by
+  polygon instead of by scanline (\texttt{design.f90}). \\
+\texttt{MAGPARSER\_\allowbreak{}SL\_\allowbreak{}HEAL} & Restore the serial scanline heal for all layer sizes. \\
+\texttt{MAGPARSER\_\allowbreak{}OR\_\allowbreak{}VIA\_\allowbreak{}NOT}, \texttt{MAGPARSER\_\allowbreak{}XOR\_\allowbreak{}VIA\_\allowbreak{}NOT} & Experimental: compute OR as
+  $A\cup(B\setminus A)$ and XOR as $(A\setminus B)\cup(B\setminus A)$
+  (\texttt{design\_\allowbreak{}impl.f90}). \\
+\texttt{MAGPARSER\_\allowbreak{}NOT\_\allowbreak{}GPU\_\allowbreak{}BIG} & \texttt{64} or \texttt{256}: budget of an optional second GPU
+  NOT pass (default off; \texttt{interaction.f90}). \\
+\texttt{MAGPARSER\_\allowbreak{}PRESORT\_\allowbreak{}GPU} & Morton-presort large result layers on the device (default
+  on). \\
+\texttt{MAGPARSER\_\allowbreak{}GPU\_\allowbreak{}SORT}, \texttt{MAGPARSER\_\allowbreak{}GPU\_\allowbreak{}SORT\_\allowbreak{}MIN} & \texttt{0} forces host sorts;
+  minimum size for device sorts (default 65536) (\texttt{gpu\_\allowbreak{}morton.cu}). \\
+\texttt{MAGPARSER\_\allowbreak{}GPU\_\allowbreak{}RESIDENCY} & \texttt{0} disables the GPU residency registry (per-call
+  maps only) (\texttt{device\_\allowbreak{}registry.f90}). \\
+\texttt{MAGPARSER\_\allowbreak{}GPU\_\allowbreak{}RESIDENCY\_\allowbreak{}CHECK} & Compare reused device buffers with the host copy. \\
+\texttt{MAGPARSER\_\allowbreak{}GPU\_\allowbreak{}RESIDENCY\_\allowbreak{}STATS} & Print upload and reuse statistics at the end. \\
+\texttt{MAGPARSER\_\allowbreak{}GPU\_\allowbreak{}MEM\_\allowbreak{}BUDGET} & Device memory the registry may hold, in GB (default
+  $\min$(40\% of free, 8~GB)). \\
+\texttt{MAGPARSER\_\allowbreak{}DUMP\_\allowbreak{}KERNEL\_\allowbreak{}INPUTS}, \texttt{MAGPARSER\_\allowbreak{}DUMP\_\allowbreak{}MAX} & Write the inputs of the
+  hot kernels to a directory for \texttt{bench\_\allowbreak{}kernels.exe} (\texttt{kernel\_\allowbreak{}dump.f90}). \\
+\midrule
+\multicolumn{2}{@{}l}{\textit{Any-angle engine (Chapter~\ref{ch:ug-anyangle})}} \\
+\texttt{MAGPARSER\_\allowbreak{}ANYANGLE} & Same as \texttt{var anyangle 1}. \\
+\texttt{MAGPARSER\_\allowbreak{}FORCE\_\allowbreak{}TRAP} & Testing: send Manhattan Booleans and \texttt{CONNECT} through the
+  trapezoid engine as well. \\
+\texttt{MAGPARSER\_\allowbreak{}MORPH\_\allowbreak{}FUSE\_\allowbreak{}K} & Refinement factor of fused \texttt{OVERUNDER}/\texttt{UNDEROVER}
+  (default 1024). \\
+\texttt{MAGPARSER\_\allowbreak{}TRAP\_\allowbreak{}SEAM\_\allowbreak{}GRID}, \texttt{MAGPARSER\_\allowbreak{}TRAP\_\allowbreak{}BAND\_\allowbreak{}ROWS},
+  \texttt{MAGPARSER\_\allowbreak{}TRAP\_\allowbreak{}BAND\_\allowbreak{}CHECK} & Band-local snap rounding: seam rows every $G$ dbu, bands of
+  $m\cdot G$ rows, and a check against the one-pass result. \\
+\texttt{MAGPARSER\_\allowbreak{}TRAP\_\allowbreak{}GPU}, \texttt{MAGPARSER\_\allowbreak{}TRAP\_\allowbreak{}GPU\_\allowbreak{}MIN}, \texttt{MAGPARSER\_\allowbreak{}TRAP\_\allowbreak{}GPU\_\allowbreak{}CHECK},
+  \texttt{MAGPARSER\_\allowbreak{}TRAP\_\allowbreak{}GPU\_\allowbreak{}PROFILE} & GPU snap rounding: force CPU (0) or GPU (1), size threshold,
+  compare both, profile (\texttt{trap\_\allowbreak{}merge.f90}). \\
+\texttt{MAGPARSER\_\allowbreak{}MULTI\_\allowbreak{}SWEEP}, \texttt{MAGPARSER\_\allowbreak{}STITCH\_\allowbreak{}ALL},
+  \texttt{MAGPARSER\_\allowbreak{}BAND\_\allowbreak{}SWEEP\_\allowbreak{}BANDS}, \texttt{MAGPARSER\_\allowbreak{}SWEEP\_\allowbreak{}PROFILE} & Sweep variants and
+  profiling of the trapezoid sweep. \\
+\texttt{MAGPARSER\_\allowbreak{}AA\_\allowbreak{}PROFILE} & Per-phase timing of every any-angle Boolean. \\
+\texttt{MAGPARSER\_\allowbreak{}AA\_\allowbreak{}POLYCACHE} & \texttt{0} disables the cache of exact polygons of any-angle
+  operands. \\
+\texttt{MAGPARSER\_\allowbreak{}OAS\_\allowbreak{}LOOPS} & Testing: write the exact boundary loops of a layer to OASIS (outer
+  loops on datatype $D$, holes on $D+1$) (\texttt{prop\_\allowbreak{}oasis.f90}). \\
+\texttt{MAGPARSER\_\allowbreak{}DXF\_\allowbreak{}TOL}, \texttt{MAGPARSER\_\allowbreak{}DXF\_\allowbreak{}DBU}, \texttt{MAGPARSER\_\allowbreak{}DXF\_\allowbreak{}UNIT},
+  \texttt{MAGPARSER\_\allowbreak{}DXF\_\allowbreak{}LAYERMAP} & DXF loading: chord sagitta in dbu (default 1), database unit in
+  \textmu m (default 0.001), drawing unit override, and a \texttt{NAME L D} layer map. \\
+\texttt{MAGPARSER\_\allowbreak{}RICT\_\allowbreak{}BANDS}, \texttt{MAGPARSER\_\allowbreak{}RICT\_\allowbreak{}CHECK}, \texttt{MAGPARSER\_\allowbreak{}RICT\_\allowbreak{}MEM} & RICT
+  kernel bands (default 8 per thread), brute-force checks and memory profile (\texttt{rict.f90};
+  used by \texttt{RICTCMP.exe}). \\
+\texttt{MAGPARSER\_\allowbreak{}DEDUP\_\allowbreak{}COLMAP}, \texttt{MAGPARSER\_\allowbreak{}DEDUP\_\allowbreak{}DEBUG}, \texttt{MAGPARSER\_\allowbreak{}DEDUP\_\allowbreak{}PROF},
+  \texttt{MAGPARSER\_\allowbreak{}DIGEST\_\allowbreak{}GPU} & Trapezoid deduplication store and memo digest
+  (\texttt{trap\_\allowbreak{}dedup.f90}, \texttt{repl\_\allowbreak{}trap.f90}; used by \texttt{TRAPCENSUS.exe}). \\
+\bottomrule
+\end{longtable}
+\end{center}
+
+\texttt{MAGPARSER\_\allowbreak{}OFFLOAD} and \texttt{MAGPARSER\_\allowbreak{}APU} also appear in the sources, but they are
+preprocessor macros set by the makefiles, not environment variables.
+
+\paragraph{OpenMP variables.} \texttt{OMP\_\allowbreak{}TARGET\_\allowbreak{}OFFLOAD=MANDATORY|DISABLED} selects the GPU or
+CPU paths of an offload build; \texttt{OMP\_\allowbreak{}NUM\_\allowbreak{}THREADS}, \texttt{OMP\_\allowbreak{}PROC\_\allowbreak{}BIND} and
+\texttt{OMP\_PLACES} control the host threads (\texttt{run\_\allowbreak{}magparser.sh} sets them); on macOS
+\texttt{OMP\_\allowbreak{}STACKSIZE=1G} is needed.
