@@ -50,7 +50,7 @@ module TrapezoidModule
   public :: side_x_cmp, side_equal
   public :: trap_make, trap_from_box_coords, trap_is_box, trap_mbr, trap_clip_y, trap_valid
   public :: trap_less, trap_equal, trap_hash, trap_area2, trap_sort, trap_overlap_positive, trap_contact
-  public :: SlopeTab, stab_init, stab_add, slope_key
+  public :: SlopeTab, stab_init, stab_add, stab_clear, slope_key
 
   !> Slope -> accumulated numerator table (trap_area2).
   type :: SlopeTab
@@ -58,6 +58,7 @@ module TrapezoidModule
      integer(int64), allocatable :: key(:), dy(:)
      type(i128), allocatable :: acc(:)
      logical, allocatable :: used(:)
+     integer(int64), allocatable :: slot(:)          !< slot(1:n): occupied slots, insertion order
   end type SlopeTab
 
 contains
@@ -615,33 +616,46 @@ contains
     type(SlopeTab), intent(inout) :: T
     integer(int64), intent(in) :: cap
     if (allocated(T%key)) deallocate(T%key, T%dy, T%acc, T%used)
+    if (allocated(T%slot)) deallocate(T%slot)
     T%cap = cap; T%n = 0
-    allocate(T%key(cap), T%dy(cap), T%acc(cap), T%used(cap))
+    allocate(T%key(cap), T%dy(cap), T%acc(cap), T%used(cap), T%slot(cap))
     T%used = .false.
   end subroutine stab_init
+
+  !> Empty T in O(n): clear only the occupied slots (a table grown by one polygon with many
+  !> slopes must not make every later polygon pay O(cap)).
+  subroutine stab_clear(T)
+    type(SlopeTab), intent(inout) :: T
+    integer(int64) :: j
+    do j = 1, T%n
+       T%used(T%slot(j)) = .false.
+    end do
+    T%n = 0
+  end subroutine stab_clear
 
   !> T(k) += v (dy is stored with a new key).
   subroutine stab_add(T, k, dy, v)
     type(SlopeTab), intent(inout) :: T
     integer(int64), intent(in) :: k, dy
     type(i128), intent(in) :: v
-    integer(int64) :: s, m, oc
-    integer(int64), allocatable :: ok(:), od(:)
+    integer(int64) :: s, m, oc, j
+    integer(int64), allocatable :: ok(:), od(:), osl(:)
     type(i128), allocatable :: oa(:)
     logical, allocatable :: ou(:)
     if (2*(T%n + 1) > T%cap) then
        call move_alloc(T%key, ok); call move_alloc(T%dy, od); call move_alloc(T%acc, oa)
        call move_alloc(T%used, ou)
+       call move_alloc(T%slot, osl)
        oc = T%cap; T%cap = 2*T%cap
-       allocate(T%key(T%cap), T%dy(T%cap), T%acc(T%cap), T%used(T%cap))
+       allocate(T%key(T%cap), T%dy(T%cap), T%acc(T%cap), T%used(T%cap), T%slot(T%cap))
        T%used = .false.
-       do m = 1, oc
-          if (.not. ou(m)) cycle
+       do j = 1, T%n                                ! re-insert in insertion order
+          m = osl(j)
           s = iand(mix(ok(m)), T%cap - 1) + 1
           do while (T%used(s))
              s = iand(s, T%cap - 1) + 1
           end do
-          T%used(s) = .true.; T%key(s) = ok(m); T%dy(s) = od(m); T%acc(s) = oa(m)
+          T%used(s) = .true.; T%key(s) = ok(m); T%dy(s) = od(m); T%acc(s) = oa(m); T%slot(j) = s
        end do
     end if
     s = iand(mix(k), T%cap - 1) + 1
@@ -652,6 +666,7 @@ contains
        s = iand(s, T%cap - 1) + 1
     end do
     T%used(s) = .true.; T%key(s) = k; T%dy(s) = dy; T%acc(s) = v; T%n = T%n + 1
+    T%slot(T%n) = s
   end subroutine stab_add
 
   pure integer(int64) function mix(a) result(z)
