@@ -10,6 +10,10 @@
 #include <cstdlib>
 #include <cstring>
 #include <vector>
+#include <new>
+#include <exception>
+#include <stdexcept>
+#include <cstdio>
 
 namespace bp = boost::polygon;
 typedef bp::polygon_90_set_data<coord_t> Polygon90Set;
@@ -40,15 +44,31 @@ namespace boost { namespace polygon {
     };
   }} // namespace boost::polygon
 
+// Error reporting across the C boundary: no C++ exception may reach Fortran (it would call
+// std::terminate). Every entry point catches everything, returns NULL / outN = 0, sets *status
+// (BOOSTPOLY_*) and leaves a message for BoostPolygonLastError() (per thread).
+namespace {
+  thread_local char g_last_error[256] = "";
+  void set_error(int* status, int code, const char* what) {
+    if (status) *status = code;
+    std::snprintf(g_last_error, sizeof(g_last_error), "%s", what ? what : "unknown error");
+  }
+}
+
 extern "C" {
+
+  const char* BoostPolygonLastError(void) {
+    return g_last_error;
+  }
 
   void FreeBoostPolygonBuffer(struct c_box* ptr) {
     std::free(ptr);
   }
 
-  struct c_box* PerformBoostPolygonMergeAlloc(const struct c_box* input,
-                                              unsigned long N,
-                                              unsigned long* outN)
+  static struct c_box* merge_alloc_impl(const struct c_box* input,
+                                        unsigned long N,
+                                        unsigned long* outN,
+                                        int* status)
   {
     if (N == 0 || input == nullptr) {
       *outN = 0;
@@ -72,6 +92,8 @@ extern "C" {
 
     struct c_box* out_buf = static_cast<struct c_box*>(std::malloc(count * sizeof(struct c_box)));
     if (out_buf == nullptr) {
+      set_error(status, BOOSTPOLY_ENOMEM, "Boost.Polygon merge: output buffer allocation failed");
+      *outN = 0;
       return nullptr;
     }
     for (size_t i = 0; i < count; ++i) {
@@ -83,12 +105,31 @@ extern "C" {
     return out_buf;
   }
 
+  struct c_box* PerformBoostPolygonMergeAlloc(const struct c_box* input,
+                                              unsigned long N,
+                                              unsigned long* outN,
+                                              int* status)
+  {
+    if (status) *status = BOOSTPOLY_OK;
+    try {
+      return merge_alloc_impl(input, N, outN, status);
+    } catch (const std::bad_alloc&) {
+      set_error(status, BOOSTPOLY_ENOMEM, "Boost.Polygon merge: out of memory");
+    } catch (const std::exception& e) {
+      set_error(status, BOOSTPOLY_EXCEPTION, e.what());
+    } catch (...) {
+      set_error(status, BOOSTPOLY_EXCEPTION, "Boost.Polygon merge: unknown C++ exception");
+    }
+    if (outN) *outN = 0;
+    return nullptr;
+  }
+
   void PerformBoostPolygonMerge(const struct c_box* input,
 				unsigned long N,
 				struct c_box* output,
 				unsigned long* outN)
   {
-    struct c_box* buf = PerformBoostPolygonMergeAlloc(input, N, outN);
+    struct c_box* buf = PerformBoostPolygonMergeAlloc(input, N, outN, nullptr);
     if (buf != nullptr) {
       if (output != nullptr && *outN > 0) {
         std::memcpy(output, buf, (*outN) * sizeof(struct c_box));
@@ -97,17 +138,23 @@ extern "C" {
     }
   }
 
+  // Every output rectangle is cut into tiles of at most 100000 x 100000 dbu. This is kept on
+  // purpose although it is not needed for correctness: the regression digests
+  // (MAGPARSER_LAYER_DIGEST: n, hsum, hxor) and box counts of every Boost-based op (^, !, XOR,
+  // SIZE, MERGE, ANDNOT, the frame kernels) depend on this decomposition. Removing it would
+  // change those digests without changing any region (same area, XOR = 0).
   static const int64_t K_MAXIMUM_WIDTH  = 100000;
   static const int64_t K_MAXIMUM_HEIGHT = 100000;
   typedef bp::rectangle_data<coord_t> Rectangle;
 
-  struct c_box* PerformBoostPolygonOperationAlloc(const struct c_box* input_A,
-                                                  unsigned long AN,
-                                                  const struct c_box* input_B,
-                                                  unsigned long BN,
-                                                  unsigned long* outN,
-                                                  unsigned long control_parameter,
-                                                  long control_value)
+  static struct c_box* operation_alloc_impl(const struct c_box* input_A,
+                                            unsigned long AN,
+                                            const struct c_box* input_B,
+                                            unsigned long BN,
+                                            unsigned long* outN,
+                                            unsigned long control_parameter,
+                                            long control_value,
+                                            int* status)
   {
     using namespace boost::polygon::operators;
     if ((AN == 0) && (BN == 0)) {
@@ -156,6 +203,7 @@ extern "C" {
       }
       default:
         *outN = 0;
+        set_error(status, BOOSTPOLY_EINVAL, "Boost.Polygon operation: unknown control parameter");
         return nullptr;
       }
       // set2 (if any) is already destroyed here, freeing its memory before extraction.
@@ -185,6 +233,8 @@ extern "C" {
     // Pass 2: allocate exact output buffer and tile directly into it
     struct c_box* out_buf = static_cast<struct c_box*>(std::malloc(total_out * sizeof(struct c_box)));
     if (out_buf == nullptr) {
+      set_error(status, BOOSTPOLY_ENOMEM, "Boost.Polygon operation: output buffer allocation failed");
+      *outN = 0;
       return nullptr;
     }
 
@@ -211,6 +261,33 @@ extern "C" {
     return out_buf;
   }
 
+  struct c_box* PerformBoostPolygonOperationAlloc(const struct c_box* input_A,
+                                                  unsigned long AN,
+                                                  const struct c_box* input_B,
+                                                  unsigned long BN,
+                                                  unsigned long* outN,
+                                                  unsigned long control_parameter,
+                                                  long control_value,
+                                                  int* status)
+  {
+    if (status) *status = BOOSTPOLY_OK;
+    try {
+      // Test hook (src/regress/review/w3): MAGPARSER_BOOST_FAIL=1 makes every operation throw,
+      // to exercise the error path end to end.
+      const char* f = std::getenv("MAGPARSER_BOOST_FAIL");
+      if (f && f[0] == '1') throw std::runtime_error("MAGPARSER_BOOST_FAIL test hook");
+      return operation_alloc_impl(input_A, AN, input_B, BN, outN, control_parameter, control_value, status);
+    } catch (const std::bad_alloc&) {
+      set_error(status, BOOSTPOLY_ENOMEM, "Boost.Polygon operation: out of memory");
+    } catch (const std::exception& e) {
+      set_error(status, BOOSTPOLY_EXCEPTION, e.what());
+    } catch (...) {
+      set_error(status, BOOSTPOLY_EXCEPTION, "Boost.Polygon operation: unknown C++ exception");
+    }
+    if (outN) *outN = 0;
+    return nullptr;
+  }
+
   void PerformBoostPolygonOperation(const struct c_box* input_A,
 				    unsigned long AN,
 				    const struct c_box* input_B,
@@ -221,7 +298,7 @@ extern "C" {
 				    long control_value)
   {
     struct c_box* buf = PerformBoostPolygonOperationAlloc(
-        input_A, AN, input_B, BN, outN, control_parameter, control_value);
+        input_A, AN, input_B, BN, outN, control_parameter, control_value, nullptr);
     if (buf != nullptr) {
       if (output != nullptr && *outN > 0) {
         std::memcpy(output, buf, (*outN) * sizeof(struct c_box));
