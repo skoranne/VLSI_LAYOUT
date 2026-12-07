@@ -27,6 +27,7 @@ module AnyAngleOpsModule
   use LayerMeasureModule, only: LayerMeasures
   use WideIntModule
   use TrapezoidModule
+  use TrapOutCapiModule
   use TrapMergeModule
   use TrapPNumModule
   use TrapTopoModule
@@ -41,8 +42,13 @@ module AnyAngleOpsModule
   public :: AnyAngleTopo, AnyAngleTopoCode, AnyAngleMorph, AnyAngleMorphPair
   public :: AnyAnglePredCode, AnyAngleParsePredArgs, AnyAnglePredicate
   public :: AnyAngleBoolean, AnyAngleMeasure, AnyAngleDigest, AnyAngleOpFromChar, AnyAngleOpFromName
+  public :: AnyAngleResetState
 
+  !> per-run state (AnyAngleResetState clears it between RPC jobs): the any-angle switch and
+  !> the cached MAGPARSER_AA_PROFILE / MAGPARSER_AA_POLYCACHE environment toggles
   logical, save :: anyangle_on = .false., anyangle_env_read = .false.
+  logical, save :: aa_prof_init = .false., aa_prof_on = .false.
+  logical, save :: aa_pc_init = .false., aa_pc_on = .true.
 
   interface
      function ldb_polys_load(path, nsel, layers, dts, err, errsz) result(h) bind(c, name='ldb_polys_load')
@@ -106,28 +112,6 @@ module AnyAngleOpsModule
        character(kind=c_char), intent(inout) :: name(*)
        integer(c_size_t), value :: namesz
      end subroutine ldb_dxf_layer
-     function ldb_trapset_polys(n, rec, stats) result(h) bind(c, name='ldb_trapset_polys')
-       import :: c_ptr, c_int32_t, c_int64_t
-       integer(c_int64_t), value :: n
-       integer(c_int32_t), intent(in) :: rec(*)
-       integer(c_int64_t), intent(out) :: stats(*)
-       type(c_ptr) :: h
-     end function ldb_trapset_polys
-     function ldb_trapset_polys_count(h, nvert) result(n) bind(c, name='ldb_trapset_polys_count')
-       import :: c_ptr, c_int64_t
-       type(c_ptr), value :: h
-       integer(c_int64_t), intent(out) :: nvert
-       integer(c_int64_t) :: n
-     end function ldb_trapset_polys_count
-     subroutine ldb_trapset_polys_get(h, poff, xs, ys) bind(c, name='ldb_trapset_polys_get')
-       import :: c_ptr, c_int64_t
-       type(c_ptr), value :: h
-       integer(c_int64_t), intent(out) :: poff(*), xs(*), ys(*)
-     end subroutine ldb_trapset_polys_get
-     subroutine ldb_trapset_polys_free(h) bind(c, name='ldb_trapset_polys_free')
-       import :: c_ptr
-       type(c_ptr), value :: h
-     end subroutine ldb_trapset_polys_free
   end interface
 
 contains
@@ -490,6 +474,7 @@ contains
             else
                write(*, '(A,I0,A,I0,A,I0,A,I0)') 'BANDCHECK FAIL op=', op, ' banded traps=', res(1)%n, &
                     ' one-pass traps=', ref(1)%n, ' bands=', st%bands
+               status = 4                    !> a failed self-check fails the operation
             end if
           end block
        end if
@@ -516,11 +501,25 @@ contains
     write(*, '(A,I0,A,I0,A,I0,A,I0,A,I0,A,F0.3,A)') 'INFO: anyangle op=', op, ' polygons=', st%polygons, &
          ' crossings=', st%crossings, ' inexact=', st%crossings_inexact, ' trapezoids=', res(1)%n, &
          ' (', omp_get_wtime() - t0, ' s)'
+    !> seam rows change the snap-rounded geometry (band rows and thread counts do not): say so
+    !> next to every result computed with them, so differing digests are explained
+    if (seam_g > 0) write(*, '(A,I0,A,I0,A)') 'INFO: anyangle op uses MAGPARSER_TRAP_SEAM_GRID=', seam_g, &
+         ' (geometry differs from one-pass rounding; band_rows=', band_rows, ' does not change it)'
   end subroutine AnyAngleBoolean
 
   !> After an any-angle operation: drop the sweep arenas and return free heap pages to the OS
   !> (glibc keeps freed blocks of the per-thread arenas; on a shared machine the resident set
   !> would otherwise stay at the high-water mark of the largest operation).
+  !> Reset the module's per-run state so nothing persists from one interpreter run (RPC job) to
+  !> the next: the any-angle switch (`var anyangle` / MAGPARSER_ANYANGLE, re-read on next use),
+  !> the cached environment toggles, and the trapezoid sweep arenas.
+  subroutine AnyAngleResetState()
+    anyangle_on = .false.; anyangle_env_read = .false.
+    aa_prof_init = .false.; aa_prof_on = .false.
+    aa_pc_init = .false.; aa_pc_on = .true.
+    call TrapReleaseArenas()
+  end subroutine AnyAngleResetState
+
   subroutine aa_release_heap()
     interface
        integer(c_int) function malloc_trim(pad) bind(c, name='malloc_trim')
@@ -557,13 +556,12 @@ contains
   logical function aa_profile()
     character(len=8) :: v
     integer :: ln, ist
-    logical, save :: init = .false., on = .false.
-    if (.not. init) then
+    if (.not. aa_prof_init) then
        call get_environment_variable('MAGPARSER_AA_PROFILE', v, ln, ist)
-       on = (ist == 0 .and. ln > 0 .and. v(1:1) /= '0')
-       init = .true.
+       aa_prof_on = (ist == 0 .and. ln > 0 .and. v(1:1) /= '0')
+       aa_prof_init = .true.
     end if
-    aa_profile = on
+    aa_profile = aa_prof_on
   end function aa_profile
 
   !> Store a canonical trapezoid set in L: all boxes -> box layer, else any-angle layer.
@@ -630,7 +628,6 @@ contains
     integer(int64), allocatable, intent(out) :: poff(:), px(:), py(:)
     integer(int64) :: nb, nt, ntv, i, b0, v0
     integer(int64), allocatable :: tpo(:), tx(:), ty(:)
-    integer(int32), allocatable :: rec(:, :)
     integer(c_int64_t) :: st(8)
     type(c_ptr) :: h
     if (L%raw_np > 0 .and. L%raw_cache_n >= 0 .and. L%raw_cache_n /= L%n_traps) then
@@ -654,10 +651,8 @@ contains
     nt = 0; ntv = 0
     if (L%n_traps > 0) then
        call TrapLayerWarm(L)
-       call TrapRecords(L%traps, L%n_traps, rec)
        st = 0
-       h = ldb_trapset_polys(L%n_traps, rec, st)
-       deallocate(rec)
+       h = ldb_trapset_polys(L%n_traps, L%traps, st)
        if (st(7) /= 0) write(*, '(A,I0)') 'ERROR: anyangle: polygon export anomalies=', st(7)
        nt = ldb_trapset_polys_count(h, ntv)
        allocate(tpo(nt + 1), tx(max(ntv, 1_int64)), ty(max(ntv, 1_int64)))
@@ -696,13 +691,13 @@ contains
   logical function aa_polycache()
     character(len=8) :: v
     integer :: ln, ist
-    logical, save :: init = .false., on = .true.
-    if (.not. init) then
+    if (.not. aa_pc_init) then
+       aa_pc_on = .true.
        call get_environment_variable('MAGPARSER_AA_POLYCACHE', v, ln, ist)
-       if (ist == 0 .and. ln > 0) on = v(1:1) /= '0'
-       init = .true.
+       if (ist == 0 .and. ln > 0) aa_pc_on = v(1:1) /= '0'
+       aa_pc_init = .true.
     end if
-    aa_polycache = on
+    aa_polycache = aa_pc_on
   end function aa_polycache
 
   ! ------------------------------------------------------------------ topologicals
@@ -807,6 +802,7 @@ contains
     if (ln > 0) then
        read(ev, *, iostat=ios) kmax
        if (ios /= 0 .or. kmax < 1) kmax = 1024
+       write(*, '(A,I0,A)') 'INFO: MAGPARSER_MORPH_FUSE_K=', kmax, ' (changes the fused GROW/SHRINK result)'
     end if
     call layer_traps(A, tA, nA, status); if (status /= 0) return
     k = TrapMorphPairScale(tA, nA, d, kmax)
@@ -1083,7 +1079,9 @@ contains
     type(Layer), intent(inout), target :: L
     type(LayerMeasures), intent(out) :: m
     type(TrapPolys) :: P
-    integer(int64) :: a2
+    type(i128) :: a2
+    integer(int64) :: i, q, r
+    real(real64) :: perim
     call TrapLayerWarm(L)
     call TrapPNum(L%traps, L%n_traps, P)
     call TrapPolyOutline(L%traps, L%n_traps, P)
@@ -1091,9 +1089,24 @@ contains
     m%polygons = P%np
     m%holes = sum(P%holes(1:P%np))
     m%vertices = sum(P%nvert(1:P%np))
-    a2 = sum(P%area2(1:P%np))
-    m%area = a2 / 2
-    m%perimeter = nint(sum(P%perim(1:P%np)), int64)
+    !> exact 2A in 128 bits (the int64 sum of a large layer's polygons can overflow), then
+    !> area = 2A / 2: any-angle polygons can have half-integer area, which the integer field
+    !> cannot hold, so it is rounded half up and the exact value is printed next to it
+    a2 = i128_from_int64(0_int64); perim = 0
+    do i = 1, P%np
+       a2 = i128_add(a2, i128_from_int64(P%area2(i)))
+       perim = perim + P%perim(i)
+    end do
+    if (abs(i128_to_real64(a2)) >= 1.8e19_real64) then   ! 2A / 2 would not fit int64
+       m%area = huge(1_int64)
+       write(*, '(A,ES23.16)') 'ERROR: anyangle measure: area exceeds int64: ', i128_to_real64(a2) / 2
+    else
+       call i128_divmod(a2, 2_int64, q, r)              ! floor(2A / 2), remainder 0 or 1
+       m%area = q + r
+       if (r /= 0) write(*, '(A,I0,A)') 'INFO: anyangle measure: exact area = ', q, &
+            '.5 dbu^2 (half-integer; area= rounds half up)'
+    end if
+    m%perimeter = nint(perim, int64)
     m%euler4 = 4*(m%polygons - m%holes)
     if (P%anomalies + P%outline_anomalies /= 0) write(*, '(A,I0)') 'ERROR: anyangle measure anomalies=', &
          P%anomalies + P%outline_anomalies
@@ -1108,6 +1121,11 @@ contains
     h = 0
     if (L%is_tcold) then                         !> digest of a cold layer: decode a private copy
        call TrapColdDecode(L%tcold, tw, st)
+       if (st /= 0) then                         !> never hash a partially decoded set
+          write(*, '(A,I0)') 'ERROR: anyangle digest: cold layer decode failed, status=', st
+          h = -1
+          return
+       end if
        !$omp parallel do reduction(+:h)
        do i = 1, L%n_traps
           h = h + trap_hash(tw(i))
