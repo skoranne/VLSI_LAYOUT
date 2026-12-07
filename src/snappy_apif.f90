@@ -172,6 +172,11 @@ contains
     if (.not. success) error stop "Error: Failed to parse Snappy compressed header!"
     box_storage_bytes = storage_size(dummy_box, kind=c_size_t) / 8_c_size_t
     num_boxes = uncomp_bytes / box_storage_bytes
+    ! The destination must hold exactly the announced length (a corrupt header would
+    ! otherwise overflow output_buffer).
+    if (mod(uncomp_bytes, box_storage_bytes) /= 0 .or. num_boxes > size(output_buffer, kind=c_size_t)) &
+         error stop "Error: Snappy payload does not fit the destination box array!"
+    if (num_boxes == 0) return
     ! Pass the raw pointer value of the first allocated element
     success = c_uncompress_bytes(compressed_bytes, comp_length, c_loc(output_buffer(1)))
     if (.not. success) error stop "Error: Snappy data decompression failed!"
@@ -221,24 +226,27 @@ contains
     character(kind=c_char), pointer :: char_input(:)
     logical(c_bool) :: success
 
-    ! Dummies kept for interface compatibility (silences ifx remark #7712)
-    associate(unused_ => out_len); end associate
+    integer(c_size_t) :: c_expect
+
+    status = 2
     c_in_len = int(in_len, c_size_t)
+    if (in_len <= 0 .or. in_len > size(input, kind=int64)) return
+    if (out_len < 0 .or. out_len > size(output, kind=int64)) return
     ! Zero-copy type map from int8 to c_char array
     call c_f_pointer(c_loc(input), char_input, [c_in_len])
-
-    ! Call C function directly. c_loc(output) provides the required c_ptr
-    success = c_uncompress_bytes(char_input, c_in_len, c_loc(output))
-    !if (size(output, kind=int64) < expected_output_length) then
-    !   print *, "CRITICAL: Allocated output buffer is too small!"
-    !   stop 1
-    !end if
-
-    if (success) then
-       status = 0
-    else
-       status = 2 ! Corruption
+    ! The announced uncompressed length must be exactly the expected size, which the
+    ! destination holds: RawUncompress writes that many bytes without a capacity argument.
+    if (.not. c_get_uncompressed_length(char_input, c_in_len, c_expect)) return
+    if (int(c_expect, int64) /= out_len) then
+       status = 3
+       return
     end if
+    if (out_len == 0) then
+       status = 0
+       return
+    end if
+    success = c_uncompress_bytes(char_input, c_in_len, c_loc(output))
+    if (success) status = 0
   end subroutine snappy_uncompress_buffer
   subroutine zlib_compress_buffer(input, in_len, output, out_len, actual_len)
     use iso_c_binding, only: c_long, c_loc, c_int
@@ -280,20 +288,23 @@ contains
     integer(int64), intent(in)           :: out_len    ! Expected uncompressed size
     integer, intent(out)                 :: status
 
-    integer(c_long) :: c_in_len, c_out_len
+    integer(c_long) :: c_in_len
+    integer(c_size_t) :: c_out_len
     integer(c_int)  :: z_status
 
+    status = 2
+    if (in_len <= 0 .or. in_len > size(input, kind=int64)) return
+    if (out_len <= 0 .or. out_len > size(output, kind=int64)) return
     c_in_len = int(in_len, c_long)
-    c_out_len = int(out_len, c_long)
+    c_out_len = int(out_len, c_size_t)     ! capacity in, bytes written out
 
     ! Call ZLIB directly.
     z_status = zlib_uncompress(c_loc(output), c_out_len, c_loc(input), c_in_len)
 
-    ! Z_OK is 0 in zlib.h
+    ! Z_OK is 0 in zlib.h; the output must be exactly the expected size
     if (z_status == 0) then
        status = 0
-    else
-       status = 2 ! Emulating your Snappy 'Corruption' status code
+       if (int(c_out_len, int64) /= out_len) status = 3
     end if
   end subroutine zlib_uncompress_buffer
   subroutine zstd_compress_buffer(input, in_len, output, out_len, actual_len)
@@ -335,17 +346,19 @@ contains
 
     integer(c_size_t) :: c_in_len, c_out_len, z_result
 
+    status = 2
+    if (in_len <= 0 .or. in_len > size(input, kind=int64)) return
+    if (out_len <= 0 .or. out_len > size(output, kind=int64)) return
     c_in_len = int(in_len, c_size_t)
     c_out_len = int(out_len, c_size_t)
 
-    ! Call ZSTD directly. 
+    ! Call ZSTD directly (dst capacity = out_len, so it can never write past it).
     z_result = zstd_decompress(c_loc(output), c_out_len, c_loc(input), c_in_len)
 
-    ! Check if the returned size_t represents an error code
-    if (zstd_is_error(z_result) /= 0) then
-       status = 2 ! Emulating your Snappy 'Corruption' status code
-    else
+    ! Error code, or a frame whose content is not exactly the expected size
+    if (zstd_is_error(z_result) == 0) then
        status = 0
+       if (int(z_result, int64) /= out_len) status = 3
     end if
   end subroutine zstd_uncompress_buffer
 end module SnappyCompressionModule
