@@ -1,4 +1,4 @@
-LIB_OBJS = commonmodule.o wide_int.o exact_predicates.o trapezoid.o trap_compact.o trap_arena.o trap_merge.o rict.o trap_band_stream.o trap_out_capi.o trap_pnum.o trap_topo.o trap_morph.o trap_pred.o nurbs_curve.o nurbs_bool.o nurbs_gpu.o device_registry.o geom_backend.o compact_layer.o compact_entropy.o measure.o systeminfo.o systeminfo_macos.o hashtable.o geometry.o design.o band_exec.o anyangle_ops.o array_stmt.o \
+LIB_OBJS = commonmodule.o wide_int.o exact_predicates.o trapezoid.o trap_compact.o trap_arena.o trap_merge.o rict.o trap_band_stream.o trap_out_capi.o trap_pnum.o trap_topo.o trap_morph.o trap_pred.o nurbs_curve.o nurbs_bool.o nurbs_gpu.o device_registry.o geom_backend.o compact_layer.o compact_trap.o compact_entropy.o measure.o systeminfo.o systeminfo_macos.o hashtable.o geometry.o design.o band_exec.o anyangle_ops.o array_stmt.o \
            controlparser.o hdfdata.o datastructures.o \
            rtree.o pnum_cc.o pnum_cc_gpu.o box_not_native.o box_not_gpu.o kernel_dump.o pnummerge.o magparser.o contour.o version_mod.o morton.o \
 	   polygon_fracture.o boxmerge.o kldata.o design_impl.o design_boolean_impl.o design_topo_impl.o design_device_impl.o gpu_morton_sort.o\
@@ -132,3 +132,5 @@ interaction.o: datastructures.o rtree.o
 layout_statistics.o: commonmodule.o geometry.o
 serialization.o: design.o geometry.o
 snappy_apif.o: commonmodule.o geometry.o
+compact_trap.o: trapezoid.o compact_layer.o
+test_compact_trap.o: compact_trap.o trapezoid.o trap_compact.o trap_merge.o
