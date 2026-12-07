@@ -30,7 +30,22 @@ module TrapTopoModule
   use TrapPNumModule, only: TrapPolys, TrapPNum
   implicit none
   private
-  public :: TrapTopoSelect, TrapTopoStats
+  public :: TrapTopoSelect, TrapTopoStats, TrapTopoPieceCover, TrapTopoCoverIface, trap_topo_cover_hook
+
+  !> Interface of the per-piece coverage test (TrapTopoPieceCover). qx1/qx2: integer x extents
+  !> (trap_mbr) of every piece of tQ.
+  abstract interface
+     subroutine TrapTopoCoverIface(p, px1, px2, tQ, qx1, qx2, cand, nc, outside, boundary)
+       import :: Trapezoid, int64
+       type(Trapezoid), intent(in) :: p, tQ(:)
+       integer(int64), intent(in) :: px1, px2, nc, cand(:), qx1(:), qx2(:)
+       logical, intent(out) :: outside, boundary
+     end subroutine TrapTopoCoverIface
+  end interface
+
+  !> Test hook: when associated, coverage() calls it instead of TrapTopoPieceCover (test_traptopo
+  !> points it at a reference implementation to compare whole TrapTopoSelect results).
+  procedure(TrapTopoCoverIface), pointer :: trap_topo_cover_hook => null()
 
   integer(int64), parameter :: T_INTERACT = 101, T_NOT_INTERACT = 102, T_CUT = 103, T_NOT_CUT = 104, &
        T_TOUCH = 105, T_NOT_TOUCH = 106, T_INSIDE = 107, T_NOT_INSIDE = 108, T_OUTSIDE = 109, &
@@ -387,7 +402,11 @@ contains
     !$omp do schedule(dynamic, 256)
     do i = 1, nP
        call grid_query(GQ, GP%x1(i) - 1, GP%y1(i) - 1, GP%x2(i) + 1, GP%y2(i) + 1, cand, nc)
-       call piece_cover(tP(i), GP%x1(i), GP%x2(i), tQ, GQ, cand, nc, o, b)
+       if (associated(trap_topo_cover_hook)) then
+          call trap_topo_cover_hook(tP(i), GP%x1(i), GP%x2(i), tQ, GQ%x1, GQ%x2, cand, nc, o, b)
+       else
+          call TrapTopoPieceCover(tP(i), GP%x1(i), GP%x2(i), tQ, GQ%x1, GQ%x2, cand, nc, o, b)
+       end if
        if (o) then
           !$omp atomic write
           out(labP(i)) = 1_int8
@@ -403,35 +422,50 @@ contains
   end subroutine coverage
 
   !> Coverage of one piece p by the candidate pieces cand(1:nc) of Q (see the module header).
-  subroutine piece_cover(p, px1, px2, tQ, GQ, cand, nc, outside, boundary)
+  !> qx1/qx2: integer x extents of the pieces of Q. outside = some part of p of positive area lies
+  !> in a gap of Q; boundary = p meets a gap along a segment (only meaningful when not outside).
+  !>
+  !> Slab sweep: the rows are p's rows, one row beyond them and every candidate row in between;
+  !> the slabs are visited bottom-up and in each slab the gaps left-to-right, the first gap that
+  !> overlaps p ends the test. Candidates enter the active list in y1 order and leave once their y2
+  !> is at or below the slab, so each slab clips only the candidates that cross it. The clipped
+  !> candidates of a slab are ordered by their left side at r0, then at r1, ties by cand position
+  !> (a strict total order, so the order is unique: the same sequence as a stable sort by the left
+  !> side). The active list keeps the order of the previous slab, and the merge sort does not
+  !> compare runs that are already in order, so an unchanged slab costs O(m) comparisons.
+  !> Cost O(nc log nc + sum over slabs of m log m) instead of O(slabs * nc + sum m**2).
+  !> All decisions exact (TrapezoidModule predicates on lattice-line sides).
+  subroutine TrapTopoPieceCover(p, px1, px2, tQ, qx1, qx2, cand, nc, outside, boundary)
     type(Trapezoid), intent(in) :: p, tQ(:)
-    integer(int64), intent(in) :: px1, px2, nc, cand(:)
-    type(PieceGrid), intent(in) :: GQ
+    integer(int64), intent(in) :: px1, px2, nc, cand(:), qx1(:), qx2(:)
     logical, intent(out) :: outside, boundary
-    integer(int64), allocatable :: rows(:)
+    integer(int64), allocatable :: rows(:), rdum(:), ykey(:), byy(:), act(:), jj(:), ord(:), wrk(:), bad(:)
     type(Trapezoid), allocatable :: cl(:)
     type(Trapezoid) :: pc, g, tmp
     type(TrapSide) :: prev
-    integer(int64) :: nr, j, s, r0, r1, m, ylo, yhi, xlo, xhi, k, q
+    integer(int64) :: nr, j, s, r0, r1, m, ylo, yhi, xlo, xhi, q, nby, ip, na, nn, nbad, i
     integer :: status
     logical :: in_p
     outside = .false.; boundary = .false.
     ylo = int(p%y1, int64) - 1; yhi = int(p%y2, int64) + 1
     xlo = px1 - 2; xhi = px2 + 2
-    allocate(rows(2 * nc + 4), cl(max(nc, 1_int64)))
-    nr = 0
+    allocate(rows(2 * nc + 4), rdum(2 * nc + 4), ykey(max(nc, 1_int64)), byy(max(nc, 1_int64)))
     rows(1) = ylo; rows(2) = p%y1; rows(3) = p%y2; rows(4) = yhi; nr = 4
+    nby = 0
     do j = 1, nc
        q = cand(j)
-       xlo = min(xlo, GQ%x1(q) - 2); xhi = max(xhi, GQ%x2(q) + 2)
+       xlo = min(xlo, qx1(q) - 2); xhi = max(xhi, qx2(q) + 2)
        if (tQ(q)%y1 > ylo .and. tQ(q)%y1 < yhi) then
           nr = nr + 1; rows(nr) = tQ(q)%y1
        end if
        if (tQ(q)%y2 > ylo .and. tQ(q)%y2 < yhi) then
           nr = nr + 1; rows(nr) = tQ(q)%y2
        end if
+       if (tQ(q)%y1 < yhi .and. tQ(q)%y2 > ylo) then        ! crosses some slab of ylo..yhi
+          nby = nby + 1; byy(nby) = j; ykey(nby) = tQ(q)%y1
+       end if
     end do
-    call isort(rows, nr)
+    call sort_by_key(rows, rdum, nr)
     m = 0
     do j = 1, nr
        if (m > 0) then
@@ -440,23 +474,36 @@ contains
        m = m + 1; rows(m) = rows(j)
     end do
     nr = m
+    call sort_by_key(ykey, byy, nby)                         ! candidates by y1 (entry order)
+    allocate(act(max(nby, 1_int64)), jj(max(nby, 1_int64)), ord(max(nby, 1_int64)), wrk(max(nby, 1_int64)), &
+             bad(max(nby, 1_int64)), cl(max(nby, 1_int64)))
+    na = 0; ip = 1
     do s = 1, nr - 1
        r0 = rows(s); r1 = rows(s + 1)
        in_p = r0 >= p%y1 .and. r1 <= p%y2
-       ! Q pieces across the slab, clipped, sorted by x
-       m = 0
-       do j = 1, nc
-          q = cand(j)
-          if (tQ(q)%y1 >= r1 .or. tQ(q)%y2 <= r0) cycle
+       do while (ip <= nby)                                  ! enter: y1 < r1
+          if (tQ(cand(byy(ip)))%y1 >= r1) exit
+          na = na + 1; act(na) = byy(ip); ip = ip + 1
+       end do
+       ! leave: y2 <= r0; the others are clipped to the slab (Q pieces across the slab)
+       m = 0; nbad = 0
+       do i = 1, na
+          j = act(i); q = cand(j)
+          if (tQ(q)%y2 <= r0) cycle
           call trap_clip_y(tQ(q), r0, r1, tmp, status)
-          if (status /= K_TRAP_OK) cycle
-          m = m + 1; cl(m) = tmp
-          k = m                                    ! insertion by left side at r0, then r1
-          do while (k > 1)
-             if (.not. left_before(cl(k), cl(k - 1), r0, r1)) exit
-             tmp = cl(k); cl(k) = cl(k - 1); cl(k - 1) = tmp
-             k = k - 1
-          end do
+          if (status /= K_TRAP_OK) then
+             nbad = nbad + 1; bad(nbad) = j; cycle
+          end if
+          m = m + 1; cl(m) = tmp; jj(m) = j; ord(m) = m
+       end do
+       call sort_slab(cl, jj, ord, wrk, m, r0, r1)
+       ! next slab starts from this order (survivors stay sorted unless sides cross)
+       na = 0
+       do i = 1, m
+          na = na + 1; act(na) = jj(ord(i))
+       end do
+       do i = 1, nbad
+          na = na + 1; act(na) = bad(i)
        end do
        if (in_p) then
           call trap_clip_y(p, r0, r1, pc, status)
@@ -466,11 +513,11 @@ contains
           g%y1 = int(r0, int32); g%y2 = int(r1, int32)
           g%l = prev
           if (j <= m) then
-             g%r = cl(j)%l
+             g%r = cl(ord(j))%l
           else
              g%r = side_vertical(int(xhi, int32))
           end if
-          if (j <= m) prev = cl(j)%r
+          if (j <= m) prev = cl(ord(j))%r
           if (side_equal(g%l, g%r)) cycle                       ! adjacent pieces: no gap
           if (in_p) then
              if (trap_overlap_positive(pc, g)) then
@@ -482,7 +529,7 @@ contains
           end if
        end do
     end do
-  end subroutine piece_cover
+  end subroutine TrapTopoPieceCover
 
   !> a before b in a slab [r0, r1]: left side of a left of b's at r0, or equal there and at r1.
   pure logical function left_before(a, b, r0, r1) result(lt)
@@ -494,18 +541,91 @@ contains
     lt = c < 0
   end function left_before
 
-  subroutine isort(v, n)
-    integer(int64), intent(inout) :: v(:)
-    integer(int64), intent(in) :: n
-    integer(int64) :: i, j, x
-    do i = 2, n
-       x = v(i); j = i - 1
-       do while (j >= 1)
-          if (v(j) <= x) exit
-          v(j + 1) = v(j); j = j - 1
+  !> Slab order: left_before, ties (identical left sides in the slab) by cand position jj.
+  pure logical function slab_less(a, b, ja, jb, r0, r1) result(lt)
+    type(Trapezoid), intent(in) :: a, b
+    integer(int64), intent(in) :: ja, jb, r0, r1
+    if (left_before(a, b, r0, r1)) then
+       lt = .true.
+    else if (left_before(b, a, r0, r1)) then
+       lt = .false.
+    else
+       lt = ja < jb
+    end if
+  end function slab_less
+
+  !> Sort ord(1:m) (indices into cl/jj) by slab_less: bottom-up merge sort (iterative); two
+  !> adjacent runs already in order (last of the left run before the first of the right) are not
+  !> merged, so an already sorted list costs m - 1 comparisons.
+  subroutine sort_slab(cl, jj, ord, wrk, m, r0, r1)
+    type(Trapezoid), intent(in) :: cl(:)
+    integer(int64), intent(in) :: jj(:), m, r0, r1
+    integer(int64), intent(inout) :: ord(:), wrk(:)
+    integer(int64) :: w, lo, mid, hi, a, b, r
+    w = 1
+    do while (w < m)
+       lo = 1
+       do while (lo + w <= m)
+          mid = lo + w - 1; hi = min(lo + 2 * w - 1, m)
+          if (slab_less(cl(ord(mid + 1)), cl(ord(mid)), jj(ord(mid + 1)), jj(ord(mid)), r0, r1)) then
+             a = lo; b = mid + 1; r = lo
+             do while (a <= mid .and. b <= hi)
+                if (slab_less(cl(ord(b)), cl(ord(a)), jj(ord(b)), jj(ord(a)), r0, r1)) then
+                   wrk(r) = ord(b); b = b + 1
+                else
+                   wrk(r) = ord(a); a = a + 1
+                end if
+                r = r + 1
+             end do
+             do while (a <= mid)
+                wrk(r) = ord(a); a = a + 1; r = r + 1
+             end do
+             do while (b <= hi)
+                wrk(r) = ord(b); b = b + 1; r = r + 1
+             end do
+             ord(lo:hi) = wrk(lo:hi)
+          end if
+          lo = lo + 2 * w
        end do
-       v(j + 1) = x
+       w = 2 * w
     end do
-  end subroutine isort
+  end subroutine sort_slab
+
+  !> Stable sort of key(1:n) ascending, val(1:n) carried along (bottom-up merge sort).
+  subroutine sort_by_key(key, val, n)
+    integer(int64), intent(inout) :: key(:), val(:)
+    integer(int64), intent(in) :: n
+    integer(int64), allocatable :: k2(:), v2(:)
+    integer(int64) :: w, lo, mid, hi, a, b, r
+    if (n < 2) return
+    allocate(k2(n), v2(n))
+    w = 1
+    do while (w < n)
+       lo = 1
+       do while (lo + w <= n)
+          mid = lo + w - 1; hi = min(lo + 2 * w - 1, n)
+          if (key(mid + 1) < key(mid)) then
+             a = lo; b = mid + 1; r = lo
+             do while (a <= mid .and. b <= hi)
+                if (key(b) < key(a)) then
+                   k2(r) = key(b); v2(r) = val(b); b = b + 1
+                else
+                   k2(r) = key(a); v2(r) = val(a); a = a + 1
+                end if
+                r = r + 1
+             end do
+             do while (a <= mid)
+                k2(r) = key(a); v2(r) = val(a); a = a + 1; r = r + 1
+             end do
+             do while (b <= hi)
+                k2(r) = key(b); v2(r) = val(b); b = b + 1; r = r + 1
+             end do
+             key(lo:hi) = k2(lo:hi); val(lo:hi) = v2(lo:hi)
+          end if
+          lo = lo + 2 * w
+       end do
+       w = 2 * w
+    end do
+  end subroutine sort_by_key
 
 end module TrapTopoModule

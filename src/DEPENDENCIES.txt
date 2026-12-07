@@ -95,6 +95,8 @@ trap_topo.o: trapezoid.o trap_pnum.o
 trap_morph.o: trapezoid.o trap_merge.o trap_pnum.o trap_out_capi.o
 trap_pred.o: wide_int.o trapezoid.o trap_pnum.o trap_out_capi.o
 test_trapmorph.o: trapezoid.o trap_merge.o trap_pnum.o trap_morph.o
+test_traptopo.o: trapezoid.o trap_merge.o trap_topo.o
+test_replmemo.o: repl_trap.o
 test_trappred.o: trapezoid.o trap_merge.o trap_pnum.o trap_pred.o anyangle_ops.o
 test_trapstream.o: trapezoid.o trap_merge.o trap_band_stream.o
 
