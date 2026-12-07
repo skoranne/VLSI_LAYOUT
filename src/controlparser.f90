@@ -4193,6 +4193,7 @@ contains
     n_dag_uses = 0
     if( allocated( dag_eff ) ) deallocate( dag_eff )
     call BandResetState()     !> band_override and the heal-once cache (band_exec.f90)
+    call AnyAngleResetState() !> anyangle_on, cached AA env toggles, sweep arenas (anyangle_ops.f90)
   end subroutine ResetInterpreterState
 
   !> Tech aliases (`var tech`) give one layer several names (met1, MET1, L68_20 ...), but the
