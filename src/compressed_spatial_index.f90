@@ -298,6 +298,7 @@ contains
        if (zstd_is_error(dsz) /= 0_c_int) then
           error stop 'CompressedSpatialIndex: ZSTD decompression failed'
        end if
+       if (int(dsz, int64) /= clen) error stop 'CompressedSpatialIndex: ZSTD chunk has the wrong length'
        call DecompressBoxesUsingCodec(scratch_codec, clen, nb, out_boxes, codec)
     else
        call DecompressBoxesUsingCodec(chunk%payload, clen, nb, out_boxes, codec)

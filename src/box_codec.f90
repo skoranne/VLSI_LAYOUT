@@ -203,7 +203,8 @@ module BoxCodecModule
   private
   public ::  BoxCodec, CompressBoxesUsingCodec, DecompressBoxesUsingCodec
   public :: CompressedChunk, CompressedStream
-  public :: CompressBoxesToStream, DecompressStreamToBoxes
+  public :: CompressBoxesToStream, DecompressStreamToBoxes, ValidateCompressedStream
+  public :: BOXES_PER_CHUNK, K_MAX_RAW_CHUNK_BYTES
   public :: COMPRESSION_METHOD_NONE, COMPRESSION_METHOD_SNAPPY, COMPRESSION_METHOD_ZLIB, COMPRESSION_METHOD_ZSTD
   ! L1-resident open-addressed hash table size (power of 2) for O(1) W/H lookup
   integer(int32), parameter :: K_CODEC_HASH_SIZE = 4096_int32
@@ -233,6 +234,9 @@ module BoxCodecModule
   ! Adjust this based on your L2/L3 cache sizes.
   ! 65536 boxes * 32 bytes = ~2MB uncompressed per chunk.
   integer(int64), parameter :: BOXES_PER_CHUNK = 65536_int64
+  !> Raw (codec) bytes of one chunk are bounded: infobyte + 4 varints of <= 5 bytes each per
+  !> box (21 B); the compressor's buffer is 40 B/box, which is also the reader's limit.
+  integer(int64), parameter :: K_MAX_RAW_CHUNK_BYTES = BOXES_PER_CHUNK * 40_int64
   enum, bind(C)
      enumerator :: COMPRESSION_METHOD_NONE   = 0 !> this is simple BIN
      enumerator :: COMPRESSION_METHOD_SNAPPY = 1
@@ -253,6 +257,7 @@ module BoxCodecModule
      integer :: compression_method = 1
      integer(kind=c_int) :: layer_properties = 0
      integer(kind=int64), pointer :: arr(:) => null()
+     integer(kind=int64) :: pnum_len = 0      !> PNUM entries restored from a spill file (0 = none)
   end type CompressedStream
 
 contains
@@ -564,20 +569,29 @@ contains
   ! ==================================================================
   ! Main Decompression Engine
   ! ==================================================================
-  subroutine DecompressBoxesUsingCodec(in_stream, stream_len, num_boxes, boxes, local_codec)
+  !> Decode num_boxes boxes from in_stream(1:stream_len). Every read is bounds-checked against
+  !> stream_len and every dictionary index against the dictionary, so a corrupt or foreign
+  !> payload is reported instead of reading out of bounds. ierr (optional): 0 ok, 1 stream
+  !> overrun, 2 bad dictionary index, 3 value out of coordinate range. Without ierr an error
+  !> ends the run (error stop).
+  subroutine DecompressBoxesUsingCodec(in_stream, stream_len, num_boxes, boxes, local_codec, ierr)
     integer(int8), intent(in) :: in_stream(:)
     integer(int64), intent(in) :: stream_len, num_boxes
     type(Box), intent(inout) :: boxes(:)
     type(BoxCodec), intent(inout) :: local_codec
+    integer, intent(out), optional :: ierr
 
-    integer(int64) :: i, pos, dummy_idx, val64
+    integer(int64) :: i, pos, dummy_idx, val64, slen
     integer(int8) :: infobyte
     integer(K_COORDINATE_KIND) :: dx, dy, w, h
     integer(int16) :: wire_idx
+    integer :: err
     logical :: box_is_square
+    integer(int64), parameter :: K_MAX_ZZ = 2_int64 * int(huge(0_K_COORDINATE_KIND), int64) + 1_int64
+    !> w/h are written as int64 varints of the coordinate difference (negative for an
+    !> inverted box, which round-trips unchanged); anything outside the coordinate kind is corrupt.
+    integer(int64), parameter :: K_MAX_WH = int(huge(0_K_COORDINATE_KIND), int64)
 
-    ! Dummies kept for interface compatibility (silences ifx remark #7712)
-    associate(unused_ => stream_len); end associate
     ! FORCE RESET STATE FOR THIS CHUNK (No reallocation)
     local_codec%num_w = 0
     local_codec%num_h = 0
@@ -588,21 +602,36 @@ contains
     local_codec%w_hash_valid = .false.
     local_codec%h_hash_valid = .false.
     pos = 1_int64
+    err = 0
+    slen = min(stream_len, size(in_stream, kind=int64))
+    if (num_boxes > size(boxes, kind=int64) .or. num_boxes < 0) err = 1
 
     do i = 1_int64, num_boxes
+       if (err /= 0) exit
        ! Read INFOBYTE
+       if (pos > slen) then
+          err = 1; exit
+       end if
        call read_int8(in_stream, pos, infobyte)
        box_is_square = btest(infobyte, 4)
 
        ! 1. Reconstruct Anchors (ZigZag Decode)
        if (btest(infobyte, 5)) then
-          call read_varint(in_stream, pos, val64)
+          call read_varint_checked(in_stream, slen, pos, val64, err)
+          if (err /= 0) exit
+          if (val64 < 0 .or. val64 > K_MAX_ZZ) then
+             err = 3; exit
+          end if
           dx = zigzag_decode(val64)
           local_codec%current_x = local_codec%current_x + dx
        end if
 
        if (btest(infobyte, 6)) then
-          call read_varint(in_stream, pos, val64)
+          call read_varint_checked(in_stream, slen, pos, val64, err)
+          if (err /= 0) exit
+          if (val64 < 0 .or. val64 > K_MAX_ZZ) then
+             err = 3; exit
+          end if
           dy = zigzag_decode(val64)
           local_codec%current_y = local_codec%current_y + dy
        end if
@@ -610,43 +639,61 @@ contains
        ! 2. Reconstruct Width
        if (btest(infobyte, 0)) then
           if (btest(infobyte, 1)) then
-             call read_varint(in_stream, pos, val64)
+             call read_varint_checked(in_stream, slen, pos, val64, err)
+             if (err /= 0) exit
+             if (val64 < -K_MAX_WH - 1_int64 .or. val64 > K_MAX_WH) then
+                err = 3; exit
+             end if
              w = int(val64, K_COORDINATE_KIND)
              call local_codec%add_w(w, dummy_idx)
              local_codec%current_w_index = dummy_idx
           else
+             if (pos + 1 > slen) then
+                err = 1; exit
+             end if
              call read_int16(in_stream, pos, wire_idx)
              if (wire_idx < 1 .or. wire_idx > local_codec%num_w) then
-                print *, "CRITICAL: Stream Desync at W! Invalid wire_idx: ", wire_idx
-                stop 1
+                err = 2; exit
              end if
              w = local_codec%unique_w(wire_idx)
              local_codec%current_w_index = int(wire_idx, kind=int64)
           end if
        else
+          if (local_codec%current_w_index < 1 .or. local_codec%current_w_index > local_codec%num_w) then
+             err = 2; exit
+          end if
           w = local_codec%unique_w(local_codec%current_w_index)
        end if
 
        ! 3. Reconstruct Height
        if (box_is_square) then
-          h = w 
+          h = w
        else
           if (btest(infobyte, 2)) then
              if (btest(infobyte, 3)) then
-                call read_varint(in_stream, pos, val64)
+                call read_varint_checked(in_stream, slen, pos, val64, err)
+                if (err /= 0) exit
+                if (val64 < -K_MAX_WH - 1_int64 .or. val64 > K_MAX_WH) then
+                   err = 3; exit
+                end if
                 h = int(val64, K_COORDINATE_KIND)
                 call local_codec%add_h(h, dummy_idx)
                 local_codec%current_h_index = dummy_idx
              else
+                if (pos + 1 > slen) then
+                   err = 1; exit
+                end if
                 call read_int16(in_stream, pos, wire_idx)
                 if (wire_idx < 1 .or. wire_idx > local_codec%num_h) then
-                   print *, "CRITICAL: Stream Desync at H! Invalid wire_idx: ", wire_idx
-                   stop 1
+                   err = 2; exit
                 end if
                 h = local_codec%unique_h(wire_idx)
                 local_codec%current_h_index = int(wire_idx, kind=int64)
              end if
           else
+             if (local_codec%current_h_index < 1 .or. local_codec%current_h_index > local_codec%num_h) then
+                err = 2; exit
+             end if
              h = local_codec%unique_h(local_codec%current_h_index)
           end if
        end if
@@ -657,7 +704,36 @@ contains
        boxes(i)%x2 = local_codec%current_x + w
        boxes(i)%y2 = local_codec%current_y + h
     end do
+    if (present(ierr)) then
+       ierr = err
+    else if (err /= 0) then
+       error stop 'DecompressBoxesUsingCodec: corrupt box stream'
+    end if
   end subroutine DecompressBoxesUsingCodec
+
+  !> read_varint with an end-of-buffer check and at most 10 bytes (64 bits).
+  subroutine read_varint_checked(stream, slen, pos, val, err)
+    integer(int8), intent(in) :: stream(:)
+    integer(int64), intent(in) :: slen
+    integer(int64), intent(inout) :: pos
+    integer(int64), intent(out) :: val
+    integer, intent(inout) :: err
+    integer(int64) :: shift_amount
+    integer(int8) :: byte_val
+    val = 0_int64
+    shift_amount = 0_int64
+    do
+       if (pos > slen .or. shift_amount > 63) then
+          err = 1
+          return
+       end if
+       byte_val = stream(pos)
+       pos = pos + 1
+       val = ior(val, ishft(iand(int(byte_val, int64), 127_int64), int(shift_amount)))
+       if (.not. btest(byte_val, 7)) exit
+       shift_amount = shift_amount + 7
+    end do
+  end subroutine read_varint_checked
   ! =========================================================
   ! DYNAMIC STREAM BUFFER MANAGEMENT
   ! =========================================================
@@ -809,7 +885,9 @@ contains
     integer(int8), allocatable, target :: thread_raw_buf(:)
     integer(int8), allocatable, target :: thread_comp_buf(:)
     integer(int64) :: actual_raw_len, actual_comp_len
+    logical :: comp_failed
 
+    comp_failed = .false.
     stream%total_boxes = size(boxes, kind=int64)
     stream%num_chunks = (stream%total_boxes + BOXES_PER_CHUNK - 1_int64) / BOXES_PER_CHUNK
     allocate(stream%chunks(stream%num_chunks))
@@ -822,7 +900,7 @@ contains
     stream%compression_method = method_to_use
     !write(*,*) 'COMPRESSION METHOD TO USE: ', method_to_use
     !$omp parallel default(none) &
-    !$omp shared(stream, boxes, max_raw_bytes, max_comp_bytes,method_to_use) &
+    !$omp shared(stream, boxes, max_raw_bytes, max_comp_bytes,method_to_use,comp_failed) &
     !$omp private(i, current_start, current_end, local_codec,&
     !$omp         thread_raw_buf, thread_comp_buf, actual_raw_len, actual_comp_len)    
 
@@ -865,6 +943,11 @@ contains
           case default
              error stop "ERROR: Unknown compression method requested."             
           end select
+       if (actual_comp_len <= 0_int64 .and. actual_raw_len > 0_int64) then
+          !$omp atomic write
+          comp_failed = .true.
+          actual_comp_len = 0_int64
+       end if
        stream%chunks(i)%compressed_size = actual_comp_len
 
        ! 4. The ONLY allocation in the loop:
@@ -887,26 +970,94 @@ contains
     if (allocated(local_codec%h_hash)) deallocate(local_codec%h_hash)
 
     !$omp end parallel
+    if (comp_failed) error stop 'CompressBoxesToStream: compression library reported an error'
   end subroutine CompressBoxesToStream
+
+  !> Structural check of a stream read from disk (or built in memory) before decoding:
+  !> method, chunk count and per-chunk box counts, raw and compressed sizes. why: reason.
+  logical function ValidateCompressedStream(stream, why) result(ok)
+    type(CompressedStream), intent(in) :: stream
+    character(len=*), intent(inout) :: why
+    integer(int64) :: i, expect
+    ok = .false.
+    if (stream%compression_method /= COMPRESSION_METHOD_SNAPPY .and. &
+        stream%compression_method /= COMPRESSION_METHOD_ZLIB .and. &
+        stream%compression_method /= COMPRESSION_METHOD_ZSTD) then
+       write(why, '(A,I0)') 'unknown compression method ', stream%compression_method
+       return
+    end if
+    if (stream%total_boxes < 0) then
+       why = 'negative box count'; return
+    end if
+    if (stream%num_chunks /= (stream%total_boxes + BOXES_PER_CHUNK - 1_int64) / BOXES_PER_CHUNK) then
+       why = 'chunk count does not match the box count'; return
+    end if
+    if (stream%num_chunks > 0) then
+       if (.not. allocated(stream%chunks)) then
+          why = 'chunk table missing'; return
+       end if
+       if (size(stream%chunks, kind=int64) < stream%num_chunks) then
+          why = 'chunk table too short'; return
+       end if
+    end if
+    do i = 1, stream%num_chunks
+       expect = min(BOXES_PER_CHUNK, stream%total_boxes - (i - 1_int64) * BOXES_PER_CHUNK)
+       associate (c => stream%chunks(i))
+         if (c%num_boxes /= expect) then
+            write(why, '(A,I0,A)') 'chunk ', i, ' box count mismatch'; return
+         end if
+         if (c%raw_byte_size < c%num_boxes .or. c%raw_byte_size > K_MAX_RAW_CHUNK_BYTES) then
+            write(why, '(A,I0,A)') 'chunk ', i, ' raw size out of range'; return
+         end if
+         if (c%compressed_size < 1) then
+            write(why, '(A,I0,A)') 'chunk ', i, ' compressed size out of range'; return
+         end if
+         if (.not. allocated(c%data)) then
+            write(why, '(A,I0,A)') 'chunk ', i, ' has no data'; return
+         end if
+         if (size(c%data, kind=int64) < c%compressed_size) then
+            write(why, '(A,I0,A)') 'chunk ', i, ' data shorter than its size'; return
+         end if
+       end associate
+    end do
+    ok = .true.
+  end function ValidateCompressedStream
 
   ! ==================================================================
   ! PARALLEL DECOMPRESSION PIPELINE
   ! ==================================================================
-  subroutine DecompressStreamToBoxes(stream, boxes)
+  !> status (optional): 0 ok, 1 invalid stream structure, 2 decompression failed or the
+  !> decompressed length differs from the recorded raw size, 3 corrupt box stream.
+  !> Without status an error ends the run (error stop).
+  subroutine DecompressStreamToBoxes(stream, boxes, status)
     type(CompressedStream), intent(in) :: stream
     type(Box), allocatable, intent(out) :: boxes(:)
+    integer, intent(out), optional :: status
 
     integer(int64) :: i, current_start, current_end, max_raw_size
 
     ! Thread-local variables (zero-copy directly into boxes slice; no temp_boxes needed)
     integer(int8), allocatable :: uncompressed_bytes(:)
-    integer :: status
+    integer :: st, err, cerr
     integer :: compression_method
     type(BoxCodec) :: local_codec
+    character(len=160) :: why
+    integer(int64) :: bad_chunk
+
+    err = 0; bad_chunk = 0; why = ''
+    if (.not. ValidateCompressedStream(stream, why)) then
+       write(*,'(A,A)') 'ERROR: compressed stream: ', trim(why)
+       allocate(boxes(0))
+       if (present(status)) then
+          status = 1
+          return
+       end if
+       error stop 'DecompressStreamToBoxes: invalid compressed stream'
+    end if
     compression_method = stream%compression_method
     allocate(boxes(stream%total_boxes))
 
-    max_raw_size = 0
+    max_raw_size = 1
     do i = 1_int64, stream%num_chunks
        if (stream%chunks(i)%raw_byte_size > max_raw_size) then
           max_raw_size = stream%chunks(i)%raw_byte_size
@@ -914,63 +1065,56 @@ contains
     end do
 
     !$omp parallel default(none) &
-    !$omp shared(stream, boxes, max_raw_size, compression_method) &
-    !$omp private(i, current_start, current_end, uncompressed_bytes, status, local_codec)
+    !$omp shared(stream, boxes, max_raw_size, compression_method, err, bad_chunk) &
+    !$omp private(i, current_start, current_end, uncompressed_bytes, st, cerr, local_codec)
 
     allocate(uncompressed_bytes(max_raw_size))
     call codec_init_concrete(local_codec)
 
     !$omp do
     do i = 1_int64, stream%num_chunks
+       if (err /= 0) cycle
        current_start = ((i - 1_int64) * BOXES_PER_CHUNK) + 1_int64
        current_end = current_start + stream%chunks(i)%num_boxes - 1_int64
 
-       ! 1. Step 1 Decompression: Snappy to Raw Bytes
-       ! We pass a SLICE of the pre-allocated buffer matching the exact expected size
+       ! 1. Step 1 Decompression to raw bytes; each wrapper checks that exactly
+       !    raw_byte_size bytes come out (never more than the destination slice).
        select case( compression_method )
           case(COMPRESSION_METHOD_SNAPPY)
              call snappy_uncompress_buffer( &
                   stream%chunks(i)%data, &
                   stream%chunks(i)%compressed_size, &
-                  uncompressed_bytes(1 : stream%chunks(i)%raw_byte_size), & 
+                  uncompressed_bytes(1 : stream%chunks(i)%raw_byte_size), &
                   stream%chunks(i)%raw_byte_size, &
-                  status &
+                  st &
                   )
-
-             if (status /= 0) then
-                print *, "CRITICAL ERROR: Snappy decompression failed at chunk ", i
-                stop 1
-             end if
           case(COMPRESSION_METHOD_ZLIB)
              call zlib_uncompress_buffer( &
                   stream%chunks(i)%data, &
                   stream%chunks(i)%compressed_size, &
-                  uncompressed_bytes(1 : stream%chunks(i)%raw_byte_size), & 
+                  uncompressed_bytes(1 : stream%chunks(i)%raw_byte_size), &
                   stream%chunks(i)%raw_byte_size, &
-                  status &
+                  st &
                   )
-
-             if (status /= 0) then
-                print *, "CRITICAL ERROR: ZLIB decompression failed at chunk ", i
-                stop 1
-             end if
           case(COMPRESSION_METHOD_ZSTD)
              call zstd_uncompress_buffer( &
                   stream%chunks(i)%data, &
                   stream%chunks(i)%compressed_size, &
-                  uncompressed_bytes(1 : stream%chunks(i)%raw_byte_size), & 
+                  uncompressed_bytes(1 : stream%chunks(i)%raw_byte_size), &
                   stream%chunks(i)%raw_byte_size, &
-                  status &
+                  st &
                   )
-
-             if (status /= 0) then
-                print *, "CRITICAL ERROR: ZSTD decompression failed at chunk ", i
-                stop 1
-             end if
           case default
-             error stop "ERROR: Unknown decompression method requested."             
+             st = 2
           end select
-          
+       if (st /= 0) then
+          !$omp critical (bc_decomp_err)
+          if (err == 0) then
+             err = 2; bad_chunk = i
+          end if
+          !$omp end critical (bc_decomp_err)
+          cycle
+       end if
 
        ! 2. Step 2 Decompression: Bytes directly into final boxes slice (zero-copy)
        call DecompressBoxesUsingCodec( &
@@ -978,8 +1122,15 @@ contains
             stream%chunks(i)%raw_byte_size, &
             stream%chunks(i)%num_boxes, &
             boxes(current_start:current_end), &
-            local_codec &
+            local_codec, cerr &
             )
+       if (cerr /= 0) then
+          !$omp critical (bc_decomp_err)
+          if (err == 0) then
+             err = 3; bad_chunk = i
+          end if
+          !$omp end critical (bc_decomp_err)
+       end if
 
     end do
     !$omp end do
@@ -992,6 +1143,19 @@ contains
 
     !$omp end parallel
 
+    if (err /= 0) then
+       if (err == 2) then
+          write(*,'(A,I0,A)') 'ERROR: compressed stream: chunk ', bad_chunk, &
+               ' failed to decompress or has the wrong length'
+       else
+          write(*,'(A,I0)') 'ERROR: compressed stream: corrupt box data in chunk ', bad_chunk
+       end if
+    end if
+    if (present(status)) then
+       status = err
+    else if (err /= 0) then
+       error stop 'DecompressStreamToBoxes: corrupt compressed stream'
+    end if
   end subroutine DecompressStreamToBoxes
 
 end module BoxCodecModule
