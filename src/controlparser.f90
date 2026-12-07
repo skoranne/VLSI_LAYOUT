@@ -51,6 +51,12 @@ module ControlModule
   integer, save :: n_dag_uses = 0
   character(len=128), allocatable, save :: dag_use_key(:)
   integer, allocatable, save :: dag_use_line(:)
+  !> per design: last use of each layer index over all of its names (see dag_build_eff)
+  type :: DagEffLast
+     integer, allocatable :: last(:)
+  end type DagEffLast
+  type(DagEffLast), allocatable, save :: dag_eff(:)
+  integer, save :: ctr_run_serial = 0     !> ParseControlFile calls in this process (spill names)
   public :: ParseControlFile, GetLayerFromDBName
   integer, parameter :: PARSE_OK = 0
   integer, parameter :: PARSE_ERR_SYNTAX = 1
@@ -483,6 +489,7 @@ contains
     end if
     call cpu_time(t0)
     associate( L => design_dbs(dbi)%layers(li) )
+      call RestoreIfSpilled( L )
       if( LayerIsAnyAngle( L ) ) then
          call AnyAngleMeasure( L, m )
       else
@@ -520,6 +527,7 @@ contains
        return
     end if
     associate( L => design_dbs(dbi)%layers(li) )
+      call RestoreIfSpilled( L )
       if( L%is_compact ) call LayerExpand( L )
       if( LayerIsAnyAngle( L ) ) then
          ! count trapezoids/boxes in any-angle store
@@ -561,6 +569,7 @@ contains
     end if
     call cpu_time(t0)
     associate( L => design_dbs(dbi)%layers(li) )
+      call RestoreIfSpilled( L )
       if( LayerIsAnyAngle( L ) ) then
          call AnyAngleMeasure( L, m )
       else
@@ -601,6 +610,7 @@ contains
     have = .false.
     minx = 0; miny = 0; maxx = 0; maxy = 0
     associate( L => design_dbs(dbi)%layers(li) )
+      call RestoreIfSpilled( L )
       if( L%is_compact ) call LayerExpand( L )
       call TrapLayerWarm( L )
       if( LayerIsAnyAngle( L ) ) then
@@ -655,8 +665,19 @@ contains
   subroutine ParseControlFile( fileName, MAX_LAYERS )
     character(len=*), intent(in) :: fileName
     integer, intent(in) :: MAX_LAYERS
-    integer, parameter  :: K_MAX_DBS = 32 !< will this work
+    !> design-db table size; a decl beyond it is a clear error (was 32, silently out of bounds)
+    integer, parameter  :: K_MAX_DBS = 1024
     character(len=4096) :: line, rest   !> FASCL lambdas make long lines
+    !> exec run front end (NormalizeRunLine) and aliasing guard (`X = X op Y`)
+    character(len=4096) :: run_norm
+    character(len=64)   :: run_op
+    character(len=256)  :: run_rhs2
+    integer             :: run_nargs
+    real(kind=real64)   :: run_args(16)
+    type(Layer), target :: alias_scratch
+    type(Layer), pointer :: alias_real
+    logical :: lhs_aliased, too_long
+    character(len=32) :: spill_suffix
     character(len=256) :: keyword
     integer :: unit, ios, pos, line_number, db_count, i
     logical :: compact_on, dag_gc_on, dag_has_flush, dag_has_tech
@@ -679,8 +700,8 @@ contains
     integer(int32) :: aa_op, aa_cmp
     real(real64) :: aa_v1, aa_v2
     integer :: aa_status
-    character(len=256), allocatable :: oas_blk(:)
-    character(len=256) :: oas_blk_line
+    character(len=1024), allocatable :: oas_blk(:)
+    character(len=1024) :: oas_blk_line
     integer :: noas_blk, oas_blk_ios
     character(len=1024) :: m4_cmd, expanded_file, echo_line, helper_name
     integer :: m4_stat, echo_unit, echo_ios, pid_self, helper_unit, helper_ios
@@ -692,6 +713,9 @@ contains
          integer(c_int) :: pid
        end function c_getpid
     end interface
+    call ResetInterpreterState()
+    nullify( alias_real )
+    lhs_aliased = .false.
     compact_on = CompactLayersEnabled()
     compact_budget = compact_budget_bytes()
     entropy_budget = entropy_budget_bytes()
@@ -709,40 +733,44 @@ contains
     ! Preprocess control file through m4, echo expanded content to stdout, then parse it.
     ! Use mktemp under /tmp/MAGPARSER/ to avoid conflicts between concurrent users/runs.
     pid_self = int( c_getpid() )   ! POSIX; /proc/self/stat exists only on Linux
+    !> spill files of this run are named <temp_folder>/<db>_MTL_<layer>.p<pid>_<serial>: a
+    !> concurrent run or a rerun in the same temp_folder can never read another run's file
+    ctr_run_serial = ctr_run_serial + 1
+    write(spill_suffix, '(A,I0,A,I0)') '.p', pid_self, '_', ctr_run_serial
 
     call execute_command_line('mkdir -p /tmp/MAGPARSER')
-    write(helper_name, '(A,I0,A)') '/tmp/MAGPARSER/.m4name_', pid_self, '.tmp'
+    write(helper_name, '(A,I0,A,I0,A)') '/tmp/MAGPARSER/.m4name_', pid_self, '_', ctr_run_serial, '.tmp'
+    call TempFileRegister( trim(helper_name) )
     expanded_file = ''
-    m4_cmd = 'sh -c ''f=$(mktemp /tmp/MAGPARSER/magparser_m4_ctr_XXXXXX) && m4 "$1" > "$f" && printf "%s\n" "$f" > "$2"'' sh "' &
-         // trim(fileName) // '" "' // trim(helper_name) // '"'
+    !> The CTR path and the helper path are passed as single-quoted positional arguments, so
+    !> neither can inject shell code (a quote or $(...) in the path is just a character).
+    m4_cmd = 'sh -c ''f=$(mktemp /tmp/MAGPARSER/magparser_m4_ctr_XXXXXX) && printf "%s\n" "$f" > "$2" && m4 "$1" > "$f"'' sh ' &
+         // shell_quote(trim(fileName)) // ' ' // shell_quote(trim(helper_name))
     call execute_command_line(trim(m4_cmd), exitstat=m4_stat)
+    !> the helper names the expanded file even when m4 failed, so it can be removed too
+    open(newunit=helper_unit, file=trim(helper_name), status='old', action='read', iostat=helper_ios)
+    if (helper_ios == 0) then
+       read(helper_unit, '(A)', iostat=helper_ios) expanded_file
+       close(helper_unit)
+       if (helper_ios /= 0) expanded_file = ''
+       if (len_trim(expanded_file) > 0) call TempFileRegister( trim(expanded_file) )
+    end if
+    call TempFileUnlink( trim(helper_name) )
     if (m4_stat /= 0) then
        write(*,*) 'ERROR: m4 preprocessing failed for control file: ', trim(fileName)
        write(*,*) '       m4 exit status: ', m4_stat
-       call execute_command_line('rm -f "' // trim(helper_name) // '"')
-       stop
+       error stop "m4 preprocessing failed"
     end if
-
-    open(newunit=helper_unit, file=trim(helper_name), status='old', action='read', iostat=helper_ios)
-    if (helper_ios /= 0) then
-       write(*,*) 'ERROR: Could not read temporary m4 filename for control file: ', trim(fileName)
-       call execute_command_line('rm -f "' // trim(helper_name) // '"')
-       stop
-    end if
-    read(helper_unit, '(A)', iostat=helper_ios) expanded_file
-    close(helper_unit)
-    call execute_command_line('rm -f "' // trim(helper_name) // '"')
-    if (helper_ios /= 0 .or. len_trim(expanded_file) == 0) then
+    if (len_trim(expanded_file) == 0) then
        write(*,*) 'ERROR: Could not determine expanded control file name for: ', trim(fileName)
-       stop
+       error stop "m4 preprocessing failed"
     end if
 
     write(*,'(A)') '--- BEGIN M4-EXPANDED CONTROL FILE: ' // trim(fileName) // ' ---'
     open(newunit=echo_unit, file=trim(expanded_file), status='old', action='read', iostat=echo_ios)
     if (echo_ios /= 0) then
        write(*,*) 'ERROR: Could not open m4-expanded control file: ', trim(expanded_file)
-       call execute_command_line('rm -f "' // trim(expanded_file) // '"')
-       stop
+       error stop "m4 preprocessing failed"
     end if
     do
        read(echo_unit, '(A)', iostat=echo_ios) echo_line
@@ -757,6 +785,7 @@ contains
     call TRSFindRulesFile(trim(expanded_file), trs_rules_file)
     if (len_trim(trs_rules_file) > 0) then
        trs_file = trim(expanded_file) // '.trs.ctr'
+       call TempFileRegister( trim(trs_file) )
        write(*,'(A)') '--- BEGIN TRS OPTIMIZATION, rules: ' // trim(trs_rules_file) // ' ---'
        call TRSOptimizeFile(trim(trs_rules_file), trim(expanded_file), trim(trs_file), .true., trs_status)
        if (trs_status == 0) then
@@ -785,18 +814,26 @@ contains
     open(newunit=unit, file=trim(expanded_file), status='old', action='read', iostat=ios)
     if (ios /= 0) then
        print *, "Error: Could not open expanded control file."
-       call execute_command_line('rm -f "' // trim(expanded_file) // '"')
-       stop
+       error stop "could not open the expanded control file"
     end if
     call InitPrecision(1000) !> read it from CTR file to override
     used_precision = GetPrecision()
     line_number = 1
     ! Read line by line
     read_loop: do
-       read(unit, '(A)', end=100,iostat=ios) line
-       !write(*,'(A,I4,A,A80)') 'Line number: ', line_number, ' ', line       
+       call read_ctr_line( unit, line, ios, too_long )
        if (ios < 0) exit read_loop ! End of file
        line_number = line_number+1
+       if (ios > 0) then
+          write(*,'(A,I0)') 'ERROR: cannot read control file line ', line_number-1
+          error stop "control file read error"
+       end if
+       if (too_long) then
+          write(*,'(A,I0,A,I0,A)') 'ERROR: line ', line_number-1, ': longer than ', len(line), &
+               ' characters (it would be truncated); split it'
+          error stop "CTR line too long"
+       end if
+       call detab_line( line )
        ! Check if line is empty or contains only spaces
        if (len_trim(line) == 0) cycle
        call ResetPeakMemory()   !> the HWM printed by this line's StopMarkTime is its true peak
@@ -815,7 +852,7 @@ contains
           keyword = line(1:pos-1)
           rest = adjustl(line(pos+1:))
        end if
-       if( keyword == "#" ) cycle read_loop
+       if( keyword(1:1) == "#" ) cycle read_loop
        !> FASCL: PROPERTY:NAME = db:layer FASCL [ (id) ... ] db:layer
        if( len_trim(keyword) > 9 ) then
           if( keyword(1:9) == 'PROPERTY:' ) then
@@ -824,9 +861,15 @@ contains
           end if
        end if
        !> CONNECT db:routing db:cut db:routing [db:cut db:routing ...]  (nets for FASCL NET_ID)
-       if( trim(keyword) == 'CONNECT' ) then
+       if( to_upper_f(trim(keyword)) == 'CONNECT' ) then
           call RunConnectStatement( trim(rest), ht, design_dbs, line_number-1 )
           cycle read_loop
+       end if
+       !> keywords are case-insensitive (exec, EXEC, Exec), as in the TRS front end
+       keyword = lower_f( keyword )
+       !> START/END CONNECT ZONE n: TRS markers (no rewrites inside the zone), no-ops here
+       if( keyword == 'start' .or. keyword == 'end' ) then
+          if( index( to_upper_f(trim(rest)), 'CONNECT ZONE' ) == 1 ) cycle read_loop
        end if
        ! Process based on keyword
        select case (keyword)
@@ -992,9 +1035,45 @@ contains
           end if          
           cycle read_loop
        case ('decl')
-          rest = adjustl( rest ) !> remove leading whitespace
-          !write(*,*) 'Declaration found: ', trim(rest)
-          ! Further logic to parse types (int, real, design, etc.)
+          !> decl <kind> <name> = <file ...>: split on '=' (any spacing), one name, a known
+          !> kind, no duplicate name, room in the db table. The line is then rebuilt as
+          !> "<kind> <name> = <value>" for the per-kind code below.
+          block
+            character(len=4096) :: dk, dname, dval
+            integer :: eqp2, dpos, dbi_dup
+            logical :: dfound
+            rest = adjustl( rest )
+            dpos = index( rest, ' ' )
+            eqp2 = index( rest, '=' )
+            if( dpos == 0 .or. eqp2 == 0 .or. eqp2 < dpos ) call ctr_syntax_error( line_number-1, &
+                 'decl: expected  decl <design|hierdesign|arraydesign|output|memory> <name> = <file>' )
+            dk = lower_f( rest(1:dpos-1) )
+            dname = adjustl( rest(dpos+1:eqp2-1) )
+            dval = adjustl( rest(eqp2+1:) )
+            select case( trim(dk) )
+            case( 'design', 'output', 'memory', 'hierdesign', 'arraydesign' )
+            case default
+               call ctr_syntax_error( line_number-1, 'decl: unknown kind "'//trim(dk)// &
+                    '" (design, hierdesign, arraydesign, output, memory)' )
+            end select
+            if( len_trim(dname) == 0 .or. index( trim(dname), ' ' ) > 0 ) call ctr_syntax_error( line_number-1, &
+                 'decl: expected one db name before "="' )
+            if( index( trim(dname), ':' ) > 0 ) call ctr_syntax_error( line_number-1, &
+                 'decl: db name "'//trim(dname)//'" must not contain ":"' )
+            if( len_trim(dval) == 0 ) call ctr_syntax_error( line_number-1, 'decl: missing file name after "="' )
+            if( ( trim(dk) == 'design' .or. trim(dk) == 'output' .or. trim(dk) == 'memory' ) .and. &
+                 index( trim(dval), ' ' ) > 0 ) call ctr_syntax_error( line_number-1, &
+                 'decl '//trim(dk)//': unexpected text after the file name "'//dval(1:index(trim(dval),' ')-1)//'"' )
+            call hash_get( ht, trim(dname), dbi_dup, dfound )
+            if( dfound ) call ctr_syntax_error( line_number-1, 'decl: db "'//trim(dname)// &
+                 '" is already declared (use another name, or delete it first)' )
+            if( db_count > K_MAX_DBS ) then
+               write(*,'(A,I0,A,I0,A)') 'ERROR: line ', line_number-1, ': more than ', K_MAX_DBS, &
+                    ' design dbs declared'
+               error stop "too many design dbs"
+            end if
+            rest = trim(dk)//' '//trim(dname)//' = '//trim(dval)
+          end block
           pos = index( rest, ' ' )
           !write(*,*) 'KW (design/output/memory) = ', trim(rest(1:pos-1))
           if( trim(rest(1:pos-1)) == 'arraydesign' ) then
@@ -1078,7 +1157,10 @@ contains
                   call LoadDesignFileByExt(design_dbs(db_count), MAX_LAYERS)
                end if
              end block
-             if( len_trim(current_tech) > 0 ) call ApplyTechAliases( design_dbs(db_count), current_tech )
+             if( len_trim(current_tech) > 0 ) then
+                call ApplyTechAliases( design_dbs(db_count), current_tech )
+                call dag_build_eff( design_dbs(db_count), db_count, K_MAX_DBS )
+             end if
              db_count = db_count + 1
           else if( trim(rest(1:pos-1)) == 'hierdesign' ) then
              rest = adjustl(rest(pos+1:))
@@ -1133,7 +1215,10 @@ contains
                end block
                if( allocated(fnames) ) deallocate(fnames)
              end block
-             if( len_trim(current_tech) > 0 ) call ApplyTechAliases( design_dbs(db_count), current_tech )
+             if( len_trim(current_tech) > 0 ) then
+                call ApplyTechAliases( design_dbs(db_count), current_tech )
+                call dag_build_eff( design_dbs(db_count), db_count, K_MAX_DBS )
+             end if
              db_count = db_count + 1
           else if( trim(rest(1:pos-1)) == 'memory' ) then
              rest = adjustl(rest(pos+1:))             
@@ -1156,7 +1241,7 @@ contains
              db_count = db_count + 1
              cycle read_loop
           else
-             write(*,*) 'Syntax ERROR: line: ', line_number
+             write(*,*) 'Syntax ERROR: line: ', line_number-1
              error stop "Syntax ERROR."
           end if
        case ('systeminfo') !> print information about the state of the system
@@ -1167,10 +1252,9 @@ contains
           !print *, "Execution command:", rest
           !lhs_layer = EvaluateExpression( rest, ht, design_dbs, parse_status )
           rest = adjustl( rest ) !> remove leading whitespace
-          !write(*,*) 'Declaration found: ', trim(rest)
-          ! Further logic to parse types (int, real, design, etc.)
           pos = index( rest, ' ' )
-          !write(*,*) 'KW? (run/push/group) = ', trim(rest(1:pos-1))
+          if( pos == 0 ) pos = len_trim(rest) + 1
+          rest = lower_f( rest(1:pos-1) ) // rest(pos:)    !> exec RUN == exec run
           !> RUN section immediate mode for now, but we can create a graph
           !> the assumption is that this microcode is generated by a compiler
           if( trim(rest(1:pos-1)) == 'run' ) then
@@ -1187,12 +1271,18 @@ contains
                 noas_blk = 0
                 allocate( oas_blk(0) )
                 do
-                   read(unit, '(A)', iostat=oas_blk_ios) oas_blk_line
+                   call read_ctr_line( unit, oas_blk_line, oas_blk_ios, too_long )
                    if( oas_blk_ios /= 0 ) exit
                    line_number = line_number + 1
+                   if( too_long ) then
+                      write(*,'(A,I0,A,I0,A)') 'ERROR: line ', line_number-1, ': oasout mapping line longer than ', &
+                           len(oas_blk_line), ' characters'
+                      error stop "CTR line too long"
+                   end if
+                   call detab_line( oas_blk_line )
                    if( index(oas_blk_line, ']') > 0 ) exit
                    block
-                     character(len=256), allocatable :: tmpblk(:)
+                     character(len=1024), allocatable :: tmpblk(:)
                      allocate( tmpblk(noas_blk+1) )
                      if( noas_blk > 0 ) tmpblk(1:noas_blk) = oas_blk
                      tmpblk(noas_blk+1) = oas_blk_line
@@ -1245,7 +1335,7 @@ contains
              do while( len_trim(rest) > 0 )
                 pos = index(rest, ' ')
                 if (pos == 0) pos = len_trim(rest)+1
-                call MeasureLayerRef( trim(rest(1:pos-1)), line_number, design_dbs, ht )
+                call MeasureLayerRef( trim(rest(1:pos-1)), line_number-1, design_dbs, ht )
                 if( dag_gc_on ) call dag_gc_by_ref( design_dbs, ht, trim(rest(1:pos-1)), &
                      line_number-1, dag_last_use, dag_whole_db, dag_has_flush, compact_on )
                 rest = adjustl(rest(pos:))
@@ -1256,7 +1346,7 @@ contains
              do while( len_trim(rest) > 0 )
                 pos = index(rest, ' ')
                 if (pos == 0) pos = len_trim(rest)+1
-                call MetricCountRef( trim(rest(1:pos-1)), line_number, design_dbs, ht )
+                call MetricCountRef( trim(rest(1:pos-1)), line_number-1, design_dbs, ht )
                 if( dag_gc_on ) call dag_gc_by_ref( design_dbs, ht, trim(rest(1:pos-1)), &
                      line_number-1, dag_last_use, dag_whole_db, dag_has_flush, compact_on )
                 rest = adjustl(rest(pos:))
@@ -1267,7 +1357,7 @@ contains
              do while( len_trim(rest) > 0 )
                 pos = index(rest, ' ')
                 if (pos == 0) pos = len_trim(rest)+1
-                call MetricAreaRef( trim(rest(1:pos-1)), line_number, design_dbs, ht )
+                call MetricAreaRef( trim(rest(1:pos-1)), line_number-1, design_dbs, ht )
                 if( dag_gc_on ) call dag_gc_by_ref( design_dbs, ht, trim(rest(1:pos-1)), &
                      line_number-1, dag_last_use, dag_whole_db, dag_has_flush, compact_on )
                 rest = adjustl(rest(pos:))
@@ -1278,7 +1368,7 @@ contains
              do while( len_trim(rest) > 0 )
                 pos = index(rest, ' ')
                 if (pos == 0) pos = len_trim(rest)+1
-                call MetricBBoxRef( trim(rest(1:pos-1)), line_number, design_dbs, ht )
+                call MetricBBoxRef( trim(rest(1:pos-1)), line_number-1, design_dbs, ht )
                 if( dag_gc_on ) call dag_gc_by_ref( design_dbs, ht, trim(rest(1:pos-1)), &
                      line_number-1, dag_last_use, dag_whole_db, dag_has_flush, compact_on )
                 rest = adjustl(rest(pos:))
@@ -1310,11 +1400,12 @@ contains
              if( trim(rest(1:pos-1)) == 'nothing') then
                 allocate( design_dbs( lhs_db_index )%layers( lhs_layer_index )%fileName, source = 'MTL_NOTHING')
              else
-                filename_work = ' '
-                write(filename_work,'(A,A,A,A)') trim(TEMPORARY_FOLDER), trim(design_dbs( lhs_db_index )%designName), '_', &
-                     trim(design_dbs( lhs_db_index )%layerNames(lhs_layer_index))
+                filename_work = path_join( TEMPORARY_FOLDER, trim(design_dbs( lhs_db_index )%designName)//'_'// &
+                     trim(design_dbs( lhs_db_index )%layerNames(lhs_layer_index)) )
+                if( design_dbs( lhs_db_index )%design_direction == DESIGN_DIRECTION_MEMORY ) &
+                     filename_work = trim(filename_work)//trim(spill_suffix)
                 design_dbs( lhs_db_index )%layers( lhs_layer_index )%fileName = filename_work(1:len_trim(filename_work))
-                write(*,*) 'INFO: Reusing FILE: ', design_dbs( lhs_db_index )%layers( lhs_layer_index )%fileName
+                write(*,*) 'INFO: backing FILE: ', design_dbs( lhs_db_index )%layers( lhs_layer_index )%fileName
              end if
              call ClearLayer( design_dbs( lhs_db_index )%layers( lhs_layer_index ) )
              cycle
@@ -1324,7 +1415,11 @@ contains
              rhs1_db_index = 0; rhs1_layer_index = 0
              rhs2_db_index = 0; rhs2_layer_index = 0
              lhs_ctr_key = ''; rhs1_ctr_key = ''; rhs2_ctr_key = ''
-             rest = adjustl(rest(pos+1:))             
+             nullify( lhs_layer, rhs1_layer, rhs2_layer )
+             !> tokenize and check the whole line first (operator = the token after RHS1, no
+             !> extra tokens, checked numeric arguments); the code below reads the canonical form
+             call NormalizeRunLine( rest(pos+1:), line_number-1, run_norm, run_op, run_rhs2, run_nargs, run_args )
+             rest = trim(run_norm)
              pos = index( rest, ' ' )
              !write(*,*) 'LHS = ', trim(rest(1:pos-1)) !> f1:gate
              pos = index( trim(rest(1:pos-1)),':')
@@ -1359,9 +1454,10 @@ contains
                   if( .not. allocated( design_dbs( lhs_db_index )%layerNames ) ) error stop "DB Layernames not populated"
                   design_dbs( lhs_db_index )%layerNames(lhs_layer_index) = &
                        trim(adjustl(TEMPORARY_LAYER_PREFIX))//trim(adjustl(rest(1:pos-1)))
-                  filename_work = ' '
-                  write(filename_work,'(A,A,A,A)') trim(TEMPORARY_FOLDER), trim(design_dbs( lhs_db_index )%designName), '_', &
-                       trim(design_dbs( lhs_db_index )%layerNames(lhs_layer_index))
+                  filename_work = path_join( TEMPORARY_FOLDER, trim(design_dbs( lhs_db_index )%designName)//'_'// &
+                       trim(design_dbs( lhs_db_index )%layerNames(lhs_layer_index)) )
+                  if( design_dbs( lhs_db_index )%design_direction == DESIGN_DIRECTION_MEMORY ) &
+                       filename_work = trim(filename_work)//trim(spill_suffix)
                   lhs_layer%fileName = filename_work(1:len_trim(filename_work))
                   !write(*,*) 'NEW LHS layer index = ', lhs_layer_index, ' for ', trim(adjustl(rest(1:pos-1))), ' ', &
                   !     trim(adjustl(design_dbs( lhs_db_index )%layerNames(lhs_layer_index))), ' FILENAME: ',&
@@ -1401,13 +1497,12 @@ contains
                 error stop "ERROR: layer beyond max_layers"
              end if
              rhs1_layer => design_dbs( rhs1_db_index )%layers( rhs1_layer_index )
-             rest = adjustl(rest(pos+1:))
-             !write(*,*) 'RESTD BEFORE CHAR OPERATOR SCAN = ', trim(rest)
-             pos  = scan( rest, '+@*%^~!') !> second time we tripped on this, -0.5 is valid
-             if( pos /= 0 ) then !> single char operators for brevity
-                !> valid operator found
-                operator_char = rest(pos:pos)
-                rest = adjustl(rest(pos+1:))
+             rest = adjustl(rest(pos+1:))      !> "OP RHS2 [args]" (canonical, single-spaced)
+             !> the operator is the token after RHS1 (NormalizeRunLine): scanning the tail for
+             !> + @ * ... misread `1e+2` or `!=` in arguments as a Boolean operator
+             if( len_trim(run_op) == 1 .and. index( '+@*%^~!', run_op(1:1) ) > 0 ) then
+                operator_char = run_op(1:1)
+                rest = adjustl(rest(2:))
                 pos = index( rest, ':' )
                 call hash_get( ht, trim(rest(1:pos-1)), rhs2_db_index, ins )
                 if( .not. ins ) then
@@ -1440,16 +1535,23 @@ contains
                      design_dbs(rhs1_db_index)%designName,':',trim(design_dbs(rhs1_db_index)%layerNames(rhs1_layer_index)),&
                      operator_char, &
                      design_dbs(rhs2_db_index)%designName,':',trim(design_dbs(rhs2_db_index)%layerNames(rhs2_layer_index))
+                call RestoreIfSpilled( rhs1_layer )
+                call RestoreIfSpilled( rhs2_layer )
+                call ForgetSpill( design_dbs(lhs_db_index), lhs_layer )
+                if( associated( lhs_layer, rhs1_layer ) .or. associated( lhs_layer, rhs2_layer ) ) then
+                   !> X = X op Y: compute into a scratch layer, move it into X afterwards
+                   alias_real => lhs_layer
+                   call ClearLayer( alias_scratch )
+                   alias_scratch%fileName = alias_real%fileName
+                   lhs_layer => alias_scratch
+                   lhs_aliased = .true.
+                end if
                 banded_done = .false.
                 aa_any = LayerIsAnyAngle( rhs1_layer ) .or. LayerIsAnyAngle( rhs2_layer )
                 if( aa_any .or. AnyAngleForce() ) then
                    aa_op = AnyAngleOpFromChar( operator_char )
                    if( aa_op >= 0 ) then
                       call StartMarkTime("ANYANGLE")
-                      if( rhs1_layer%n_used == 0 .and. rhs1_layer%n_traps == 0 .and. .not. rhs1_layer%is_compact ) &
-                           call RestoreSnapToLayer( rhs1_layer, rhs1_layer%fileName )
-                      if( rhs2_layer%n_used == 0 .and. rhs2_layer%n_traps == 0 .and. .not. rhs2_layer%is_compact ) &
-                           call RestoreSnapToLayer( rhs2_layer, rhs2_layer%fileName )
                       call LayerDropCompact( lhs_layer )
                       call touch_layers( lhs_layer, rhs1_layer, rhs2_layer )
                       call AnyAngleBoolean( rhs1_layer, rhs2_layer, lhs_layer, aa_op, aa_status )
@@ -1511,10 +1613,6 @@ contains
                 !> are healed) and returns an empty, healed result. Do exactly that without first
                 !> expanding the other, possibly huge, compact operand (e.g. 486M edge boxes).
                 if( .not. banded_done .and. operator_char == '*' ) then
-                   if( .not. rhs1_layer%is_compact .and. rhs1_layer%n_used == 0 ) &
-                        call RestoreSnapToLayer( rhs1_layer, rhs1_layer%fileName )
-                   if( .not. rhs2_layer%is_compact .and. rhs2_layer%n_used == 0 ) &
-                        call RestoreSnapToLayer( rhs2_layer, rhs2_layer%fileName )
                    if( ( LayerBoxCount( rhs1_layer ) == 0 .or. LayerBoxCount( rhs2_layer ) == 0 ) .and. &
                        LayerIsHealed( rhs1_layer ) .and. LayerIsHealed( rhs2_layer ) ) then
                       call StartMarkTime("AND")
@@ -1529,8 +1627,6 @@ contains
                 if( .not. banded_done ) then
                 call LayerExpand( rhs1_layer )
                 call LayerExpand( rhs2_layer )
-                if( rhs1_layer%n_used == 0 ) call RestoreSnapToLayer( rhs1_layer, rhs1_layer%fileName )
-                if( rhs2_layer%n_used == 0 ) call RestoreSnapToLayer( rhs2_layer, rhs2_layer%fileName )
                 call LayerDropCompact( lhs_layer )   !> about to be overwritten
                 call touch_layers( lhs_layer, rhs1_layer, rhs2_layer )
                 select case (operator_char)
@@ -1584,68 +1680,16 @@ contains
                   !write(*,*) 'REST HERE: = ', trim(rest), ' ', adjustl(rest)
                   rest = adjustl(rest)
                   rest = trim(rest)
-                  read(rest, *, iostat=ios) buf1, buf2 !> now rest is at the COMMAND options
+                  ios = 0
                   if( ios == 0 ) then
-                     !> we got z = x OP y
-                     primary_operator = to_upper_f(trim( adjustl( buf1 ) ))
-                     rhs2_source_name = trim( adjustl( buf2 ) )
-                     !> Support multi-word topological operators, e.g. INSIDE EDGE, NOT INSIDE EDGE,
-                     !> COINCIDENT INSIDE EDGE, NOT COINCIDENT OUTSIDE EDGE. Normalize to underscore form.
-                     block
-                       character(len=:), allocatable :: rest_u, op_cand
-                       character(len=64) :: u1,u2,u3,u4,u5,o1,o2,o3,o4,o5
-                       integer :: ios3
-                       rest_u = to_upper_f( trim(adjustl(rest)) )
-                       u1='';u2='';u3='';u4='';u5='';o1='';o2='';o3='';o4='';o5=''
-                       read(rest_u, *, iostat=ios3) u1,u2,u3,u4,u5
-                       read(rest,   *, iostat=ios3) o1,o2,o3,o4,o5
-                       op_cand = ''
-                       if( trim(u1)=='NOT' .and. trim(u2)=='COINCIDENT' .and. trim(u3)=='INSIDE' .and. trim(u4)=='EDGE' ) then
-                          op_cand='NOT_COINCIDENT_INSIDE_EDGE'; rhs2_source_name=trim(adjustl(o5))
-                       else if( trim(u1)=='NOT' .and. trim(u2)=='COINCIDENT' .and. trim(u3)=='OUTSIDE' .and. trim(u4)=='EDGE' ) then
-                          op_cand='NOT_COINCIDENT_OUTSIDE_EDGE'; rhs2_source_name=trim(adjustl(o5))
-                       else if( trim(u1)=='COINCIDENT' .and. trim(u2)=='INSIDE' .and. trim(u3)=='EDGE' ) then
-                          op_cand='COINCIDENT_INSIDE_EDGE'; rhs2_source_name=trim(adjustl(o4))
-                       else if( trim(u1)=='COINCIDENT' .and. trim(u2)=='OUTSIDE' .and. trim(u3)=='EDGE' ) then
-                          op_cand='COINCIDENT_OUTSIDE_EDGE'; rhs2_source_name=trim(adjustl(o4))
-                       else if( trim(u1)=='NOT' .and. trim(u2)=='INSIDE' .and. trim(u3)=='EDGE' ) then
-                          op_cand='NOT_INSIDE_EDGE'; rhs2_source_name=trim(adjustl(o4))
-                       else if( trim(u1)=='NOT' .and. trim(u2)=='OUTSIDE' .and. trim(u3)=='EDGE' ) then
-                          op_cand='NOT_OUTSIDE_EDGE'; rhs2_source_name=trim(adjustl(o4))
-                       else if( trim(u1)=='INSIDE' .and. trim(u2)=='EDGE' ) then
-                          op_cand='INSIDE_EDGE'; rhs2_source_name=trim(adjustl(o3))
-                       else if( trim(u1)=='OUTSIDE' .and. trim(u2)=='EDGE' ) then
-                          op_cand='OUTSIDE_EDGE'; rhs2_source_name=trim(adjustl(o3))
-                       else if( trim(u1)=='NOT' .and. trim(u2)=='INTERACT' ) then
-                          op_cand='NOT_INTERACT'; rhs2_source_name=trim(adjustl(o3))
-                       else if( trim(u1)=='NOT' .and. trim(u2)=='CUT' ) then
-                          op_cand='NOT_CUT'; rhs2_source_name=trim(adjustl(o3))
-                       else if( trim(u1)=='NOT' .and. trim(u2)=='TOUCH' ) then
-                          op_cand='NOT_TOUCH'; rhs2_source_name=trim(adjustl(o3))
-                       else if( trim(u1)=='NOT' .and. trim(u2)=='INSIDE' ) then
-                          op_cand='NOT_INSIDE'; rhs2_source_name=trim(adjustl(o3))
-                       else if( trim(u1)=='NOT' .and. trim(u2)=='OUTSIDE' ) then
-                          op_cand='NOT_OUTSIDE'; rhs2_source_name=trim(adjustl(o3))
-                       else if( trim(u1)=='NOT' .and. trim(u2)=='EQUAL' ) then
-                          op_cand='NOT_EQUAL'; rhs2_source_name=trim(adjustl(o3))
-                       else if( trim(u1)=='NOT' .and. trim(u2)=='DISJOINT' ) then
-                          op_cand='NOT_DISJOINT'; rhs2_source_name=trim(adjustl(o3))
-                       else if( trim(u1)=='NOT' .and. trim(u2)=='MEET' ) then
-                          op_cand='NOT_MEET'; rhs2_source_name=trim(adjustl(o3))
-                       else if( trim(u1)=='NOT' .and. trim(u2)=='OVERLAPS' ) then
-                          op_cand='NOT_OVERLAPS'; rhs2_source_name=trim(adjustl(o3))
-                       else if( trim(u1)=='NOT' .and. trim(u2)=='COVERS' ) then
-                          op_cand='NOT_COVERS'; rhs2_source_name=trim(adjustl(o3))
-                       else if( trim(u1)=='NOT' .and. trim(u2)=='COVEREDBY' ) then
-                          op_cand='NOT_COVEREDBY'; rhs2_source_name=trim(adjustl(o3))
-                        else if( trim(u1)=='NOT' .and. trim(u2)=='CONTAINS' ) then
-                           op_cand='NOT_CONTAINS'; rhs2_source_name=trim(adjustl(o3))
-                        else if( trim(u1)=='NOT' .and. AnyAnglePredCode( trim(u2) ) > 0 .and. &
-                                 AnyAnglePredCode( trim(u2) ) <= 100 ) then
-                           op_cand='NOT_'//trim(u2); rhs2_source_name=trim(adjustl(o3))
-                        end if
-                       if( len_trim(op_cand) > 0 ) primary_operator = op_cand
-                     end block
+                     !> we got z = x OP y [args] (operator already canonical: NOT INSIDE EDGE ->
+                     !> NOT_INSIDE_EDGE; arguments counted and parsed by NormalizeRunLine)
+                     primary_operator = trim(run_op)
+                     rhs2_source_name = trim(run_rhs2)
+                     rvar = 0.0_real64
+                     rvar(1:run_nargs) = run_args(1:run_nargs)
+                     if( ( primary_operator == 'GROW' .or. primary_operator == 'SHRINK' ) .and. run_nargs == 1 ) &
+                          rvar(2:4) = rvar(1)
                      if( .not. associated( rhs1_layer ) ) error stop "RHS1 layer not associated"
                      if( .not. associated( lhs_layer ) )  error stop "LHS  layer not associated"                     
                      if( rhs2_source_name /= 'nothing' ) then
@@ -1670,6 +1714,19 @@ contains
                         rhs2_db_index = 0; rhs2_layer_index = 0; rhs2_ctr_key = ''
                         nullify( rhs2_layer )
                      end if
+                     call RestoreIfSpilled( rhs1_layer )
+                     if( associated( rhs2_layer ) ) call RestoreIfSpilled( rhs2_layer )
+                     call ForgetSpill( design_dbs(lhs_db_index), lhs_layer )
+                     lhs_aliased = associated( lhs_layer, rhs1_layer )
+                     if( associated( rhs2_layer ) .and. .not. is_nothing_ref( rhs2_source_name ) ) &
+                          lhs_aliased = lhs_aliased .or. associated( lhs_layer, rhs2_layer )
+                     if( lhs_aliased ) then
+                        !> X = X OP ...: compute into a scratch layer, move it into X afterwards
+                        alias_real => lhs_layer
+                        call ClearLayer( alias_scratch )
+                        alias_scratch%fileName = alias_real%fileName
+                        lhs_layer => alias_scratch
+                     end if
                      call StartMarkTime(primary_operator)
                      banded_done = .false.
                      aa_any = .false.
@@ -1677,14 +1734,12 @@ contains
                      if( associated( rhs2_layer ) ) aa_any = aa_any .or. LayerIsAnyAngle( rhs2_layer )
                      if( associated( rhs1_layer ) .and. associated( lhs_layer ) .and. &
                          AnyAnglePredCode( primary_operator ) > 0 ) then
-                        if( rhs1_layer%n_used == 0 .and. rhs1_layer%n_traps == 0 .and. .not. rhs1_layer%is_compact ) &
-                             call RestoreSnapToLayer( rhs1_layer, rhs1_layer%fileName )
                         aa_op = AnyAnglePredCode( primary_operator )
                         call AnyAngleParsePredArgs( rest, aa_op, aa_cmp, aa_v1, aa_v2, aa_status )
                         if( aa_status /= 0 ) then
                            write(*,'(A,A,A,I0)') 'ERROR: invalid predicate arguments for ', trim(primary_operator), &
                                 ' at line ', line_number - 1
-                           call ClearLayer( lhs_layer )
+                           error stop "CTR syntax error"
                         else
                            call AnyAnglePredicate( rhs1_layer, lhs_layer, aa_op, aa_cmp, aa_v1, aa_v2, &
                                 real( used_precision, real64 ), aa_status )
@@ -1700,11 +1755,7 @@ contains
                          associated( lhs_layer ) ) then
                         aa_op = AnyAngleOpFromName( primary_operator, .not. associated( rhs2_layer ) )
                         if( aa_op >= 0 .and. ( aa_op == TOP_SELF2 .or. associated( rhs2_layer ) ) ) then
-                           if( rhs1_layer%n_used == 0 .and. rhs1_layer%n_traps == 0 .and. .not. rhs1_layer%is_compact ) &
-                                call RestoreSnapToLayer( rhs1_layer, rhs1_layer%fileName )
                            if( aa_op /= TOP_SELF2 ) then
-                              if( rhs2_layer%n_used == 0 .and. rhs2_layer%n_traps == 0 .and. .not. rhs2_layer%is_compact ) &
-                                   call RestoreSnapToLayer( rhs2_layer, rhs2_layer%fileName )
                               call AnyAngleBoolean( rhs1_layer, rhs2_layer, lhs_layer, aa_op, aa_status )
                            else
                               call AnyAngleBoolean( rhs1_layer, rhs1_layer, lhs_layer, aa_op, aa_status )
@@ -1717,43 +1768,24 @@ contains
                            !> d:L OVERUNDER nothing d  = SHRINK(GROW(X, d), d)  (closing)
                            !> d:L UNDEROVER nothing d  = GROW(SHRINK(X, d), d)  (opening)
                            !> fused, with a finer-grid intermediate (MAGPARSER_MORPH_FUSE_K, default 1024)
-                           if( rhs1_layer%n_used == 0 .and. rhs1_layer%n_traps == 0 .and. .not. rhs1_layer%is_compact ) &
-                                call RestoreSnapToLayer( rhs1_layer, rhs1_layer%fileName )
-                           rvar = 0.0_real64
-                           read(rest, *, iostat=ios) buf1, buf2, rvar(1)
-                           if( ios /= 0 .or. rvar(1) < 0.0_real64 ) &
+                           if( rvar(1) < 0.0_real64 ) &
                                 error stop "OVERUNDER/UNDEROVER need: X OVERUNDER nothing d (d >= 0)"
                            call AnyAngleMorphPair( rhs1_layer, lhs_layer, nint(used_precision*rvar(1), int64), &
                                 primary_operator == 'UNDEROVER', aa_status )
                            banded_done = .true.
                         else if( primary_operator == 'GROW' .or. primary_operator == 'SHRINK' .or. &
                                  primary_operator == 'SIZE' ) then
-                           if( rhs1_layer%n_used == 0 .and. rhs1_layer%n_traps == 0 .and. .not. rhs1_layer%is_compact ) &
-                                call RestoreSnapToLayer( rhs1_layer, rhs1_layer%fileName )
                            if( primary_operator == 'GROW' ) then
-                              rvar = 0.0_real64
-                              read(rest, *, iostat=ios) buf1, buf2, rvar(1), rvar(2), rvar(3), rvar(4)
-                              if( ios /= 0 ) then
-                                 read(rest, *, iostat=ios) buf1, buf2, rvar(1)
-                                 rvar(2)=rvar(1); rvar(3)=rvar(1); rvar(4)=rvar(1)
-                              end if
                               call AnyAngleMorph( rhs1_layer, lhs_layer, &
                                    nint(used_precision*rvar(1), int64), nint(used_precision*rvar(2), int64), &
                                    nint(used_precision*rvar(3), int64), nint(used_precision*rvar(4), int64), &
                                    .false., aa_status )
                            else if( primary_operator == 'SHRINK' ) then
-                              rvar = 0.0_real64
-                              read(rest, *, iostat=ios) buf1, buf2, rvar(1), rvar(2), rvar(3), rvar(4)
-                              if( ios /= 0 ) then
-                                 read(rest, *, iostat=ios) buf1, buf2, rvar(1)
-                                 rvar(2)=rvar(1); rvar(3)=rvar(1); rvar(4)=rvar(1)
-                              end if
                               call AnyAngleMorph( rhs1_layer, lhs_layer, &
                                    nint(used_precision*rvar(1), int64), nint(used_precision*rvar(2), int64), &
                                    nint(used_precision*rvar(3), int64), nint(used_precision*rvar(4), int64), &
                                    .true., aa_status )
                            else
-                              read(rest, *, iostat=ios) buf1, buf2, rvar(1)
                               if( rvar(1) >= 0.0_real64 ) then
                                  call AnyAngleMorph( rhs1_layer, lhs_layer, &
                                       nint(used_precision*rvar(1), int64), nint(used_precision*rvar(1), int64), &
@@ -1785,8 +1817,8 @@ contains
                            !> than 2k dbu (X SHRINK k is empty). Chained Booleans on rotated data are
                            !> snap-rounded once per level, so an identity of depth k can leave such
                            !> slivers; exact identities must keep using ASSERT_ZERO.
-                           read(rest, *, iostat=ios) buf1, buf2, ivar1
-                           if( ios /= 0 .or. ivar1 < 1 ) error stop "ASSERT_THIN needs: X ASSERT_THIN nothing k (k >= 1 dbu)"
+                           ivar1 = nint( rvar(1), int64 )
+                           if( ivar1 < 1 ) error stop "ASSERT_THIN needs: X ASSERT_THIN nothing k (k >= 1 dbu)"
                            if( rhs1_layer%n_traps > 0 .or. rhs1_layer%n_used > 0 ) then
                               call AnyAngleMorph( rhs1_layer, lhs_layer, ivar1, ivar1, ivar1, ivar1, .true., aa_status )
                               if( aa_status /= 0 .or. lhs_layer%n_traps > 0 .or. lhs_layer%n_used > 0 ) then
@@ -1888,12 +1920,6 @@ contains
                         if( BandedEligible( rhs1_layer ) ) then
                            call touch_layers( lhs_layer, rhs1_layer, rhs1_layer )
                            if( primary_operator == 'GROW' ) then
-                              rvar = 0.0_real64
-                              read(rest, *, iostat=ios) buf1, buf2, rvar(1), rvar(2), rvar(3), rvar(4)
-                              if( ios /= 0 ) then
-                                 read(rest, *, iostat=ios) buf1, buf2, rvar(1)
-                                 rvar(2)=rvar(1); rvar(3)=rvar(1); rvar(4)=rvar(1)
-                              end if
                               do i=1,4
                                  ivar(i) = nint( used_precision*rvar(i), kind = K_COORDINATE_KIND )
                               end do
@@ -1901,12 +1927,6 @@ contains
                                    halo=int( maxval( abs( ivar(1:4) ) ), int64 ), ivar=ivar(1:4) )
                               banded_done = .true.
                            else if( primary_operator == 'SHRINK' ) then
-                              rvar = 0.0_real64
-                              read(rest, *, iostat=ios) buf1, buf2, rvar(1), rvar(2), rvar(3), rvar(4)
-                              if( ios /= 0 ) then
-                                 read(rest, *, iostat=ios) buf1, buf2, rvar(1)
-                                 rvar(2)=rvar(1); rvar(3)=rvar(1); rvar(4)=rvar(1)
-                              end if
                               do i=1,4
                                  ivar(i) = nint( used_precision*rvar(i), kind = K_COORDINATE_KIND )
                               end do
@@ -1914,7 +1934,6 @@ contains
                                    halo=int( maxval( abs( ivar(1:4) ) ), int64 ) + 1_int64, ivar=ivar(1:4) )
                               banded_done = .true.
                            else if( .not. associated( rhs2_layer ) ) then
-                              read(rest, *, iostat=ios) buf1, buf2, rvar(1)
                               ivar(1) = nint( rvar(1)*used_precision, kind=K_COORDINATE_KIND )
                               call BandedRun( rhs1_layer, C=lhs_layer, op=K_BAND_SIZE, &
                                    halo=abs( int( ivar(1), int64 ) ), cval=int( ivar(1), int64 ) )
@@ -1929,11 +1948,9 @@ contains
                         ! a tree rebuild it lazily through EnsureLayerRTree).
                         call LayerExpand( rhs1_layer, build_tree = .not. ( primary_operator == 'ASSERT_ZERO' &
                              .or. primary_operator == 'GROW' ) )
-                        if( rhs1_layer%n_used == 0 ) call RestoreSnapToLayer( rhs1_layer, rhs1_layer%fileName )
                      end if
                      if( associated( rhs2_layer ) ) then
                         call LayerExpand( rhs2_layer )
-                        if( rhs2_layer%n_used == 0 ) call RestoreSnapToLayer( rhs2_layer, rhs2_layer%fileName )
                      end if
                      if( associated( lhs_layer ) ) then
                         call LayerDropCompact( lhs_layer )
@@ -2073,14 +2090,7 @@ contains
                         if( .not. is_nothing_ref( rhs2_source_name ) ) &
                              error stop "GROW must use nothing as second layer"
                         !write(*,*) 'RESTJUST before: ', rest
-                        !> GROW accepts E N W S or one value; reset first so a one-value GROW
-                        !> does not reuse rvar(2:4) left over from an earlier line.
-                        rvar = 0.0_real64
-                        read(rest, *, iostat=ios) buf1, buf2, rvar(1), rvar(2), rvar(3), rvar(4)
-                        if( ios /= 0 ) then
-                           read(rest, *, iostat=ios) buf1, buf2, rvar(1)
-                           rvar(2)=rvar(1); rvar(3)=rvar(1); rvar(4)=rvar(1)
-                        end if
+                        !> GROW accepts E N W S or one value (rvar set from the checked arguments)
                         do i=1,4
                            ivar(i) = nint( used_precision*rvar(i), kind = K_COORDINATE_KIND )
                         end do
@@ -2088,12 +2098,6 @@ contains
                      case ('SHRINK') !> SHRINK: morphological erosion/inset. Supports 4-directional args (E N W S) or single value.
                         if( .not. is_nothing_ref( rhs2_source_name ) ) &
                              error stop "SHRINK must use nothing as second layer"
-                        rvar = 0.0_real64
-                        read(rest, *, iostat=ios) buf1, buf2, rvar(1), rvar(2), rvar(3), rvar(4)
-                        if( ios /= 0 ) then
-                           read(rest, *, iostat=ios) buf1, buf2, rvar(1)
-                           rvar(2)=rvar(1); rvar(3)=rvar(1); rvar(4)=rvar(1)
-                        end if
                         do i=1,4
                            ivar(i) = nint( used_precision*rvar(i), kind = K_COORDINATE_KIND )
                         end do
@@ -2105,7 +2109,6 @@ contains
                      case ('SIZE')
                         if( .not. is_nothing_ref( rhs2_source_name ) ) &
                              error stop "SIZE must use nothing as second layer"
-                        read(rest, *, iostat=ios) buf1, buf2, rvar(1)
                         !write(*,*) 'Found PRIMARY_OPERATOR = SIZE ', rvar(1)
                         ivar(1) = nint( rvar(1)*used_precision, kind=K_COORDINATE_KIND )
                         if( associated(rhs2_layer) ) then
@@ -2131,6 +2134,16 @@ contains
                   end if
                 end block
              end if
+             if( lhs_aliased ) then
+                if( trim(run_op) == 'ASSERT_ZERO' .or. trim(run_op) == 'ASSERT_THIN' .or. &
+                    trim(run_op) == 'WORMHOLE' ) then
+                   call ClearLayer( alias_scratch )      !> checks do not write their LHS
+                else
+                   call LayerMoveInto( alias_real, alias_scratch )
+                end if
+                lhs_layer => alias_real
+                lhs_aliased = .false.
+             end if
              if( associated( lhs_layer ) ) call PrintLayerDigest( lhs_layer, &
                   trim(design_dbs(lhs_db_index)%designName)//':'// &
                   trim(design_dbs(lhs_db_index)%layerNames(lhs_layer_index)), line_number-1 )
@@ -2147,8 +2160,9 @@ contains
              rest = adjustl(rest(pos+1:))             
              pos = index( rest, ' ' )
              write(*,*) 'KW = ', trim(rest(1:pos-1)) !> d1
+             if( db_count > K_MAX_DBS ) call ctr_syntax_error( line_number-1, 'too many design dbs' )
              call hash_put( ht, trim(rest(1:pos-1)) , db_count, ins )
-             if( .not. ins ) write (*,*) 'Duplicate db handle seen: ', trim(rest(1:pos-1))
+             if( .not. ins ) call ctr_syntax_error( line_number-1, 'db "'//trim(rest(1:pos-1))//'" is already declared' )
              pos = index( rest, ' ' )          
              keyword = adjustl(rest(pos+2:))
              pos = index( keyword, ' ' )
@@ -2223,11 +2237,16 @@ contains
           exit read_loop
 
        case default
-          print *, "Unknown command:", keyword
+          !> an unknown or misspelled keyword used to be printed and skipped (exit 0), which
+          !> silently disabled e.g. an `Exec ... ASSERT_ZERO` self-check
+          call ctr_syntax_error( line_number-1, 'unknown keyword "'//trim(keyword)// &
+               '" (program, var, decl, exec, CONNECT, PROPERTY:, flush, delete, info, systeminfo, end, #)' )
        end select
     end do read_loop
 100 continue !end of file
     close(unit, status='delete')
+    !> m4/TRS expansions and this run's layer spill files
+    call TempFilesCleanup()
     call hash_destroy( dag_last_use )
     call hash_destroy( dag_db_refs )
     call hash_destroy( dag_whole_db )
@@ -3406,7 +3425,7 @@ contains
     integer :: u, ios, line_no, pos, eqp
     character(len=4096) :: raw, line, rest
     character(len=256) :: kw, sub, t1, t2, t3
-    logical :: ins
+    logical :: ins, too_long
     n_dag_uses = 0
     call hash_create( last_use, 1024 )
     call hash_create( db_refs, 64 )
@@ -3417,9 +3436,10 @@ contains
     if( ios /= 0 ) return
     line_no = 0
     do
-       read(u, '(A)', iostat=ios) raw
+       call read_ctr_line( u, raw, ios, too_long )
        if( ios /= 0 ) exit
        line_no = line_no + 1
+       call detab_line( raw )
        if( len_trim(raw) == 0 ) cycle
        line = adjustl(raw)
        if( len_trim(line) == 0 .or. line(1:1) == '#' ) cycle
@@ -3436,6 +3456,8 @@ contains
              cycle
           end if
        end if
+       if( to_upper_f(trim(kw)) == 'CONNECT' ) kw = 'CONNECT'
+       if( trim(kw) /= 'CONNECT' ) kw = lower_f( kw )
        select case (trim(kw))
        case ('var')
           pos = index(rest, ' ')
@@ -3460,6 +3482,7 @@ contains
           else
              sub = rest(1:pos-1); rest = adjustl(rest(pos+1:))
           end if
+          sub = lower_f( sub )
           select case (trim(sub))
           case ('run')
              eqp = index(rest, '=')
@@ -3500,6 +3523,14 @@ contains
     end if
     call hash_get( last_use, trim(ctr_key), last_u, found )
     if( .not. found ) last_u = 0
+    !> the same layer may be used later under another (tech alias) name
+    if( allocated( dag_eff ) ) then
+       if( db_idx <= size( dag_eff ) ) then
+          if( allocated( dag_eff(db_idx)%last ) ) then
+             if( layer_idx <= size( dag_eff(db_idx)%last ) ) last_u = max( last_u, dag_eff(db_idx)%last(layer_idx) )
+          end if
+       end if
+    end if
     if( cur_line < last_u ) return
     call layer_thaw( dbs(db_idx)%layers(layer_idx) )
     associate( L => dbs(db_idx)%layers(layer_idx) )
@@ -3862,6 +3893,332 @@ contains
     mbr%x2 = int( x2, K_COORDINATE_KIND ); mbr%y2 = int( y2, K_COORDINATE_KIND )
     call AssignFromBox( dst, mbr )
   end subroutine AnyAngleExtentLayer
+
+  !> ---------------------------------------------------------------------------------------
+  !> CTR front-end helpers (tokenizer, argument parser, temp-file and spill handling)
+  !> ---------------------------------------------------------------------------------------
+
+  pure function lower_f(s) result(r)
+    character(len=*), intent(in) :: s
+    character(len=len(s)) :: r
+    integer :: i, c
+    r = s
+    do i = 1, len(s)
+       c = iachar(s(i:i))
+       if( c >= iachar('A') .and. c <= iachar('Z') ) r(i:i) = achar(c+32)
+    end do
+  end function lower_f
+
+  !> Tabs (and CR from DOS line ends) outside double-quoted strings become blanks, so every
+  !> keyword split treats a TAB like a space.
+  subroutine detab_line( s )
+    character(len=*), intent(inout) :: s
+    integer :: i
+    logical :: inq
+    inq = .false.
+    do i = 1, len_trim(s)
+       if( s(i:i) == '"' ) inq = .not. inq
+       if( .not. inq .and. ( s(i:i) == achar(9) .or. s(i:i) == achar(13) ) ) s(i:i) = ' '
+    end do
+  end subroutine detab_line
+
+  !> Read one line into buf. too_long is set (and the rest of the record skipped) when the
+  !> line does not fit, instead of silently truncating it. ios < 0 at end of file.
+  subroutine read_ctr_line( u, buf, ios, too_long )
+    use, intrinsic :: iso_fortran_env, only: iostat_eor, iostat_end
+    integer, intent(in) :: u
+    character(len=*), intent(out) :: buf
+    integer, intent(out) :: ios
+    logical, intent(out) :: too_long
+    integer :: nread, ios2
+    character(len=256) :: skip
+    buf = ''
+    too_long = .false.
+    nread = 0
+    read(u, '(A)', advance='no', size=nread, iostat=ios) buf
+    if( ios == iostat_eor ) then
+       ios = 0                                     !> whole line read
+    else if( ios == 0 ) then
+       !> buffer full and the record goes on (or ends exactly here: then the next read is EOR)
+       read(u, '(A)', advance='no', iostat=ios2) skip
+       if( ios2 == 0 ) then
+          too_long = .true.
+          do
+             read(u, '(A)', advance='no', iostat=ios2) skip
+             if( ios2 /= 0 ) exit
+          end do
+       else if( ios2 /= iostat_eor ) then
+          too_long = .true.
+       end if
+    else if( ios == iostat_end .and. nread > 0 ) then
+       ios = 0                                     !> last line without a newline
+    end if
+  end subroutine read_ctr_line
+
+  !> POSIX shell single-quoting ('a'\''b' for a'b), so a path never reaches the shell as code.
+  function shell_quote( s ) result(q)
+    character(len=*), intent(in) :: s
+    character(len=:), allocatable :: q
+    integer :: i
+    q = "'"
+    do i = 1, len_trim(s)
+       if( s(i:i) == "'" ) then
+          q = q // "'" // achar(92) // "''"     !> achar(92) = backslash (nvfortran escapes "\")
+       else
+          q = q // s(i:i)
+       end if
+    end do
+    q = q // "'"
+  end function shell_quote
+
+  !> dir + '/' + name with exactly one separator ('' dir = current directory).
+  function path_join( dir, name ) result(p)
+    character(len=*), intent(in) :: dir, name
+    character(len=:), allocatable :: p
+    integer :: n
+    n = len_trim(dir)
+    do while( n > 1 )
+       if( dir(n:n) /= '/' ) exit
+       n = n - 1
+    end do
+    if( n == 0 ) then
+       p = trim(name)
+    else if( dir(n:n) == '/' ) then
+       p = dir(1:n) // trim(name)                  !> dir is '/'
+    else
+       p = dir(1:n) // '/' // trim(name)
+    end if
+  end function path_join
+
+  !> Split s on blanks and tabs. ntok counts every token, also those beyond size(toks).
+  subroutine ctr_tokenize( s, toks, ntok )
+    character(len=*), intent(in) :: s
+    character(len=*), intent(out) :: toks(:)
+    integer, intent(out) :: ntok
+    integer :: i, j, n
+    toks = ''
+    ntok = 0
+    n = len_trim(s)
+    i = 1
+    do while( i <= n )
+       if( s(i:i) == ' ' .or. s(i:i) == achar(9) ) then
+          i = i + 1
+          cycle
+       end if
+       j = i
+       do while( j <= n )
+          if( s(j:j) == ' ' .or. s(j:j) == achar(9) ) exit
+          j = j + 1
+       end do
+       ntok = ntok + 1
+       if( ntok <= size(toks) ) toks(ntok) = s(i:j-1)
+       i = j
+    end do
+  end subroutine ctr_tokenize
+
+  subroutine ctr_syntax_error( line_no, msg )
+    integer, intent(in) :: line_no
+    character(len=*), intent(in) :: msg
+    write(*,'(A,I0,A,A)') 'ERROR: line ', line_no, ': ', msg
+    error stop "CTR syntax error"
+  end subroutine ctr_syntax_error
+
+  !> One numeric argument: the whole token must be a number (no list-directed leniency:
+  !> "1,2" or "0.5x" are errors).
+  logical function parse_real_tok( tok, v ) result(ok)
+    character(len=*), intent(in) :: tok
+    real(real64), intent(out) :: v
+    integer :: ios, i
+    ok = .false.
+    v = 0.0_real64
+    if( len_trim(tok) == 0 ) return
+    do i = 1, len_trim(tok)
+       if( index( '0123456789+-.eEdD', tok(i:i) ) == 0 ) return
+    end do
+    read(tok, *, iostat=ios) v
+    ok = ( ios == 0 )
+  end function parse_real_tok
+
+  !> exec run front end. text is everything after `run`:
+  !>     LHS = RHS1 OP RHS2 [args]        (any blank/tab spacing, also around '=')
+  !> OP is the token right after RHS1. A one-character Boolean (+ * @ ~ ! ^ %) takes exactly
+  !> one more operand. A keyword operator (case-insensitive; multi-word forms such as
+  !> NOT INSIDE EDGE are joined with '_') takes RHS2 (a layer or `nothing`) and the numeric
+  !> arguments it allows: GROW/SHRINK 1 or 4, SIZE/OVERUNDER/UNDEROVER/ASSERT_THIN 1,
+  !> GRID 0-2, WORMHOLE any, any-angle predicates up to 4 (checked by AnyAngleParsePredArgs),
+  !> every other operator none. A missing operand, an extra token or a wrong or non-numeric
+  !> argument stops the run with the line number. norm is the line rebuilt single-spaced with
+  !> the canonical operator, args(1:nargs) the numeric arguments.
+  subroutine NormalizeRunLine( text, line_no, norm, op, rhs2, nargs, args )
+    character(len=*), intent(in) :: text
+    integer, intent(in) :: line_no
+    character(len=*), intent(out) :: norm, op, rhs2
+    integer, intent(out) :: nargs
+    real(real64), intent(out) :: args(:)
+    character(len=256) :: toks(40), lt(2), u(5)
+    integer :: eq, nl, ntok, k, i, nmin, nmax, j
+    logical :: numeric
+    character(len=:), allocatable :: tail
+    norm = ''; op = ''; rhs2 = ''; nargs = 0; args = 0.0_real64
+    eq = index( text, '=' )
+    if( eq == 0 ) call ctr_syntax_error( line_no, 'exec run: missing "=" (expected: exec run db:x = db:a OP db:b)' )
+    call ctr_tokenize( text(1:eq-1), lt, nl )
+    if( nl /= 1 ) call ctr_syntax_error( line_no, 'exec run: expected exactly one result layer db:name before "="' )
+    if( index( lt(1), ':' ) <= 1 ) call ctr_syntax_error( line_no, 'exec run: result "'//trim(lt(1))//'" is not db:layer' )
+    call ctr_tokenize( text(eq+1:), toks, ntok )
+    if( ntok > size(toks) ) call ctr_syntax_error( line_no, 'exec run: too many tokens' )
+    if( ntok < 2 ) call ctr_syntax_error( line_no, 'exec run: expected an operand and an operator after "="' )
+    if( index( toks(1), ':' ) <= 1 ) call ctr_syntax_error( line_no, 'exec run: operand "'//trim(toks(1))//'" is not db:layer' )
+    if( len_trim(toks(2)) == 1 .and. index( '+*@~!^%', toks(2)(1:1) ) > 0 ) then
+       if( ntok < 3 ) call ctr_syntax_error( line_no, 'exec run: missing second operand after "'//trim(toks(2))//'"' )
+       if( ntok > 3 ) call ctr_syntax_error( line_no, 'exec run: unexpected "'//trim(toks(4))// &
+            '" after "'//trim(toks(3))//'" (one operator per line; use a temporary layer)' )
+       op = toks(2)
+       rhs2 = toks(3)
+       norm = trim(lt(1))//' = '//trim(toks(1))//' '//trim(op)//' '//trim(rhs2)
+       return
+    end if
+    u = ''
+    do i = 1, 5
+       if( 1 + i <= ntok ) u(i) = to_upper_f( trim(toks(1+i)) )
+    end do
+    k = 1
+    op = u(1)
+    if( u(1) == 'NOT' .and. u(2) == 'COINCIDENT' .and. ( u(3) == 'INSIDE' .or. u(3) == 'OUTSIDE' ) &
+         .and. u(4) == 'EDGE' ) then
+       op = 'NOT_COINCIDENT_'//trim(u(3))//'_EDGE'; k = 4
+    else if( u(1) == 'COINCIDENT' .and. ( u(2) == 'INSIDE' .or. u(2) == 'OUTSIDE' ) .and. u(3) == 'EDGE' ) then
+       op = 'COINCIDENT_'//trim(u(2))//'_EDGE'; k = 3
+    else if( u(1) == 'NOT' .and. ( u(2) == 'INSIDE' .or. u(2) == 'OUTSIDE' ) .and. u(3) == 'EDGE' ) then
+       op = 'NOT_'//trim(u(2))//'_EDGE'; k = 3
+    else if( ( u(1) == 'INSIDE' .or. u(1) == 'OUTSIDE' ) .and. u(2) == 'EDGE' ) then
+       op = trim(u(1))//'_EDGE'; k = 2
+    else if( u(1) == 'NOT' .and. len_trim(u(2)) > 0 .and. index( u(2), ':' ) == 0 .and. &
+         trim(u(2)) /= 'NOTHING' ) then
+       !> NOT <selector|predicate>: NOT INTERACT, NOT IS_RECT, ... (NOT followed by a layer is
+       !> the NOT Boolean)
+       if( topo_select_code( 'NOT_'//trim(u(2)) ) > 0 ) then
+          op = 'NOT_'//trim(u(2)); k = 2
+       else if( AnyAnglePredCode( trim(u(2)) ) > 0 .and. AnyAnglePredCode( trim(u(2)) ) <= 100 ) then
+          op = 'NOT_'//trim(u(2)); k = 2
+       end if
+    end if
+    if( ntok < 2 + k ) call ctr_syntax_error( line_no, 'exec run: operator '//trim(op)// &
+         ' needs a second operand (a layer, or nothing for a unary operator)' )
+    rhs2 = toks(2+k)
+    nargs = ntok - ( 2 + k )
+    numeric = .true.
+    select case( trim(op) )
+    case( 'GROW', 'SHRINK' )
+       nmin = 1; nmax = 4
+       if( nargs /= 1 .and. nargs /= 4 ) call ctr_syntax_error( line_no, 'exec run: '//trim(op)// &
+            ' takes 1 value (all sides) or 4 values (E N W S)' )
+    case( 'SIZE', 'OVERUNDER', 'UNDEROVER', 'ASSERT_THIN' )
+       nmin = 1; nmax = 1
+    case( 'GRID' )
+       nmin = 0; nmax = 2
+    case( 'WORMHOLE' )
+       nmin = 0; nmax = size(args)
+    case default
+       if( AnyAnglePredCode( trim(op) ) > 0 ) then
+          nmin = 0; nmax = 4; numeric = .false.   !> <cmp> <v> [<cmp> <v>] | <lo> <hi> | <W> <H>
+       else
+          nmin = 0; nmax = 0
+       end if
+    end select
+    if( nargs < nmin .or. nargs > nmax ) then
+       if( nmax == 0 ) then
+          call ctr_syntax_error( line_no, 'exec run: unexpected "'//trim(toks(3+k))//'" after '// &
+               trim(op)//' '//trim(rhs2)//' (operator takes no arguments)' )
+       else
+          write(*,'(A,I0,A,A,A,I0,A,I0,A,I0)') 'ERROR: line ', line_no, ': exec run: ', trim(op), &
+               ' takes ', nmin, ' to ', nmax, ' argument(s), got ', nargs
+          error stop "CTR syntax error"
+       end if
+    end if
+    tail = ''
+    do j = 1, nargs
+       tail = tail//' '//trim(toks(2+k+j))
+       if( numeric ) then
+          if( .not. parse_real_tok( toks(2+k+j), args(j) ) ) call ctr_syntax_error( line_no, &
+               'exec run: argument "'//trim(toks(2+k+j))//'" of '//trim(op)//' is not a number' )
+       end if
+    end do
+    if( .not. numeric ) nargs = 0
+    if( trim(op) == 'ASSERT_THIN' ) then
+       if( args(1) < 1.0_real64 .or. args(1) /= aint(args(1)) ) call ctr_syntax_error( line_no, &
+            'exec run: ASSERT_THIN needs an integer k >= 1 (dbu)' )
+    end if
+    norm = trim(lt(1))//' = '//trim(toks(1))//' '//trim(op)//' '//trim(rhs2)//tail
+  end subroutine NormalizeRunLine
+
+  !> Read a layer back from its spill/output file if its geometry lives only there.
+  subroutine RestoreIfSpilled( L )
+    type(Layer), intent(inout) :: L
+    integer :: n
+    if( .not. L%on_disk ) return
+    if( .not. allocated( L%fileName ) ) error stop "RestoreIfSpilled: layer has no backing file"
+    n = len_trim( L%fileName )
+    if( n >= 4 ) then
+       if( L%fileName(n-3:n) == '.oas' ) then
+          write(*,'(A,A,A)') 'ERROR: layer was flushed to the OASIS file ', trim(L%fileName), &
+               ' and cannot be read back; use it before the flush or write it to .bin/.snap'
+          error stop "flushed OASIS layer used as an operand"
+       end if
+    end if
+    call RestoreSnapToLayer( L, L%fileName )
+    L%on_disk = .false.
+  end subroutine RestoreIfSpilled
+
+  !> The layer is about to receive a new value: a spill file of the old value is stale.
+  !> Only memory-db spill files (this run's temporaries) are deleted, never output files.
+  subroutine ForgetSpill( D, L )
+    type(Design), intent(in) :: D
+    type(Layer), intent(inout) :: L
+    if( D%design_direction == DESIGN_DIRECTION_MEMORY .and. allocated( L%fileName ) ) then
+       if( TempFileRegistered( L%fileName ) ) call TempFileUnlink( L%fileName )
+    end if
+    L%on_disk = .false.
+  end subroutine ForgetSpill
+
+  !> Module/global interpreter state a previous run in the same process (RPC worker, tests)
+  !> may have changed: start every ParseControlFile from the defaults.
+  subroutine ResetInterpreterState()
+    current_tech = ''
+    abort_on_xor = 0
+    abort_on_assert_zero = 0
+    debug_verbosity = 0
+    temporary_layers = K_TEMPORARY_LAYER_MEMORY
+    netxcheck_mode = 1
+    n_dag_uses = 0
+    if( allocated( dag_eff ) ) deallocate( dag_eff )
+  end subroutine ResetInterpreterState
+
+  !> Tech aliases (`var tech`) give one layer several names (met1, MET1, L68_20 ...), but the
+  !> liveness table is keyed by the spelled name. For design D (db index di, just loaded and
+  !> aliased) compute the last use of every layer *index* over all names that resolve to it,
+  !> so the GC never frees a layer that is still used under another name.
+  subroutine dag_build_eff( D, di, ndb )
+    type(Design), intent(in) :: D
+    integer, intent(in) :: di, ndb
+    integer :: i, c, li
+    logical :: found
+    if( .not. allocated( dag_eff ) ) allocate( dag_eff( ndb ) )
+    if( di > size( dag_eff ) ) return
+    if( allocated( dag_eff(di)%last ) ) deallocate( dag_eff(di)%last )
+    if( .not. allocated( D%layers ) .or. .not. allocated( D%designName ) ) return
+    allocate( dag_eff(di)%last( size( D%layers ) ) )
+    dag_eff(di)%last = 0
+    if( .not. allocated( dag_use_key ) ) return
+    do i = 1, n_dag_uses
+       c = index( dag_use_key(i), ':' )
+       if( c <= 1 ) cycle
+       if( dag_use_key(i)(1:c-1) /= D%designName ) cycle
+       call hash_get( D%ht, trim(dag_use_key(i)(c+1:)), li, found )
+       if( .not. found .or. li < 1 .or. li > size( D%layers ) ) cycle
+       dag_eff(di)%last(li) = max( dag_eff(di)%last(li), dag_use_line(i) )
+    end do
+  end subroutine dag_build_eff
 
 end module ControlModule
 

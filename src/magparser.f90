@@ -78,7 +78,16 @@ module MagicVLSILayoutParser
   implicit none
   private
   public:: parseMagicLayoutFile, writeMagicLayoutFile, writeSingleLayer, PostProcessDesign
+  public:: TempFileRegister, TempFileForget, TempFileUnlink, TempFilesCleanup, TempFileRegistered
   interface
+     integer(c_int) function c_unlink_mp(path) bind(C, name="unlink")
+       import :: c_int, c_char
+       character(kind=c_char), intent(in) :: path(*)
+     end function c_unlink_mp
+     integer(c_int) function c_atexit_mp(f) bind(C, name="atexit")
+       import :: c_int, c_funptr
+       type(c_funptr), value :: f
+     end function c_atexit_mp
      function gzopen(path, mode) bind(C, name="gzopen")
        import :: c_ptr, c_char
        type(c_ptr) :: gzopen
@@ -108,7 +117,83 @@ module MagicVLSILayoutParser
   logical, allocatable, save :: klbin_deferred(:)
   integer, parameter :: M = 16                ! max entries per node
   integer, parameter :: MAX_CHILD = M         ! internal nodes have ≤ M children
+  !> Temporary files of this run (m4/TRS expansions of the CTR, layer spill files): removed
+  !> by TempFilesCleanup at the end of ParseControlFile and, through atexit, on every other
+  !> exit (error stop included), so a failed run leaves nothing behind in /tmp or temp_folder.
+  character(len=1024), allocatable, save :: tmp_files(:)
+  integer, save :: n_tmp_files = 0
+  logical, save :: tmp_atexit_set = .false.
 contains
+
+  !> Remember a temporary file for deletion at exit (idempotent).
+  subroutine TempFileRegister( path )
+    character(len=*), intent(in) :: path
+    character(len=1024), allocatable :: grown(:)
+    integer :: i, rc
+    if( len_trim(path) == 0 ) return
+    if( .not. tmp_atexit_set ) then
+       rc = c_atexit_mp( c_funloc( tmp_files_atexit ) )
+       tmp_atexit_set = .true.
+    end if
+    if( .not. allocated( tmp_files ) ) allocate( tmp_files(16) )
+    do i = 1, n_tmp_files
+       if( tmp_files(i) == path ) return
+    end do
+    if( n_tmp_files == size( tmp_files ) ) then
+       allocate( grown( 2*n_tmp_files ) )
+       grown(1:n_tmp_files) = tmp_files(1:n_tmp_files)
+       call move_alloc( grown, tmp_files )
+    end if
+    n_tmp_files = n_tmp_files + 1
+    tmp_files(n_tmp_files) = path
+  end subroutine TempFileRegister
+
+  !> Delete a file now (no error if it does not exist) and drop it from the registry.
+  subroutine TempFileUnlink( path )
+    character(len=*), intent(in) :: path
+    integer(c_int) :: rc
+    if( len_trim(path) == 0 ) return
+    rc = c_unlink_mp( trim(path)//c_null_char )
+    call TempFileForget( path )
+  end subroutine TempFileUnlink
+
+  subroutine TempFileForget( path )
+    character(len=*), intent(in) :: path
+    integer :: i
+    do i = 1, n_tmp_files
+       if( tmp_files(i) == path ) then
+          tmp_files(i) = tmp_files(n_tmp_files)
+          n_tmp_files = n_tmp_files - 1
+          return
+       end if
+    end do
+  end subroutine TempFileForget
+
+  logical function TempFileRegistered( path )
+    character(len=*), intent(in) :: path
+    integer :: i
+    TempFileRegistered = .false.
+    do i = 1, n_tmp_files
+       if( tmp_files(i) == path ) then
+          TempFileRegistered = .true.
+          return
+       end if
+    end do
+  end function TempFileRegistered
+
+  !> Delete every registered temporary file.
+  subroutine TempFilesCleanup()
+    integer :: i
+    integer(c_int) :: rc
+    do i = 1, n_tmp_files
+       rc = c_unlink_mp( trim(tmp_files(i))//c_null_char )
+    end do
+    n_tmp_files = 0
+  end subroutine TempFilesCleanup
+
+  subroutine tmp_files_atexit() bind(C)
+    call TempFilesCleanup()
+  end subroutine tmp_files_atexit
 
   subroutine parseMagicLayoutFile(load_design, MAX_LAYERS, filter_ht, filter_prefix)
     implicit none
@@ -280,7 +365,8 @@ contains
                !resolved_layer%n_alloc = resolved_layer%n_used
                !write(*,'(A,A8,A30)') 'Input  Request KLBIN: ', layerNames(layer_id), ' => ', section_name
             else if( load_design%design_direction == DESIGN_DIRECTION_OUTPUT ) then
-               !write(*,'(A,A10,A30)') 'Output Request KLBIN: ', trim(layerNames(layer_id)), ' => ', trim(adjustl(section_name))
+               !> an output layer that already exists on disk is read on its first use as an operand
+               inquire( file=trim(adjustl(section_name)), exist=resolved_layer%on_disk )
             end if
             allocate( resolved_layer%fileName, source= trim(adjustl(section_name)))
           end associate
@@ -295,7 +381,7 @@ contains
                resolved_layer%n_alloc = resolved_layer%n_used
                !write(*,'(A,A8,A30)') 'Input  Request SNAP: ', layerNames(layer_id), ' => ', section_name
             else if( load_design%design_direction == DESIGN_DIRECTION_OUTPUT ) then
-               !write(*,'(A,A10,A30)') 'Output Request SNAP: ', trim(layerNames(layer_id)), ' => ', trim(adjustl(section_name))
+               inquire( file=trim(adjustl(section_name)), exist=resolved_layer%on_disk )
             end if
             allocate( resolved_layer%fileName, source= trim(adjustl(section_name)))
           end associate
@@ -650,6 +736,8 @@ contains
          write(*,*) 'INFO: Writing layer to FILE: ', resolved_layer%fileName
          call SaveLayerToSnap( resolved_layer, resolved_layer%fileName, K_COMPRESSION_METHOD_TO_USE )
          call ClearLayer( resolved_layer )
+         resolved_layer%on_disk = .true.     !> spill file of this run: restored on next use
+         call TempFileRegister( resolved_layer%fileName )
          wrote = .true.
          return
       end if
@@ -657,6 +745,7 @@ contains
       if( pos == len_trim(resolved_layer%fileName)-4 ) then
          call SaveLayerToSnap( resolved_layer, resolved_layer%fileName, K_COMPRESSION_METHOD_TO_USE )
          call ClearLayer( resolved_layer )
+         resolved_layer%on_disk = .true.
          wrote = .true.
          return
       end if
@@ -682,6 +771,7 @@ contains
            end if
          end block
          call ClearLayer( resolved_layer )
+         resolved_layer%on_disk = .true.
          wrote = .true.
          return
       end if
@@ -692,6 +782,7 @@ contains
       end if
       call WriteKLBin( resolved_layer%fileName, resolved_layer%layer_boxes, resolved_layer%n_used )
       call ClearLayer( resolved_layer )
+      resolved_layer%on_disk = .true.
       wrote = .true.
     end associate
   end subroutine writeSingleLayer

@@ -45,6 +45,7 @@ module DesignModule
   public :: LayerCompact, LayerExpand, LayerDropCompact, LayerExpandedBytes, CompactLayersEnabled, TrapLayerCold, TrapLayerWarm, TrapLayerExpandedBytes
   public :: LayerAppendPart, LayerFinishParts
   public :: push_box, ClearLayer, CopyLayer, AssignFromBox, swap_layer, FinalizeLayer, DeleteDesign
+  public :: LayerMoveInto
   public :: LayerDeviceEnsure, LayerDeviceRelease, LayerTreeBuilt, LayerDeviceTouch, LayerDeviceDone
   public :: assignment(=)
   public :: EnsureLayerHealed, EnsureLayerRTree
@@ -103,6 +104,10 @@ module DesignModule
      ! -- backing store
      character(len=:), allocatable :: fileName
      integer                :: iunit = -1
+     !> The geometry lives only in fileName (written by writeSingleLayer, or an output layer
+     !> declared from an existing file and not read yet): restore it before use. An empty
+     !> in-memory layer with on_disk false is simply empty. Cleared by ClearLayer.
+     logical                :: on_disk = .false.
      logical                :: device_resident = .false.
      ! -- GPU residency bookkeeping (design_device_impl.f90 / device_registry.f90)
      integer(kind=int64)    :: dev_gen = 0       !> generation tag; changes when boxes/tree change
@@ -507,6 +512,7 @@ contains
     input_layer_A%n_alloc = 0
     input_layer_A%device_resident = .false.
     input_layer_A%layerState = LAYER_STATE_EVERYTHING
+    input_layer_A%on_disk = .false.
   end subroutine ClearLayer
 
   !> Deep copy of the geometry and derived structures (not of the
@@ -657,6 +663,47 @@ contains
       t = x; x = y; y = t
     end subroutine swap_logical
   end subroutine swap_layer
+
+  !> dst takes over all of src's geometry (boxes, compact parts, trapezoids, properties and
+  !> state); src is left empty. dst keeps its own backing store (fileName) and LRU tag.
+  !> O(1): payloads are moved, never copied. Used to commit a result computed into a scratch
+  !> layer when the destination is also an operand (`X = X op Y`).
+  subroutine LayerMoveInto( dst, src )
+    type(Layer), intent(inout), target :: dst, src
+    type(CompactLayer) :: tmp
+    type(CompactLayer), allocatable :: tmpx(:)
+    logical :: was_compact, pfail, fskip
+    integer(kind=c_int) :: cstate
+    integer :: keep_unit
+    type(c_ptr) :: p_dst, p_src
+    p_dst = c_loc(dst); p_src = c_loc(src)
+    if( c_associated( p_dst, p_src ) ) return
+    call ClearLayer( dst )
+    was_compact = src%is_compact
+    cstate = src%compact_state; pfail = src%parts_failed; fskip = src%frozen_skip
+    if( was_compact ) then
+       call CompactMove( src%compact, tmp )
+       if( allocated( src%cextra ) ) call move_alloc( src%cextra, tmpx )
+       src%is_compact = .false.
+       src%compact_shadow = .false.
+    end if
+    keep_unit = dst%iunit
+    call swap_layer( dst, src, .false. )
+    src%iunit = dst%iunit
+    dst%iunit = keep_unit
+    if( was_compact ) then
+       call CompactMove( tmp, dst%compact )
+       if( allocated( tmpx ) ) call move_alloc( tmpx, dst%cextra )
+       dst%is_compact = .true.
+       dst%compact_state = cstate
+    end if
+    dst%parts_failed = pfail
+    dst%frozen_skip = fskip
+    dst%on_disk = .false.
+    call ClearLayer( src )
+    src%parts_failed = .false.
+    src%frozen_skip = .false.
+  end subroutine LayerMoveInto
 
   subroutine DeleteDesign( input_design )
     type(Design), intent(inout) :: input_design
