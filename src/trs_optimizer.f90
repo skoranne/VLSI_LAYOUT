@@ -21,6 +21,7 @@
 !>  * Empty results are propagated (X*0=0, X+0=X, selector empty-B branch of the engine).
 !>  * Nothing inside CONNECT ZONEs is rewritten; no COPY of a value consumed inside a zone.
 module TRSOptimizerModule
+  use, intrinsic :: iso_fortran_env, only: iostat_eor, iostat_end
   implicit none
   private
   public :: TRSOptimizeFile, TRSFindRulesFile
@@ -498,6 +499,13 @@ contains
     end do
     if (j == i) return
     lhs = s(i:j-1)
+    ! `exec run PROPERTY:NAME = db:layer FASCL [...]` is a FASCL statement, not a layer op:
+    ! never a rewrite candidate (its lambda must reach the interpreter unchanged)
+    if (len_trim(lhs) >= 9) then
+       if (upper(lhs(1:9)) == 'PROPERTY:') then
+          lhs = ''; return
+       end if
+    end if
     i = j
     do while (i <= n .and. is_space(s(i:i))); i = i + 1; end do
     if (i > n) return
@@ -529,8 +537,23 @@ contains
     end if
     n = 0
     do
-       read(u, '(A)', iostat=ios) s
-       if (ios /= 0) exit
+       s = ''
+       read(u, '(A)', advance='no', iostat=ios) s
+       if (ios == 0) then
+          read(u, '(A)', advance='no', iostat=ios) w1(1:1)
+          if (ios == 0 .or. (ios /= iostat_eor .and. ios /= iostat_end)) then
+             ! the record is longer than LN: rewriting would truncate it, so do not optimize
+             write(*,'(A,I0,A,I0,A)') 'WARNING: TRS: line ', n + 1, ' is longer than ', LN, &
+                  ' characters; TRS optimization skipped'
+             close(u)
+             ierr = 3; return
+          end if
+       end if
+       if (ios == iostat_end) then
+          if (len_trim(s) > 0) n = n + 1    ! last line without a newline
+          exit
+       end if
+       if (ios /= iostat_eor .and. ios /= iostat_end) exit
        n = n + 1
     end do
     rewind(u)
@@ -615,17 +638,23 @@ contains
           cycle
        end if
        op = 'OPAQUE'; b = ''
-       k = scan(rest, '+@*%^~!')
+       ! the operator is the token right after the first operand (as in the interpreter):
+       ! a character scan of the tail misread `!=` or `1e+2` in arguments as a Boolean
+       call split_ws(rest, tk, nt)
+       k = 0
+       if (nt >= 1) then
+          if (len_trim(tk(1)) == 1 .and. scan(tk(1)(1:1), '+@*%^~!') == 1) k = 1
+       end if
        if (k > 0) then
-          select case (rest(k:k))
+          select case (tk(1)(1:1))
           case ('*'); op = '*'
           case ('+'); op = '+'
           case ('@', '!'); op = 'NOT'
           case ('^'); op = '^'
           case default; op = 'OPAQUE'
           end select
-          call split_ws(rest(k+1:), tk, nt)
-          if (nt >= 1) b = tk(1)
+          if (nt >= 2) b = tk(2)
+          if (nt /= 2) op = 'OPAQUE'
        else
           call split_ws(rest, tk, nt)
           if (nt >= 2) then
