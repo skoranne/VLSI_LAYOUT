@@ -14,8 +14,14 @@
 //    Thrust radix sort_by_key (which is stable), so the CPU fallback gives the same order.
 //    Parallel stable LSD radix sort with std::thread (no OpenMP runtime dependency here);
 //    the CPU key sorts (thrust_sort_u64_host / _u64_i32_host fallbacks) use it too.
+//  * Memory (P3): by default the CPU key sorts are in-place MSD radix sorts (sort_kv_inplace,
+//    no n-element scratch) and the box Morton sort sorts (key, position) pairs in place and
+//    gathers the boxes (20 B/box peak instead of 48). Same results; MAGPARSER_SORT_INPLACE=0
+//    selects the LSD radix sorts with scratch buffers.
 // ----------------------------------------------------------------------------
 #include <algorithm>
+#include <atomic>
+#include <type_traits>
 #include <vector>
 #include <cstdint>
 #include <cstdlib>
@@ -223,11 +229,438 @@ namespace magparser_sortpolicy
             run([&](unsigned t)
                 { std::copy(src + b[t], src + b[t + 1], a + b[t]); });
     }
+    // ---------------------------------------------------------------------------------
+    // In-place MSD (American flag) radix sort of keys k[0..n), optionally carrying a parallel
+    // uint32 array v[0..n): the pairs end up ordered by (k, v), both unsigned. No O(n) scratch:
+    // the only extra memory is one 256-entry histogram per recursion level and a bounded small-
+    // range buffer, against the n-element buffer of the LSD radix_sort above. The result is a
+    // total order of the pairs, so it equals any stable sort by k of pairs whose v is the input
+    // position (and, for plain keys, any sort at all).
+    // Parallel: large ranges are distributed by the calling thread (histogram in parallel),
+    // the resulting buckets are sorted by nt workers, largest first.
+    struct NoVal
+    {
+    };
+    template <class V>
+    struct KVSort
+    {
+        static constexpr bool kHasV = !std::is_same<V, NoVal>::value;
+        static constexpr int kTop = kHasV ? 11 : 7; // highest digit index (8-bit digits)
+        uint64_t *k;
+        V *v;
+        // digit d of element (key, val): d >= 4 (with v) / any d (without v) are key bytes
+        static inline unsigned dig(uint64_t key, uint32_t val, int d)
+        {
+            if (kHasV)
+                return d >= 4 ? (unsigned)((key >> (8 * (d - 4))) & 0xFF) : (unsigned)((val >> (8 * d)) & 0xFF);
+            return (unsigned)((key >> (8 * d)) & 0xFF);
+        }
+        static inline uint32_t vv(const V &x)
+        {
+            if constexpr (kHasV)
+                return (uint32_t)x;
+            else
+                return 0u;
+        }
+        inline uint32_t val(int64_t i) const
+        {
+            if constexpr (kHasV)
+                return (uint32_t)v[i];
+            else
+                return 0u;
+        }
+        inline void small_sort(int64_t lo, int64_t hi)
+        {
+            const int64_t m = hi - lo;
+            if (m < 2)
+                return;
+            if constexpr (!kHasV)
+            {
+                std::sort(k + lo, k + hi);
+            }
+            else if (m <= 24)
+            {
+                for (int64_t i = lo + 1; i < hi; ++i)
+                {
+                    uint64_t tk = k[i];
+                    V tv = v[i];
+                    int64_t j = i - 1;
+                    while (j >= lo && (k[j] > tk || (k[j] == tk && (uint32_t)v[j] > (uint32_t)tv)))
+                    {
+                        k[j + 1] = k[j];
+                        v[j + 1] = v[j];
+                        --j;
+                    }
+                    k[j + 1] = tk;
+                    v[j + 1] = tv;
+                }
+            }
+            else
+            {
+                std::vector<std::pair<uint64_t, uint32_t>> t((size_t)m);
+                for (int64_t i = 0; i < m; ++i)
+                    t[(size_t)i] = {k[lo + i], (uint32_t)v[lo + i]};
+                std::sort(t.begin(), t.end());
+                for (int64_t i = 0; i < m; ++i)
+                {
+                    k[lo + i] = t[(size_t)i].first;
+                    v[lo + i] = (V)t[(size_t)i].second;
+                }
+            }
+        }
+        // One American-flag pass on [lo, hi) by digit d (cnt = its histogram). Fills
+        // bucket boundaries bnd[0..256].
+        inline void distribute(int64_t lo, int64_t hi, int d, const int64_t *cnt, int64_t *bnd)
+        {
+            int64_t head[256], end[256];
+            int64_t p = lo;
+            for (int b = 0; b < 256; ++b)
+            {
+                bnd[b] = p;
+                head[b] = p;
+                p += cnt[b];
+                end[b] = p;
+            }
+            bnd[256] = hi;
+            for (int b = 0; b < 256; ++b)
+            {
+                while (head[b] < end[b])
+                {
+                    uint64_t tk = k[head[b]];
+                    V tv{};
+                    if constexpr (kHasV)
+                        tv = v[head[b]];
+                    unsigned dd = dig(tk, vv(tv), d);
+                    while (dd != (unsigned)b)
+                    {
+                        const int64_t q = head[dd]++;
+                        std::swap(tk, k[q]);
+                        if constexpr (kHasV)
+                            std::swap(tv, v[q]);
+                        dd = dig(tk, vv(tv), d);
+                    }
+                    k[head[b]] = tk;
+                    if constexpr (kHasV)
+                        v[head[b]] = tv;
+                    ++head[b];
+                }
+            }
+        }
+        // Parallel in-place distribution of [lo, hi) by digit d (cnt = its histogram) with nt
+        // threads. Each bucket's slots are claimed in blocks of KB through an atomic head; a
+        // thread moves elements along swap chains through slots it owns, so no slot is touched
+        // by two threads. A chain that needs a slot of an exhausted bucket (all its slots owned,
+        // some by other threads) parks its element in its own start slot and records it; those
+        // few misplaced elements (at most nt*KB per bucket) are exchanged afterwards.
+        void distribute_par(int64_t lo, int64_t hi, int d, const int64_t *cnt, int64_t *bnd, unsigned nt)
+        {
+            constexpr int64_t KB = 256;
+            int64_t end[256];
+            std::unique_ptr<std::atomic<int64_t>[]> gh(new std::atomic<int64_t>[256]);
+            int64_t p = lo;
+            for (int b = 0; b < 256; ++b)
+            {
+                bnd[b] = p;
+                gh[b].store(p, std::memory_order_relaxed);
+                p += cnt[b];
+                end[b] = p;
+            }
+            bnd[256] = hi;
+            std::vector<std::vector<std::pair<int64_t, int>>> bad(nt); // (slot, slot bucket)
+            auto work = [&](unsigned t)
+            {
+                int64_t lh[256], le[256];
+                for (int b = 0; b < 256; ++b)
+                    lh[b] = le[b] = 0;
+                auto claim = [&](int b) -> bool
+                {
+                    if (gh[b].load(std::memory_order_relaxed) >= end[b])
+                        return false;
+                    int64_t g = gh[b].fetch_add(KB, std::memory_order_relaxed);
+                    if (g >= end[b])
+                        return false;
+                    lh[b] = g;
+                    le[b] = std::min(g + KB, end[b]);
+                    return true;
+                };
+                int scan = (int)((t * 256u) / nt);
+                while (true)
+                {
+                    // a bucket with an unprocessed owned slot, else claim a new block
+                    int b = -1;
+                    for (int j = 0; j < 256 && b < 0; ++j)
+                    {
+                        int c = (scan + j) & 255;
+                        if (lh[c] < le[c])
+                            b = c;
+                    }
+                    if (b < 0)
+                    {
+                        for (int j = 0; j < 256 && b < 0; ++j)
+                        {
+                            int c = (scan + j) & 255;
+                            if (claim(c))
+                                b = c;
+                        }
+                        if (b < 0)
+                            break; // every slot is owned and this thread's are done
+                    }
+                    scan = b;
+                    while (lh[b] < le[b])
+                    {
+                        const int64_t s0 = lh[b]++;
+                        uint64_t tk = k[s0];
+                        V tv{};
+                        if constexpr (kHasV)
+                            tv = v[s0];
+                        unsigned dd = dig(tk, vv(tv), d);
+                        bool parked = false;
+                        while (dd != (unsigned)b)
+                        {
+                            if (lh[dd] == le[dd] && !claim((int)dd))
+                            {
+                                parked = true;
+                                break;
+                            }
+                            const int64_t q = lh[dd]++;
+                            std::swap(tk, k[q]);
+                            if constexpr (kHasV)
+                                std::swap(tv, v[q]);
+                            dd = dig(tk, vv(tv), d);
+                        }
+                        k[s0] = tk;
+                        if constexpr (kHasV)
+                            v[s0] = tv;
+                        if (parked)
+                            bad[t].push_back({s0, b});
+                    }
+                }
+            };
+            {
+                std::vector<std::thread> th;
+                for (unsigned t = 0; t < nt; ++t)
+                    th.emplace_back(work, t);
+                for (auto &x : th)
+                    x.join();
+            }
+            // exchange the parked elements: their digits are exactly the buckets of their slots
+            std::vector<std::pair<int64_t, int>> all;
+            for (auto &x : bad)
+                all.insert(all.end(), x.begin(), x.end());
+            if (all.empty())
+                return;
+            std::vector<uint64_t> ek(all.size());
+            std::vector<V> ev(kHasV ? all.size() : 0);
+            std::vector<std::vector<int64_t>> slots(256);
+            for (size_t i = 0; i < all.size(); ++i)
+            {
+                ek[i] = k[all[i].first];
+                if constexpr (kHasV)
+                    ev[i] = v[all[i].first];
+                slots[(size_t)all[i].second].push_back(all[i].first);
+            }
+            std::vector<size_t> used(256, 0);
+            for (size_t i = 0; i < all.size(); ++i)
+            {
+                unsigned dd = dig(ek[i], kHasV ? vv(ev[i]) : 0u, d);
+                if (used[dd] >= slots[dd].size())
+                    std::abort(); // counting invariant broken
+                const int64_t q = slots[dd][used[dd]++];
+                k[q] = ek[i];
+                if constexpr (kHasV)
+                    v[q] = ev[i];
+            }
+        }
+        // Serial recursive sort of [lo, hi) on digits d, d-1, ..., 0.
+        void rec(int64_t lo, int64_t hi, int d)
+        {
+            while (true)
+            {
+                const int64_t m = hi - lo;
+                if (m <= 64 || d < 0)
+                {
+                    if (d >= 0)
+                        small_sort(lo, hi);
+                    return;
+                }
+                int64_t cnt[256] = {0};
+                for (int64_t i = lo; i < hi; ++i)
+                    ++cnt[dig(k[i], val(i), d)];
+                int nz = 0;
+                for (int b = 0; b < 256; ++b)
+                    nz += (cnt[b] != 0);
+                if (nz == 1) // trivial digit: same range, next digit
+                {
+                    --d;
+                    continue;
+                }
+                int64_t bnd[257];
+                distribute(lo, hi, d, cnt, bnd);
+                if (d == 0)
+                    return;
+                for (int b = 0; b < 256; ++b)
+                    if (bnd[b + 1] - bnd[b] > 1)
+                        rec(bnd[b], bnd[b + 1], d - 1);
+                return;
+            }
+        }
+    };
+    template <class V>
+    void sort_kv_inplace(uint64_t *k, V *v, int64_t n)
+    {
+        if (n <= 1)
+            return;
+        KVSort<V> s{k, v};
+        const unsigned nt = (n < 65536) ? 1u : host_threads();
+        // highest digit on which the keys differ (all-equal key digits are skipped)
+        uint64_t kor = 0, kand = ~(uint64_t)0;
+        uint32_t vor = 0, vand = ~(uint32_t)0;
+        {
+            std::vector<uint64_t> ko(nt, 0), ka(nt, ~(uint64_t)0);
+            std::vector<uint32_t> vo(nt, 0), va(nt, ~(uint32_t)0);
+            std::vector<std::thread> th;
+            WidenAffinity widen;
+            auto f = [&](unsigned t)
+            {
+                int64_t lo = n * t / nt, hi = n * (t + 1) / nt;
+                uint64_t o = 0, a = ~(uint64_t)0;
+                uint32_t o2 = 0, a2 = ~(uint32_t)0;
+                for (int64_t i = lo; i < hi; ++i)
+                {
+                    o |= k[i];
+                    a &= k[i];
+                    if constexpr (KVSort<V>::kHasV)
+                    {
+                        o2 |= (uint32_t)v[i];
+                        a2 &= (uint32_t)v[i];
+                    }
+                }
+                ko[t] = o; ka[t] = a; vo[t] = o2; va[t] = a2;
+            };
+            if (nt == 1)
+                f(0u);
+            else
+            {
+                for (unsigned t = 0; t < nt; ++t)
+                    th.emplace_back(f, t);
+                for (auto &x : th)
+                    x.join();
+            }
+            for (unsigned t = 0; t < nt; ++t)
+            {
+                kor |= ko[t]; kand &= ka[t]; vor |= vo[t]; vand &= va[t];
+            }
+        }
+        int d0 = -1;
+        {
+            const uint64_t kx = kor ^ kand;
+            const uint32_t vx = vor ^ vand;
+            for (int d = KVSort<V>::kTop; d >= 0; --d)
+            {
+                bool differs;
+                if (KVSort<V>::kHasV)
+                    differs = d >= 4 ? ((kx >> (8 * (d - 4))) & 0xFF) != 0 : ((vx >> (8 * d)) & 0xFF) != 0;
+                else
+                    differs = ((kx >> (8 * d)) & 0xFF) != 0;
+                if (differs)
+                {
+                    d0 = d;
+                    break;
+                }
+            }
+        }
+        if (d0 < 0)
+            return; // all pairs equal
+        if (nt == 1)
+        {
+            s.rec(0, n, d0);
+            return;
+        }
+        // Distribute large ranges on the calling thread until every range is small enough
+        // to keep the workers balanced, then sort the ranges in parallel, largest first.
+        struct Task
+        {
+            int64_t lo, hi;
+            int d;
+        };
+        std::vector<Task> done, todo{{0, n, d0}};
+        const int64_t cap = std::max<int64_t>(1 << 20, n / (2 * (int64_t)nt));
+        WidenAffinity widen;
+        while (!todo.empty())
+        {
+            Task t = todo.back();
+            todo.pop_back();
+            if (t.hi - t.lo <= cap || t.d < 0)
+            {
+                done.push_back(t);
+                continue;
+            }
+            // parallel histogram of digit t.d
+            std::vector<int64_t> hc((size_t)nt * 256, 0);
+            {
+                std::vector<std::thread> th;
+                const int64_t m = t.hi - t.lo;
+                for (unsigned w = 0; w < nt; ++w)
+                    th.emplace_back([&, w]
+                                    {
+                                        int64_t a = t.lo + m * w / nt, b = t.lo + m * (w + 1) / nt;
+                                        int64_t *c = &hc[(size_t)w * 256];
+                                        for (int64_t i = a; i < b; ++i)
+                                            ++c[KVSort<V>::dig(k[i], s.val(i), t.d)]; });
+                for (auto &x : th)
+                    x.join();
+            }
+            int64_t cnt[256] = {0};
+            int nz = 0;
+            for (int b = 0; b < 256; ++b)
+            {
+                for (unsigned w = 0; w < nt; ++w)
+                    cnt[b] += hc[(size_t)w * 256 + b];
+                nz += (cnt[b] != 0);
+            }
+            if (nz == 1)
+            {
+                if (t.d > 0)
+                    todo.push_back({t.lo, t.hi, t.d - 1});
+                continue;
+            }
+            int64_t bnd[257];
+            s.distribute_par(t.lo, t.hi, t.d, cnt, bnd, nt);
+            if (t.d == 0)
+                continue;
+            for (int b = 0; b < 256; ++b)
+                if (bnd[b + 1] - bnd[b] > 1)
+                    todo.push_back({bnd[b], bnd[b + 1], t.d - 1});
+        }
+        std::sort(done.begin(), done.end(), [](const Task &a, const Task &b)
+                  { return a.hi - a.lo > b.hi - b.lo; });
+        std::atomic<size_t> next{0};
+        std::vector<std::thread> th;
+        for (unsigned w = 0; w < nt; ++w)
+            th.emplace_back([&]
+                            {
+                                for (size_t i; (i = next.fetch_add(1)) < done.size();)
+                                    s.rec(done[i].lo, done[i].hi, done[i].d); });
+        for (auto &x : th)
+            x.join();
+    }
+    // MAGPARSER_SORT_INPLACE=0: the LSD radix sorts with an n-element scratch buffer (the
+    // pre-P3 behaviour, for A/B timing). Default: the in-place MSD sorts above. Same results.
+    inline bool sort_inplace()
+    {
+        static const bool on = !env_is("MAGPARSER_SORT_INPLACE", "0");
+        return on;
+    }
     inline void sort_u64(uint64_t *k, int64_t n)
     {
         if (n < 65536)
         {
             std::sort(k, k + n);
+            return;
+        }
+        if (sort_inplace())
+        {
+            sort_kv_inplace<NoVal>(k, (NoVal *)nullptr, n);
             return;
         }
         radix_sort(k, n, 8, [](uint64_t v, int p)
@@ -236,6 +669,18 @@ namespace magparser_sortpolicy
     // Lexicographic (key, value) with value compared as signed int32 (std::pair order).
     inline void sort_u64_i32(uint64_t *k, int32_t *v, int64_t n)
     {
+        if (sort_inplace())
+        {
+            // signed int32 order = unsigned order of the value with its sign bit flipped
+            uint32_t *u = reinterpret_cast<uint32_t *>(v);
+            const unsigned nt = host_threads();
+            parallel_ranges(n, nt, [&](int64_t lo, int64_t hi)
+                            { for (int64_t i = lo; i < hi; ++i) u[i] ^= 0x80000000u; });
+            sort_kv_inplace<uint32_t>(k, u, n);
+            parallel_ranges(n, nt, [&](int64_t lo, int64_t hi)
+                            { for (int64_t i = lo; i < hi; ++i) u[i] ^= 0x80000000u; });
+            return;
+        }
         struct KV
         {
             uint64_t k;
@@ -279,6 +724,26 @@ namespace magparser_sortpolicy
                        { return kdig(x.k, p); });
             parallel_ranges(n, nt, [&](int64_t lo, int64_t hi)
                             { for (int64_t i = lo; i < hi; ++i) perm_1based[i] = r[(size_t)i].i; });
+            return;
+        }
+        if (sort_inplace() && n < ((int64_t)1 << 32))
+        {
+            // Stable by key = total order of (key, input position): sort keys + uint32
+            // positions in place (12 B/box), then gather the boxes (positions + a box copy,
+            // 20 B/box), against 48 B/box for the (key, box) records and their radix buffer.
+            std::unique_ptr<uint32_t[]> pos(new uint32_t[(size_t)n]);
+            {
+                std::unique_ptr<uint64_t[]> key(new uint64_t[(size_t)n]);
+                parallel_ranges(n, nt, [&](int64_t lo, int64_t hi)
+                                { for (int64_t i = lo; i < hi; ++i) { key[(size_t)i] = morton_key(boxes[i]); pos[(size_t)i] = (uint32_t)i; } });
+                sort_kv_inplace<uint32_t>(key.get(), pos.get(), n);
+            }
+            std::unique_ptr<PBox[]> out(new PBox[(size_t)n]);
+            parallel_ranges(n, nt, [&](int64_t lo, int64_t hi)
+                            { for (int64_t i = lo; i < hi; ++i) out[(size_t)i] = boxes[pos[(size_t)i]]; });
+            pos.reset();
+            parallel_ranges(n, nt, [&](int64_t lo, int64_t hi)
+                            { std::copy(out.get() + lo, out.get() + hi, boxes + lo); });
             return;
         }
         struct KB
