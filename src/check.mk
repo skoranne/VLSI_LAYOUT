@@ -4,6 +4,9 @@
 #   check-unit    builds and RUNS the self-checking unit tests (CHECK_UNIT); any nonzero exit fails
 #   check-db      src/db/regressions/fuzz/run_fuzz.sh (hostile inputs, ASan/UBSan, CHECK_FUZZ_ITERS)
 #   check-review  every src/regress/review/*/run.sh with ./MAGPARSER.exe
+#   check-hotpath tools/hotpath_audit.py: ifx polymorphism / allocatable-copy / per-iteration
+#                 allocation / false-sharing hazards in OpenMP regions (warning only, never fails;
+#                 HOTPATH_MIN_SCORE, default 8, selects how hot a finding must be to be listed)
 #   check         all of the above; check-nodata = everything that needs no external design data
 #                 and no GPU (the CI subset: check-deps check-unit check-db)
 #
@@ -29,10 +32,14 @@ CHECK_ARGS_test_qsortgpu2.exe = 200000
 CHECK_ARGS_test_viewer_index.exe = $(CHECK_TMP)/seeds/wr_strict.oas 40 8 0.2
 CHECK_ENV_test_viewer_index.exe = TVI_VERIFY=1
 
-.PHONY: check check-nodata check-deps check-unit check-db check-review check-seeds
+.PHONY: check check-nodata check-deps check-unit check-db check-review check-seeds check-hotpath
 
-check: check-deps check-unit check-db check-review
-check-nodata: check-deps check-unit check-db
+check: check-deps check-hotpath check-unit check-db check-review
+check-nodata: check-deps check-hotpath check-unit check-db
+
+HOTPATH_MIN_SCORE ?= 8
+check-hotpath:
+	-@python3 tools/hotpath_audit.py . --min-score=$(HOTPATH_MIN_SCORE) || true
 
 check-deps:
 	python3 tools/check_deps.py .

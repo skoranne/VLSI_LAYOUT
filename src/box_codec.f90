@@ -346,9 +346,13 @@ contains
     end do
   end subroutine codec_rehash
 
+  ! Per-box dictionary lookups: the *_c procedures take type(BoxCodec) (no class(...) dummy, no
+  ! type-bound dispatch), and CompressBoxesUsingCodec / DecompressBoxesUsingCodec call them
+  ! directly; ifx otherwise writes polymorphic descriptor data on every call inside the OpenMP
+  ! chunk loops. The type-bound names (get_w_index, add_w, ...) remain as thin wrappers.
   ! O(1) open-addressed L1 hash lookup (falls back to linear scan only if >2048 unique values)
-  function codec_get_w_index(this, w) result(idx)
-    class(BoxCodec), intent(in) :: this
+  function codec_get_w_index_c(this, w) result(idx)
+    type(BoxCodec), intent(in) :: this
     integer(K_COORDINATE_KIND), intent(in) :: w
     integer(int64) :: idx, i
     integer(int32) :: slot, entry_idx, mask
@@ -373,10 +377,21 @@ contains
           end if
        end do
     end if
+  end function codec_get_w_index_c
+
+  function codec_get_w_index(this, w) result(idx)
+    class(BoxCodec), intent(in) :: this
+    integer(K_COORDINATE_KIND), intent(in) :: w
+    integer(int64) :: idx
+    idx = -1_int64
+    select type (this)
+    type is (BoxCodec)
+       idx = codec_get_w_index_c(this, w)
+    end select
   end function codec_get_w_index
 
-  function codec_get_h_index(this, h) result(idx)
-    class(BoxCodec), intent(in) :: this
+  function codec_get_h_index_c(this, h) result(idx)
+    type(BoxCodec), intent(in) :: this
     integer(K_COORDINATE_KIND), intent(in) :: h
     integer(int64) :: idx, i
     integer(int32) :: slot, entry_idx, mask
@@ -401,10 +416,21 @@ contains
           end if
        end do
     end if
+  end function codec_get_h_index_c
+
+  function codec_get_h_index(this, h) result(idx)
+    class(BoxCodec), intent(in) :: this
+    integer(K_COORDINATE_KIND), intent(in) :: h
+    integer(int64) :: idx
+    idx = -1_int64
+    select type (this)
+    type is (BoxCodec)
+       idx = codec_get_h_index_c(this, h)
+    end select
   end function codec_get_h_index
 
-  subroutine codec_add_w(this, w, idx)
-    class(BoxCodec), intent(inout) :: this
+  subroutine codec_add_w_c(this, w, idx)
+    type(BoxCodec), intent(inout) :: this
     integer(K_COORDINATE_KIND), intent(in) :: w
     integer(int64), intent(out) :: idx
     integer(K_COORDINATE_KIND), allocatable :: temp(:)
@@ -432,10 +458,21 @@ contains
           this%w_hash(slot) = int(idx, int32)
        end if
     end if
+  end subroutine codec_add_w_c
+
+  subroutine codec_add_w(this, w, idx)
+    class(BoxCodec), intent(inout) :: this
+    integer(K_COORDINATE_KIND), intent(in) :: w
+    integer(int64), intent(out) :: idx
+    idx = -1_int64
+    select type (this)
+    type is (BoxCodec)
+       call codec_add_w_c(this, w, idx)
+    end select
   end subroutine codec_add_w
 
-  subroutine codec_add_h(this, h, idx)
-    class(BoxCodec), intent(inout) :: this
+  subroutine codec_add_h_c(this, h, idx)
+    type(BoxCodec), intent(inout) :: this
     integer(K_COORDINATE_KIND), intent(in) :: h
     integer(int64), intent(out) :: idx
     integer(K_COORDINATE_KIND), allocatable :: temp(:)
@@ -462,6 +499,17 @@ contains
           this%h_hash(slot) = int(idx, int32)
        end if
     end if
+  end subroutine codec_add_h_c
+
+  subroutine codec_add_h(this, h, idx)
+    class(BoxCodec), intent(inout) :: this
+    integer(K_COORDINATE_KIND), intent(in) :: h
+    integer(int64), intent(out) :: idx
+    idx = -1_int64
+    select type (this)
+    type is (BoxCodec)
+       call codec_add_h_c(this, h, idx)
+    end select
   end subroutine codec_add_h
 
   pure function zigzag_encode(val) result(res)
@@ -645,7 +693,7 @@ contains
                 err = 3; exit
              end if
              w = int(val64, K_COORDINATE_KIND)
-             call local_codec%add_w(w, dummy_idx)
+             call codec_add_w_c(local_codec, w, dummy_idx)
              local_codec%current_w_index = dummy_idx
           else
              if (pos + 1 > slen) then
@@ -677,7 +725,7 @@ contains
                    err = 3; exit
                 end if
                 h = int(val64, K_COORDINATE_KIND)
-                call local_codec%add_h(h, dummy_idx)
+                call codec_add_h_c(local_codec, h, dummy_idx)
                 local_codec%current_h_index = dummy_idx
              else
                 if (pos + 1 > slen) then
@@ -805,24 +853,24 @@ contains
        end if
 
        ! 3. Evaluate Width
-       w_idx = codec_state%get_w_index(w)
+       w_idx = codec_get_w_index_c(codec_state, w)
        if (w_idx /= codec_state%current_w_index .or. codec_state%num_w == 0) then
           infobyte = ibset(infobyte, 0)
           if (w_idx <= 0) then
              infobyte = ibset(infobyte, 1)
-             call codec_state%add_w(w, w_idx)
+             call codec_add_w_c(codec_state, w, w_idx)
           end if
           codec_state%current_w_index = w_idx
        end if
 
        ! 4. Evaluate Height (Skipped entirely if Square)
        if (.not. box_is_square) then
-          h_idx = codec_state%get_h_index(h)
+          h_idx = codec_get_h_index_c(codec_state, h)
           if (h_idx /= codec_state%current_h_index .or. codec_state%num_h == 0) then
              infobyte = ibset(infobyte, 2)
              if (h_idx <= 0) then
                 infobyte = ibset(infobyte, 3)
-                call codec_state%add_h(h, h_idx)
+                call codec_add_h_c(codec_state, h, h_idx)
              end if
              codec_state%current_h_index = h_idx
           end if
