@@ -108,35 +108,42 @@ std::vector<LdbBoxElem> ldb_load_boxes_on_demand(LdbCell& c){
     return {};
 }
 
-static void apply_low_memory(LdbFile* f){
-    if(!f) return;
-    bool lowmem = (f->open_flags & LDB_OPEN_LOW_MEMORY) != 0;
-    uint64_t thr = f->large_cell_box_threshold;
-    if(!lowmem) return;
+// Low-memory form of one cell: cells with >= thr boxes keep only their compact encoding,
+// spilled to disk; smaller ones get the compact form too, and drop the expanded boxes from
+// 1024 boxes on. Also applied by the OASIS reader as each cell ends (oasis_parser.hpp), so
+// the expanded boxes of all cells never coexist; a cell already in this form is left alone.
+void ldb_low_memory_cell(LdbCell& c, size_t i, uint64_t thr){
     if(thr == 0) thr = 200000; // default: keep large cells compact/on-demand
-    for(size_t i=0;i<f->cells.size();++i){
-        auto& c = f->cells[i];
-        if(c.boxes.size() >= thr){
-            // ensure compact form exists
-            if(c.boxes_compact.empty() && !c.boxes.empty()){
-                c.boxes_compact = compact::encode_boxes(c.boxes);
-            }
-            // drop expanded boxes to save memory
+    if(c.boxes.size() >= thr){
+        // ensure compact form exists
+        if(c.boxes_compact.empty() && !c.boxes.empty()){
+            c.boxes_compact = compact::encode_boxes(c.boxes);
+        }
+        // drop expanded boxes to save memory
+        std::vector<LdbBoxElem>().swap(c.boxes);
+        // spill compact geometry to disk-access storage
+        if(!spill_compact_to_disk(c, i)){
+            // fallback: keep compact in memory (still on-demand decode)
+            c.boxes_on_disk = false;
+        }
+    } else if(!c.boxes.empty()){
+        // for smaller cells in low-memory mode, prefer compact in-memory over expanded
+        if(c.boxes_compact.empty()) c.boxes_compact = compact::encode_boxes(c.boxes);
+        // keep both? for small cells can drop expanded to reduce RAM; decode on demand
+        if(c.boxes.size() >= 1024){
             std::vector<LdbBoxElem>().swap(c.boxes);
-            // spill compact geometry to disk-access storage
-            if(!spill_compact_to_disk(c, i)){
-                // fallback: keep compact in memory (still on-demand decode)
-                c.boxes_on_disk = false;
-            }
-        } else if(!c.boxes.empty() && (f->open_flags & LDB_OPEN_LOW_MEMORY)){
-            // for smaller cells in low-memory mode, prefer compact in-memory over expanded
-            if(c.boxes_compact.empty()) c.boxes_compact = compact::encode_boxes(c.boxes);
-            // keep both? for small cells can drop expanded to reduce RAM; decode on demand
-            if(c.boxes.size() >= 1024){
-                std::vector<LdbBoxElem>().swap(c.boxes);
-            }
         }
     }
+}
+
+void ldb_apply_low_memory_impl(LdbFile* f, uint64_t thr){
+    if(!f) return;
+    for(size_t i=0;i<f->cells.size();++i) ldb_low_memory_cell(f->cells[i], i, thr);
+}
+
+static void apply_low_memory(LdbFile* f){
+    if(!f || (f->open_flags & LDB_OPEN_LOW_MEMORY) == 0) return;
+    ldb_apply_low_memory_impl(f, f->large_cell_box_threshold);
 }
 
 static bool file_exists(const char* p){ struct stat st; return ::stat(p,&st)==0; }

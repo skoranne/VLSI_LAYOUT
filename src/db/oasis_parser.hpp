@@ -207,6 +207,7 @@ struct Parser {
     bool saw_end = false, want_props = false;
     bool keep_polys = false;                 // also store exact non-rectangle shapes (LdbCell::polys)
     bool keep_texts = false;                 // store TEXT elements (LdbCell::texts)
+    bool geometry_only = false;              // LDB_OPEN_GEOMETRY_ONLY: no properties at all
     double unit = 0;                         // START unit: grid steps per micron
     size_t last_inst_lo = 0, last_inst_hi = 0;
     int last_elem_kind = -1; size_t last_elem_lo = 0, last_elem_hi = 0;   // element a PROPERTY refers to
@@ -264,6 +265,8 @@ struct Parser {
     static const Repetition& single() { static const Repetition one; return one; }
 
     // --- geometry sinks ----------------------------------------------------
+    size_t boxes_added = 0;                  // model mode: boxes stored (before any low-memory encoding)
+    long le_cell = -1; int le_layer = 0, le_dt = 0; ldb_extent_t* le_ptr = nullptr;
     void add_box(uint64_t layer, uint64_t dt, int kind, int64_t x1, int64_t y1, int64_t x2, int64_t y2) {
         if (stream_cb) {
             if (skip) { --skip; return; }
@@ -275,7 +278,14 @@ struct Parser {
         LdbBoxElem be; be.layer = (int)layer; be.datatype = (int)dt; be.kind = kind;
         be.x1 = std::min(x1, x2); be.x2 = std::max(x1, x2); be.y1 = std::min(y1, y2); be.y2 = std::max(y1, y2);
         c.boxes.push_back(be);
-        ldb_extent_t& le = c.layer_ext[std::make_pair(be.layer, be.datatype)];
+        ++boxes_added;
+        // consecutive boxes are mostly on one layer: remember the last layer_ext entry
+        // (std::map nodes are stable) instead of a map lookup per box
+        if (le_cell != cur || le_layer != be.layer || le_dt != be.datatype) {
+            le_ptr = &c.layer_ext[std::make_pair(be.layer, be.datatype)];
+            le_cell = cur; le_layer = be.layer; le_dt = be.datatype;
+        }
+        ldb_extent_t& le = *le_ptr;
         ldb_extent_add_point(le, be.x1, be.y1); ldb_extent_add_point(le, be.x2, be.y2);
         ldb_extent_add_point(c.cell_ext, be.x1, be.y1); ldb_extent_add_point(c.cell_ext, be.x2, be.y2);
     }
@@ -369,7 +379,16 @@ struct Parser {
     }
 
     // --- records -------------------------------------------------------------
+    // LDB_OPEN_LOW_MEMORY: a cell is complete when the next CELL (or END) record comes, so it is
+    // put into its low-memory form then (ldb_low_memory_cell), not after the whole file.
+    bool low_memory = false;
+    uint64_t low_memory_threshold = 0;
+    void cell_done() {
+        if (!low_memory || scan_only || stream_cb || cur < 0) return;
+        ldb_low_memory_cell(cells[(size_t)cur].cell, (size_t)cur, low_memory_threshold);
+    }
     void start_cell(const CellRef& id) {
+        cell_done();
         PCell pc; pc.id = id; cells.push_back(std::move(pc));
         cur = (long)cells.size() - 1; m.reset_for_cell(); set(D_CELL_RESET);
     }
@@ -581,7 +600,20 @@ struct Parser {
             m.prop_by_number = (info & 0x02) != 0;
             if (m.prop_by_number) m.prop_number = s.uint_(); else m.prop_name = s.str();
         }
-        if (!(info & 0x08)) {
+        if (!(info & 0x08) && (geometry_only || scan_only)) {
+            // the values are never stored: read past them (same checks, no strings built)
+            uint64_t count = info >> 4; if (count == 15) count = s.uint_();
+            m.values.clear();
+            for (uint64_t i = 0; i < count; ++i) {
+                uint64_t t = s.uint_();
+                if (t <= 7) (void)s.real_of(t);
+                else if (t == 8) (void)s.uint_();
+                else if (t == 9) (void)s.sint();
+                else if (t <= 12) s.skip_str();
+                else if (t <= 15) (void)s.uint_();
+                else s.fail("invalid property value type " + std::to_string(t));
+            }
+        } else if (!(info & 0x08)) {
             uint64_t count = info >> 4; if (count == 15) count = s.uint_();
             m.values.clear();
             for (uint64_t i = 0; i < count; ++i) {
@@ -601,7 +633,7 @@ struct Parser {
     }
     void record_property() {
         // placement properties (names) are always kept; file/cell/element/CELLNAME ones on request
-        if ((!want_props && ptarget != 3) || ptarget == 5) return;
+        if ((!want_props && ptarget != 3) || ptarget == 5 || geometry_only) return;
         if (scan_only) return;
         props.push_back({ ptarget == 0 ? -1 : cur, m.prop_by_number, m.prop_number, m.prop_name,
                           m.values, ptarget, ptarget_cellname, last_inst_lo, last_inst_hi,
@@ -735,6 +767,7 @@ struct Parser {
     }
 
     void finish() {
+        cell_done();
         f->dbu_per_micron = unit;
         for (auto& pc : cells) {
             std::string name = cell_name(pc.id);
@@ -744,11 +777,13 @@ struct Parser {
                 // a dangling reference degrades to a placeholder, like '__cell_N' and 'propstring#N'
                 c.texts[tr.index].str = s ? *s : "textstring#" + std::to_string(tr.ref);
             }
+            c.instances.reserve(c.instances.size() + pc.insts.size());
             for (auto& pi : pc.insts) {
                 LdbInstance inst; inst.ref_name = cell_name(pi.ref); inst.tr = pi.tr;
                 c.refs.insert(inst.ref_name);
                 c.instances.push_back(std::move(inst));
             }
+            std::vector<PInst>().swap(pc.insts);
             if (f->cell_index.count(name)) throw ParseError{ "cell '" + name + "' is defined twice" };
             f->cell_index[name] = f->cells.size();
             f->cells.push_back(std::move(c));
