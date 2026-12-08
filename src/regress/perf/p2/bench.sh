@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # File   : bench.sh
 # Purpose: P2 memory / time benchmark of one CTR run with a MemAvailable watchdog.
-#   bench.sh MAGPARSER.exe DESIGN.oas A B BAND TAG OUTDIR   (A, B layer names, e.g. 1:0 2:0)
+#   bench.sh MAGPARSER.exe DESIGN.oas A B BAND TAG OUTDIR   (A, B layer names, e.g. 1:0 2:0;
+#   BAND = target edges per band, 0 = one pass, none = load only)
 # Env passes through (MAGPARSER_AA_COMPACT, MAGPARSER_COMPACT_BUDGET_GB, ...). Writes
 # OUTDIR/TAG.log and prints one line: TAG band=.. wall=.. maxrss_kb=.. traps(o,x).
 # The run is killed when MemAvailable drops below P2_MEM_FLOOR_GB (default 30).
@@ -11,6 +12,8 @@ HERE="$(cd "$(dirname "$0")" && pwd)"
 mkdir -p "$OUT/work_$TAG"
 sed -e "s#@WORK@#$OUT/work_$TAG#g" -e "s#@DESIGN@#$DES#g" -e "s#@A@#$A#g" -e "s#@B@#$B#g" -e "s#@BAND@#$BAND#g" \
     "$HERE/bench.ctr.in" > "$OUT/$TAG.ctr"
+# BAND=none: load only (the resident baseline the operations' peak is measured against)
+[ "$BAND" = none ] && sed -i -e '/^exec run/d' -e 's/^var anyangle_band none$//' "$OUT/$TAG.ctr"
 ( cd "$(dirname "$MP")" && MAGPARSER_GPU_MEM_BUDGET=${MAGPARSER_GPU_MEM_BUDGET:-2} MAGPARSER_AA_PROFILE=1 \
   /usr/bin/time -v "$MP" "$OUT/$TAG.ctr" 64 ) > "$OUT/$TAG.log" 2>&1 &
 pid=$!
