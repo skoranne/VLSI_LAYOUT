@@ -146,13 +146,20 @@ FASCL or topo loop.
   at every thread count, on both nvfortran and ifx (manh 12/12 and topo_aa 12/12 runs per compiler
   give a single digest set).
 * `test_traptopo` (new piece_cover vs the reference implementation, whole TrapTopoSelect for every
-  op): PASS on nvfortran at OMP_NUM_THREADS=1 and 4, on ifx at 1 (base 24.4 s, new 22.4 s).
+  op): PASS on nvfortran at OMP_NUM_THREADS=1, 4 and 20 (the last inside make check), on ifx at 1
+  (base 24.4 s, new 22.4 s).
   Many-thread runs could not finish on either host: the GB10 was at load ~200 on 20 cores (a t=4
   run needed 10 min wall for 37 s user time; a t=20 run was stopped after 34 min), and on rhel8-A
-  (load 85-95 on 48 CPUs) the *baseline* test_traptopo at t=48 also hit the 25-minute timeout.
+  (load 85-95 on 48 CPUs) base and new test_traptopo at t=48 both hit the 25-minute timeout.
   The test runs ~50k tiny parallel regions; barrier spinning under oversubscription, not a hang.
 * FASCL regression (`db/regressions/fascl/run_fascl_regression.sh`, KLayout 0.28.16): PASSED.
-* `make -f Makefile.nvf check`: see the report.
+* `make -f Makefile.nvf check`: check-deps 0 missing, check-hotpath (warning only), check-unit
+  0 failures (all 30 unit tests incl. test_traptopo at the default 20 threads). check-db failed
+  in that run with ASan SIGBUS in the fuzzer because other agents' concurrent `make check` used
+  the same `/tmp/magparser_check_$USER` work dir; rerun with a private `CHECK_TMP`
+  (`make check-seeds check-db check-review CHECK_TMP=...`): run_fuzz 0 failures, check-review
+  0 failures, exit 0. (db/ is not touched by this branch.) Suggestion: default CHECK_TMP to a
+  per-checkout or mktemp directory.
 * codec bench: 0 mismatches after the round trip (ifx, both builds).
 
 ## 6. Risks
