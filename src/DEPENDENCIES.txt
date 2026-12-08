@@ -132,3 +132,4 @@ interaction.o: datastructures.o rtree.o
 layout_statistics.o: commonmodule.o geometry.o
 serialization.o: design.o geometry.o
 snappy_apif.o: commonmodule.o geometry.o
+test_trapsr_gpu.o: trap_merge.o

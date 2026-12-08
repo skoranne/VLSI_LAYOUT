@@ -36,7 +36,7 @@
 ! Every internal consistency check that fails increments stats%anomalies; a correct run has 0.
 module TrapMergeModule
   use, intrinsic :: iso_fortran_env, only: int8, int32, int64, real64
-  use, intrinsic :: iso_c_binding, only: c_ptr, c_loc, c_int32_t, c_int64_t
+  use, intrinsic :: iso_c_binding, only: c_ptr, c_loc, c_int32_t, c_int64_t, c_int, c_size_t
   use omp_lib
   use WideIntModule
   use ExactPredicatesModule
@@ -159,6 +159,10 @@ module TrapMergeModule
        integer(c_int64_t), value :: n, wlo, whi, nf
        integer(c_int64_t), intent(out) :: m
      end function trap_gpu_frag_fill
+     integer(c_int) function sr_gpu_mem_info(free_b, total_b) bind(c, name='magparser_gpu_mem_info')
+       import :: c_int, c_size_t
+       integer(c_size_t), intent(out) :: free_b, total_b
+     end function sr_gpu_mem_info
      integer(c_int32_t) function trap_gpu_compact_d2h(src, keep, pos, n, m, hdst) bind(c, name='trap_gpu_compact_d2h')
        import :: c_ptr, c_int64_t, c_int32_t
        type(c_ptr), value :: src, keep, pos, hdst
@@ -210,7 +214,7 @@ module TrapMergeModule
   public :: TrapMergePolygons, TrapBuildEdges, TrapSnapRound, TrapSweepUnion, TrapSweepMulti
   public :: TrapBooleanPolygons, TrapReleaseArenas, TrapBooleanBanded, TrapStitchSeams, TrapBooleanBand
   public :: TrapMergeStatsLine, TrapConcatEdges, TrapInside, wpack, wunpack, free_set
-  public :: TrapCanonicalize
+  public :: TrapCanonicalize, TrapIdentReps
 
 
 contains
@@ -1168,7 +1172,7 @@ contains
   !> Where TrapSnapRound runs: 0 CPU, 1 GPU chain, 2 both (check mode, every phase compared).
   !> MAGPARSER_TRAP_GPU=0 forces the CPU, =1 forces the GPU (any size, also inside a host
   !> parallel region); unset: GPU when the edge count is at least MAGPARSER_TRAP_GPU_MIN
-  !> (default 2000000) and not inside a parallel region.
+  !> (default 500000; measured crossover on the GB10, docs/perf/perf_p1.md) and not inside a parallel region.
   !> MAGPARSER_TRAP_GPU_CHECK=1 runs both and compares. Always 0 without an offload build,
   !> without a device, or with OMP_TARGET_OFFLOAD=DISABLED.
   integer function trap_gpu_mode(nedges) result(mode)
@@ -1201,11 +1205,11 @@ contains
          end if
       end if
       if (omp_in_parallel()) return
-      wmin = 2000000_int64
+      wmin = 500000_int64
       call get_environment_variable('MAGPARSER_TRAP_GPU_MIN', v, ln, ios)
       if (ios == 0 .and. ln > 0) then
          read(v, *, iostat=ios) wmin
-         if (ios /= 0) wmin = 2000000_int64
+         if (ios /= 0) wmin = 500000_int64
       end if
       if (nedges >= wmin) mode = 1
     end block
@@ -1794,7 +1798,8 @@ contains
        deallocate(gx1, gy1, gx2, gy2, gw, keep, pos)
     end if
     if (allocated(fo)) deallocate(fo)
-    !$omp target exit data map(delete: x1, y1, x2, y2, w)
+    ! release (not delete): inputs already mapped by the caller (ident_compact_gpu) stay mapped
+    !$omp target exit data map(release: x1, y1, x2, y2, w)
     if (rc /= 0) then                                  ! F may be partly built
        if (allocated(F%x1)) deallocate(F%x1)
        if (allocated(F%y1)) deallocate(F%y1)
@@ -1837,6 +1842,9 @@ contains
     integer(int64), allocatable :: rep(:), pos(:)
     logical :: windowed, cpu
     type(FragSet) :: Ed
+    real(real64) :: tdup, tdup2
+    integer(int64) :: j, xmin, xmax, ymin, ymax
+    integer :: gmode, grc
     sg = 0
     if (present(seam)) sg = max(0_int64, seam)
     windowed = present(rlo) .and. present(rhi)
@@ -1859,34 +1867,456 @@ contains
     if (E%n == 0) then
        call alloc_set(F, 0_int64); return
     end if
+    tdup = omp_get_wtime()
+    gmode = 0
+    if (.not. cpu) gmode = trap_gpu_mode(E%n)
+#if defined(MAGPARSER_OFFLOAD)
+    if (gmode == 1 .and. ident_gpu_on()) then
+       ! device-resident path: identical edges merged and compacted on the device, the snap
+       ! rounding chain then runs on the device copy (its host arrays are never written)
+       call ident_compact_gpu(E, Ed, ndup, grc)
+       if (trap_gpu_profile()) write(*, '(a,i0,a,i0,a,i0,a,f0.4,a)') 'TRAP_PROFILE ident_compact_gpu: edges=', &
+            E%n, ' dups=', ndup, ' rc=', grc, ' t=', omp_get_wtime() - tdup, ' s'
+       if (grc == 0) then
+          xmin = huge(xmin); ymin = huge(ymin); xmax = -huge(xmax); ymax = -huge(ymax)
+          !$omp parallel do reduction(min:xmin,ymin) reduction(max:xmax,ymax)
+          do i = 1, E%n
+             xmin = min(xmin, E%x1(i), E%x2(i)); xmax = max(xmax, E%x1(i), E%x2(i))
+             ymin = min(ymin, E%y1(i)); ymax = max(ymax, E%y2(i))
+          end do
+          !$omp end parallel do
+          call snap_core(Ed, F, st, sg, wlo, whi, windowed, 1, [xmin, xmax, ymin, ymax], .true., grc)
+          if (grc /= 0) then                         ! chain failed: the CPU path on the merged edges
+             call dev_home5(Ed%n, Ed%x1, Ed%y1, Ed%x2, Ed%y2, Ed%w)
+             call dev_drop5(Ed%n, Ed%x1, Ed%y1, Ed%x2, Ed%y2, Ed%w)
+             call snap_core(Ed, F, st, sg, wlo, whi, windowed, 0, [xmin, xmax, ymin, ymax])
+          else
+             call dev_drop5(Ed%n, Ed%x1, Ed%y1, Ed%x2, Ed%y2, Ed%w)
+          end if
+          call free_set(Ed)
+          return
+       end if
+       if (grc /= 99) write(*, '(a,i0,a)') 'TRAP_GPU: identical-edge merge failed on the device (rc=', grc, &
+            '), using the CPU path'
+       if (allocated(Ed%x1)) call free_set(Ed)
+    end if
+#endif
     allocate(rep(E%n))
-    call ident_reps(E%n, E%x1, E%y1, E%x2, E%y2, rep, ndup)
+    call TrapIdentReps(E%n, E%x1, E%y1, E%x2, E%y2, rep, ndup, gmode, st)
+    if (trap_gpu_profile()) write(*, '(a,i0,a,i0,a,i0,a,f0.4,a)') 'TRAP_PROFILE ident_reps: edges=', E%n, &
+         ' dups=', ndup, ' gpu_mode=', gmode, ' t=', omp_get_wtime() - tdup, ' s'
     if (ndup == 0) then
        deallocate(rep)
-       call snap_core(E, F, st, sg, wlo, whi, windowed, cpu)
+       call snap_core(E, F, st, sg, wlo, whi, windowed, gmode)
        return
     end if
+    ! compaction (parallel; the winding sums are integer, so the atomic order does not matter)
     allocate(pos(E%n))
-    m = 0
-    do i = 1, E%n
-       if (rep(i) == i) then
-          m = m + 1; pos(i) = m
-       end if
-    end do
+    call keep_positions(E%n, rep, pos, m)
+    tdup2 = omp_get_wtime()
     call alloc_set(Ed, m)
+    !$omp parallel do schedule(static)
     do i = 1, E%n
-       if (rep(i) == i) then
-          Ed%x1(pos(i)) = E%x1(i); Ed%y1(pos(i)) = E%y1(i); Ed%x2(pos(i)) = E%x2(i); Ed%y2(pos(i)) = E%y2(i)
-          Ed%w(pos(i)) = E%w(i)
-       end if
+       if (rep(i) /= i) cycle
+       Ed%x1(pos(i)) = E%x1(i); Ed%y1(pos(i)) = E%y1(i); Ed%x2(pos(i)) = E%x2(i); Ed%y2(pos(i)) = E%y2(i)
+       Ed%w(pos(i)) = E%w(i)
     end do
+    !$omp end parallel do
+    !$omp parallel do schedule(static) private(j)
     do i = 1, E%n
-       if (rep(i) /= i) Ed%w(pos(rep(i))) = Ed%w(pos(rep(i))) + E%w(i)
+       if (rep(i) == i) cycle
+       j = pos(rep(i))
+       !$omp atomic update
+       Ed%w(j) = Ed%w(j) + E%w(i)
     end do
+    !$omp end parallel do
     deallocate(rep, pos)
-    call snap_core(Ed, F, st, sg, wlo, whi, windowed, cpu)
+    if (trap_gpu_profile()) write(*, '(a,f0.4,a,f0.4,a)') 'TRAP_PROFILE ident_reps+compact: t=', &
+         omp_get_wtime() - tdup, ' s (fill ', omp_get_wtime() - tdup2, ' s)'
+    call snap_core(Ed, F, st, sg, wlo, whi, windowed, gmode)
     call free_set(Ed)
   end subroutine TrapSnapRound
+
+  !> pos(i) = rank of i among the indices with rep(i) == i (1-based; pos of a duplicate is the
+  !> count so far, unused); m = number of kept indices. Blocked parallel prefix sum,
+  !> deterministic for any thread count.
+  subroutine keep_positions(n, rep, pos, m)
+    integer(int64), intent(in) :: n, rep(:)
+    integer(int64), intent(out) :: pos(:), m
+    integer(int64), allocatable :: bs(:)
+    integer(int64) :: nb, b, i, lo, hi, c
+    integer(int64), parameter :: BLK = 65536
+    nb = (n + BLK - 1) / BLK
+    allocate(bs(0:nb))
+    bs = 0
+    !$omp parallel do schedule(static) private(lo, hi, c, i)
+    do b = 1, nb
+       lo = (b - 1)*BLK + 1; hi = min(n, b*BLK); c = 0
+       do i = lo, hi
+          if (rep(i) == i) c = c + 1
+       end do
+       bs(b) = c
+    end do
+    !$omp end parallel do
+    do b = 1, nb
+       bs(b) = bs(b) + bs(b - 1)
+    end do
+    !$omp parallel do schedule(static) private(lo, hi, c, i)
+    do b = 1, nb
+       lo = (b - 1)*BLK + 1; hi = min(n, b*BLK); c = bs(b - 1)
+       do i = lo, hi
+          if (rep(i) == i) c = c + 1
+          pos(i) = c
+       end do
+    end do
+    !$omp end parallel do
+    m = bs(nb)
+  end subroutine keep_positions
+
+  !> rep(i) = the smallest j with segment j == segment i (see ident_reps), ndup = #{i: rep(i) /= i}.
+  !> gmode (trap_gpu_mode): 0 CPU (ident_reps); 1 GPU (ident_reps_gpu, CPU fallback on a device
+  !> failure or when the device memory does not fit); 2 both, compared element by element
+  !> ("TRAP_GPU_CHECK ident: PASS|FAIL", FAIL counts an anomaly in st; rep stays the CPU result).
+  !> The result is unique (defined by exact coordinate equality), so GPU and CPU agree exactly.
+  subroutine TrapIdentReps(n, x1, y1, x2, y2, rep, ndup, gmode, st)
+    integer(int64), intent(in) :: n, x1(:), y1(:), x2(:), y2(:)
+    integer(int64), intent(out) :: rep(:)
+    integer(int64), intent(out) :: ndup
+    integer, intent(in) :: gmode
+    type(TrapMergeStats), intent(inout) :: st
+#if defined(MAGPARSER_OFFLOAD)
+    integer(int64), allocatable :: rg(:)
+    integer(int64) :: ndg, nbad, i
+    integer :: rc
+    if (gmode == 1 .and. n > 0 .and. ident_gpu_on()) then
+       call ident_reps_gpu(n, x1, y1, x2, y2, rep, ndup, rc)
+       if (rc == 0) return
+       if (rc /= 99) write(*, '(a,i0,a)') 'TRAP_GPU: ident_reps failed on the device (rc=', rc, &
+            '), using the CPU path'
+    end if
+    call ident_reps(n, x1, y1, x2, y2, rep, ndup)
+    if (gmode == 2 .and. n > 0) then
+       allocate(rg(n))
+       call ident_reps_gpu(n, x1, y1, x2, y2, rg, ndg, rc)
+       nbad = 0
+       if (rc == 0) then
+          !$omp parallel do reduction(+:nbad)
+          do i = 1, n
+             if (rg(i) /= rep(i)) nbad = nbad + 1
+          end do
+          !$omp end parallel do
+       end if
+       if (rc == 0 .and. nbad == 0 .and. ndg == ndup) then
+          write(*, '(a,i0,a,i0)') 'TRAP_GPU_CHECK ident: PASS n=', n, ' dups=', ndup
+       else
+          write(*, '(a,i0,a,i0,a,i0,a,i0)') 'TRAP_GPU_CHECK ident: FAIL rc=', rc, ' mismatches=', nbad, &
+               ' dups cpu=', ndup, ' gpu=', ndg
+          st%anomalies = st%anomalies + 1
+       end if
+    end if
+#else
+    call ident_reps(n, x1, y1, x2, y2, rep, ndup)
+    if (gmode < 0) st%anomalies = st%anomalies + 1        ! (unused without offload)
+#endif
+  end subroutine TrapIdentReps
+
+#if defined(MAGPARSER_OFFLOAD)
+  !> MAGPARSER_TRAP_GPU_IDENT=0 keeps the identical-edge merge on the host in GPU mode (the
+  !> snap rounding chain then copies the merged edges to the device, the pre-P1 behaviour).
+  logical function ident_gpu_on() result(on)
+    character(len=16) :: v
+    integer :: ln, ios
+    on = .true.
+    call get_environment_variable('MAGPARSER_TRAP_GPU_IDENT', v, ln, ios)
+    if (ios == 0 .and. ln > 0) on = trim(v) /= '0'
+  end function ident_gpu_on
+
+  !> .true. when `need` more device bytes fit: below MAGPARSER_GPU_MEM_BUDGET (GB, when set) and
+  !> below 90% of the device's free memory.
+  logical function sr_gpu_fits(need) result(ok)
+    integer(int64), intent(in) :: need
+    integer(c_size_t) :: fb, tb
+    character(len=32) :: v
+    integer :: ln, ios
+    real(real64) :: gb
+    ok = .true.
+    call get_environment_variable('MAGPARSER_GPU_MEM_BUDGET', v, ln, ios)
+    if (ios == 0 .and. ln > 0) then
+       read(v, *, iostat=ios) gb
+       if (ios == 0 .and. gb > 0) then
+          if (real(need, real64) > gb*1073741824.0_real64) ok = .false.
+       end if
+    end if
+    if (sr_gpu_mem_info(fb, tb) == 0) then
+       if (real(need, real64) > 0.9_real64*real(fb, real64)) ok = .false.
+    end if
+  end function sr_gpu_fits
+
+  !> ident_reps on the device (same result: rep is defined by exact equality). Keys: any hash
+  !> of the four coordinates (the result does not depend on it), stable CUB radix sort of
+  !> (key, index) so equal keys keep ascending indices, runs of equal keys; per run, each segment
+  !> takes the first earlier segment of its run with the same coordinates (the smallest index),
+  !> O(run) for a run of identical segments, O(run**2) only for hash collisions.
+  !> Device memory ~ 56 B per segment. rc: 0 ok; 99 does not fit the memory budget; other > 0
+  !> device failure (rep undefined, the caller runs ident_reps).
+  subroutine ident_reps_gpu(n, x1, y1, x2, y2, rep, ndup, rc)
+    integer(int64), intent(in) :: n
+    integer(int64), intent(in), target :: x1(:), y1(:), x2(:), y2(:)
+    integer(int64), intent(out), target :: rep(:)
+    integer(int64), intent(out) :: ndup
+    integer, intent(out) :: rc
+    integer(int64), allocatable, target :: key(:), ukey(:), ustart(:)
+    integer(int32), allocatable, target :: idx(:)
+    integer(int64) :: i, z, nu, maxr, u, p, q, a, b, r, nd
+    integer(int64), parameter :: M1 = -7046029254386353131_int64, M2 = -4658895280553007687_int64
+    integer(int64), parameter :: M3 = -7723592293110705685_int64, P30 = 1073741824_int64
+    integer(c_int32_t) :: crc
+    real(real64) :: tt(7)
+    rc = 0; ndup = 0; nd = 0
+    if (n <= 0) return
+    if (.not. sr_gpu_fits(n*(4*8 + 8 + 4 + 8 + 8 + 8 + 8))) then
+       rc = 99; return
+    end if
+    tt(1) = omp_get_wtime()
+    allocate(key(n), idx(n), ukey(n), ustart(n + 1))
+    ! first touch of rep by all host threads (the D2H into untouched pageable memory faults its
+    ! pages in one at a time, see snap_gpu_chain)
+    !$omp parallel do schedule(static)
+    do i = 1, n
+       rep(i) = 0
+    end do
+    !$omp end parallel do
+    !$omp target enter data map(to: x1(1:n), y1(1:n), x2(1:n), y2(1:n)) map(alloc: key, idx, ukey, ustart, rep(1:n))
+    ! hash (wrapping int64 arithmetic; z / 2**k is not a logical shift but any fixed mixing
+    ! works), masked to 63 bits for the radix sort
+    tt(2) = omp_get_wtime()
+    !$omp target teams distribute parallel do private(z)
+    do i = 1, n
+       z = x1(i)*M1 + y1(i)
+       z = ieor(z, z / P30)*M2 + x2(i)
+       z = ieor(z, z / (P30*4))*M3 + y2(i)
+       z = ieor(z, z / (P30*2))*M1
+       key(i) = iand(z, huge(z))
+       idx(i) = int(i, int32)
+    end do
+    !$omp end target teams distribute parallel do
+    tt(3) = omp_get_wtime()
+    !$omp target data use_device_addr(key, idx)
+    crc = trap_gpu_sort_u64_i32(c_loc(key(1)), c_loc(idx(1)), n, 63_c_int32_t)
+    !$omp end target data
+    if (crc /= 0) then
+       rc = 1; goto 900
+    end if
+    tt(4) = omp_get_wtime()
+    !$omp target data use_device_addr(key, ukey, ustart)
+    crc = trap_gpu_runs(c_loc(key(1)), n, c_loc(ukey(1)), c_loc(ustart(1)), nu, maxr)
+    !$omp end target data
+    if (crc /= 0) then
+       rc = 2; goto 900
+    end if
+    tt(5) = omp_get_wtime()
+    !$omp target teams distribute parallel do private(p, q, a, b, r) reduction(+:nd)
+    do u = 1, nu
+       b = idx(ustart(u))
+       rep(b) = b
+       do p = ustart(u) + 1, ustart(u + 1) - 1
+          a = idx(p)
+          r = a
+          if (x1(a) == x1(b) .and. y1(a) == y1(b) .and. x2(a) == x2(b) .and. y2(a) == y2(b)) then
+             r = b
+          else
+             do q = ustart(u) + 1, p - 1
+                if (x1(a) /= x1(idx(q)) .or. y1(a) /= y1(idx(q)) .or. x2(a) /= x2(idx(q)) &
+                    .or. y2(a) /= y2(idx(q))) cycle
+                r = idx(q)
+                exit
+             end do
+          end if
+          rep(a) = r
+          if (r /= a) nd = nd + 1
+       end do
+    end do
+    !$omp end target teams distribute parallel do
+    tt(6) = omp_get_wtime()
+    !$omp target update from(rep(1:n))
+    ndup = nd
+    tt(7) = omp_get_wtime()
+    if (trap_gpu_profile()) write(*, '(a,i0,a,i0,a,i0,6(a,f0.4),a)') 'TRAP_GPU ident: n=', n, ' runs=', nu, &
+         ' maxrun=', maxr, ' h2d=', tt(2) - tt(1), ' hash=', tt(3) - tt(2), ' sort=', tt(4) - tt(3), &
+         ' runs=', tt(5) - tt(4), ' reps=', tt(6) - tt(5), ' d2h=', tt(7) - tt(6), ' s'
+900 continue
+    !$omp target exit data map(delete: x1(1:n), y1(1:n), x2(1:n), y2(1:n), key, idx, ukey, ustart, rep(1:n))
+    deallocate(key, idx, ukey, ustart)
+  end subroutine ident_reps_gpu
+
+  !> ident_reps + compaction on the device (TrapSnapRound, GPU chain mode): D = the edges of E
+  !> with identical copies merged (windings added, first copy kept, input order), as
+  !> TrapSnapRound's CPU compaction. D's host arrays are allocated but NOT written: the valid
+  !> copy is the device mapping (refcount 1), consumed in place by snap_gpu_chain; the caller
+  !> drops it with dev_drop5 (or copies it home with dev_home5). Peak device memory ~ 104 B per
+  !> edge (inputs, rep, keep/pos, D). rc: 0 ok; 99 does not fit (nothing mapped);
+  !> other > 0 device failure (nothing mapped, D unallocated).
+  subroutine ident_compact_gpu(E, D, ndup, rc)
+    type(FragSet), intent(in), target :: E
+    type(FragSet), intent(inout) :: D
+    integer(int64), intent(out) :: ndup
+    integer, intent(out) :: rc
+    integer(int64) :: n, m
+    real(real64) :: t0
+    n = E%n; ndup = 0; m = 0
+    t0 = omp_get_wtime()
+    if (.not. sr_gpu_fits(n*(5*8 + 8 + 4 + 8 + 8 + 8 + 8))) then
+       rc = 99; return
+    end if
+    if (trap_gpu_profile()) write(*, '(a,f0.4,a)') 'TRAP_GPU ident: memory check (incl. device init) ', &
+         omp_get_wtime() - t0, ' s'
+    call ident_compact_dev(n, E%x1, E%y1, E%x2, E%y2, E%w, D, ndup, rc)
+  end subroutine ident_compact_gpu
+
+  subroutine ident_compact_dev(n, x1, y1, x2, y2, w, D, ndup, rc)
+    integer(int64), intent(in) :: n
+    integer(int64), intent(in), target :: x1(n), y1(n), x2(n), y2(n), w(n)
+    type(FragSet), intent(inout) :: D
+    integer(int64), intent(out) :: ndup
+    integer, intent(out) :: rc
+    integer(int64), allocatable, target :: key(:), ukey(:), ustart(:), rep(:)
+    integer(int64), allocatable, target :: dx1(:), dy1(:), dx2(:), dy2(:), dw(:)
+    integer(int32), allocatable, target :: idx(:)
+    integer(int64) :: i, j, z, nu, maxr, u, p, q, a, b, r, nd, m
+    integer(int64), parameter :: M1 = -7046029254386353131_int64, M2 = -4658895280553007687_int64
+    integer(int64), parameter :: M3 = -7723592293110705685_int64, P30 = 1073741824_int64
+    integer(c_int32_t) :: crc
+    real(real64) :: tt(6)
+    logical :: prof
+    rc = 0; ndup = 0; nd = 0; m = 0
+    prof = trap_gpu_profile()
+    tt(1) = omp_get_wtime()
+    allocate(key(n), idx(n), ukey(n), ustart(n + 1), rep(n))
+    !$omp target enter data map(to: x1, y1, x2, y2, w) map(alloc: key, idx, ukey, ustart, rep)
+    tt(2) = omp_get_wtime()
+    ! any fixed hash works (rep is defined by exact equality); masked to 63 bits for the sort
+    !$omp target teams distribute parallel do private(z)
+    do i = 1, n
+       z = x1(i)*M1 + y1(i)
+       z = ieor(z, z / P30)*M2 + x2(i)
+       z = ieor(z, z / (P30*4))*M3 + y2(i)
+       z = ieor(z, z / (P30*2))*M1
+       key(i) = iand(z, huge(z))
+       idx(i) = int(i, int32)
+    end do
+    !$omp end target teams distribute parallel do
+    !$omp target data use_device_addr(key, idx)
+    crc = trap_gpu_sort_u64_i32(c_loc(key(1)), c_loc(idx(1)), n, 63_c_int32_t)
+    !$omp end target data
+    if (crc /= 0) then
+       rc = 1; goto 900
+    end if
+    !$omp target data use_device_addr(key, ukey, ustart)
+    crc = trap_gpu_runs(c_loc(key(1)), n, c_loc(ukey(1)), c_loc(ustart(1)), nu, maxr)
+    !$omp end target data
+    if (crc /= 0) then
+       rc = 2; goto 900
+    end if
+    tt(3) = omp_get_wtime()
+    ! equal keys keep ascending indices (stable sort): the first segment of a run with the same
+    ! coordinates is the smallest index of its group
+    !$omp target teams distribute parallel do private(p, q, a, b, r) reduction(+:nd)
+    do u = 1, nu
+       b = idx(ustart(u))
+       rep(b) = b
+       do p = ustart(u) + 1, ustart(u + 1) - 1
+          a = idx(p)
+          r = a
+          if (x1(a) == x1(b) .and. y1(a) == y1(b) .and. x2(a) == x2(b) .and. y2(a) == y2(b)) then
+             r = b
+          else
+             do q = ustart(u) + 1, p - 1
+                if (x1(a) /= x1(idx(q)) .or. y1(a) /= y1(idx(q)) .or. x2(a) /= x2(idx(q)) &
+                    .or. y2(a) /= y2(idx(q))) cycle
+                r = idx(q)
+                exit
+             end do
+          end if
+          rep(a) = r
+          if (r /= a) nd = nd + 1
+       end do
+    end do
+    !$omp end target teams distribute parallel do
+    ndup = nd
+    !$omp target exit data map(delete: idx, ustart)
+    deallocate(idx, ustart)
+    ! keep flags (key) -> exclusive scan (ukey) = 0-based output slot of each kept edge
+    !$omp target teams distribute parallel do
+    do i = 1, n
+       key(i) = 0
+       if (rep(i) == i) key(i) = 1
+    end do
+    !$omp end target teams distribute parallel do
+    !$omp target data use_device_addr(key, ukey)
+    crc = trap_gpu_scan_i64(c_loc(key(1)), c_loc(ukey(1)), n, m)
+    !$omp end target data
+    if (crc /= 0) then
+       rc = 3; goto 900
+    end if
+    tt(4) = omp_get_wtime()
+    allocate(dx1(max(m, 1_int64)), dy1(max(m, 1_int64)), dx2(max(m, 1_int64)), dy2(max(m, 1_int64)), &
+             dw(max(m, 1_int64)))
+    !$omp target enter data map(alloc: dx1, dy1, dx2, dy2, dw)
+    !$omp target teams distribute parallel do private(j)
+    do i = 1, n
+       if (rep(i) /= i) cycle
+       j = ukey(i) + 1
+       dx1(j) = x1(i); dy1(j) = y1(i); dx2(j) = x2(i); dy2(j) = y2(i); dw(j) = w(i)
+    end do
+    !$omp end target teams distribute parallel do
+    if (nd > 0) then
+       !$omp target teams distribute parallel do private(j)
+       do i = 1, n
+          if (rep(i) == i) cycle
+          j = ukey(rep(i)) + 1
+          !$omp atomic update
+          dw(j) = dw(j) + w(i)
+       end do
+       !$omp end target teams distribute parallel do
+    end if
+    tt(5) = omp_get_wtime()
+    call free_set(D)
+    D%n = m
+    call move_alloc(dx1, D%x1); call move_alloc(dy1, D%y1); call move_alloc(dx2, D%x2)
+    call move_alloc(dy2, D%y2); call move_alloc(dw, D%w)
+900 continue
+    if (allocated(idx)) then
+       !$omp target exit data map(delete: idx, ustart)
+       deallocate(idx, ustart)
+    end if
+    !$omp target exit data map(delete: key, ukey, rep)
+    deallocate(key, ukey, rep)
+    !$omp target exit data map(release: x1, y1, x2, y2, w)
+    if (allocated(dx1)) then                            ! failure after the D allocation
+       !$omp target exit data map(delete: dx1, dy1, dx2, dy2, dw)
+       deallocate(dx1, dy1, dx2, dy2, dw)
+    end if
+    tt(6) = omp_get_wtime()
+    if (prof) write(*, '(a,i0,a,i0,a,i0,a,i0,6(a,f0.4),a)') 'TRAP_GPU ident: rc=', rc, ' n=', n, &
+         ' dups=', nd, ' kept=', m, ' h2d=', tt(2) - tt(1), ' hash_sort_runs=', tt(3) - tt(2), &
+         ' reps_scan=', tt(4) - tt(3), ' compact=', tt(5) - tt(4), ' release=', tt(6) - tt(5), &
+         ' total=', tt(6) - tt(1), ' s'
+  end subroutine ident_compact_dev
+
+  !> Unmap (delete) a device-resident edge set of ident_compact_gpu.
+  subroutine dev_drop5(n, a, b, c, d, e)
+    integer(int64), intent(in) :: n
+    integer(int64), intent(inout) :: a(n), b(n), c(n), d(n), e(n)
+    !$omp target exit data map(delete: a, b, c, d, e)
+  end subroutine dev_drop5
+
+  !> Copy a device-resident edge set of ident_compact_gpu to its host arrays (mapping kept).
+  subroutine dev_home5(n, a, b, c, d, e)
+    integer(int64), intent(in) :: n
+    integer(int64), intent(inout) :: a(n), b(n), c(n), d(n), e(n)
+    !$omp target update from(a, b, c, d, e)
+  end subroutine dev_home5
+#endif
 
   !> rep(i) = the smallest j such that segment j equals segment i (rep(i) = i for the first
   !> copy); ndup = number of i with rep(i) /= i. Hash buckets, each split into its groups of
@@ -1936,12 +2366,22 @@ contains
   end subroutine ident_reps
 
   !> TrapSnapRound on a duplicate-free edge set (sg, wlo, whi, windowed already resolved).
-  subroutine snap_core(E, F, st, sg, wlo, whi, windowed, cpu)
+  !> gmode: trap_gpu_mode of the call (0 CPU, 1 GPU chain, 2 both + compare).
+  !> bb (optional): xmin, xmax, ymin, ymax of E (else computed here).
+  !> dev (optional, .true.): E is mapped on the device and only the device copy is valid (the
+  !> host arrays are allocated but not written, ident_compact_gpu); needs gmode 1. On a chain
+  !> failure snap_core returns at once with devrc = the chain's rc (F empty); the caller copies
+  !> E home (dev_home5) and calls again on the CPU.
+  subroutine snap_core(E, F, st, sg, wlo, whi, windowed, gmode, bb, dev, devrc)
     type(FragSet), intent(in) :: E
     type(FragSet), intent(inout) :: F
     type(TrapMergeStats), intent(inout) :: st
     integer(int64), intent(in) :: sg, wlo, whi
-    logical, intent(in) :: windowed, cpu
+    logical, intent(in) :: windowed
+    integer, intent(in) :: gmode
+    integer(int64), intent(in), optional :: bb(4)
+    logical, intent(in), optional :: dev
+    integer, intent(out), optional :: devrc
     integer(int64) :: ks, ksn, ksd, kq, kr, npt_e, klo, khi, nbad
     type(CellGrid) :: g
     integer(int64) :: xmin, xmax, ymin, ymax, i, j, nr, nu, nhu, nhot0, nhot, ncross, ninexact
@@ -1960,13 +2400,18 @@ contains
 
     t0 = omp_get_wtime()
     nt = omp_get_max_threads()
-    xmin = huge(xmin); ymin = huge(ymin); xmax = -huge(xmax); ymax = -huge(ymax)
-    !$omp parallel do reduction(min:xmin,ymin) reduction(max:xmax,ymax)
-    do i = 1, E%n
-       xmin = min(xmin, E%x1(i), E%x2(i)); xmax = max(xmax, E%x1(i), E%x2(i))
-       ymin = min(ymin, E%y1(i)); ymax = max(ymax, E%y2(i))
-    end do
-    !$omp end parallel do
+    if (present(devrc)) devrc = 0
+    if (present(bb)) then
+       xmin = bb(1); xmax = bb(2); ymin = bb(3); ymax = bb(4)
+    else
+       xmin = huge(xmin); ymin = huge(ymin); xmax = -huge(xmax); ymax = -huge(ymax)
+       !$omp parallel do reduction(min:xmin,ymin) reduction(max:xmax,ymax)
+       do i = 1, E%n
+          xmin = min(xmin, E%x1(i), E%x2(i)); xmax = max(xmax, E%x1(i), E%x2(i))
+          ymin = min(ymin, E%y1(i)); ymax = max(ymax, E%y2(i))
+       end do
+       !$omp end parallel do
+    end if
     wbox = xmax - xmin + 9; hbox = ymax - ymin + 9
     target = max(1_int64, E%n)
     g%s = max(16_int64, int(ceiling(sqrt(real(wbox, real64)*real(hbox, real64)/real(target, real64))), int64))
@@ -1979,8 +2424,7 @@ contains
 
     ! ---- GPU chain (trap_gpu_mode): the whole snap rounding on the device; on a device
     ! failure (e.g. no memory) the CPU path below runs instead
-    gpu_mode = 0
-    if (.not. cpu) gpu_mode = trap_gpu_mode(E%n)
+    gpu_mode = gmode
     capt = gpu_mode == 2
     grc = 0
 #if defined(MAGPARSER_OFFLOAD)
@@ -1993,6 +2437,12 @@ contains
           return
        end if
        write(*, '(a,i0,a)') 'TRAP_GPU: device chain failed (rc=', grc, '), using the CPU path'
+       if (present(dev)) then
+          if (dev) then
+             if (present(devrc)) devrc = grc
+             return
+          end if
+       end if
        t0 = omp_get_wtime()
     end if
 #endif
