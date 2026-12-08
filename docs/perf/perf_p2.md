@@ -144,8 +144,8 @@ What the table shows:
 | quick tier, `--modes cpu,gpu`, compared with base (7962342) | 57 PASS, 1 FAIL, 6 XFAIL, the same as base. The FAIL is `snapround_quick`, because TRAPFIG.exe is not built, in both. `compare`: **0 case(s) differ/regress** |
 | RICTCMP (part of `persian_quick` in the quick tier) | PASS. TRAP vs RICT bit-identical on every pair |
 | rational gold (copy of goldrun, new TRAPBOOL.exe) | **12/12** (`GOLD summary pass=12 fail=0`) |
-| `make -f Makefile.nvf check` | @@CHECK@@ |
-| test_trapmerge / test_trapbool / test_trapscan, 1 and 20 threads | @@UNIT@@ |
+| `make -f Makefile.nvf check` | PASS (`check_rc=0`): check-deps, check-unit 0 failures (includes test_compact_trap), check-db and fuzz 0, check-review W1-W5 0 |
+| test_trapmerge / test_trapbool / test_trapscan, 1 and 20 threads | PASS at 1 thread. At 20 threads the first run (1800 s timeout, load 160-220) timed out for trapmerge and trapbool, and trapscan failed only its timing check ("banded tall edge time ratio 9.2 < 9"). A rerun with a 5400 s timeout: all three rc=0. None of them exercise code changed here |
 | `tools/check_deps.py .` | 0 missing |
 
 Default behaviour: `anyangle_band` and `anyangle_compact` both default to 0, which takes the old code paths. The new
