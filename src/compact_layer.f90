@@ -245,7 +245,7 @@ contains
     integer(kind=int64), intent(in) :: n
     type(CompactLayer), intent(inout) :: cl
     integer, intent(out) :: status
-    integer(kind=int64) :: i, j, ox, oy, g, qmax, wh, nshape
+    integer(kind=int64) :: i, j, ox, oy, g, qmax, wh, nshape, mx, my, rx, ry, sx, sy
     integer(kind=int64), allocatable :: whk(:)
     integer :: lo, hi, mid
     logical :: bad, wide_box
@@ -259,42 +259,34 @@ contains
     end if
 
     tp = PhaseBegin('cl.scan')
-    ! origin of centre sums, validity
-    ox = huge(ox); oy = huge(oy); bad = .false.; wide_box = .false.
-    !$omp parallel do reduction(min:ox,oy) reduction(.or.:bad,wide_box) schedule(static)
-    do i = 1, n
-       ox = min(ox, int(boxes(i)%x1, int64) + int(boxes(i)%x2, int64))
-       oy = min(oy, int(boxes(i)%y1, int64) + int(boxes(i)%y2, int64))
-       bad = bad .or. boxes(i)%x2 < boxes(i)%x1 .or. boxes(i)%y2 < boxes(i)%y1
-       wide_box = wide_box .or. int(boxes(i)%x2, int64) - int(boxes(i)%x1, int64) > K_MAX_WH .or. &
-            int(boxes(i)%y2, int64) - int(boxes(i)%y1, int64) > K_MAX_WH
-    end do
-    if (bad) then
-       status = 3
-       call PhaseEnd('cl.scan', tp, n)
-       return
-    end if
-    if (wide_box) then                 ! width/height does not fit the int32 shape table
-       status = 2
-       call PhaseEnd('cl.scan', tp, n)
-       return
-    end if
-
-    ! grid = gcd of all centre-sum offsets (per-thread gcd, then combine)
+    ! one pass: origin (min centre sums), max centre sums, validity, and the grid. The grid is the
+    ! gcd of the centre-sum offsets from box 1, which equals the gcd of the offsets from the
+    ! origin (both generate the same lattice of differences), so it needs no second pass; and
+    ! since the grid divides every offset, qmax = (max centre sum - origin) / grid exactly.
+    ox = huge(ox); oy = huge(oy); mx = -huge(mx); my = -huge(my); bad = .false.; wide_box = .false.
+    rx = int(boxes(1)%x1, int64) + int(boxes(1)%x2, int64)
+    ry = int(boxes(1)%y1, int64) + int(boxes(1)%y2, int64)
     g = 0
-    !$omp parallel private(i, j, wh)
+    !$omp parallel private(i, j, wh, sx, sy) reduction(min:ox,oy) reduction(max:mx,my) reduction(.or.:bad,wide_box)
     j = 0
     !$omp do schedule(static)
     do i = 1, n
+       sx = int(boxes(i)%x1, int64) + int(boxes(i)%x2, int64)
+       sy = int(boxes(i)%y1, int64) + int(boxes(i)%y2, int64)
+       ox = min(ox, sx); oy = min(oy, sy)
+       mx = max(mx, sx); my = max(my, sy)
+       bad = bad .or. boxes(i)%x2 < boxes(i)%x1 .or. boxes(i)%y2 < boxes(i)%y1
+       wide_box = wide_box .or. int(boxes(i)%x2, int64) - int(boxes(i)%x1, int64) > K_MAX_WH .or. &
+            int(boxes(i)%y2, int64) - int(boxes(i)%y1, int64) > K_MAX_WH
        if (j /= 1_int64) then
           ! fast path: once j is the layer grid almost every offset is a multiple of it
-          wh = int(boxes(i)%x1, int64) + int(boxes(i)%x2, int64) - ox
+          wh = abs(sx - rx)
           if (j == 0_int64) then
              j = wh
           else if (mod(wh, j) /= 0_int64) then
              j = gcd64(j, wh)
           end if
-          wh = int(boxes(i)%y1, int64) + int(boxes(i)%y2, int64) - oy
+          wh = abs(sy - ry)
           if (j == 0_int64) then
              j = wh
           else if (mod(wh, j) /= 0_int64) then
@@ -307,14 +299,18 @@ contains
     g = gcd64(g, j)
     !$omp end critical (cl_gcd)
     !$omp end parallel
+    if (bad) then
+       status = 3
+       call PhaseEnd('cl.scan', tp, n)
+       return
+    end if
+    if (wide_box) then                 ! width/height does not fit the int32 shape table
+       status = 2
+       call PhaseEnd('cl.scan', tp, n)
+       return
+    end if
     if (g == 0) g = 1
-
-    qmax = 0
-    !$omp parallel do reduction(max:qmax) schedule(static)
-    do i = 1, n
-       qmax = max(qmax, (int(boxes(i)%x1, int64) + int(boxes(i)%x2, int64) - ox) / g, &
-                        (int(boxes(i)%y1, int64) + int(boxes(i)%y2, int64) - oy) / g)
-    end do
+    qmax = max((mx - ox) / g, (my - oy) / g)
 
     call PhaseEnd('cl.scan', tp, n)
     tp = PhaseBegin('cl.shapes')
@@ -385,7 +381,21 @@ contains
   subroutine dedup_sorted(cl, n)
     type(CompactLayer), intent(inout) :: cl
     integer(kind=int64), intent(in) :: n
-    integer(kind=int64) :: i, nu
+    integer(kind=int64) :: i, nu, ndup
+    ! most layers have no duplicates: count them in parallel and skip the serial compaction
+    ndup = 0
+    !$omp parallel do reduction(+:ndup) schedule(static)
+    do i = 2, n
+       if (cl%keys(i) /= cl%keys(i - 1)) cycle
+       if (cl%wide) then
+          if (cl%sid(i) /= cl%sid(i - 1)) cycle
+       end if
+       ndup = ndup + 1
+    end do
+    if (ndup == 0) then
+       cl%n = n
+       return
+    end if
     nu = min(n, 1_int64)
     do i = 2, n
        if (cl%wide) then

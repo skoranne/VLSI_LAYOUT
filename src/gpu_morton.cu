@@ -297,10 +297,10 @@ namespace magparser_sortpolicy
             }
             else
             {
-                std::vector<std::pair<uint64_t, uint32_t>> t((size_t)m);
+                std::pair<uint64_t, uint32_t> t[64]; // rec() calls this for m <= 64 only
                 for (int64_t i = 0; i < m; ++i)
                     t[(size_t)i] = {k[lo + i], (uint32_t)v[lo + i]};
-                std::sort(t.begin(), t.end());
+                std::sort(t, t + m);
                 for (int64_t i = 0; i < m; ++i)
                 {
                     k[lo + i] = t[(size_t)i].first;
