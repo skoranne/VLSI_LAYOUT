@@ -1871,7 +1871,7 @@ contains
     gmode = 0
     if (.not. cpu) gmode = trap_gpu_mode(E%n)
 #if defined(MAGPARSER_OFFLOAD)
-    if (gmode == 1) then
+    if (gmode == 1 .and. ident_gpu_on()) then
        ! device-resident path: identical edges merged and compacted on the device, the snap
        ! rounding chain then runs on the device copy (its host arrays are never written)
        call ident_compact_gpu(E, Ed, ndup, grc)
@@ -1988,7 +1988,7 @@ contains
     integer(int64), allocatable :: rg(:)
     integer(int64) :: ndg, nbad, i
     integer :: rc
-    if (gmode == 1 .and. n > 0) then
+    if (gmode == 1 .and. n > 0 .and. ident_gpu_on()) then
        call ident_reps_gpu(n, x1, y1, x2, y2, rep, ndup, rc)
        if (rc == 0) return
        if (rc /= 99) write(*, '(a,i0,a)') 'TRAP_GPU: ident_reps failed on the device (rc=', rc, &
@@ -2021,6 +2021,16 @@ contains
   end subroutine TrapIdentReps
 
 #if defined(MAGPARSER_OFFLOAD)
+  !> MAGPARSER_TRAP_GPU_IDENT=0 keeps the identical-edge merge on the host in GPU mode (the
+  !> snap rounding chain then copies the merged edges to the device, the pre-P1 behaviour).
+  logical function ident_gpu_on() result(on)
+    character(len=16) :: v
+    integer :: ln, ios
+    on = .true.
+    call get_environment_variable('MAGPARSER_TRAP_GPU_IDENT', v, ln, ios)
+    if (ios == 0 .and. ln > 0) on = trim(v) /= '0'
+  end function ident_gpu_on
+
   !> .true. when `need` more device bytes fit: below MAGPARSER_GPU_MEM_BUDGET (GB, when set) and
   !> below 90% of the device's free memory.
   logical function sr_gpu_fits(need) result(ok)

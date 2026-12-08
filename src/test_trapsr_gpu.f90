@@ -28,6 +28,8 @@ program test_trapsr_gpu
      end function c_setenv
   end interface
   integer :: ncase, seed, icase, nfail, k
+  real(real64) :: dupfrac = 0.3_real64
+  integer(int64) :: lmax = 0                  ! max segment extent (0: G/4)
   integer(int64) :: n, G, seam, lo, hi, ndup0, ndup1, nmis
   integer(int64), allocatable :: rep0(:), rep1(:)
   type(FragSet) :: E, F0, F1
@@ -37,6 +39,12 @@ program test_trapsr_gpu
   integer(int64), parameter :: grids(4) = [12_int64, 60_int64, 1000_int64, 100000_int64]
 
   ncase = 20; seed = 4242
+  if (command_argument_count() >= 1) then
+     call get_command_argument(1, arg)
+     if (trim(arg) == 'bench') then
+        call bench(); stop
+     end if
+  end if
   if (command_argument_count() >= 1) then
      call get_command_argument(1, arg); read(arg, *) ncase
   end if
@@ -106,6 +114,70 @@ program test_trapsr_gpu
 
 contains
 
+  !> test_trapsr_gpu.exe bench N G DUPFRAC REPS [LMAX]: in-process timing of TrapSnapRound on one random
+  !> edge set (N edges in [0,G]^2 of extent <= LMAX, DUPFRAC of them copies), interleaved per rep:
+  !> cpu (cpu_only), gpu_hostident (MAGPARSER_TRAP_GPU=1, MAGPARSER_TRAP_GPU_IDENT=0: the chain
+  !> with the host identical-edge merge, as before P1) and gpu (device-resident path); one
+  !> warm-up of each first; results compared fragment by fragment. Prints medians.
+  subroutine bench()
+    integer(int64) :: nb, gb
+    integer :: reps, r, v
+    real(real64) :: tm(3, 64), t0, mt(3)
+    type(FragSet) :: Fv(3)
+    type(TrapMergeStats) :: sv
+    character(len=16), parameter :: nm(3) = [character(len=16) :: 'cpu', 'gpu_hostident', 'gpu']
+    call get_command_argument(2, arg); read(arg, *) nb
+    call get_command_argument(3, arg); read(arg, *) gb
+    call get_command_argument(4, arg); read(arg, *) dupfrac
+    call get_command_argument(5, arg); read(arg, *) reps
+    if (command_argument_count() >= 6) then
+       call get_command_argument(6, arg); read(arg, *) lmax
+    end if
+    reps = min(reps, 63)
+    call init_rng(seed)
+    call make_edges(nb, gb, E)
+    call setenv_s('MAGPARSER_TRAP_GPU', '1')
+    call setenv_s('MAGPARSER_TRAP_GPU_CHECK', '0')
+    do r = 0, reps
+       do v = 1, 3
+          call setenv_s('MAGPARSER_TRAP_GPU_IDENT', merge('0', '1', v == 2))
+          call free_set(Fv(v)); sv = TrapMergeStats()
+          t0 = omp_get_wtime()
+          call TrapSnapRound(E, Fv(v), sv, cpu_only=(v == 1))
+          if (r > 0) tm(v, r) = omp_get_wtime() - t0
+       end do
+       if (Fv(1)%n /= Fv(3)%n .or. Fv(2)%n /= Fv(3)%n) then
+          write(*, '(a)') 'BENCH FAIL: fragment counts differ'; stop 1
+       end if
+       if (any(Fv(1)%x1 /= Fv(3)%x1) .or. any(Fv(1)%y1 /= Fv(3)%y1) .or. any(Fv(1)%x2 /= Fv(3)%x2) .or. &
+           any(Fv(1)%y2 /= Fv(3)%y2) .or. any(Fv(1)%w /= Fv(3)%w) .or. any(Fv(2)%w /= Fv(3)%w)) then
+          write(*, '(a)') 'BENCH FAIL: fragments differ'; stop 1
+       end if
+    end do
+    do v = 1, 3
+       mt(v) = median(tm(v, 1:reps))
+    end do
+    write(*, '(a,i0,a,i0,a,f0.3,a,i0,a,i0,3(a,a,a,f0.4),a)') 'BENCH edges=', nb, ' grid=', gb, ' dupfrac=', dupfrac, &
+         ' reps=', reps, ' threads=', omp_get_max_threads(), (' ', trim(nm(v)), '=', mt(v), v = 1, 3), ' s (median)'
+  end subroutine bench
+
+  real(real64) function median(a)
+    real(real64), intent(in) :: a(:)
+    real(real64) :: b(size(a)), t
+    integer :: i, j
+    b = a
+    do i = 2, size(b)
+       t = b(i); j = i - 1
+       do while (j >= 1)
+          if (b(j) <= t) exit
+          b(j + 1) = b(j); j = j - 1
+       end do
+       b(j + 1) = t
+    end do
+    median = b((size(b) + 1) / 2)
+    if (mod(size(b), 2) == 0) median = 0.5_real64*(b(size(b)/2) + b(size(b)/2 + 1))
+  end function median
+
   subroutine setenv_s(name, value)
     character(len=*), intent(in) :: name, value
     integer(c_int) :: rc
@@ -137,7 +209,7 @@ contains
   subroutine make_edges(n, G, E)
     integer(int64), intent(in) :: n, G
     type(FragSet), intent(inout) :: E
-    integer(int64) :: i, j, c, x1, y1, x2, y2, t
+    integer(int64) :: i, j, c, x1, y1, x2, y2, t, ln
     real(real64) :: u
     call free_set(E)
     E%n = n
@@ -145,7 +217,7 @@ contains
     i = 0
     do while (i < n)
        call random_number(u)
-       if (u < 0.3_real64 .and. i > 0) then
+       if (u < dupfrac .and. i > 0) then
           j = irand(1_int64, i)
           c = irand(1_int64, 8_int64)
           do t = 1, c
@@ -158,11 +230,13 @@ contains
           cycle
        end if
        x1 = irand(0_int64, G); y1 = irand(0_int64, G)
-       if (u < 0.45_real64 .and. i > 0) then                 ! share an endpoint
+       if (u < dupfrac + 0.15_real64 .and. i > 0) then       ! share an endpoint
           x1 = E%x2(i); y1 = E%y2(i)
        end if
-       x2 = irand(max(0_int64, x1 - G/4), min(G, x1 + G/4)); y2 = irand(max(0_int64, y1 - G/4), min(G, y1 + G/4))
-       if (u > 0.9_real64) y2 = y1                           ! horizontal
+       ln = G/4
+       if (lmax > 0) ln = lmax
+       x2 = irand(max(0_int64, x1 - ln), min(G, x1 + ln)); y2 = irand(max(0_int64, y1 - ln), min(G, y1 + ln))
+       if (u > 0.92_real64) y2 = y1                          ! horizontal
        if (x1 == x2 .and. y1 == y2) cycle
        i = i + 1
        if (y1 == y2) then
