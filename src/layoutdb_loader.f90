@@ -9,6 +9,7 @@ module LayoutDBLoaderModule
   use layoutdb_f_api
   use CompressedSpatialIndexModule, only: CompressedSpatialIndex
   use CompactLayerModule, only: CompactLayer, CompactMove
+  use ProfilerModule, only: PhaseBegin, PhaseEnd
   implicit none
   private
   public :: LoadLayoutDBFile, LoadLayoutDBFileHier, CountLoadedLayers, LoadLayoutDBToCompressedIndex
@@ -145,79 +146,20 @@ contains
 
        ! 3. Cold path: first time seeing this (layer_num, datatype)
        if (layer_idx == 0) then
-          if (ctx%use_filter .and. associated(ctx%filter_ht)) then
-             block
-               character(len=64) :: f1, f2, f3, f4
-               integer :: fval
-               logical :: f1ok, f2ok, f3ok, f4ok
-               write(f1, '("L",I0,"_D",I0)') layer_num, datatype
-               if (layer_num < 0_c_int) f1 = 'INSTANCES'
-               write(f2, '("L",I0,"_",I0)')  layer_num, datatype
-               write(f3, '(I0,":",I0)')      layer_num, datatype
-               write(f4, '(I0,"_",I0)')      layer_num, datatype
-               call hash_get(ctx%filter_ht, trim(ctx%filter_prefix)//trim(f1), fval, f1ok)
-               call hash_get(ctx%filter_ht, trim(ctx%filter_prefix)//trim(f2), fval, f2ok)
-               call hash_get(ctx%filter_ht, trim(ctx%filter_prefix)//trim(f3), fval, f3ok)
-               call hash_get(ctx%filter_ht, trim(ctx%filter_prefix)//trim(f4), fval, f4ok)
-               if (.not. (f1ok .or. f2ok .or. f3ok .or. f4ok)) then
-                  if (ctx%tab_idx(slot) == 0) then
-                     ctx%tab_layer(slot) = layer_num
-                     ctx%tab_dtype(slot) = datatype
-                     ctx%tab_idx(slot)   = -2
-                  end if
-                  ctx%n_filtered_layers = ctx%n_filtered_layers + 1
-                  ctx%filtered_boxes    = ctx%filtered_boxes + 1_int64
-                  if (c_associated(ctx%fh)) call ldb_hier_reject_layer_c(ctx%fh, layer_num, datatype)
-                  ctx%last_layer_num    = layer_num
-                  ctx%last_datatype     = datatype
-                  ctx%last_layer_idx    = -2
-                  return
-               end if
-             end block
+          if (layer_filtered(ctx, layer_num, datatype, slot)) then
+             ctx%n_filtered_layers = ctx%n_filtered_layers + 1
+             ctx%filtered_boxes    = ctx%filtered_boxes + 1_int64
+             if (c_associated(ctx%fh)) call ldb_hier_reject_layer_c(ctx%fh, layer_num, datatype)
+             ctx%last_layer_num    = layer_num
+             ctx%last_datatype     = datatype
+             ctx%last_layer_idx    = -2
+             return
           end if
-          if (ctx%num_unique_layers >= ctx%max_layers) then
-             ! Remember the skipped layer so it is reported and later boxes hit the table.
-             ctx%n_skipped = ctx%n_skipped + 1
-             if (ctx%n_skipped <= size(ctx%skip_layer)) then
-                ctx%skip_layer(ctx%n_skipped) = layer_num
-                ctx%skip_dtype(ctx%n_skipped) = datatype
-             end if
-             if (ctx%tab_idx(slot) == 0) then
-                ctx%tab_layer(slot) = layer_num
-                ctx%tab_dtype(slot) = datatype
-                ctx%tab_idx(slot)   = -1
-             end if
+          layer_idx = register_layer(ctx, layer_num, datatype, slot)
+          if (layer_idx < 0) then
              ctx%skipped_boxes = ctx%skipped_boxes + 1_int64
              return
           end if
-          ctx%num_unique_layers = ctx%num_unique_layers + 1
-          layer_idx = ctx%num_unique_layers
-
-          if (ctx%tab_idx(slot) == 0) then
-             ctx%tab_layer(slot) = layer_num
-             ctx%tab_dtype(slot) = datatype
-             ctx%tab_idx(slot)   = layer_idx
-          end if
-
-          block
-            character(len=64) :: a1, a2, a3, a4
-            logical :: ins2
-            write(a1, '("L",I0,"_D",I0)') layer_num, datatype
-            if (layer_num < 0_c_int) a1 = 'INSTANCES'   ! cell view: placement outlines
-            write(a2, '("L",I0,"_",I0)')  layer_num, datatype
-            write(a3, '(I0,":",I0)')      layer_num, datatype
-            write(a4, '(I0,"_",I0)')      layer_num, datatype
-            if (layer_idx <= size(ctx%design%layerNames)) then
-               ctx%design%layerNames(layer_idx) = trim(a1)
-            end if
-            ctx%design%layers(layer_idx)%n_used  = 0_int64
-            ctx%design%layers(layer_idx)%n_alloc = 0_int64
-            ctx%design%layers(layer_idx)%layerState = LAYER_STATE_NONE
-            call hash_put(ctx%design%ht, trim(a1), layer_idx, ins2)
-            call hash_put(ctx%design%ht, trim(a2), layer_idx, ins2)
-            call hash_put(ctx%design%ht, trim(a3), layer_idx, ins2)
-            call hash_put(ctx%design%ht, trim(a4), layer_idx, ins2)
-          end block
        end if
 
        if (layer_idx == -2) then
@@ -280,6 +222,185 @@ contains
     if (by2 > ctx%design%DESIGN_EXTENT%y2) ctx%design%DESIGN_EXTENT%y2 = by2
   end subroutine box_callback
 
+  !> DAG demand-load filter: true when no name form of (layer, datatype) is referenced by the
+  !> CTR; the layer is then entered in the table as filtered (-2) at `slot`.
+  logical function layer_filtered(ctx, layer_num, datatype, slot) result(rej)
+    type(ldb_load_ctx), intent(inout) :: ctx
+    integer(c_int), intent(in) :: layer_num, datatype
+    integer(int32), intent(in) :: slot
+    character(len=64) :: f1, f2, f3, f4
+    integer :: fval
+    logical :: f1ok, f2ok, f3ok, f4ok
+    rej = .false.
+    if (.not. (ctx%use_filter .and. associated(ctx%filter_ht))) return
+    write(f1, '("L",I0,"_D",I0)') layer_num, datatype
+    if (layer_num < 0_c_int) f1 = 'INSTANCES'
+    write(f2, '("L",I0,"_",I0)')  layer_num, datatype
+    write(f3, '(I0,":",I0)')      layer_num, datatype
+    write(f4, '(I0,"_",I0)')      layer_num, datatype
+    call hash_get(ctx%filter_ht, trim(ctx%filter_prefix)//trim(f1), fval, f1ok)
+    call hash_get(ctx%filter_ht, trim(ctx%filter_prefix)//trim(f2), fval, f2ok)
+    call hash_get(ctx%filter_ht, trim(ctx%filter_prefix)//trim(f3), fval, f3ok)
+    call hash_get(ctx%filter_ht, trim(ctx%filter_prefix)//trim(f4), fval, f4ok)
+    if (f1ok .or. f2ok .or. f3ok .or. f4ok) return
+    rej = .true.
+    if (ctx%tab_idx(slot) == 0) then
+       ctx%tab_layer(slot) = layer_num
+       ctx%tab_dtype(slot) = datatype
+       ctx%tab_idx(slot)   = -2
+    end if
+  end function layer_filtered
+
+  !> A (layer, datatype) seen for the first time: the next design layer (names L<l>_D<d>,
+  !> L<l>_<d>, <l>:<d>, <l>_<d>), or -1 when the design already holds max_layers layers (the
+  !> layer is then remembered as skipped). Entered in the lookup table at `slot`.
+  integer function register_layer(ctx, layer_num, datatype, slot) result(layer_idx)
+    type(ldb_load_ctx), intent(inout) :: ctx
+    integer(c_int), intent(in) :: layer_num, datatype
+    integer(int32), intent(in) :: slot
+    character(len=64) :: a1, a2, a3, a4
+    logical :: ins2
+    if (ctx%num_unique_layers >= ctx%max_layers) then
+       ! Remember the skipped layer so it is reported and later boxes hit the table.
+       ctx%n_skipped = ctx%n_skipped + 1
+       if (ctx%n_skipped <= size(ctx%skip_layer)) then
+          ctx%skip_layer(ctx%n_skipped) = layer_num
+          ctx%skip_dtype(ctx%n_skipped) = datatype
+       end if
+       if (ctx%tab_idx(slot) == 0) then
+          ctx%tab_layer(slot) = layer_num
+          ctx%tab_dtype(slot) = datatype
+          ctx%tab_idx(slot)   = -1
+       end if
+       layer_idx = -1
+       return
+    end if
+    ctx%num_unique_layers = ctx%num_unique_layers + 1
+    layer_idx = ctx%num_unique_layers
+
+    if (ctx%tab_idx(slot) == 0) then
+       ctx%tab_layer(slot) = layer_num
+       ctx%tab_dtype(slot) = datatype
+       ctx%tab_idx(slot)   = layer_idx
+    end if
+
+    write(a1, '("L",I0,"_D",I0)') layer_num, datatype
+    if (layer_num < 0_c_int) a1 = 'INSTANCES'   ! cell view: placement outlines
+    write(a2, '("L",I0,"_",I0)')  layer_num, datatype
+    write(a3, '(I0,":",I0)')      layer_num, datatype
+    write(a4, '(I0,"_",I0)')      layer_num, datatype
+    if (layer_idx <= size(ctx%design%layerNames)) then
+       ctx%design%layerNames(layer_idx) = trim(a1)
+    end if
+    ctx%design%layers(layer_idx)%n_used  = 0_int64
+    ctx%design%layers(layer_idx)%n_alloc = 0_int64
+    ctx%design%layers(layer_idx)%layerState = LAYER_STATE_NONE
+    call hash_put(ctx%design%ht, trim(a1), layer_idx, ins2)
+    call hash_put(ctx%design%ht, trim(a2), layer_idx, ins2)
+    call hash_put(ctx%design%ht, trim(a3), layer_idx, ins2)
+    call hash_put(ctx%design%ht, trim(a4), layer_idx, ins2)
+  end function register_layer
+
+  !> Load the flattened design layer by layer through the flatten plan (ldb_flat_plan_*): each
+  !> layer is allocated once at its exact size, filled in parallel by the C++ side directly in
+  !> the Box array (same boxes, same order as the box callback would push), and compacted at
+  !> once when compact layers are on, so only one layer is ever expanded. The file is closed
+  !> (fh = null) as soon as the plan exists. False (nothing loaded, fh still open) when the
+  !> plan does not apply; the caller then iterates the boxes through box_callback.
+  logical function load_via_plan(fh, topc, ctx) result(done)
+    type(c_ptr), intent(inout)        :: fh
+    character(kind=c_char), intent(in) :: topc(:)
+    type(ldb_load_ctx), intent(inout), target :: ctx
+    type(c_ptr) :: plan
+    integer(c_int) :: nl, i, ln, dt, rc, consumed
+    integer(c_int64_t) :: n, ext(4), bad(5)
+    integer :: layer_idx
+    integer(int32) :: slot, probes
+    real(real64) :: tp
+
+    done = .false.
+    tp = PhaseBegin('load.plan')
+    !> consume: the model is freed cell by cell as the plan takes it over (the file is closed
+    !> right after anyway), so the model and the plan are not both held in full
+    plan = ldb_flat_plan_create_c(fh, topc, 1_c_int, consumed)
+    call PhaseEnd('load.plan', tp)
+    if (.not. c_associated(plan)) then
+       if (consumed /= 0_c_int) then
+          write(*,'(A,A)') 'ERROR: layer-major flatten failed: ', c_string(ldb_last_error_c())
+          error stop "layout load failed"
+       end if
+       write(*,'(A,A)') 'INFO: layer-major flatten not used: ', c_string(ldb_last_error_c())
+       return
+    end if
+    done = .true.
+    call ldb_close_c(fh)          ! the plan holds everything the flatten needs
+    fh = c_null_ptr
+    ctx%fh = c_null_ptr
+    tp = PhaseBegin('load.flatten')
+    nl = ldb_flat_plan_nlayers_c(plan)
+    do i = 0_c_int, nl - 1_c_int
+       rc = ldb_flat_plan_layer_c(plan, i, ln, dt, n)
+       if (rc /= 0_c_int .or. n <= 0_c_int64_t) cycle
+       slot = ld_hash_slot(ln, dt)
+       do probes = 0_int32, K_LD_CACHE_MASK
+          if (ctx%tab_idx(slot) == 0) exit
+          slot = iand(slot + 1_int32, K_LD_CACHE_MASK)
+       end do
+       if (layer_filtered(ctx, ln, dt, slot)) then
+          ctx%n_filtered_layers = ctx%n_filtered_layers + 1
+          ctx%filtered_boxes    = ctx%filtered_boxes + n
+          cycle
+       end if
+       layer_idx = register_layer(ctx, ln, dt, slot)
+       if (layer_idx < 0) then
+          ctx%skipped_boxes = ctx%skipped_boxes + n
+          cycle
+       end if
+       if (layer_idx > ctx%max_layers) cycle
+       associate(L => ctx%design%layers(layer_idx))
+         allocate(L%layer_boxes(n))
+         L%n_alloc = n
+         L%n_used  = n
+         rc = ldb_flat_plan_fill_i32_c(plan, i, c_loc(L%layer_boxes(1)), n, ext, bad)
+         if (rc == 3_c_int) then
+            write(*,'(A,I0,A,I0,A,4(1X,I0))') 'ERROR: layer ', ln, '/', dt, &
+                 ': box coordinate exceeds the 32-bit coordinate range:', bad(2), bad(3), bad(4), bad(5)
+            error stop "coordinate out of range"
+         else if (rc /= 0_c_int) then
+            write(*,'(A,A)') 'ERROR: ldb_flat_plan_fill_i32: ', c_string(ldb_last_error_c())
+            error stop "layer-major flatten failed"
+         end if
+         if (ext(1) < ctx%design%DESIGN_EXTENT%x1) ctx%design%DESIGN_EXTENT%x1 = int(ext(1), K_COORDINATE_KIND)
+         if (ext(2) < ctx%design%DESIGN_EXTENT%y1) ctx%design%DESIGN_EXTENT%y1 = int(ext(2), K_COORDINATE_KIND)
+         if (ext(3) > ctx%design%DESIGN_EXTENT%x2) ctx%design%DESIGN_EXTENT%x2 = int(ext(3), K_COORDINATE_KIND)
+         if (ext(4) > ctx%design%DESIGN_EXTENT%y2) ctx%design%DESIGN_EXTENT%y2 = int(ext(4), K_COORDINATE_KIND)
+         if (ctx%compact) call LayerCompact(L)
+       end associate
+    end do
+    call PhaseEnd('load.flatten', tp, sum(ctx%design%layers(1:ctx%num_unique_layers)%n_used + &
+         ctx%design%layers(1:ctx%num_unique_layers)%compact%n))
+    call ldb_flat_plan_free_c(plan)
+    ctx%last_layer_idx = 0         ! every layer is final (nothing left to compact at the end)
+  end function load_via_plan
+
+  !> Copy of a NUL-terminated C string.
+  function c_string(p) result(str)
+    type(c_ptr), intent(in) :: p
+    character(len=:), allocatable :: str
+    character(kind=c_char), pointer :: a(:)
+    integer :: k
+    str = ''
+    if (.not. c_associated(p)) return
+    call c_f_pointer(p, a, [4096])
+    k = 0
+    do while (k < 4096)
+       if (a(k + 1) == c_null_char) exit
+       k = k + 1
+    end do
+    allocate(character(len=k) :: str)
+    str = transfer(a(1:k), str)
+  end function c_string
+
   subroutine push_box_local(d, layer_idx, x1, y1, x2, y2)
     type(Design), intent(inout)            :: d
     integer, intent(in)                    :: layer_idx
@@ -314,11 +435,15 @@ contains
     end associate
   end subroutine push_box_local
 
-  subroutine load_ldb_common(load_design, MAX_LAYERS, fh_out, ctx)
+  !> geometry_only: the caller only flattens boxes (no cell view, placement names or
+  !> properties): open with LDB_OPEN_GEOMETRY_ONLY, and keep the cells' boxes compact in memory
+  !> as each cell is read (no disk spill: the flatten reads them right away).
+  subroutine load_ldb_common(load_design, MAX_LAYERS, fh_out, ctx, geometry_only)
     type(Design), intent(inout), target     :: load_design
     integer, intent(in)                     :: MAX_LAYERS
     type(c_ptr), intent(out)                :: fh_out
     type(ldb_load_ctx), intent(out), target :: ctx
+    logical, intent(in), optional           :: geometry_only
     character(kind=c_char), allocatable :: cpath(:)
     character(kind=c_char)              :: errbuf(512)
     integer(c_size_t)                   :: esz
@@ -344,9 +469,18 @@ contains
 
     block
       type(ldb_open_opts_c_t) :: opts
+      real(real64) :: tp
       opts%flags = LDB_OPEN_PROPERTY_F + LDB_OPEN_LOW_MEMORY_F
       opts%large_cell_box_threshold = 100000_c_int64_t
+      if (present(geometry_only)) then
+         if (geometry_only) then
+            opts%flags = LDB_OPEN_GEOMETRY_ONLY_F + LDB_OPEN_LOW_MEMORY_F
+            opts%large_cell_box_threshold = huge(1_c_int64_t)
+         end if
+      end if
+      tp = PhaseBegin('load.open')
       fh_out = ldb_open_opts_c(cpath, opts, errbuf, esz)
+      call PhaseEnd('load.open', tp)
     end block
 
     if (.not. c_associated(fh_out)) then
@@ -752,7 +886,9 @@ contains
        rc = -1_c_int
     end if
     if (rc /= 0_c_int) then
-       call load_ldb_common(load_design, MAX_LAYERS, fh, ctx)
+       ! Without a cell view (info / placements) only boxes are needed from the file.
+       call load_ldb_common(load_design, MAX_LAYERS, fh, ctx, &
+            geometry_only=.not. (present(info) .or. present(placements)))
        if (.not. c_associated(fh)) return
        if (present(compact)) ctx%compact = compact
        if (present(part_boxes)) ctx%part_boxes = part_boxes
@@ -797,11 +933,20 @@ contains
           ! instantiated geometry; for a flat file both give the same boxes.
           block
             character(kind=c_char) :: topc(1)
+            real(real64) :: tp
+            logical :: planned
             topc(1) = c_null_char
-            rc = ldb_iterate_boxes_hier_c(fh, topc, -1_c_int, cb, c_loc(ctx))
+            planned = .false.
+            ! Layer-major (exact-size, parallel) unless the layers are compacted in parts.
+            if (ctx%part_boxes <= 0_int64) planned = load_via_plan(fh, topc, ctx)
+            if (.not. planned) then
+               tp = PhaseBegin('load.iterate')
+               rc = ldb_iterate_boxes_hier_c(fh, topc, -1_c_int, cb, c_loc(ctx))
+               call PhaseEnd('load.iterate', tp)
+            end if
           end block
        end if
-       call ldb_close_c(fh)
+       if (c_associated(fh)) call ldb_close_c(fh)
     end if
     if (ctx%compact .and. ctx%part_boxes > 0_int64) then
        do i = 1, ctx%num_unique_layers
@@ -842,7 +987,7 @@ contains
     integer                   :: i, ilib, nlibs
     type(c_ptr), allocatable  :: lib_fhs(:)
 
-    call load_ldb_common(load_design, MAX_LAYERS, fh, ctx)
+    call load_ldb_common(load_design, MAX_LAYERS, fh, ctx, geometry_only=.not. present(info))
     if (.not. c_associated(fh)) return
     if (present(compact)) ctx%compact = compact
     if (present(filter_ht) .and. present(filter_prefix)) then
@@ -872,6 +1017,7 @@ contains
             errbuf = c_null_char; esz = 512_c_size_t
             opts%flags = LDB_OPEN_PROPERTY_F + LDB_OPEN_LOW_MEMORY_F
             opts%large_cell_box_threshold = 100000_c_int64_t
+            if (.not. present(info)) opts%flags = LDB_OPEN_GEOMETRY_ONLY_F + LDB_OPEN_LOW_MEMORY_F
             lib_fhs(ilib) = ldb_open_opts_c(cpath, opts, errbuf, esz)
             if (.not. c_associated(lib_fhs(ilib))) then
                write(*,'(A,A)') 'ERROR: failed to open library file: ', trim(lib_files(ilib))
@@ -896,26 +1042,26 @@ contains
           info%flattened = .true.
        end if
     end if
-    if (present(view_cell)) then
-       if (len_trim(view_cell) > 0) then
-          block
-            character(kind=c_char), allocatable :: cc(:)
-            integer :: k, n
-            n = len_trim(view_cell)
-            allocate(cc(n + 1))
-            do k = 1, n
-               cc(k) = view_cell(k:k)
-            end do
-            cc(n + 1) = c_null_char
-            rc = ldb_iterate_boxes_hier_c(fh, cc, -1_c_int, cb, c_loc(ctx))
-          end block
-       else
-          rc = ldb_iterate_boxes_hier_c(fh, topc, -1_c_int, cb, c_loc(ctx))
-       end if
-    else
-       rc = ldb_iterate_boxes_hier_c(fh, topc, -1_c_int, cb, c_loc(ctx))
-    end if
-    call ldb_close_c(fh)
+    block
+      character(kind=c_char), allocatable :: cc(:)
+      integer :: k, n
+      real(real64) :: tp
+      logical :: planned
+      n = 0
+      if (present(view_cell)) n = len_trim(view_cell)
+      allocate(cc(n + 1))
+      do k = 1, n
+         cc(k) = view_cell(k:k)
+      end do
+      cc(n + 1) = c_null_char
+      planned = load_via_plan(fh, cc, ctx)
+      if (.not. planned) then
+         tp = PhaseBegin('load.iterate')
+         rc = ldb_iterate_boxes_hier_c(fh, cc, -1_c_int, cb, c_loc(ctx))
+         call PhaseEnd('load.iterate', tp)
+      end if
+    end block
+    if (c_associated(fh)) call ldb_close_c(fh)
     if (allocated(lib_fhs)) then
        do ilib = 1, size(lib_fhs)
           if (c_associated(lib_fhs(ilib))) call ldb_close_c(lib_fhs(ilib))

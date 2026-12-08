@@ -44,7 +44,7 @@ mainmagparser.o: magparser.o controlparser.o rpc_server.o
 controlparser.o: compact_layer.o compact_entropy.o magparser.o anyangle_ops.o array_stmt.o fascl.o prop_oasis.o design.o band_exec.o layoutdb_loader.o trs_optimizer.o fascl_connect.o tech_stacks.o measure.o
 compressed_spatial_index.o: commonmodule.o geometry.o morton.o box_codec.o snappy_apif.o compact_layer.o
 layout_files.o: geometry.o layoutdb_f_api.o
-layoutdb_loader.o: layoutdb_f_api.o design.o geometry.o commonmodule.o hashtable.o compressed_spatial_index.o
+layoutdb_loader.o: layoutdb_f_api.o design.o geometry.o commonmodule.o hashtable.o compressed_spatial_index.o profiler.o
 systeminfo_gpu.o: systeminfo.o
 interaction.o: gpu_morton_sort.o utilities.o device_registry.o profiler.o not_kernel_pass.inc
 RLEMerge.o: gpu_morton_sort.o interaction.o
