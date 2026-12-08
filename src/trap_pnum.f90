@@ -77,7 +77,7 @@ contains
     integer(int64), allocatable :: ord_of_root(:), roots(:), cstart(:), ukey(:)
     integer(int32), allocatable :: rval(:), ridx(:)
     integer(int64) :: i, j, s, gx0, gy0, ncx, ncy, cx1, cx2, cy1, cy2, cx, cy, m, tot, nu
-    integer(int64) :: xmin, xmax, ymin, ymax, npairs, a, b, r, k
+    integer(int64) :: xmin, xmax, ymin, ymax, npairs, r
     real(real64) :: sumarea, t0
     integer :: nt, tid
     type(PairBuf), allocatable :: pb(:)
@@ -145,37 +145,8 @@ contains
     !      extent meets the closed edge
     nt = omp_get_max_threads()
     allocate(pb(0:nt - 1))
-    !$omp parallel default(shared) private(tid, i, j, k, cy, cx1, cx2, cx, a, b, r)
-    tid = omp_get_thread_num()
-    allocate(pb(tid)%a(4096), pb(tid)%b(4096)); pb(tid)%n = 0
-    !$omp do schedule(dynamic, 4096)
-    do i = 1, n
-       do k = 1, 2
-          if (k == 1) then
-             r = t(i)%y1
-          else
-             r = t(i)%y2
-          end if
-          cy = (r - gy0) / s
-          cx1 = (side_x_floor(t(i)%l, int(t(i)%y1, int64), r) - gx0) / s
-          cx2 = (side_x_ceil(t(i)%r, int(t(i)%y1, int64), r) - gx0) / s
-          do cx = cx1, cx2
-             a = find_cell(ukey, nu, cy*ncx + cx)
-             if (a == 0) cycle
-             do b = cstart(a), cstart(a + 1) - 1
-                j = rval(b)
-                if (j == i) cycle
-                if (r < t(j)%y1 .or. r > t(j)%y2) cycle
-                ! report each contact once: in the first query cell holding j, and from the
-                ! lower-indexed piece when the row is a bottom/top row of both
-                if (max(cx1, (bx1(j) - gx0) / s) /= cx) cycle
-                if ((r == t(j)%y1 .or. r == t(j)%y2) .and. j < i) cycle
-                if (traps_touch(t(i), t(j), r)) call pb_push(pb(tid), i, j)
-             end do
-          end do
-       end do
-    end do
-    !$omp end do
+    !$omp parallel default(shared)
+    call contacts_worker(t, n, s, gx0, gy0, ncx, bx1, ukey, nu, cstart, rval, pb)
     !$omp end parallel
     deallocate(rkey, rval, ukey, cstart, bx1, bx2)
     P%t_contacts = omp_get_wtime() - t0; t0 = omp_get_wtime()
@@ -242,15 +213,9 @@ contains
     type(Trapezoid), intent(in) :: t(:)
     integer(int64), intent(in) :: n
     type(TrapPolys), intent(inout) :: P
-    type(SlopeTab), allocatable :: TT(:)
     integer(int64), allocatable :: key(:), cstart(:)
     integer(int32), allocatable :: pid(:)
-    integer(int64) :: i, j, c, h, q, rr, ip, ya
-    real(real64) :: frac
-    integer(int64) :: fi, fn, fd
-    logical :: fex, is_int
-    integer :: nt, tid
-    type(i128) :: v
+    integer(int64) :: i, c
     allocate(key(n), pid(n), cstart(P%np + 1))
     !$omp parallel do
     do i = 1, n
@@ -267,15 +232,30 @@ contains
        cstart(c + 1) = cstart(c) + cstart(c + 1)
     end do
     deallocate(key)
-    nt = omp_get_max_threads()
-    allocate(TT(0:nt - 1))
-    do tid = 0, nt - 1
-       call stab_init(TT(tid), 64_int64)
-    end do
-    !$omp parallel do schedule(dynamic, 256) private(tid, j, i, h, q, rr, ip, ya, frac, v, fi, fn, fd, fex, is_int)
+    !$omp parallel default(shared)
+    call poly_props_worker(t, P, pid, cstart)
+    !$omp end parallel
+    deallocate(pid, cstart)
+  end subroutine poly_props
+
+  !> Per-polygon loop of poly_props (body of its parallel region, run by every thread): the slope
+  !> table is a local of this call, i.e. private to the thread (it used to be TT(tid) of a shared
+  !> array, whose counters and descriptors sit next to the other threads' tables).
+  subroutine poly_props_worker(t, P, pid, cstart)
+    type(Trapezoid), intent(in) :: t(:)
+    type(TrapPolys), intent(inout) :: P
+    integer(int32), intent(in) :: pid(:)
+    integer(int64), intent(in) :: cstart(:)
+    type(SlopeTab) :: TT
+    integer(int64) :: i, j, c, h, q, rr, ip, ya
+    real(real64) :: frac
+    integer(int64) :: fi, fn, fd
+    logical :: fex, is_int
+    type(i128) :: v
+    call stab_init(TT, 64_int64)
+    !$omp do schedule(dynamic, 256)
     do c = 1, P%np
-       tid = omp_get_thread_num()
-       call stab_clear(TT(tid))                     ! O(slopes of the previous polygon)
+       call stab_clear(TT)                          ! O(slopes of the previous polygon)
        ip = 0
        P%x1(c) = huge(1_int64); P%y1(c) = huge(1_int64); P%x2(c) = -huge(1_int64); P%y2(c) = -huge(1_int64)
        P%npieces(c) = cstart(c + 1) - cstart(c)
@@ -289,19 +269,19 @@ contains
           P%x2(c) = max(P%x2(c), side_x_ceil(t(i)%r, ya, ya), side_x_ceil(t(i)%r, ya, int(t(i)%y2, int64)))
           if (t(i)%r%dx /= 0) then
              v = i128_mul_i64(i128_mul64(h, 2_int64*t(i)%r%k + h), int(t(i)%r%dx, int64))
-             call stab_add(TT(tid), slope_key(t(i)%r), int(t(i)%r%dy, int64), v)
+             call stab_add(TT, slope_key(t(i)%r), int(t(i)%r%dy, int64), v)
           end if
           if (t(i)%l%dx /= 0) then
              v = i128_neg(i128_mul_i64(i128_mul64(h, 2_int64*t(i)%l%k + h), int(t(i)%l%dx, int64)))
-             call stab_add(TT(tid), slope_key(t(i)%l), int(t(i)%l%dy, int64), v)
+             call stab_add(TT, slope_key(t(i)%l), int(t(i)%l%dy, int64), v)
           end if
        end do
        frac = 0; fi = 0; fn = 0; fd = 1; fex = .true.
-       do h = 1, TT(tid)%n                          ! occupied slots only (exact sums: order-free)
-          j = TT(tid)%slot(h)
-          call i128_divmod(TT(tid)%acc(j), TT(tid)%dy(j), q, rr)
+       do h = 1, TT%n                          ! occupied slots only (exact sums: order-free)
+          j = TT%slot(h)
+          call i128_divmod(TT%acc(j), TT%dy(j), q, rr)
           ip = ip + q
-          call frac_acc_add(rr, TT(tid)%dy(j), fi, fn, fd, frac, fex)
+          call frac_acc_add(rr, TT%dy(j), fi, fn, fd, frac, fex)
        end do
        call frac_acc_final(fi, fn, fd, frac, fex, q, is_int)
        if (.not. is_int) then
@@ -310,9 +290,9 @@ contains
        end if
        P%area2(c) = ip + q
     end do
-    !$omp end parallel do
-    deallocate(TT, pid, cstart)
-  end subroutine poly_props
+    !$omp end do
+  end subroutine poly_props_worker
+
 
   integer(int64) function stab_find(T, k) result(s)
     type(SlopeTab), intent(in) :: T
@@ -394,6 +374,54 @@ contains
   end subroutine TrapPolyOutline
 
   ! ---------------------------------------------------------------- helpers
+
+  !> Contact search of TrapPNum (body of its parallel region, run by every thread). The pairs go
+  !> to a PairBuf local to this call (private to the thread) and are handed to pb(tid) once at the
+  !> end: pushing into the shared pb(tid) per pair wrote pb(tid)%n next to the neighbouring
+  !> threads' descriptors (false sharing).
+  subroutine contacts_worker(t, n, s, gx0, gy0, ncx, bx1, ukey, nu, cstart, rval, pb)
+    type(Trapezoid), intent(in) :: t(:)
+    integer(int64), intent(in) :: n, s, gx0, gy0, ncx, nu
+    integer(int64), intent(in) :: bx1(:), ukey(:), cstart(:)
+    integer(int32), intent(in) :: rval(:)
+    type(PairBuf), intent(inout) :: pb(0:)
+    type(PairBuf) :: lb
+    integer(int64) :: i, j, k, cy, cx1, cx2, cx, a, b, r
+    integer :: tid
+    tid = omp_get_thread_num()
+    allocate(lb%a(4096), lb%b(4096)); lb%n = 0
+    !$omp do schedule(dynamic, 4096)
+    do i = 1, n
+       do k = 1, 2
+          if (k == 1) then
+             r = t(i)%y1
+          else
+             r = t(i)%y2
+          end if
+          cy = (r - gy0) / s
+          cx1 = (side_x_floor(t(i)%l, int(t(i)%y1, int64), r) - gx0) / s
+          cx2 = (side_x_ceil(t(i)%r, int(t(i)%y1, int64), r) - gx0) / s
+          do cx = cx1, cx2
+             a = find_cell(ukey, nu, cy*ncx + cx)
+             if (a == 0) cycle
+             do b = cstart(a), cstart(a + 1) - 1
+                j = rval(b)
+                if (j == i) cycle
+                if (r < t(j)%y1 .or. r > t(j)%y2) cycle
+                ! report each contact once: in the first query cell holding j, and from the
+                ! lower-indexed piece when the row is a bottom/top row of both
+                if (max(cx1, (bx1(j) - gx0) / s) /= cx) cycle
+                if ((r == t(j)%y1 .or. r == t(j)%y2) .and. j < i) cycle
+                if (traps_touch(t(i), t(j), r)) call pb_push(lb, i, j)
+             end do
+          end do
+       end do
+    end do
+    !$omp end do nowait
+    pb(tid)%n = lb%n
+    call move_alloc(lb%a, pb(tid)%a)
+    call move_alloc(lb%b, pb(tid)%b)
+  end subroutine contacts_worker
 
   subroutine pb_push(p, a, b)
     type(PairBuf), intent(inout) :: p
