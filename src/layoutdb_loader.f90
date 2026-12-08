@@ -388,9 +388,11 @@ contains
     type(c_ptr), intent(in) :: p
     character(len=:), allocatable :: str
     character(kind=c_char), pointer :: a(:)
-    integer :: k
-    str = ''
-    if (.not. c_associated(p)) return
+    integer :: k, i
+    if (.not. c_associated(p)) then
+       str = ''
+       return
+    end if
     call c_f_pointer(p, a, [4096])
     k = 0
     do while (k < 4096)
@@ -398,7 +400,9 @@ contains
        k = k + 1
     end do
     allocate(character(len=k) :: str)
-    str = transfer(a(1:k), str)
+    do i = 1, k
+       str(i:i) = a(i)
+    end do
   end function c_string
 
   subroutine push_box_local(d, layer_idx, x1, y1, x2, y2)
