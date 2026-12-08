@@ -26,6 +26,32 @@ int ldb_iterate_boxes_hier(ldb_file_t* f, const char* top_cell, int depth, ldb_b
 /* Drop (layer, datatype) from later hierarchical box iteration (and prune subtrees without live layers). */
 void ldb_hier_reject_layer(ldb_file_t* f, int layer, int datatype);
 
+/* Layer-major flatten plan (layoutdb_flatplan.cpp). Built from an open file (top_cell NULL/empty:
+ * the same tops as ldb_iterate_boxes_hier); self-contained, so the file may be closed after
+ * ldb_flat_plan_create. Layers come in the order of their first non-degenerate box in the walk of
+ * ldb_iterate_boxes_hier, each with its exact flattened box count; ldb_flat_plan_fill_i32 writes the
+ * layer's boxes (int32 x1 y1 x2 y2, min/max ordered, zero-area boxes dropped) in that walk's order,
+ * in parallel (LDB_THREADS / OMP_NUM_THREADS); each layer can be filled once (its share of the
+ * plan is released). NULL (ldb_last_error: why) when the plan does not
+ * apply: a non-orthogonal placement, a cyclic hierarchy, local coordinates beyond 32 bits, or a
+ * failed LDB_MAX_FLAT / LDB_MAX_DEPTH check; the caller then uses ldb_iterate_boxes_hier.
+ * fill: ext = (xmin, ymin, xmax, ymax) of the layer; returns 0, 3 when a flattened coordinate is
+ * outside int32 (bad = index of the first such box, then the box; the slot is zeroed), -1 error. */
+typedef struct ldb_flat_plan ldb_flat_plan_t;
+/* consume != 0: the file model is only needed for this plan: each cell's boxes and placements are
+ * freed as soon as the plan holds them (lower peak memory); *consumed is set to 1 when that was
+ * done (only after every check passed, and never with attached libraries). After a consuming
+ * create the file handle may only be closed: on a NULL return with *consumed = 1 the model is
+ * gone and the load has failed. */
+ldb_flat_plan_t* ldb_flat_plan_create(ldb_file_t* f, const char* top_cell, int consume, int* consumed);
+int ldb_flat_plan_nlayers(const ldb_flat_plan_t* p);
+int ldb_flat_plan_layer(const ldb_flat_plan_t* p, int i, int* layer, int* datatype, int64_t* nboxes);
+int ldb_flat_plan_fill_i32(ldb_flat_plan_t* p, int i, int32_t* dst, int64_t n, int64_t ext[4], int64_t bad[5]);
+void ldb_flat_plan_free(ldb_flat_plan_t* p);
+/* Compact (and spill to disk) the box storage of cells with >= threshold boxes, as opening with
+ * LDB_OPEN_LOW_MEMORY does (threshold <= 0: 200000). */
+void ldb_apply_low_memory(ldb_file_t* f, int64_t threshold);
+
 /* Whole design hierarchical extent (flattened). */
 int ldb_extent_whole_hier(ldb_file_t* f, const char* top_cell, ldb_extent_t* out);
 

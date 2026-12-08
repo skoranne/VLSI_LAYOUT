@@ -50,7 +50,7 @@ def main():
                 d[k:k] = bytes([rng.choice([0x80, 0xff, 0x7f, 0])])
         with open(fn, "wb") as fh:
             fh.write(d)
-        mode = rng.choice(["0", "1", "2", "3", "4", "5", "6", "7", "8"])
+        mode = rng.choice(["0", "1", "2", "3", "4", "5", "6", "7", "8", "10"])
         sig = None
         try:
             p = subprocess.run([harness, fn, mode], env=env, capture_output=True, timeout=timeout)

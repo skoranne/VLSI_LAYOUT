@@ -2,7 +2,9 @@
 //
 //   fuzz_harness FILE MODE
 //     MODE 0 open only, 1 flat boxes, 2 whole extent, 3 print hierarchy, 4 hierarchical extent,
-//          5 hierarchical boxes, 6 flat polygons, 7 stream boxes, 8 layer summary, 9 write OASIS + GDS
+//          5 hierarchical boxes, 6 flat polygons, 7 stream boxes, 8 layer summary, 9 write OASIS + GDS,
+//          10 MAGPARSER loader: geometry-only low-memory open, layer-major flatten plan (consuming),
+//             every layer filled; hierarchical boxes when the plan does not apply
 //
 // LDB_FUZZ_CAP (default 2e7) caps the callbacks; LDB_MAX_FLAT defaults to 4 * LDB_FUZZ_CAP.
 // Exit status: 0 ok, 1 clean error (message printed as "ERR ..."), 3 callback cap reached (the
@@ -14,6 +16,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <string>
+#include <vector>
 
 static long long g_cnt = 0, g_cap = 20000000;
 static void hit() { if (++g_cnt > g_cap) { printf("cap hit\n"); fflush(stdout); std::_Exit(3); } }
@@ -43,6 +46,36 @@ int main(int argc, char** argv) {
         if (rc < 0) { printf("ERR %s\n", e); return 1; }
         printf("ok stream rc=%d boxes=%lld\n", rc, g_cnt);
         return 0;
+    }
+    if (mode == 10) {
+        ldb_open_opts_t o; memset(&o, 0, sizeof o);
+        o.flags = LDB_OPEN_GEOMETRY_ONLY | LDB_OPEN_LOW_MEMORY; o.large_cell_box_threshold = UINT64_MAX / 2;
+        ldb_file_t* f = ldb_open_opts(argv[1], &o, e, sizeof e);
+        if (!f) { printf("ERR %s\n", e); return 1; }
+        int consumed = 0, bad = 0;
+        ldb_flat_plan_t* p = ldb_flat_plan_create(f, nullptr, 1, &consumed);
+        if (!p) {
+            if (consumed) { printf("ERR plan (model consumed): %s\n", ldb_last_error ? ldb_last_error() : ""); ldb_close(f); return 1; }
+            bad = report(ldb_iterate_boxes_hier(f, nullptr, -1, box_cb, nullptr), "boxes_hier (no plan)");
+            ldb_close(f);
+            printf("ok mode=10 (no plan) callbacks=%lld\n", g_cnt);
+            return bad;
+        }
+        ldb_close(f);
+        for (int i = 0; i < ldb_flat_plan_nlayers(p) && !bad; ++i) {
+            int l = 0, d = 0; int64_t n = 0;
+            if (ldb_flat_plan_layer(p, i, &l, &d, &n) != 0) { printf("ERR plan layer\n"); bad = 1; break; }
+            if (g_cnt + n > g_cap) { printf("cap hit\n"); fflush(stdout); std::_Exit(3); }
+            g_cnt += n;
+            std::vector<int32_t> buf((size_t)n * 4);
+            int64_t ext[4], bb[5];
+            const int rc = ldb_flat_plan_fill_i32(p, i, buf.data(), n, ext, bb);
+            if (rc == 3) { printf("ERR coordinate outside int32 at box %lld\n", (long long)bb[0]); bad = 1; }
+            else if (rc != 0) bad = report(-1, "plan fill");
+        }
+        ldb_flat_plan_free(p);
+        printf("ok mode=10 boxes=%lld\n", g_cnt);
+        return bad;
     }
     ldb_file_t* f = ldb_open(argv[1], e, sizeof e);
     if (!f) { printf("ERR %s\n", e); return 1; }
