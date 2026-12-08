@@ -1414,9 +1414,9 @@ contains
        call PhaseEnd('compact.encode', tp, 0_int64)
        return
     end if
+    call release_expanded( L )           !> boxes are encoded: free them before packing (peak 27-31 -> ~24 B/box)
     call CompactPack( L%compact )
     if( debug_verbosity > 0 .or. PhaseTimersEnabled() ) call CompactPrintStats( L%compact, 'layer' )
-    call release_expanded( L )
     L%is_compact = .true.
     L%compact_state = keep_state
     L%layerState = LAYER_STATE_NONE
