@@ -214,6 +214,19 @@ is not installed, \texttt{gdstk} serves as the independent reader.
   \item Spill files (\texttt{var temporary\_layers 2}) are named
     \texttt{<temp\_folder>/<db>\_MTL\_<layer>.p<pid>\_<n>} and are deleted when the run ends, so
     concurrent runs and reruns in one folder never read each other's files.
+  \item Performance switches added in December 2026 (all default to results identical to
+    before; see \texttt{docs/perf/README.md}):
+    \begin{itemize}
+      \item \texttt{var anyangle\_band N} sets about $N$ edges per band and turns on banded
+        any-angle Booleans. They are exactly equal to the one-pass result, and their memory is
+        bounded by a band when \texttt{MAGPARSER\_\allowbreak{}AA\_\allowbreak{}BAND\_\allowbreak{}PAR=1}.
+      \item \texttt{var anyangle\_compact 1|2} stores idle any-angle layers in the compact
+        trapezoid form, at about 4 B per trapezoid.
+      \item \texttt{MAGPARSER\_\allowbreak{}TRAP\_\allowbreak{}GPU\_\allowbreak{}MIN} (default
+        500000) is the edge count from which snap rounding runs on the GPU.
+      \item \texttt{MAGPARSER\_\allowbreak{}SORT\_\allowbreak{}INPLACE=0} restores the old
+        out-of-place sorts.
+    \end{itemize}
   \item Hostile or corrupt inputs fail with a message instead of crashing. Limits, each an
     environment variable: \texttt{LDB\_MAX\_SHAPES} (flat shapes per file, default about
     RAM$/96$), \texttt{LDB\_MAX\_DEPTH} (hierarchy depth, default 1000), \texttt{LDB\_MAX\_FLAT}
