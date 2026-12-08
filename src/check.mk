@@ -23,7 +23,8 @@ CHECK_UNIT ?= test_size.exe test_hash_table.exe test_datastructures.exe test_box
 CHECK_RUN = $(filter-out $(CHECK_UNIT_SKIP),$(CHECK_UNIT))
 # (test_contour.exe is not listed: it needs a .bin layer dump as input)
 CHECK_FUZZ_ITERS ?= 300
-CHECK_TMP ?= $(or $(TMPDIR),/tmp)/magparser_check_$(USER)
+# per checkout, so concurrent `make check` runs in different worktrees do not share files
+CHECK_TMP ?= $(or $(TMPDIR),/tmp)/magparser_check_$(USER)_$(shell printf '%s' '$(CURDIR)' | cksum | cut -d' ' -f1)
 
 # Arguments for tests that are benchmarks by default (small sizes for the check run).
 CHECK_ARGS_test_bitonic.exe = 1000 1024
