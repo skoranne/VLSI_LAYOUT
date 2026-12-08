@@ -50,6 +50,9 @@ module CompactLayerModule
   integer(kind=int64), parameter :: K_CL_BLOCK = 128_int64
   !> largest width/height the int32 shape table holds (and keeps w<<32|h non-negative)
   integer(kind=int64), parameter :: K_MAX_WH = int(huge(0_int32), int64)
+  !> per-thread (w,h) shape hash set of CompactEncode: 2**K_SH_LG slots, at most half used
+  integer, parameter :: K_SH_LG = 14
+  integer(kind=int64), parameter :: K_SH_TAB = 2_int64**K_SH_LG
 
   type :: CompactLayer
      integer(kind=int64) :: n = 0              !< number of (unique) boxes
@@ -245,8 +248,10 @@ contains
     integer(kind=int64), intent(in) :: n
     type(CompactLayer), intent(inout) :: cl
     integer, intent(out) :: status
-    integer(kind=int64) :: i, j, ox, oy, g, qmax, wh, nshape, mx, my, rx, ry, sx, sy
-    integer(kind=int64), allocatable :: whk(:)
+    integer(kind=int64) :: i, j, ox, oy, g, qmax, wh, nshape, mx, my, rx, ry, sx, sy, cnt, h
+    integer(kind=int64), allocatable :: whk(:), tab(:,:)
+    integer :: nt, t
+    logical :: overflow, ovf
     integer :: lo, hi, mid
     logical :: bad, wide_box
     real(kind=real64) :: tp
@@ -267,10 +272,33 @@ contains
     rx = int(boxes(1)%x1, int64) + int(boxes(1)%x2, int64)
     ry = int(boxes(1)%y1, int64) + int(boxes(1)%y2, int64)
     g = 0
-    !$omp parallel private(i, j, wh, sx, sy) reduction(min:ox,oy) reduction(max:mx,my) reduction(.or.:bad,wide_box)
+    ! the same pass fills the per-thread shape hash sets (see unique_shapes)
+    nt = max(1, omp_get_max_threads())
+    allocate(tab(0:K_SH_TAB - 1, 0:nt - 1))
+    tab = -1_int64                     ! all columns: a region may run on fewer than nt threads
+    overflow = .false.
+    !$omp parallel private(i, j, wh, sx, sy, t, cnt, h, ovf) num_threads(nt) &
+    !$omp reduction(min:ox,oy) reduction(max:mx,my) reduction(.or.:bad,wide_box,overflow)
+    t = omp_get_thread_num()
+    cnt = 0
+    ovf = .false.
     j = 0
     !$omp do schedule(static)
     do i = 1, n
+       if (.not. ovf) then
+          wh = wh_key(boxes(i))
+          h = iand(shiftr(wh * (-7046029254386353131_int64), 64 - K_SH_LG), K_SH_TAB - 1)
+          do
+             if (tab(h, t) == wh) exit
+             if (tab(h, t) < 0) then
+                tab(h, t) = wh
+                cnt = cnt + 1
+                if (2 * cnt > K_SH_TAB) ovf = .true.
+                exit
+             end if
+             h = iand(h + 1, K_SH_TAB - 1)
+          end do
+       end if
        sx = int(boxes(i)%x1, int64) + int(boxes(i)%x2, int64)
        sy = int(boxes(i)%y1, int64) + int(boxes(i)%y2, int64)
        ox = min(ox, sx); oy = min(oy, sy)
@@ -295,6 +323,7 @@ contains
        end if
     end do
     !$omp end do
+    overflow = overflow .or. ovf
     !$omp critical (cl_gcd)
     g = gcd64(g, j)
     !$omp end critical (cl_gcd)
@@ -317,7 +346,7 @@ contains
     ! shape dictionary: the sorted unique (w,h) keys. Per-thread hash sets keep the transient
     ! at O(threads * shapes) instead of an 8 B/box key array; a layer with very many distinct
     ! shapes falls back to sorting all n keys. Same table either way.
-    call unique_shapes(boxes, n, whk, nshape)
+    call unique_shapes(tab, overflow, boxes, n, whk, nshape)
 
     cl%cbits = max(1, bit_length(qmax))
     cl%sbits = bit_length(nshape - 1)
@@ -414,56 +443,26 @@ contains
   end subroutine dedup_sorted
 
   !> Sorted unique (w,h) shape keys of boxes(1:n) -> whk(1:nshape) (whk may be longer).
-  !> Common case (at most K_SH_TAB/2 shapes per thread): one fixed-size hash set per thread, in
-  !> a single table allocated here (no per-thread growth, so nothing stays cached in thread
-  !> heaps). More shapes: chunks of K_SH_CHUNK keys are sorted and merged into the running
-  !> unique list, so no n-sized key array is built either way.
-  subroutine unique_shapes(boxes, n, whk, nshape)
+  !> tab(:, t) are the per-thread hash sets CompactEncode's scan pass filled (one table allocated
+  !> up front, no per-thread growth). When a set overflowed (more than K_SH_TAB/2 shapes in one
+  !> thread's range), chunks of K_SH_CHUNK keys are sorted and merged into the running unique
+  !> list instead. No n-sized key array is built either way. tab is released.
+  subroutine unique_shapes(tab, overflow, boxes, n, whk, nshape)
+    integer(kind=int64), allocatable, intent(inout) :: tab(:,:)
+    logical, intent(in) :: overflow
     type(Box), intent(in) :: boxes(:)
     integer(kind=int64), intent(in) :: n
     integer(kind=int64), allocatable, intent(out) :: whk(:)
     integer(kind=int64), intent(out) :: nshape
-    integer(kind=int64), parameter :: K_SH_TAB = 16384, K_SH_CHUNK = 4194304
-    integer, parameter :: K_SH_LG = 14
-    integer(kind=int64), allocatable :: tab(:,:), uk(:), ck(:), mg(:)
-    integer(kind=int64) :: i, j, cnt, wh, h, nu, c0, c1, m, a, b
-    integer :: nt, t
-    logical :: overflow, stop_now
-    nt = max(1, omp_get_max_threads())
-    allocate(tab(0:K_SH_TAB - 1, 0:nt - 1))
-    overflow = .false.
-    !$omp parallel private(i, cnt, wh, h, t, stop_now) num_threads(nt)
-    t = omp_get_thread_num()
-    tab(:, t) = -1_int64
-    cnt = 0
-    !$omp do schedule(static)
-    do i = 1, n
-       !$omp atomic read
-       stop_now = overflow
-       if (stop_now) cycle
-       wh = wh_key(boxes(i))
-       h = iand(shiftr(wh * (-7046029254386353131_int64), 64 - K_SH_LG), K_SH_TAB - 1)
-       do
-          if (tab(h, t) == wh) exit
-          if (tab(h, t) < 0) then
-             tab(h, t) = wh
-             cnt = cnt + 1
-             if (2 * cnt > K_SH_TAB) then
-                !$omp atomic write
-                overflow = .true.
-             end if
-             exit
-          end if
-          h = iand(h + 1, K_SH_TAB - 1)
-       end do
-    end do
-    !$omp end do
-    !$omp end parallel
+    integer(kind=int64), parameter :: K_SH_CHUNK = 4194304
+    integer(kind=int64), allocatable :: uk(:), ck(:), mg(:)
+    integer(kind=int64) :: i, j, wh, nu, c0, c1, m, a, b
+    integer :: t
     if (.not. overflow) then
        nu = count(tab >= 0)
        allocate(uk(max(nu, 1_int64)))
        nu = 0
-       do t = 0, nt - 1
+       do t = 0, size(tab, 2) - 1
           do i = 0, K_SH_TAB - 1
              if (tab(i, t) >= 0) then
                 nu = nu + 1
