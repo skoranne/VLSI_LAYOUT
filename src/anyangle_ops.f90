@@ -33,6 +33,8 @@ module AnyAngleOpsModule
   use TrapTopoModule
   use TrapMorphModule
   use TrapCompactModule, only: TrapColdDecode
+  use CompactTrapModule, only: CompactTrapCanonSort
+  use CompactLayerModule, only: CompactSortPairs
   use TrapPredModule
   implicit none
   private
@@ -42,13 +44,24 @@ module AnyAngleOpsModule
   public :: AnyAngleTopo, AnyAngleTopoCode, AnyAngleMorph, AnyAngleMorphPair
   public :: AnyAnglePredCode, AnyAngleParsePredArgs, AnyAnglePredicate
   public :: AnyAngleBoolean, AnyAngleMeasure, AnyAngleDigest, AnyAngleOpFromChar, AnyAngleOpFromName
-  public :: AnyAngleResetState
+  public :: AnyAngleResetState, AnyAngleSetBand, AnyAngleBandedBoolean, AnyAngleBandStats
 
   !> per-run state (AnyAngleResetState clears it between RPC jobs): the any-angle switch and
   !> the cached MAGPARSER_AA_PROFILE / MAGPARSER_AA_POLYCACHE environment toggles
   logical, save :: anyangle_on = .false., anyangle_env_read = .false.
   logical, save :: aa_prof_init = .false., aa_prof_on = .false.
   logical, save :: aa_pc_init = .false., aa_pc_on = .true.
+  !> exact banded execution (AnyAngleBandedBoolean): target edges per band, 0 = off (one pass).
+  !> `var anyangle_band N` sets it; MAGPARSER_AA_BAND_EDGES=N is read when no var was given.
+  integer(int64), save :: aa_band_edges = 0
+  logical, save :: aa_band_set = .false., aa_band_env_read = .false.
+
+  !> statistics of the last AnyAngleBandedBoolean call
+  type, public :: AnyAngleBandStats
+     integer(int64) :: bands = 0, band_rows = 0, edges = 0, max_band_edges = 0, sum_band_edges = 0
+     integer(int64) :: max_band_traps = 0, stitched = 0, anomalies = 0
+     real(real64) :: t_select = 0, t_snap = 0, t_sweep = 0, t_stitch = 0
+  end type AnyAngleBandStats
 
   interface
      function ldb_polys_load(path, nsel, layers, dts, err, errsz) result(h) bind(c, name='ldb_polys_load')
@@ -451,7 +464,47 @@ contains
     ops(1) = op
     st = TrapMergeStats()
     call aa_seam_cfg(seam_g, band_rows, band_check)
-    if (seam_g > 0 .and. band_rows > 0) then
+    if (seam_g == 0 .and. aa_band_target() > 0) then
+       !> exact banding (no seam rows): identical to the one-pass result record for record
+       block
+         type(AnyAngleBandStats) :: bs
+         type(Trapezoid), allocatable :: tb(:)
+         integer(int64) :: nb
+         call AnyAngleBandedBoolean(npA, poA, xA, yA, npB, poB, xB, yB, op, aa_band_target(), tb, nb, bs, status)
+         st%polygons = npA + npB; st%anomalies = bs%anomalies; st%bands = bs%bands
+         if (status == 0 .and. aa_band_check()) then
+            block
+              type(TrapList) :: ref(1)
+              type(TrapMergeStats) :: st1
+              integer :: st_ref
+              integer(int64) :: i, ndiff
+              st1 = TrapMergeStats()
+              call TrapBooleanPolygons(npA, poA, xA, yA, npB, poB, xB, yB, 1, ops, ref, st1, st_ref)
+              ndiff = 0
+              if (ref(1)%n /= nb) then
+                 ndiff = 1
+              else
+                 do i = 1, nb
+                    if (.not. trap_same(tb(i), ref(1)%t(i))) ndiff = ndiff + 1
+                 end do
+              end if
+              if (ndiff == 0 .and. st_ref == 0) then
+                 write(*, '(A,I0,A,I0,A,I0)') 'AABANDCHECK PASS op=', op, ' traps=', nb, ' bands=', bs%bands
+              else
+                 write(*, '(A,I0,A,I0,A,I0,A,I0,A,I0)') 'AABANDCHECK FAIL op=', op, ' banded traps=', nb, &
+                      ' one-pass traps=', ref(1)%n, ' differing=', ndiff, ' bands=', bs%bands
+                 status = 4
+              end if
+            end block
+         end if
+         res(1)%op = op; res(1)%n = nb
+         call move_alloc(tb, res(1)%t)
+         if (aa_profile()) write(*, '(A,I0,A,I0,A,I0,A,I0,A,I0,4(A,F0.3))') 'PROFILE: anyangle band bands=', &
+              bs%bands, ' rows=', bs%band_rows, ' edges=', bs%edges, ' max_band_edges=', bs%max_band_edges, &
+              ' sum_band_edges=', bs%sum_band_edges, ' select=', bs%t_select, ' snap=', bs%t_snap, &
+              ' sweep=', bs%t_sweep, ' stitch=', bs%t_stitch
+       end block
+    else if (seam_g > 0 .and. band_rows > 0) then
        call TrapBooleanBanded(npA, poA, xA, yA, npB, poB, xB, yB, 1, ops, res, st, status, seam_g, band_rows)
        if (band_check .and. status == 0) then
           !> one-pass seam reference: the banded result must be identical trapezoid by trapezoid
@@ -515,6 +568,7 @@ contains
   !> the cached environment toggles, and the trapezoid sweep arenas.
   subroutine AnyAngleResetState()
     anyangle_on = .false.; anyangle_env_read = .false.
+    aa_band_edges = 0; aa_band_set = .false.; aa_band_env_read = .false.
     aa_prof_init = .false.; aa_prof_on = .false.
     aa_pc_init = .false.; aa_pc_on = .true.
     call TrapReleaseArenas()
@@ -552,6 +606,373 @@ contains
     chk = (ist == 0 .and. ln > 0 .and. v(1:1) /= '0')
     g = max(0_int64, g); m = max(0_int64, m)
   end subroutine aa_seam_cfg
+
+  !> `var anyangle_band N`: exact banded any-angle Booleans with about N edges per band (0 = off).
+  subroutine AnyAngleSetBand(n)
+    integer(int64), intent(in) :: n
+    aa_band_edges = max(0_int64, n); aa_band_set = .true.
+  end subroutine AnyAngleSetBand
+
+  integer(int64) function aa_band_target()
+    character(len=32) :: v
+    integer :: ln, ist
+    integer(int64) :: n
+    if (.not. aa_band_set .and. .not. aa_band_env_read) then
+       aa_band_env_read = .true.
+       call get_environment_variable('MAGPARSER_AA_BAND_EDGES', v, ln, ist)
+       if (ist == 0 .and. ln > 0) then
+          read(v, *, iostat=ist) n
+          if (ist == 0) aa_band_edges = max(0_int64, n)
+       end if
+    end if
+    aa_band_target = aa_band_edges
+  end function aa_band_target
+
+  !> MAGPARSER_AA_BAND_CHECK=1: also run the one-pass Boolean and compare record for record.
+  logical function aa_band_check()
+    character(len=8) :: v
+    integer :: ln, ist
+    call get_environment_variable('MAGPARSER_AA_BAND_CHECK', v, ln, ist)
+    aa_band_check = ist == 0 .and. ln > 0 .and. v(1:1) /= '0'
+  end function aa_band_check
+
+  pure logical function trap_same(a, b)
+    type(Trapezoid), intent(in) :: a, b
+    trap_same = a%y1 == b%y1 .and. a%y2 == b%y2 .and. a%l%ax == b%l%ax .and. a%l%k == b%l%k .and. &
+                a%l%dx == b%l%dx .and. a%l%dy == b%l%dy .and. a%r%ax == b%r%ax .and. a%r%k == b%r%k .and. &
+                a%r%dx == b%r%dx .and. a%r%dy == b%r%dy
+  end function trap_same
+
+  !> Exact banded A op B (plan P5): the same canonical trapezoids, in the same order, as the
+  !> one-pass TrapBooleanPolygons (classic snap rounding, no seam rows), computed band by band
+  !> so the snap-rounding / sweep working set is one band's polygons.
+  !>
+  !> Why a 1-dbu halo is not enough: Hobby snap rounding replaces an edge by the polyline
+  !> through the centres of the hot pixels it meets, so the part of an edge inside a band
+  !> depends on the nearest hot pixels on that edge *outside* the band, which can be anywhere
+  !> along the edge (a crossing far below the band moves the edge's last segment before the
+  !> band). Exactness needs every hot pixel of every edge that reaches the band:
+  !>   S  = polygons whose rows [y1, y2] meet the band rows [lo, hi]; W = hull of their rows;
+  !>   L  = polygons whose rows meet [W.lo - 1, W.hi + 1]   (whole polygons of A and B).
+  !> Every hot pixel of an edge e of S lies on rows within e's rows (+-1/2) and is a vertex or
+  !> crossing of edges whose rows reach it, so all of them are edges of L: snap rounding L gives
+  !> every edge of S exactly its global snapped path (extra edges only add hot pixels that are
+  !> global hot pixels too). A snapped path stays inside its edge's rows, so inside [lo, hi] the
+  !> fragments are exactly the global ones, and so is the swept region. L is a set of whole
+  !> polygons, so its windings are consistent on every row and the sweep's checks hold.
+  !> The band's trapezoids are clipped to [lo, hi] (trap_clip_y re-anchors k, no rounding);
+  !> bands are joined across the band rows (multiples of the band height) by TrapStitchSeams,
+  !> and the result is put in canonical order (CompactTrapCanonSort).
+  !> Cost: polygons taller than a band are processed by every band they reach (sum_band_polys).
+  subroutine AnyAngleBandedBoolean(npA, poA, xA, yA, npB, poB, xB, yB, op, target, t, nt, bs, status)
+    integer(int64), intent(in) :: npA, poA(:), xA(:), yA(:), npB, poB(:), xB(:), yB(:)
+    integer(int32), intent(in) :: op
+    integer(int64), intent(in) :: target
+    type(Trapezoid), allocatable, intent(out) :: t(:)
+    integer(int64), intent(out) :: nt
+    type(AnyAngleBandStats), intent(out) :: bs
+    integer, intent(out) :: status
+    type(Trapezoid), allocatable :: grow(:)
+    integer(int64), allocatable :: ys(:), py1(:), py2(:)
+    integer(int32), allocatable :: perm(:)
+    integer(int64) :: np, ymin, ymax, maxspan, H, lo0, nbt, b, lo, hi, ip
+    integer(int64) :: nedge, mb, nbe, anom
+    integer :: cst, kpar
+    real(real64) :: tq, ts1, ts2, ts3
+    type(Trapezoid), allocatable :: bl(:)
+    type(TrapList), allocatable :: bt(:)
+    integer(int64), allocatable :: bn(:), bne(:), ban(:)
+    integer, allocatable :: bst(:)
+    real(real64), allocatable :: bts(:,:)
+    bs = AnyAngleBandStats()
+    nt = 0; status = 0
+    allocate(t(1024))
+    np = npA + npB
+    if (np == 0) return
+    tq = omp_get_wtime()
+    ! polygon rows (index ip <= npA: A, else B)
+    allocate(py1(np), py2(np))
+    !$omp parallel do
+    do ip = 1, np
+       if (ip <= npA) then
+          py1(ip) = minval(yA(poA(ip):poA(ip + 1) - 1)); py2(ip) = maxval(yA(poA(ip):poA(ip + 1) - 1))
+       else
+          py1(ip) = minval(yB(poB(ip - npA):poB(ip - npA + 1) - 1))
+          py2(ip) = maxval(yB(poB(ip - npA):poB(ip - npA + 1) - 1))
+       end if
+    end do
+    !$omp end parallel do
+    nedge = (poA(npA + 1) - 1) + (poB(npB + 1) - 1)
+    bs%edges = nedge
+    ymin = minval(py1); ymax = maxval(py2); maxspan = maxval(py2 - py1)
+    allocate(ys(np), perm(np))
+    !$omp parallel do
+    do ip = 1, np
+       ys(ip) = py1(ip) + 2147483648_int64; perm(ip) = int(ip, int32)
+    end do
+    !$omp end parallel do
+    call CompactSortPairs(ys, perm, np)
+    !$omp parallel do
+    do ip = 1, np
+       ys(ip) = ys(ip) - 2147483648_int64
+    end do
+    !$omp end parallel do
+    nbt = max(1_int64, (nedge + max(1_int64, target) - 1) / max(1_int64, target))
+    H = max(1_int64, (ymax - ymin + nbt - 1) / nbt)
+    lo0 = ymin - modulo(ymin, H)
+    nbt = max(1_int64, (ymax - lo0 + H - 1) / H)
+    bs%band_rows = H
+    bs%t_select = bs%t_select + (omp_get_wtime() - tq)
+    kpar = aa_band_par()
+    if (kpar <= 1) then
+       do b = 0, nbt - 1
+          lo = lo0 + b * H; hi = lo + H
+          call aa_band_one(lo, hi, np, npA, poA, xA, yA, npB, poB, xB, yB, ys, perm, py1, py2, maxspan, &
+                           op, bl, mb, nbe, anom, cst, ts1, ts2, ts3)
+          call band_account()
+          if (cst /= 0) then
+             status = cst; exit
+          end if
+          if (nt + mb > size(t, kind=int64)) then
+             allocate(grow(max(2 * size(t, kind=int64), nt + mb)))
+             grow(1:nt) = t(1:nt)
+             call move_alloc(grow, t)
+          end if
+          if (mb > 0) t(nt + 1:nt + mb) = bl(1:mb)
+          nt = nt + mb
+          if (allocated(bl)) deallocate(bl)
+       end do
+    else
+       !> kpar bands at a time (one thread each; the engine's inner regions run serially)
+       allocate(bt(0:nbt - 1), bn(0:nbt - 1), bne(0:nbt - 1), ban(0:nbt - 1), bst(0:nbt - 1), &
+                bts(3, 0:nbt - 1))
+       !$omp parallel do num_threads(kpar) schedule(dynamic, 1) private(lo, hi)
+       do b = 0, nbt - 1
+          lo = lo0 + b * H; hi = lo + H
+          call aa_band_one(lo, hi, np, npA, poA, xA, yA, npB, poB, xB, yB, ys, perm, py1, py2, maxspan, &
+                           op, bt(b)%t, bn(b), bne(b), ban(b), bst(b), bts(1, b), bts(2, b), bts(3, b))
+       end do
+       !$omp end parallel do
+       do b = 0, nbt - 1
+          mb = bn(b); nbe = bne(b); anom = ban(b); ts1 = bts(1, b); ts2 = bts(2, b); ts3 = bts(3, b)
+          call band_account()
+          if (bst(b) /= 0) status = bst(b)
+       end do
+       nt = sum(bn)
+       if (nt > size(t, kind=int64)) then
+          deallocate(t); allocate(t(nt))
+       end if
+       nt = 0
+       do b = 0, nbt - 1
+          if (bn(b) > 0) t(nt + 1:nt + bn(b)) = bt(b)%t(1:bn(b))
+          nt = nt + bn(b)
+          if (allocated(bt(b)%t)) deallocate(bt(b)%t)
+       end do
+    end if
+    deallocate(ys, perm, py1, py2)
+    tq = omp_get_wtime()
+    mb = nt
+    if (nbt > 1) call TrapStitchSeams(t, nt, H)
+    bs%stitched = mb - nt
+    call CompactTrapCanonSort(t, nt)
+    bs%t_stitch = omp_get_wtime() - tq
+    if (status == 0 .and. bs%anomalies /= 0) status = 3
+  contains
+    subroutine band_account()
+      if (nbe > 0) then
+         bs%bands = bs%bands + 1
+         bs%max_band_edges = max(bs%max_band_edges, nbe); bs%sum_band_edges = bs%sum_band_edges + nbe
+      end if
+      bs%max_band_traps = max(bs%max_band_traps, mb)
+      bs%anomalies = bs%anomalies + anom
+      bs%t_select = bs%t_select + ts1; bs%t_snap = bs%t_snap + ts2; bs%t_sweep = bs%t_sweep + ts3
+    end subroutine band_account
+  end subroutine AnyAngleBandedBoolean
+
+  !> MAGPARSER_AA_BAND_PAR=K: K bands at a time, one thread each (default min(8, threads)).
+  !> K = 1 runs one band at a time with all threads inside the engine: the smallest working set
+  !> (one band), but the engine's many short parallel regions make small bands slow; K > 1 holds
+  !> K bands' working sets at once. The result does not depend on K.
+  integer function aa_band_par() result(k)
+    character(len=16) :: v
+    integer :: ln, ist
+    k = min(8, omp_get_max_threads())
+    call get_environment_variable('MAGPARSER_AA_BAND_PAR', v, ln, ist)
+    if (ist == 0 .and. ln > 0) read(v, *, iostat=ist) k
+    if (ist /= 0) k = min(8, omp_get_max_threads())
+    k = max(1, min(k, omp_get_max_threads()))
+  end function aa_band_par
+
+  !> One band [lo, hi] of AnyAngleBandedBoolean: select the closure polygons, run the one-pass
+  !> Boolean on them, return its trapezoids clipped to the band rows in tb(1:nout).
+  !> nedges = vertices of the selected polygons (0: empty band); anom = anomalies; ts* = select,
+  !> snap and sweep seconds. All array arguments are read only (safe in a parallel loop).
+  subroutine aa_band_one(lo, hi, np, npA, poA, xA, yA, npB, poB, xB, yB, ys, perm, py1, py2, maxspan, &
+                         op, tb, nout, nedges, anom, status, tsel, tsnap, tsweep)
+    integer(int64), intent(in) :: lo, hi, np, npA, poA(:), xA(:), yA(:), npB, poB(:), xB(:), yB(:)
+    integer(int64), intent(in) :: ys(:), py1(:), py2(:), maxspan
+    integer(int32), intent(in) :: perm(:), op
+    type(Trapezoid), allocatable, intent(inout) :: tb(:)
+    integer(int64), intent(out) :: nout, nedges, anom
+    integer, intent(out) :: status
+    real(real64), intent(out) :: tsel, tsnap, tsweep
+    type(TrapList) :: res(1)
+    type(TrapMergeStats) :: sk
+    type(Trapezoid) :: c
+    integer(int64), allocatable :: sel(:), oa(:), xa2(:), ya2(:), ob(:), xb2(:), yb2(:)
+    integer(int64) :: j, j1, j2, ip, wlo, whi, nsel, na, nb2, nva, nvb, i, mb
+    integer(int32) :: ops(1)
+    integer :: cst
+    real(real64) :: tq
+    nout = 0; nedges = 0; anom = 0; status = 0; tsel = 0; tsnap = 0; tsweep = 0
+    if (allocated(tb)) deallocate(tb)
+    tq = omp_get_wtime()
+    ! S: polygons with y1 <= hi and y2 >= lo; W = hull of their rows
+    j1 = first_ge(ys, np, lo - maxspan); j2 = last_le(ys, np, hi)
+    wlo = huge(wlo); whi = -huge(whi); nsel = 0
+    do j = j1, j2
+       ip = perm(j)
+       if (py2(ip) >= lo) then
+          nsel = nsel + 1
+          wlo = min(wlo, py1(ip)); whi = max(whi, py2(ip))
+       end if
+    end do
+    if (nsel == 0) then
+       allocate(tb(1)); tsel = omp_get_wtime() - tq; return
+    end if
+    ! L: polygons whose rows meet [wlo - 1, whi + 1], in input order per operand
+    j1 = first_ge(ys, np, wlo - 1 - maxspan); j2 = last_le(ys, np, whi + 1)
+    allocate(sel(max(1_int64, j2 - j1 + 1)))
+    nsel = 0
+    do j = j1, j2
+       ip = perm(j)
+       if (py2(ip) >= wlo - 1) then
+          nsel = nsel + 1; sel(nsel) = ip
+       end if
+    end do
+    call sort_i64(sel, nsel)
+    na = 0; nva = 0; nvb = 0
+    do j = 1, nsel
+       ip = sel(j)
+       if (ip <= npA) then
+          na = na + 1; nva = nva + poA(ip + 1) - poA(ip)
+       else
+          nvb = nvb + poB(ip - npA + 1) - poB(ip - npA)
+       end if
+    end do
+    nb2 = nsel - na
+    allocate(oa(na + 1), xa2(max(nva, 1_int64)), ya2(max(nva, 1_int64)), &
+             ob(nb2 + 1), xb2(max(nvb, 1_int64)), yb2(max(nvb, 1_int64)))
+    call gather(sel(1:na), poA, xA, yA, 0_int64, oa, xa2, ya2)
+    call gather(sel(na + 1:nsel), poB, xB, yB, npA, ob, xb2, yb2)
+    deallocate(sel)
+    nedges = nva + nvb
+    tsel = omp_get_wtime() - tq
+    sk = TrapMergeStats()
+    ops(1) = op
+    call TrapBooleanPolygons(na, oa, xa2, ya2, nb2, ob, xb2, yb2, 1, ops, res, sk, status)
+    deallocate(oa, xa2, ya2, ob, xb2, yb2)
+    anom = sk%anomalies
+    tsnap = sk%t_total - sk%t_sweep - sk%t_stitch
+    tsweep = sk%t_sweep + sk%t_stitch
+    if (aa_profile_level() >= 2) write(*, '(A,I0,A,I0,9(A,F0.3))') 'PROFILE: band lo=', lo, ' edges=', nedges, &
+         ' edges_t=', sk%t_edges, ' grid=', sk%t_grid, ' cross=', sk%t_cross, ' hot=', sk%t_hot, &
+         ' hits=', sk%t_hits, ' frag=', sk%t_frag, ' sweep=', sk%t_sweep, ' stitch=', sk%t_stitch, ' total=', sk%t_total
+    mb = res(1)%n
+    allocate(tb(max(1_int64, mb)))
+    if (status /= 0) return
+    ! clip to the band rows (exact re-anchoring of k, no rounding)
+    do i = 1, mb
+       associate (z => res(1)%t(i))
+         if (z%y2 <= lo .or. z%y1 >= hi) cycle
+         if (z%y1 >= lo .and. z%y2 <= hi) then
+            nout = nout + 1; tb(nout) = z
+         else
+            call trap_clip_y(z, lo, hi, c, cst)
+            if (cst == K_TRAP_OK) then
+               nout = nout + 1; tb(nout) = c
+            else if (cst /= K_TRAP_EMPTY) then
+               anom = anom + 1
+            end if
+         end if
+       end associate
+    end do
+    deallocate(res(1)%t)
+  end subroutine aa_band_one
+
+  !> polygons ids(:) (global ids, operand offset `base`) of (po, px, py) -> (o, x, y)
+  subroutine gather(ids, po, px, py, base, o, x, y)
+    integer(int64), intent(in) :: ids(:), po(:), px(:), py(:), base
+    integer(int64), intent(out) :: o(:), x(:), y(:)
+    integer(int64) :: k, p, v, m
+    o(1) = 1
+    do k = 1, size(ids, kind=int64)
+       p = ids(k) - base
+       m = po(p + 1) - po(p)
+       do v = 0, m - 1
+          x(o(k) + v) = px(po(p) + v); y(o(k) + v) = py(po(p) + v)
+       end do
+       o(k + 1) = o(k) + m
+    end do
+  end subroutine gather
+
+  !> ascending sort of a(1:n) (polygon ids; keeps the input order of the operands)
+  subroutine sort_i64(a, n)
+    integer(int64), intent(inout) :: a(:)
+    integer(int64), intent(in) :: n
+    integer(int32), allocatable :: iv(:)
+    integer(int64), allocatable :: k(:)
+    integer(int64) :: q
+    if (n < 2) return
+    allocate(iv(n), k(n))
+    do q = 1, n
+       k(q) = a(q); iv(q) = int(q, int32)
+    end do
+    call CompactSortPairs(k, iv, n)
+    a(1:n) = k(1:n)
+  end subroutine sort_i64
+
+  !> first j with a(j) >= v (n + 1 if none)
+  pure integer(int64) function first_ge(a, n, v) result(r)
+    integer(int64), intent(in) :: a(:), n, v
+    integer(int64) :: l, h2, md
+    l = 1; h2 = n + 1
+    do while (l < h2)
+       md = (l + h2) / 2
+       if (a(md) >= v) then
+          h2 = md
+       else
+          l = md + 1
+       end if
+    end do
+    r = l
+  end function first_ge
+
+  !> last j with a(j) <= v (0 if none)
+  pure integer(int64) function last_le(a, n, v) result(r)
+    integer(int64), intent(in) :: a(:), n, v
+    integer(int64) :: l, h2, md
+    l = 0; h2 = n
+    do while (l < h2)
+       md = (l + h2 + 1) / 2
+       if (a(md) <= v) then
+          l = md
+       else
+          h2 = md - 1
+       end if
+    end do
+    r = l
+  end function last_le
+
+  !> MAGPARSER_AA_PROFILE level (2: also one line per band of a banded Boolean)
+  integer function aa_profile_level()
+    character(len=8) :: v
+    integer :: ln, ist
+    aa_profile_level = 0
+    call get_environment_variable('MAGPARSER_AA_PROFILE', v, ln, ist)
+    if (ist == 0 .and. ln > 0) read(v, *, iostat=ist) aa_profile_level
+    if (ist /= 0) aa_profile_level = 1
+  end function aa_profile_level
 
   logical function aa_profile()
     character(len=8) :: v
@@ -1120,7 +1541,12 @@ contains
     integer :: st
     h = 0
     if (L%is_tcold) then                         !> digest of a cold layer: decode a private copy
-       call TrapColdDecode(L%tcold, tw, st)
+       st = 0
+       if (L%is_tcompact) then
+          call TrapLayerDecodeCopy(L, tw)
+       else
+          call TrapColdDecode(L%tcold, tw, st)
+       end if
        if (st /= 0) then                         !> never hash a partially decoded set
           write(*, '(A,I0)') 'ERROR: anyangle digest: cold layer decode failed, status=', st
           h = -1

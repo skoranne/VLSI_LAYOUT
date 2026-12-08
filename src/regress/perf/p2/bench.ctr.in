@@ -1,0 +1,13 @@
+program P2_BENCH
+# P2 benchmark (bench.sh fills @...@): OR and XOR of two any-angle layers, one pass or banded.
+var temp_folder @WORK@/
+var temporary_layers 2
+var anyangle 1
+var trs_rules none
+decl design d = @DESIGN@
+decl memory m = nothing
+exec init m:nothing
+var anyangle_band @BAND@
+exec run m:o = d:@A@ + d:@B@
+exec run m:x = d:@A@ ^ d:@B@
+end

@@ -925,6 +925,35 @@ contains
              else
                 write(*,*) 'WARNING: VAR not parsed correctly on line: ', line_number
              end if
+          else if( trim(rest(1:pos-1)) == 'anyangle_compact' ) then
+             !> var anyangle_compact 0|1|2: cold form of idle trapezoid layers (0 zstd, 1 CompactTrap,
+             !> 2 the smaller); lossless either way
+             rest = adjustl(rest)
+             pos = index( rest, ' ' )
+             rest = trim( adjustl( rest(pos+1:)))
+             read(rest, *, iostat=ios) i
+             if( ios == 0 ) then
+                call TrapColdFormSet( i )
+                write(*,*) 'INFO: VAR changing anyangle_compact = ', i
+             else
+                write(*,*) 'WARNING: VAR not parsed correctly on line: ', line_number
+             end if
+          else if( trim(rest(1:pos-1)) == 'anyangle_band' ) then
+             !> var anyangle_band N: exact banded any-angle Booleans, about N edges per band
+             !> (0 = one pass, the default; the result is identical either way)
+             rest = adjustl(rest)
+             pos = index( rest, ' ' )
+             rest = trim( adjustl( rest(pos+1:)))
+             block
+               integer(kind=int64) :: nbe
+               read(rest, *, iostat=ios) nbe
+               if( ios == 0 ) then
+                  call AnyAngleSetBand( nbe )
+                  write(*,*) 'INFO: VAR changing anyangle_band = ', nbe
+               else
+                  write(*,*) 'WARNING: VAR not parsed correctly on line: ', line_number
+               end if
+             end block
           else if( trim(rest(1:pos-1)) == 'netxcheck' ) then
              !> var netxcheck 0|1|strict: cross-check CONNECT on a DEF2OASIS file against its net
              !> properties (default 1; strict stops on shorts / opens)
@@ -3256,7 +3285,7 @@ contains
        do l = 1, size( dbs(d)%layers )
           associate( L_ => dbs(d)%layers(l) )
             if( allocated( L_%traps ) ) tw = tw + 40_int64 * size( L_%traps, kind=int64 )
-            if( L_%is_tcold ) tc = tc + TrapColdBytes( L_%tcold )
+            if( L_%is_tcold ) tc = tc + TrapLayerColdBytes( L_ )
             if( allocated( L_%raw_x ) ) rw = rw + 8_int64 * size( L_%raw_x, kind=int64 )
             bx = bx + LayerExpandedBytes( L_ )
             if( L_%is_compact .or. L_%compact_shadow ) cb = cb + CompactBytes( L_%compact )
