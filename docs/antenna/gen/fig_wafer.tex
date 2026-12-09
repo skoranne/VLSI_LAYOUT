@@ -1,0 +1,48 @@
+\begin{tikzpicture}[font=\scriptsize]
+\draw[black!12] (0.000,0) -- (0.000,5.000); \draw (0.000,0) -- ++(0,-0.08) node[below] {0};
+\draw[black!12] (1.650,0) -- (1.650,5.000); \draw (1.650,0) -- ++(0,-0.08) node[below] {0.25};
+\draw[black!12] (3.300,0) -- (3.300,5.000); \draw (3.300,0) -- ++(0,-0.08) node[below] {0.5};
+\draw[black!12] (4.950,0) -- (4.950,5.000); \draw (4.950,0) -- ++(0,-0.08) node[below] {0.75};
+\draw[black!12] (6.600,0) -- (6.600,5.000); \draw (6.600,0) -- ++(0,-0.08) node[below] {1};
+\draw[black!12] (0,0.000) -- (6.600,0.000); \draw (0,0.000) -- ++(-0.08,0) node[left] {0.1};
+\draw[black!12] (0,1.193) -- (6.600,1.193); \draw (0,1.193) -- ++(-0.08,0) node[left] {0.3};
+\draw[black!12] (0,2.500) -- (6.600,2.500); \draw (0,2.500) -- ++(-0.08,0) node[left] {1};
+\draw[black!12] (0,3.693) -- (6.600,3.693); \draw (0,3.693) -- ++(-0.08,0) node[left] {3};
+\draw[black!12] (0,5.000) -- (6.600,5.000); \draw (0,5.000) -- ++(-0.08,0) node[left] {10};
+\draw (0,0) rectangle (6.600,5.000);
+\node[below=0.45cm] at (3.300,0) {$r/R$ (wafer radius)};
+\node[rotate=90] at (-1.25,2.500) {worst damage index $D$};
+\begin{scope}\clip (0,0) rectangle (6.600,5.000);
+\draw[red!60!black,densely dashed] (0,2.500) -- (20,2.500) node[pos=0.02,above right,red!60!black] {$D=1$ (damage)};
+\draw[thick,red!70!black] (0.0000,2.6581) -- (1.6500,2.8967) -- (3.3000,3.3988) -- (4.9500,3.9169) -- (6.6000,4.3761);
+\node[circle,fill=red!70!black,inner sep=1.4pt] at (0.0000,2.6581) {};
+\node[circle,fill=red!70!black,inner sep=1.4pt] at (1.6500,2.8967) {};
+\node[circle,fill=red!70!black,inner sep=1.4pt] at (3.3000,3.3988) {};
+\node[circle,fill=red!70!black,inner sep=1.4pt] at (4.9500,3.9169) {};
+\node[circle,fill=red!70!black,inner sep=1.4pt] at (6.6000,4.3761) {};
+\draw[thick,green!50!black] (0.0000,0.4929) -- (1.6500,0.7324) -- (3.3000,1.2366) -- (4.9500,1.7570) -- (6.6000,2.2184);
+\node[rectangle,fill=green!50!black,inner sep=1.4pt] at (0.0000,0.4929) {};
+\node[rectangle,fill=green!50!black,inner sep=1.4pt] at (1.6500,0.7324) {};
+\node[rectangle,fill=green!50!black,inner sep=1.4pt] at (3.3000,1.2366) {};
+\node[rectangle,fill=green!50!black,inner sep=1.4pt] at (4.9500,1.7570) {};
+\node[rectangle,fill=green!50!black,inner sep=1.4pt] at (6.6000,2.2184) {};
+\draw[thick,blue!70!black] (0.0000,0.7363) -- (1.6500,0.9757) -- (3.3000,1.4796) -- (4.9500,1.9997) -- (6.6000,2.4608);
+\node[diamond,fill=blue!70!black,inner sep=1.4pt] at (0.0000,0.7363) {};
+\node[diamond,fill=blue!70!black,inner sep=1.4pt] at (1.6500,0.9757) {};
+\node[diamond,fill=blue!70!black,inner sep=1.4pt] at (3.3000,1.4796) {};
+\node[diamond,fill=blue!70!black,inner sep=1.4pt] at (4.9500,1.9997) {};
+\node[diamond,fill=blue!70!black,inner sep=1.4pt] at (6.6000,2.4608) {};
+\draw[thick,dashed,black!60] (0.0000,4.3761) -- (1.6500,4.3761) -- (3.3000,4.3761) -- (4.9500,4.3761) -- (6.6000,4.3761);
+\end{scope}
+\draw[thick,red!70!black] (6.900,4.800) -- ++(0.6,0);
+\node[circle,fill=red!70!black,inner sep=1.4pt] at (7.200,4.800) {};
+\node[anchor=west,fill=white,inner sep=1pt] at (7.600,4.800) {reference recipe (0 W), before repair};
+\draw[thick,green!50!black] (6.900,4.420) -- ++(0.6,0);
+\node[rectangle,fill=green!50!black,inner sep=1.4pt] at (7.200,4.420) {};
+\node[anchor=west,fill=white,inner sep=1pt] at (7.600,4.420) {after repair};
+\draw[thick,blue!70!black] (6.900,4.040) -- ++(0.6,0);
+\node[diamond,fill=blue!70!black,inner sep=1.4pt] at (7.200,4.040) {};
+\node[anchor=west,fill=white,inner sep=1pt] at (7.600,4.040) {rf bias 35 W};
+\draw[thick,dashed,black!60] (6.900,3.660) -- ++(0.6,0);
+\node[anchor=west,fill=white,inner sep=1pt] at (7.600,3.660) {uniform plasma (imbalance 0.05)};
+\end{tikzpicture}

@@ -1,0 +1,20 @@
+% Stand-alone build of the antenna / plasma-induced-damage chapter.
+%   cd <repo root> && python3 docs/antenna/make_figs.py \
+%     && pdflatex -output-directory=docs/antenna docs/antenna/antenna_standalone.tex   (twice)
+% In a book: \input{docs/antenna/ch_antenna} (see the header of that file for packages).
+\documentclass[11pt,letterpaper,oneside]{report}
+\usepackage[margin=1in]{geometry}
+\usepackage[T1]{fontenc}
+\usepackage[utf8]{inputenc}
+\usepackage{lmodern}
+\usepackage{amsmath,amssymb}
+\usepackage{booktabs}
+\usepackage{listings}
+\usepackage{xcolor}
+\usepackage{tikz}
+\usetikzlibrary{arrows.meta,positioning,fit,patterns,decorations.pathreplacing,decorations.pathmorphing,calc,shapes.geometric}
+\usepackage[hidelinks]{hyperref}
+\begin{document}
+\tableofcontents
+\input{docs/antenna/ch_antenna}
+\end{document}

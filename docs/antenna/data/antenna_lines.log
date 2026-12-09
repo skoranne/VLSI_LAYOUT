@@ -1,0 +1,586 @@
+ANTENNA line=13 design=d1 unit_um= 1.00000E-03
+ANTENNA layers diff=37 poly=24 licon=12 li1=12 mcon=16 met1=15 via=1 met2=2 via2=0 met3=0 via3=0 met4=0 via4=0 met5=0 hvi=1
+ANTENNA recipe icp_W=800.0 bias_W=.0 vdc_V=16.0 te_eV=4.00 ne_m3= 1.0000E+17 mion_amu=35.0 Ji_A_m2= 3.24539E+01 f_e=1.000 Vp_V=34.45 Eion_eV=18.45 T_h_eV=122.08
+ANTENNA pidparams jc_ref= 1.6226948E+00 voc=10.0000 te=4.0000 tox=4.1000 thick_tox=11.4000 fn_a= 1.2500000E-06 fn_b= 2.3300000E+10 jph= 2.6932609E+03 js= 1.0000000E+00 toe=10.0000 vref=4.3833
+ANTENNA calibration qcrit_C_cm2= 4.8968380E-01 imb_c=.0100 imb_e=.0500 fe=1.0000 ji= 3.2453897E+01 vt= 2.5850000E-02
+ANTENNA zhong sample=2 bias_W=0. vdc=16. Eion=18.5 dit_model= 8.900E+11 dit_meas= 8.900E+11 dit_charging= 8.900E+11 dvfb_model=-.9050 dvfb_meas=-.9050 dvfb_charging=-.9050
+ANTENNA zhong sample=3 bias_W=10. vdc=-70. Eion=104.5 dit_model= 4.400E+11 dit_meas= 4.400E+11 dit_charging= 4.400E+11 dvfb_model=-.6700 dvfb_meas=-.6700 dvfb_charging=-.6700
+ANTENNA zhong sample=4 bias_W=15. vdc=-132. Eion=166.5 dit_model= 2.648E+11 dit_meas= 2.400E+11 dit_charging= 2.648E+11 dvfb_model=-.5394 dvfb_meas=-.5700 dvfb_charging=-.5394
+ANTENNA zhong sample=5 bias_W=35. vdc=-203. Eion=237.5 dit_model= 8.100E+11 dit_meas= 8.100E+11 dit_charging= 1.480E+11 dvfb_model=-.8570 dvfb_meas=-.8570 dvfb_charging=-.4209
+ANTENNA zhong fit T_dit_eV=122.082 T_vfb_eV=286.040 E_th_eV=166.45 b_dit_per_eV= 9.3237E+09 b_vfb_V_per_eV=-6.1428E-03
+ANTENNA recipe blanket_dit_cm2= 8.9000E+11 ion_part= 0.0000E+00 blanket_dvfb_V=-.9050 charging_factor=1.0000
+ANTENNA check net=1 gates=1 gate_area_um2= 6.30000E-02 diode_area_um2= 0.00000E+00 x=.4250 y=.0000
+ANTENNA check net=1 stage=poly kind=sidewall area_um2= 6.1560000E-01 ratio= 9.7714286E+00 limit= 5.0000000E+01 gate_um2= 6.30000E-02 diode_um2= 0.00000E+00 status=ok V_edge=3.794772 Q_edge= 1.24950E-02 V_ref_check_acoll_over_ag= 9.7714286E+00
+ANTENNA check net=1 stage=licon kind=surface area_um2= 2.8900000E-02 ratio= 4.5873016E-01 limit= 3.0000000E+00 gate_um2= 6.30000E-02 diode_um2= 0.00000E+00 status=ok V_edge=3.412258 Q_edge= 6.00982E-04 V_ref_check_acoll_over_ag= 4.5873016E-01
+ANTENNA check net=1 stage=li1 kind=sidewall area_um2= 1.3600000E-01 ratio= 2.1587302E+00 limit= 7.5000000E+01 gate_um2= 6.30000E-02 diode_um2= 0.00000E+00 status=ok V_edge=3.596267 Q_edge= 2.79638E-03 V_ref_check_acoll_over_ag= 2.1587302E+00
+ANTENNA check net=1 stage=mcon kind=surface area_um2= 2.8900000E-02 ratio= 4.5873016E-01 limit= 3.0000000E+00 gate_um2= 6.30000E-02 diode_um2= 0.00000E+00 status=ok V_edge=3.412258 Q_edge= 6.00982E-04 V_ref_check_acoll_over_ag= 4.5873016E-01
+ANTENNA check net=1 stage=met1 kind=sidewall area_um2= 3.6561600E+01 ratio= 5.8034286E+02 limit= 4.0000000E+02 gate_um2= 6.30000E-02 diode_um2= 0.00000E+00 status=VIOLATION V_edge=4.451838 Q_edge= 7.06465E-01 V_ref_check_acoll_over_ag= 5.8034286E+02
+ANTENNA check damage net=1 Qinj_C_cm2= 7.22958E-01 D= 1.47638E+00 site_r=1.000 Qinj_over_Qbd= 7.22958E-02 dVth_mV=14.76 rule_violation=T
+ANTENNA check net=2 gates=1 gate_area_um2= 6.30000E-02 diode_area_um2= 4.34700E-01 x=.4250 y=14.0000
+ANTENNA check net=2 stage=poly kind=sidewall area_um2= 6.1560000E-01 ratio= 9.7714286E+00 limit= 5.0000000E+01 gate_um2= 6.30000E-02 diode_um2= 0.00000E+00 status=ok V_edge=3.794772 Q_edge= 1.24950E-02 V_ref_check_acoll_over_ag= 9.7714286E+00
+ANTENNA check net=2 stage=licon kind=surface area_um2= 2.8900000E-02 ratio= 4.5873016E-01 limit= 3.0000000E+00 gate_um2= 6.30000E-02 diode_um2= 0.00000E+00 status=ok V_edge=3.412258 Q_edge= 6.00982E-04 V_ref_check_acoll_over_ag= 4.5873016E-01
+ANTENNA check net=2 stage=li1 kind=sidewall area_um2= 4.8700000E-01 ratio= 7.7301587E+00 limit= 4.5000000E+02 gate_um2= 6.30000E-02 diode_um2= 4.34700E-01 status=ok V_edge=.000016 Q_edge= 0.00000E+00 V_ref_check_acoll_over_ag= 7.7301587E+00
+ANTENNA check net=2 stage=mcon kind=surface area_um2= 2.8900000E-02 ratio= 4.5873016E-01 limit= 1.8000000E+01 gate_um2= 6.30000E-02 diode_um2= 4.34700E-01 status=ok V_edge=.000001 Q_edge= 0.00000E+00 V_ref_check_acoll_over_ag= 4.5873016E-01
+ANTENNA check net=2 stage=met1 kind=sidewall area_um2= 3.6561600E+01 ratio= 5.8034286E+02 limit= 1.3563400E+03 gate_um2= 6.30000E-02 diode_um2= 4.34700E-01 status=ok V_edge=.001231 Q_edge= 0.00000E+00 V_ref_check_acoll_over_ag= 5.8034286E+02
+ANTENNA check damage net=2 Qinj_C_cm2= 1.30960E-02 D= 2.67438E-02 site_r=1.000 Qinj_over_Qbd= 1.30960E-03 dVth_mV=.27 rule_violation=F
+ANTENNA check net=3 gates=1 gate_area_um2= 6.30000E-02 diode_area_um2= 0.00000E+00 x=.4250 y=28.0000
+ANTENNA check net=3 stage=poly kind=sidewall area_um2= 6.1560000E-01 ratio= 9.7714286E+00 limit= 5.0000000E+01 gate_um2= 6.30000E-02 diode_um2= 0.00000E+00 status=ok V_edge=3.794772 Q_edge= 1.24950E-02 V_ref_check_acoll_over_ag= 9.7714286E+00
+ANTENNA check net=3 stage=licon kind=surface area_um2= 2.8900000E-02 ratio= 4.5873016E-01 limit= 3.0000000E+00 gate_um2= 6.30000E-02 diode_um2= 0.00000E+00 status=ok V_edge=3.412258 Q_edge= 6.00982E-04 V_ref_check_acoll_over_ag= 4.5873016E-01
+ANTENNA check net=3 stage=li1 kind=sidewall area_um2= 1.3600000E-01 ratio= 2.1587302E+00 limit= 7.5000000E+01 gate_um2= 6.30000E-02 diode_um2= 0.00000E+00 status=ok V_edge=3.596267 Q_edge= 2.79638E-03 V_ref_check_acoll_over_ag= 2.1587302E+00
+ANTENNA check net=3 stage=mcon kind=surface area_um2= 2.8900000E-02 ratio= 4.5873016E-01 limit= 3.0000000E+00 gate_um2= 6.30000E-02 diode_um2= 0.00000E+00 status=ok V_edge=3.412258 Q_edge= 6.00982E-04 V_ref_check_acoll_over_ag= 4.5873016E-01
+ANTENNA check net=3 stage=met1 kind=sidewall area_um2= 5.6160000E-01 ratio= 8.9142857E+00 limit= 4.0000000E+02 gate_um2= 6.30000E-02 diode_um2= 0.00000E+00 status=ok V_edge=3.782111 Q_edge= 1.14087E-02 V_ref_check_acoll_over_ag= 8.9142857E+00
+ANTENNA check net=3 stage=via kind=surface area_um2= 2.2500000E-02 ratio= 3.5714286E-01 limit= 3.0000000E+00 gate_um2= 6.30000E-02 diode_um2= 0.00000E+00 status=ok V_edge=3.384196 Q_edge= 4.68673E-04 V_ref_check_acoll_over_ag= 3.5714286E-01
+ANTENNA check net=3 stage=met2 kind=sidewall area_um2= 1.4456160E+02 ratio= 2.2946286E+03 limit= 4.0000000E+02 gate_um2= 6.30000E-02 diode_um2= 0.00000E+00 status=VIOLATION V_edge=4.723171 Q_edge= 2.72802E+00 V_ref_check_acoll_over_ag= 2.2946286E+03
+ANTENNA check damage net=3 Qinj_C_cm2= 2.75639E+00 D= 5.62892E+00 site_r=1.000 Qinj_over_Qbd= 2.75639E-01 dVth_mV=56.29 rule_violation=T
+ANTENNA check net=4 gates=1 gate_area_um2= 6.30000E-02 diode_area_um2= 0.00000E+00 x=.4250 y=42.0000
+ANTENNA check net=4 stage=poly kind=sidewall area_um2= 6.1560000E-01 ratio= 9.7714286E+00 limit= 5.0000000E+01 gate_um2= 6.30000E-02 diode_um2= 0.00000E+00 status=ok V_edge=3.794772 Q_edge= 1.24950E-02 V_ref_check_acoll_over_ag= 9.7714286E+00
+ANTENNA check net=4 stage=licon kind=surface area_um2= 2.8900000E-02 ratio= 4.5873016E-01 limit= 3.0000000E+00 gate_um2= 6.30000E-02 diode_um2= 0.00000E+00 status=ok V_edge=3.412258 Q_edge= 6.00982E-04 V_ref_check_acoll_over_ag= 4.5873016E-01
+ANTENNA check net=4 stage=li1 kind=sidewall area_um2= 1.3600000E-01 ratio= 2.1587302E+00 limit= 7.5000000E+01 gate_um2= 6.30000E-02 diode_um2= 0.00000E+00 status=ok V_edge=3.596267 Q_edge= 2.79638E-03 V_ref_check_acoll_over_ag= 2.1587302E+00
+ANTENNA check net=4 stage=mcon kind=surface area_um2= 2.8900000E-02 ratio= 4.5873016E-01 limit= 3.0000000E+00 gate_um2= 6.30000E-02 diode_um2= 0.00000E+00 status=ok V_edge=3.412258 Q_edge= 6.00982E-04 V_ref_check_acoll_over_ag= 4.5873016E-01
+ANTENNA check net=4 stage=met1 kind=sidewall area_um2= 4.1616000E+00 ratio= 6.6057143E+01 limit= 4.0000000E+02 gate_um2= 6.30000E-02 diode_um2= 0.00000E+00 status=ok V_edge=4.077802 Q_edge= 8.28034E-02 V_ref_check_acoll_over_ag= 6.6057143E+01
+ANTENNA check damage net=4 Qinj_C_cm2= 9.92968E-02 D= 2.02777E-01 site_r=1.000 Qinj_over_Qbd= 9.92968E-03 dVth_mV=2.03 rule_violation=F
+ANTENNA check net=5 gates=1 gate_area_um2= 6.30000E-02 diode_area_um2= 0.00000E+00 x=.4250 y=56.0000
+ANTENNA check net=5 stage=poly kind=sidewall area_um2= 1.1415600E+01 ratio= 1.8120000E+02 limit= 5.0000000E+01 gate_um2= 6.30000E-02 diode_um2= 0.00000E+00 status=VIOLATION V_edge=4.243863 Q_edge= 2.24301E-01 V_ref_check_acoll_over_ag= 1.8120000E+02
+ANTENNA check damage net=5 Qinj_C_cm2= 2.24301E-01 D= 4.58052E-01 site_r=1.000 Qinj_over_Qbd= 2.24301E-02 dVth_mV=4.58 rule_violation=T
+ANTENNA check net=6 gates=1 gate_area_um2= 6.30000E-02 diode_area_um2= 0.00000E+00 x=.4250 y=70.0000
+ANTENNA check net=6 stage=poly kind=sidewall area_um2= 6.1560000E-01 ratio= 9.7714286E+00 limit= 5.0000000E+01 gate_um2= 6.30000E-02 diode_um2= 0.00000E+00 status=ok V_edge=3.794772 Q_edge= 1.24950E-02 V_ref_check_acoll_over_ag= 9.7714286E+00
+ANTENNA check net=6 stage=licon kind=surface area_um2= 2.8900000E-02 ratio= 4.5873016E-01 limit= 3.0000000E+00 gate_um2= 6.30000E-02 diode_um2= 0.00000E+00 status=ok V_edge=3.412258 Q_edge= 6.00982E-04 V_ref_check_acoll_over_ag= 4.5873016E-01
+ANTENNA check net=6 stage=li1 kind=sidewall area_um2= 8.1360000E+00 ratio= 1.2914286E+02 limit= 7.5000000E+01 gate_um2= 6.30000E-02 diode_um2= 0.00000E+00 status=VIOLATION V_edge=4.186731 Q_edge= 1.60566E-01 V_ref_check_acoll_over_ag= 1.2914286E+02
+ANTENNA check damage net=6 Qinj_C_cm2= 1.73662E-01 D= 3.54641E-01 site_r=1.000 Qinj_over_Qbd= 1.73662E-02 dVth_mV=3.55 rule_violation=T
+ANTENNA check net=7 gates=2 gate_area_um2= 1.26000E-01 diode_area_um2= 0.00000E+00 x=.4250 y=84.0000
+ANTENNA check net=7 stage=poly kind=sidewall area_um2= 6.1560000E-01 ratio= 9.7714286E+00 limit= 5.0000000E+01 gate_um2= 6.30000E-02 diode_um2= 0.00000E+00 status=ok V_edge=3.794772 Q_edge= 1.24950E-02 V_ref_check_acoll_over_ag= 9.7714286E+00
+ANTENNA check net=7 stage=poly kind=sidewall area_um2= 6.1560000E-01 ratio= 9.7714286E+00 limit= 5.0000000E+01 gate_um2= 6.30000E-02 diode_um2= 0.00000E+00 status=ok V_edge=3.794772 Q_edge= 1.24950E-02 V_ref_check_acoll_over_ag= 9.7714286E+00
+ANTENNA check net=7 stage=licon kind=surface area_um2= 2.8900000E-02 ratio= 4.5873016E-01 limit= 3.0000000E+00 gate_um2= 6.30000E-02 diode_um2= 0.00000E+00 status=ok V_edge=3.412258 Q_edge= 6.00982E-04 V_ref_check_acoll_over_ag= 4.5873016E-01
+ANTENNA check net=7 stage=licon kind=surface area_um2= 2.8900000E-02 ratio= 4.5873016E-01 limit= 3.0000000E+00 gate_um2= 6.30000E-02 diode_um2= 0.00000E+00 status=ok V_edge=3.412258 Q_edge= 6.00982E-04 V_ref_check_acoll_over_ag= 4.5873016E-01
+ANTENNA check net=7 stage=li1 kind=sidewall area_um2= 1.3600000E-01 ratio= 2.1587302E+00 limit= 7.5000000E+01 gate_um2= 6.30000E-02 diode_um2= 0.00000E+00 status=ok V_edge=3.596267 Q_edge= 2.79638E-03 V_ref_check_acoll_over_ag= 2.1587302E+00
+ANTENNA check net=7 stage=li1 kind=sidewall area_um2= 1.3600000E-01 ratio= 2.1587302E+00 limit= 7.5000000E+01 gate_um2= 6.30000E-02 diode_um2= 0.00000E+00 status=ok V_edge=3.596267 Q_edge= 2.79638E-03 V_ref_check_acoll_over_ag= 2.1587302E+00
+ANTENNA check net=7 stage=mcon kind=surface area_um2= 2.8900000E-02 ratio= 4.5873016E-01 limit= 3.0000000E+00 gate_um2= 6.30000E-02 diode_um2= 0.00000E+00 status=ok V_edge=3.412258 Q_edge= 6.00982E-04 V_ref_check_acoll_over_ag= 4.5873016E-01
+ANTENNA check net=7 stage=mcon kind=surface area_um2= 2.8900000E-02 ratio= 4.5873016E-01 limit= 3.0000000E+00 gate_um2= 6.30000E-02 diode_um2= 0.00000E+00 status=ok V_edge=3.412258 Q_edge= 6.00982E-04 V_ref_check_acoll_over_ag= 4.5873016E-01
+ANTENNA check net=7 stage=met1 kind=sidewall area_um2= 3.7022400E+01 ratio= 2.9382857E+02 limit= 4.0000000E+02 gate_um2= 1.26000E-01 diode_um2= 0.00000E+00 status=ok V_edge=4.327982 Q_edge= 3.61316E-01 V_ref_check_acoll_over_ag= 2.9382857E+02
+ANTENNA check damage net=7 Qinj_C_cm2= 3.77809E-01 D= 7.71538E-01 site_r=1.000 Qinj_over_Qbd= 3.77809E-02 dVth_mV=7.72 rule_violation=F
+ANTENNA check net=8 gates=1 gate_area_um2= 6.30000E-02 diode_area_um2= 0.00000E+00 x=.4250 y=98.0000
+ANTENNA check net=8 stage=poly kind=sidewall area_um2= 6.1560000E-01 ratio= 9.7714286E+00 limit= 5.0000000E+01 gate_um2= 6.30000E-02 diode_um2= 0.00000E+00 status=ok V_edge=3.794772 Q_edge= 1.24950E-02 V_ref_check_acoll_over_ag= 9.7714286E+00
+ANTENNA check net=8 stage=licon kind=surface area_um2= 2.8900000E-02 ratio= 4.5873016E-01 limit= 3.0000000E+00 gate_um2= 6.30000E-02 diode_um2= 0.00000E+00 status=ok V_edge=3.412258 Q_edge= 6.00982E-04 V_ref_check_acoll_over_ag= 4.5873016E-01
+ANTENNA check net=8 stage=li1 kind=sidewall area_um2= 6.6800000E-01 ratio= 1.0603175E+01 limit= 7.5000000E+01 gate_um2= 6.30000E-02 diode_um2= 0.00000E+00 status=ok V_edge=3.806106 Q_edge= 1.35483E-02 V_ref_check_acoll_over_ag= 1.0603175E+01
+ANTENNA check net=8 stage=mcon kind=surface area_um2= 2.3120000E-01 ratio= 3.6698413E+00 limit= 3.0000000E+00 gate_um2= 6.30000E-02 diode_um2= 0.00000E+00 status=VIOLATION V_edge=3.663732 Q_edge= 4.73342E-03 V_ref_check_acoll_over_ag= 3.6698413E+00
+ANTENNA check net=8 stage=met1 kind=sidewall area_um2= 2.4336000E+00 ratio= 3.8628571E+01 limit= 4.0000000E+02 gate_um2= 6.30000E-02 diode_um2= 0.00000E+00 status=ok V_edge=3.994401 Q_edge= 4.87156E-02 V_ref_check_acoll_over_ag= 3.8628571E+01
+ANTENNA check damage net=8 Qinj_C_cm2= 8.00933E-02 D= 1.63561E-01 site_r=1.000 Qinj_over_Qbd= 8.00933E-03 dVth_mV=1.64 rule_violation=T
+ANTENNA check net=9 gates=1 gate_area_um2= 6.30000E-02 diode_area_um2= 0.00000E+00 x=-1.5750 y=112.0000
+ANTENNA check net=9 stage=poly kind=sidewall area_um2= 2.9880000E-01 ratio= 4.7428571E+00 limit= 5.0000000E+01 gate_um2= 6.30000E-02 diode_um2= 0.00000E+00 status=ok V_edge=3.697213 Q_edge= 6.10415E-03 V_ref_check_acoll_over_ag= 4.7428571E+00
+ANTENNA check damage net=9 Qinj_C_cm2= 6.10415E-03 D= 1.24655E-02 site_r=1.000 Qinj_over_Qbd= 6.10415E-04 dVth_mV=.12 rule_violation=F
+ANTENNA check net=10 gates=1 gate_area_um2= 6.30000E-02 diode_area_um2= 1.78500E-01 x=.4250 y=112.0000
+ANTENNA check net=10 stage=poly kind=sidewall area_um2= 6.1560000E-01 ratio= 9.7714286E+00 limit= 5.0000000E+01 gate_um2= 6.30000E-02 diode_um2= 0.00000E+00 status=ok V_edge=3.794772 Q_edge= 1.24950E-02 V_ref_check_acoll_over_ag= 9.7714286E+00
+ANTENNA check net=10 stage=licon kind=surface area_um2= 2.8900000E-02 ratio= 4.5873016E-01 limit= 3.0000000E+00 gate_um2= 6.30000E-02 diode_um2= 0.00000E+00 status=ok V_edge=3.412258 Q_edge= 6.00982E-04 V_ref_check_acoll_over_ag= 4.5873016E-01
+ANTENNA check net=10 stage=li1 kind=sidewall area_um2= 6.5000000E-01 ratio= 1.0317460E+01 limit= 4.5000000E+02 gate_um2= 6.30000E-02 diode_um2= 1.78500E-01 status=ok V_edge=.000052 Q_edge= 0.00000E+00 V_ref_check_acoll_over_ag= 1.0317460E+01
+ANTENNA check net=10 stage=mcon kind=surface area_um2= 2.8900000E-02 ratio= 4.5873016E-01 limit= 1.8000000E+01 gate_um2= 6.30000E-02 diode_um2= 1.78500E-01 status=ok V_edge=.000002 Q_edge= 0.00000E+00 V_ref_check_acoll_over_ag= 4.5873016E-01
+ANTENNA check net=10 stage=met1 kind=sidewall area_um2= 3.6561600E+01 ratio= 5.8034286E+02 limit= 7.9270000E+02 gate_um2= 6.30000E-02 diode_um2= 1.78500E-01 status=ok V_edge=.003108 Q_edge= 0.00000E+00 V_ref_check_acoll_over_ag= 5.8034286E+02
+ANTENNA check damage net=10 Qinj_C_cm2= 1.30960E-02 D= 2.67438E-02 site_r=1.000 Qinj_over_Qbd= 1.30960E-03 dVth_mV=.27 rule_violation=F
+ANTENNA check net=11 gates=1 gate_area_um2= 6.30000E-02 diode_area_um2= 0.00000E+00 x=.4250 y=126.0000
+ANTENNA check net=11 stage=poly kind=sidewall area_um2= 6.1560000E-01 ratio= 9.7714286E+00 limit= 5.0000000E+01 gate_um2= 6.30000E-02 diode_um2= 0.00000E+00 status=ok V_edge=9.698127 Q_edge= 1.15259E-03 V_ref_check_acoll_over_ag= 9.7714286E+00
+ANTENNA check net=11 stage=licon kind=surface area_um2= 2.8900000E-02 ratio= 4.5873016E-01 limit= 3.0000000E+00 gate_um2= 6.30000E-02 diode_um2= 0.00000E+00 status=ok V_edge=9.074677 Q_edge= 1.53731E-04 V_ref_check_acoll_over_ag= 4.5873016E-01
+ANTENNA check net=11 stage=li1 kind=sidewall area_um2= 1.3600000E-01 ratio= 2.1587302E+00 limit= 7.5000000E+01 gate_um2= 6.30000E-02 diode_um2= 0.00000E+00 status=ok V_edge=9.414962 Q_edge= 4.76636E-04 V_ref_check_acoll_over_ag= 2.1587302E+00
+ANTENNA check net=11 stage=mcon kind=surface area_um2= 2.8900000E-02 ratio= 4.5873016E-01 limit= 3.0000000E+00 gate_um2= 6.30000E-02 diode_um2= 0.00000E+00 status=ok V_edge=9.074677 Q_edge= 1.53731E-04 V_ref_check_acoll_over_ag= 4.5873016E-01
+ANTENNA check net=11 stage=met1 kind=sidewall area_um2= 3.6561600E+01 ratio= 5.8034286E+02 limit= 4.0000000E+02 gate_um2= 6.30000E-02 diode_um2= 0.00000E+00 status=VIOLATION V_edge=9.988470 Q_edge= 2.71052E-03 V_ref_check_acoll_over_ag= 5.8034286E+02
+ANTENNA check damage net=11 Qinj_C_cm2= 4.64721E-03 D= 2.63874E-02 site_r=1.000 Qinj_over_Qbd= 4.64721E-04 dVth_mV=.26 rule_violation=T
+ANTENNA check rank (physics D, worst site) vs rule:
+ANTENNA check rank=1 net=3 D= 5.62892E+00 damaged=T rule_violation=T
+ANTENNA check rank=2 net=1 D= 1.47638E+00 damaged=T rule_violation=T
+ANTENNA check rank=3 net=7 D= 7.71538E-01 damaged=F rule_violation=F
+ANTENNA check rank=4 net=5 D= 4.58052E-01 damaged=F rule_violation=T
+ANTENNA check rank=5 net=6 D= 3.54641E-01 damaged=F rule_violation=T
+ANTENNA check rank=6 net=4 D= 2.02777E-01 damaged=F rule_violation=F
+ANTENNA check rank=7 net=8 D= 1.63561E-01 damaged=F rule_violation=T
+ANTENNA check rank=8 net=2 D= 2.67438E-02 damaged=F rule_violation=F
+ANTENNA check rank=9 net=10 D= 2.67438E-02 damaged=F rule_violation=F
+ANTENNA check rank=10 net=11 D= 2.63874E-02 damaged=F rule_violation=T
+ANTENNA check rank=11 net=9 D= 1.24655E-02 damaged=F rule_violation=F
+ANTENNA check summary nets=11 gates=12 violations=6 violating_nets=6 damaged_nets=2 agree=7
+ANTENNA repair net=5 stage=poly method=jumper poly->li1
+ANTENNA repair net=6 stage=li1 method=diode n=1 diode_um2=.4347
+ANTENNA repair net=8 stage=mcon method=diode n=1 diode_um2=.4347
+ANTENNA repair net=1 stage=met1 method=diode n=1 diode_um2=.4347
+ANTENNA repair net=11 stage=met1 method=diode n=1 diode_um2=.4347
+ANTENNA repair net=3 stage=met2 method=jumper met2->met3
+ANTENNA after1 net=1 gates=1 gate_area_um2= 6.30000E-02 diode_area_um2= 4.34700E-01 x=.4250 y=.0000
+ANTENNA after1 net=1 stage=poly kind=sidewall area_um2= 6.1560000E-01 ratio= 9.7714286E+00 limit= 5.0000000E+01 gate_um2= 6.30000E-02 diode_um2= 0.00000E+00 status=ok V_edge=3.794772 Q_edge= 1.24950E-02 V_ref_check_acoll_over_ag= 9.7714286E+00
+ANTENNA after1 net=1 stage=licon kind=surface area_um2= 2.8900000E-02 ratio= 4.5873016E-01 limit= 3.0000000E+00 gate_um2= 6.30000E-02 diode_um2= 0.00000E+00 status=ok V_edge=3.412258 Q_edge= 6.00982E-04 V_ref_check_acoll_over_ag= 4.5873016E-01
+ANTENNA after1 net=1 stage=li1 kind=sidewall area_um2= 3.1900000E-01 ratio= 5.0634921E+00 limit= 4.5000000E+02 gate_um2= 6.30000E-02 diode_um2= 4.34700E-01 status=ok V_edge=.000010 Q_edge= 0.00000E+00 V_ref_check_acoll_over_ag= 5.0634921E+00
+ANTENNA after1 net=1 stage=mcon kind=surface area_um2= 2.8900000E-02 ratio= 4.5873016E-01 limit= 1.8000000E+01 gate_um2= 6.30000E-02 diode_um2= 4.34700E-01 status=ok V_edge=.000001 Q_edge= 0.00000E+00 V_ref_check_acoll_over_ag= 4.5873016E-01
+ANTENNA after1 net=1 stage=met1 kind=sidewall area_um2= 3.6561600E+01 ratio= 5.8034286E+02 limit= 1.3563400E+03 gate_um2= 6.30000E-02 diode_um2= 4.34700E-01 status=ok V_edge=.001231 Q_edge= 0.00000E+00 V_ref_check_acoll_over_ag= 5.8034286E+02
+ANTENNA after1 damage net=1 Qinj_C_cm2= 1.30960E-02 D= 2.67438E-02 site_r=1.000 Qinj_over_Qbd= 1.30960E-03 dVth_mV=.27 rule_violation=F
+ANTENNA after1 net=2 gates=1 gate_area_um2= 6.30000E-02 diode_area_um2= 4.34700E-01 x=.4250 y=14.0000
+ANTENNA after1 net=2 stage=poly kind=sidewall area_um2= 6.1560000E-01 ratio= 9.7714286E+00 limit= 5.0000000E+01 gate_um2= 6.30000E-02 diode_um2= 0.00000E+00 status=ok V_edge=3.794772 Q_edge= 1.24950E-02 V_ref_check_acoll_over_ag= 9.7714286E+00
+ANTENNA after1 net=2 stage=licon kind=surface area_um2= 2.8900000E-02 ratio= 4.5873016E-01 limit= 3.0000000E+00 gate_um2= 6.30000E-02 diode_um2= 0.00000E+00 status=ok V_edge=3.412258 Q_edge= 6.00982E-04 V_ref_check_acoll_over_ag= 4.5873016E-01
+ANTENNA after1 net=2 stage=li1 kind=sidewall area_um2= 4.8700000E-01 ratio= 7.7301587E+00 limit= 4.5000000E+02 gate_um2= 6.30000E-02 diode_um2= 4.34700E-01 status=ok V_edge=.000016 Q_edge= 0.00000E+00 V_ref_check_acoll_over_ag= 7.7301587E+00
+ANTENNA after1 net=2 stage=mcon kind=surface area_um2= 2.8900000E-02 ratio= 4.5873016E-01 limit= 1.8000000E+01 gate_um2= 6.30000E-02 diode_um2= 4.34700E-01 status=ok V_edge=.000001 Q_edge= 0.00000E+00 V_ref_check_acoll_over_ag= 4.5873016E-01
+ANTENNA after1 net=2 stage=met1 kind=sidewall area_um2= 3.6561600E+01 ratio= 5.8034286E+02 limit= 1.3563400E+03 gate_um2= 6.30000E-02 diode_um2= 4.34700E-01 status=ok V_edge=.001231 Q_edge= 0.00000E+00 V_ref_check_acoll_over_ag= 5.8034286E+02
+ANTENNA after1 damage net=2 Qinj_C_cm2= 1.30960E-02 D= 2.67438E-02 site_r=1.000 Qinj_over_Qbd= 1.30960E-03 dVth_mV=.27 rule_violation=F
+ANTENNA after1 net=3 gates=1 gate_area_um2= 6.30000E-02 diode_area_um2= 0.00000E+00 x=.4250 y=28.0000
+ANTENNA after1 net=3 stage=poly kind=sidewall area_um2= 6.1560000E-01 ratio= 9.7714286E+00 limit= 5.0000000E+01 gate_um2= 6.30000E-02 diode_um2= 0.00000E+00 status=ok V_edge=3.794772 Q_edge= 1.24950E-02 V_ref_check_acoll_over_ag= 9.7714286E+00
+ANTENNA after1 net=3 stage=licon kind=surface area_um2= 2.8900000E-02 ratio= 4.5873016E-01 limit= 3.0000000E+00 gate_um2= 6.30000E-02 diode_um2= 0.00000E+00 status=ok V_edge=3.412258 Q_edge= 6.00982E-04 V_ref_check_acoll_over_ag= 4.5873016E-01
+ANTENNA after1 net=3 stage=li1 kind=sidewall area_um2= 1.3600000E-01 ratio= 2.1587302E+00 limit= 7.5000000E+01 gate_um2= 6.30000E-02 diode_um2= 0.00000E+00 status=ok V_edge=3.596267 Q_edge= 2.79638E-03 V_ref_check_acoll_over_ag= 2.1587302E+00
+ANTENNA after1 net=3 stage=mcon kind=surface area_um2= 2.8900000E-02 ratio= 4.5873016E-01 limit= 3.0000000E+00 gate_um2= 6.30000E-02 diode_um2= 0.00000E+00 status=ok V_edge=3.412258 Q_edge= 6.00982E-04 V_ref_check_acoll_over_ag= 4.5873016E-01
+ANTENNA after1 net=3 stage=met1 kind=sidewall area_um2= 5.6160000E-01 ratio= 8.9142857E+00 limit= 4.0000000E+02 gate_um2= 6.30000E-02 diode_um2= 0.00000E+00 status=ok V_edge=3.782111 Q_edge= 1.14087E-02 V_ref_check_acoll_over_ag= 8.9142857E+00
+ANTENNA after1 net=3 stage=via kind=surface area_um2= 2.2500000E-02 ratio= 3.5714286E-01 limit= 3.0000000E+00 gate_um2= 6.30000E-02 diode_um2= 0.00000E+00 status=ok V_edge=3.384196 Q_edge= 4.68673E-04 V_ref_check_acoll_over_ag= 3.5714286E-01
+ANTENNA after1 net=3 stage=met2 kind=sidewall area_um2= 1.3248000E+00 ratio= 2.1028571E+01 limit= 4.0000000E+02 gate_um2= 6.30000E-02 diode_um2= 0.00000E+00 status=ok V_edge=3.903687 Q_edge= 2.66902E-02 V_ref_check_acoll_over_ag= 2.1028571E+01
+ANTENNA after1 net=3 stage=via2 kind=surface area_um2= 4.0000000E-02 ratio= 6.3492063E-01 limit= 6.0000000E+00 gate_um2= 6.30000E-02 diode_um2= 0.00000E+00 status=ok V_edge=3.449365 Q_edge= 8.29960E-04 V_ref_check_acoll_over_ag= 6.3492063E-01
+ANTENNA after1 net=3 stage=met3 kind=sidewall area_um2= 2.8730000E+00 ratio= 4.5603175E+01 limit= 4.0000000E+02 gate_um2= 6.30000E-02 diode_um2= 0.00000E+00 status=ok V_edge=4.019856 Q_edge= 5.74062E-02 V_ref_check_acoll_over_ag= 4.5603175E+01
+ANTENNA after1 damage net=3 Qinj_C_cm2= 1.13297E-01 D= 2.31368E-01 site_r=1.000 Qinj_over_Qbd= 1.13297E-02 dVth_mV=2.31 rule_violation=F
+ANTENNA after1 net=4 gates=1 gate_area_um2= 6.30000E-02 diode_area_um2= 0.00000E+00 x=.4250 y=42.0000
+ANTENNA after1 net=4 stage=poly kind=sidewall area_um2= 6.1560000E-01 ratio= 9.7714286E+00 limit= 5.0000000E+01 gate_um2= 6.30000E-02 diode_um2= 0.00000E+00 status=ok V_edge=3.794772 Q_edge= 1.24950E-02 V_ref_check_acoll_over_ag= 9.7714286E+00
+ANTENNA after1 net=4 stage=licon kind=surface area_um2= 2.8900000E-02 ratio= 4.5873016E-01 limit= 3.0000000E+00 gate_um2= 6.30000E-02 diode_um2= 0.00000E+00 status=ok V_edge=3.412258 Q_edge= 6.00982E-04 V_ref_check_acoll_over_ag= 4.5873016E-01
+ANTENNA after1 net=4 stage=li1 kind=sidewall area_um2= 1.3600000E-01 ratio= 2.1587302E+00 limit= 7.5000000E+01 gate_um2= 6.30000E-02 diode_um2= 0.00000E+00 status=ok V_edge=3.596267 Q_edge= 2.79638E-03 V_ref_check_acoll_over_ag= 2.1587302E+00
+ANTENNA after1 net=4 stage=mcon kind=surface area_um2= 2.8900000E-02 ratio= 4.5873016E-01 limit= 3.0000000E+00 gate_um2= 6.30000E-02 diode_um2= 0.00000E+00 status=ok V_edge=3.412258 Q_edge= 6.00982E-04 V_ref_check_acoll_over_ag= 4.5873016E-01
+ANTENNA after1 net=4 stage=met1 kind=sidewall area_um2= 4.1616000E+00 ratio= 6.6057143E+01 limit= 4.0000000E+02 gate_um2= 6.30000E-02 diode_um2= 0.00000E+00 status=ok V_edge=4.077802 Q_edge= 8.28034E-02 V_ref_check_acoll_over_ag= 6.6057143E+01
+ANTENNA after1 damage net=4 Qinj_C_cm2= 9.92968E-02 D= 2.02777E-01 site_r=1.000 Qinj_over_Qbd= 9.92968E-03 dVth_mV=2.03 rule_violation=F
+ANTENNA after1 net=5 gates=1 gate_area_um2= 6.30000E-02 diode_area_um2= 0.00000E+00 x=.4250 y=56.0000
+ANTENNA after1 net=5 stage=poly kind=sidewall area_um2= 9.7200000E-01 ratio= 1.5428571E+01 limit= 5.0000000E+01 gate_um2= 6.30000E-02 diode_um2= 0.00000E+00 status=ok V_edge=3.858977 Q_edge= 1.96431E-02 V_ref_check_acoll_over_ag= 1.5428571E+01
+ANTENNA after1 net=5 stage=licon kind=surface area_um2= 2.8900000E-02 ratio= 4.5873016E-01 limit= 3.0000000E+00 gate_um2= 6.30000E-02 diode_um2= 0.00000E+00 status=ok V_edge=3.412258 Q_edge= 6.00982E-04 V_ref_check_acoll_over_ag= 4.5873016E-01
+ANTENNA after1 net=5 stage=li1 kind=sidewall area_um2= 3.2200000E-01 ratio= 5.1111111E+00 limit= 7.5000000E+01 gate_um2= 6.30000E-02 diode_um2= 0.00000E+00 status=ok V_edge=3.707084 Q_edge= 6.57386E-03 V_ref_check_acoll_over_ag= 5.1111111E+00
+ANTENNA after1 damage net=5 Qinj_C_cm2= 2.68180E-02 D= 5.47659E-02 site_r=1.000 Qinj_over_Qbd= 2.68180E-03 dVth_mV=.55 rule_violation=F
+ANTENNA after1 net=6 gates=1 gate_area_um2= 6.30000E-02 diode_area_um2= 4.34700E-01 x=.4250 y=70.0000
+ANTENNA after1 net=6 stage=poly kind=sidewall area_um2= 6.1560000E-01 ratio= 9.7714286E+00 limit= 5.0000000E+01 gate_um2= 6.30000E-02 diode_um2= 0.00000E+00 status=ok V_edge=3.794772 Q_edge= 1.24950E-02 V_ref_check_acoll_over_ag= 9.7714286E+00
+ANTENNA after1 net=6 stage=licon kind=surface area_um2= 2.8900000E-02 ratio= 4.5873016E-01 limit= 3.0000000E+00 gate_um2= 6.30000E-02 diode_um2= 0.00000E+00 status=ok V_edge=3.412258 Q_edge= 6.00982E-04 V_ref_check_acoll_over_ag= 4.5873016E-01
+ANTENNA after1 net=6 stage=li1 kind=sidewall area_um2= 8.3190000E+00 ratio= 1.3204762E+02 limit= 4.5000000E+02 gate_um2= 6.30000E-02 diode_um2= 4.34700E-01 status=ok V_edge=.000275 Q_edge= 0.00000E+00 V_ref_check_acoll_over_ag= 1.3204762E+02
+ANTENNA after1 damage net=6 Qinj_C_cm2= 1.30960E-02 D= 2.67438E-02 site_r=1.000 Qinj_over_Qbd= 1.30960E-03 dVth_mV=.27 rule_violation=F
+ANTENNA after1 net=7 gates=2 gate_area_um2= 1.26000E-01 diode_area_um2= 0.00000E+00 x=.4250 y=84.0000
+ANTENNA after1 net=7 stage=poly kind=sidewall area_um2= 6.1560000E-01 ratio= 9.7714286E+00 limit= 5.0000000E+01 gate_um2= 6.30000E-02 diode_um2= 0.00000E+00 status=ok V_edge=3.794772 Q_edge= 1.24950E-02 V_ref_check_acoll_over_ag= 9.7714286E+00
+ANTENNA after1 net=7 stage=poly kind=sidewall area_um2= 6.1560000E-01 ratio= 9.7714286E+00 limit= 5.0000000E+01 gate_um2= 6.30000E-02 diode_um2= 0.00000E+00 status=ok V_edge=3.794772 Q_edge= 1.24950E-02 V_ref_check_acoll_over_ag= 9.7714286E+00
+ANTENNA after1 net=7 stage=licon kind=surface area_um2= 2.8900000E-02 ratio= 4.5873016E-01 limit= 3.0000000E+00 gate_um2= 6.30000E-02 diode_um2= 0.00000E+00 status=ok V_edge=3.412258 Q_edge= 6.00982E-04 V_ref_check_acoll_over_ag= 4.5873016E-01
+ANTENNA after1 net=7 stage=licon kind=surface area_um2= 2.8900000E-02 ratio= 4.5873016E-01 limit= 3.0000000E+00 gate_um2= 6.30000E-02 diode_um2= 0.00000E+00 status=ok V_edge=3.412258 Q_edge= 6.00982E-04 V_ref_check_acoll_over_ag= 4.5873016E-01
+ANTENNA after1 net=7 stage=li1 kind=sidewall area_um2= 1.3600000E-01 ratio= 2.1587302E+00 limit= 7.5000000E+01 gate_um2= 6.30000E-02 diode_um2= 0.00000E+00 status=ok V_edge=3.596267 Q_edge= 2.79638E-03 V_ref_check_acoll_over_ag= 2.1587302E+00
+ANTENNA after1 net=7 stage=li1 kind=sidewall area_um2= 1.3600000E-01 ratio= 2.1587302E+00 limit= 7.5000000E+01 gate_um2= 6.30000E-02 diode_um2= 0.00000E+00 status=ok V_edge=3.596267 Q_edge= 2.79638E-03 V_ref_check_acoll_over_ag= 2.1587302E+00
+ANTENNA after1 net=7 stage=mcon kind=surface area_um2= 2.8900000E-02 ratio= 4.5873016E-01 limit= 3.0000000E+00 gate_um2= 6.30000E-02 diode_um2= 0.00000E+00 status=ok V_edge=3.412258 Q_edge= 6.00982E-04 V_ref_check_acoll_over_ag= 4.5873016E-01
+ANTENNA after1 net=7 stage=mcon kind=surface area_um2= 2.8900000E-02 ratio= 4.5873016E-01 limit= 3.0000000E+00 gate_um2= 6.30000E-02 diode_um2= 0.00000E+00 status=ok V_edge=3.412258 Q_edge= 6.00982E-04 V_ref_check_acoll_over_ag= 4.5873016E-01
+ANTENNA after1 net=7 stage=met1 kind=sidewall area_um2= 3.7022400E+01 ratio= 2.9382857E+02 limit= 4.0000000E+02 gate_um2= 1.26000E-01 diode_um2= 0.00000E+00 status=ok V_edge=4.327982 Q_edge= 3.61316E-01 V_ref_check_acoll_over_ag= 2.9382857E+02
+ANTENNA after1 damage net=7 Qinj_C_cm2= 3.77809E-01 D= 7.71538E-01 site_r=1.000 Qinj_over_Qbd= 3.77809E-02 dVth_mV=7.72 rule_violation=F
+ANTENNA after1 net=8 gates=1 gate_area_um2= 6.30000E-02 diode_area_um2= 4.34700E-01 x=.4250 y=98.0000
+ANTENNA after1 net=8 stage=poly kind=sidewall area_um2= 6.1560000E-01 ratio= 9.7714286E+00 limit= 5.0000000E+01 gate_um2= 6.30000E-02 diode_um2= 0.00000E+00 status=ok V_edge=3.794772 Q_edge= 1.24950E-02 V_ref_check_acoll_over_ag= 9.7714286E+00
+ANTENNA after1 net=8 stage=licon kind=surface area_um2= 2.8900000E-02 ratio= 4.5873016E-01 limit= 3.0000000E+00 gate_um2= 6.30000E-02 diode_um2= 0.00000E+00 status=ok V_edge=3.412258 Q_edge= 6.00982E-04 V_ref_check_acoll_over_ag= 4.5873016E-01
+ANTENNA after1 net=8 stage=li1 kind=sidewall area_um2= 8.5100000E-01 ratio= 1.3507937E+01 limit= 4.5000000E+02 gate_um2= 6.30000E-02 diode_um2= 4.34700E-01 status=ok V_edge=.000028 Q_edge= 0.00000E+00 V_ref_check_acoll_over_ag= 1.3507937E+01
+ANTENNA after1 net=8 stage=mcon kind=surface area_um2= 2.3120000E-01 ratio= 3.6698413E+00 limit= 1.8000000E+01 gate_um2= 6.30000E-02 diode_um2= 4.34700E-01 status=ok V_edge=.000008 Q_edge= 0.00000E+00 V_ref_check_acoll_over_ag= 3.6698413E+00
+ANTENNA after1 net=8 stage=met1 kind=sidewall area_um2= 2.4336000E+00 ratio= 3.8628571E+01 limit= 1.3563400E+03 gate_um2= 6.30000E-02 diode_um2= 4.34700E-01 status=ok V_edge=.000080 Q_edge= 0.00000E+00 V_ref_check_acoll_over_ag= 3.8628571E+01
+ANTENNA after1 damage net=8 Qinj_C_cm2= 1.30960E-02 D= 2.67438E-02 site_r=1.000 Qinj_over_Qbd= 1.30960E-03 dVth_mV=.27 rule_violation=F
+ANTENNA after1 net=9 gates=1 gate_area_um2= 6.30000E-02 diode_area_um2= 0.00000E+00 x=-1.5750 y=112.0000
+ANTENNA after1 net=9 stage=poly kind=sidewall area_um2= 2.9880000E-01 ratio= 4.7428571E+00 limit= 5.0000000E+01 gate_um2= 6.30000E-02 diode_um2= 0.00000E+00 status=ok V_edge=3.697213 Q_edge= 6.10415E-03 V_ref_check_acoll_over_ag= 4.7428571E+00
+ANTENNA after1 damage net=9 Qinj_C_cm2= 6.10415E-03 D= 1.24655E-02 site_r=1.000 Qinj_over_Qbd= 6.10415E-04 dVth_mV=.12 rule_violation=F
+ANTENNA after1 net=10 gates=1 gate_area_um2= 6.30000E-02 diode_area_um2= 1.78500E-01 x=.4250 y=112.0000
+ANTENNA after1 net=10 stage=poly kind=sidewall area_um2= 6.1560000E-01 ratio= 9.7714286E+00 limit= 5.0000000E+01 gate_um2= 6.30000E-02 diode_um2= 0.00000E+00 status=ok V_edge=3.794772 Q_edge= 1.24950E-02 V_ref_check_acoll_over_ag= 9.7714286E+00
+ANTENNA after1 net=10 stage=licon kind=surface area_um2= 2.8900000E-02 ratio= 4.5873016E-01 limit= 3.0000000E+00 gate_um2= 6.30000E-02 diode_um2= 0.00000E+00 status=ok V_edge=3.412258 Q_edge= 6.00982E-04 V_ref_check_acoll_over_ag= 4.5873016E-01
+ANTENNA after1 net=10 stage=li1 kind=sidewall area_um2= 6.5000000E-01 ratio= 1.0317460E+01 limit= 4.5000000E+02 gate_um2= 6.30000E-02 diode_um2= 1.78500E-01 status=ok V_edge=.000052 Q_edge= 0.00000E+00 V_ref_check_acoll_over_ag= 1.0317460E+01
+ANTENNA after1 net=10 stage=mcon kind=surface area_um2= 2.8900000E-02 ratio= 4.5873016E-01 limit= 1.8000000E+01 gate_um2= 6.30000E-02 diode_um2= 1.78500E-01 status=ok V_edge=.000002 Q_edge= 0.00000E+00 V_ref_check_acoll_over_ag= 4.5873016E-01
+ANTENNA after1 net=10 stage=met1 kind=sidewall area_um2= 3.6561600E+01 ratio= 5.8034286E+02 limit= 7.9270000E+02 gate_um2= 6.30000E-02 diode_um2= 1.78500E-01 status=ok V_edge=.003108 Q_edge= 0.00000E+00 V_ref_check_acoll_over_ag= 5.8034286E+02
+ANTENNA after1 damage net=10 Qinj_C_cm2= 1.30960E-02 D= 2.67438E-02 site_r=1.000 Qinj_over_Qbd= 1.30960E-03 dVth_mV=.27 rule_violation=F
+ANTENNA after1 net=11 gates=1 gate_area_um2= 6.30000E-02 diode_area_um2= 4.34700E-01 x=.4250 y=126.0000
+ANTENNA after1 net=11 stage=poly kind=sidewall area_um2= 6.1560000E-01 ratio= 9.7714286E+00 limit= 5.0000000E+01 gate_um2= 6.30000E-02 diode_um2= 0.00000E+00 status=ok V_edge=9.698127 Q_edge= 1.15259E-03 V_ref_check_acoll_over_ag= 9.7714286E+00
+ANTENNA after1 net=11 stage=licon kind=surface area_um2= 2.8900000E-02 ratio= 4.5873016E-01 limit= 3.0000000E+00 gate_um2= 6.30000E-02 diode_um2= 0.00000E+00 status=ok V_edge=9.074677 Q_edge= 1.53731E-04 V_ref_check_acoll_over_ag= 4.5873016E-01
+ANTENNA after1 net=11 stage=li1 kind=sidewall area_um2= 3.1900000E-01 ratio= 5.0634921E+00 limit= 4.5000000E+02 gate_um2= 6.30000E-02 diode_um2= 4.34700E-01 status=ok V_edge=.000010 Q_edge= 0.00000E+00 V_ref_check_acoll_over_ag= 5.0634921E+00
+ANTENNA after1 net=11 stage=mcon kind=surface area_um2= 2.8900000E-02 ratio= 4.5873016E-01 limit= 1.8000000E+01 gate_um2= 6.30000E-02 diode_um2= 4.34700E-01 status=ok V_edge=.000001 Q_edge= 0.00000E+00 V_ref_check_acoll_over_ag= 4.5873016E-01
+ANTENNA after1 net=11 stage=met1 kind=sidewall area_um2= 3.6561600E+01 ratio= 5.8034286E+02 limit= 1.3563400E+03 gate_um2= 6.30000E-02 diode_um2= 4.34700E-01 status=ok V_edge=.001231 Q_edge= 0.00000E+00 V_ref_check_acoll_over_ag= 5.8034286E+02
+ANTENNA after1 damage net=11 Qinj_C_cm2= 1.30632E-03 D= 7.41745E-03 site_r=1.000 Qinj_over_Qbd= 1.30632E-04 dVth_mV=.07 rule_violation=F
+ANTENNA after1 rank (physics D, worst site) vs rule:
+ANTENNA after1 rank=1 net=7 D= 7.71538E-01 damaged=F rule_violation=F
+ANTENNA after1 rank=2 net=3 D= 2.31368E-01 damaged=F rule_violation=F
+ANTENNA after1 rank=3 net=4 D= 2.02777E-01 damaged=F rule_violation=F
+ANTENNA after1 rank=4 net=5 D= 5.47659E-02 damaged=F rule_violation=F
+ANTENNA after1 rank=5 net=1 D= 2.67438E-02 damaged=F rule_violation=F
+ANTENNA after1 rank=6 net=2 D= 2.67438E-02 damaged=F rule_violation=F
+ANTENNA after1 rank=7 net=6 D= 2.67438E-02 damaged=F rule_violation=F
+ANTENNA after1 rank=8 net=8 D= 2.67438E-02 damaged=F rule_violation=F
+ANTENNA after1 rank=9 net=10 D= 2.67438E-02 damaged=F rule_violation=F
+ANTENNA after1 rank=10 net=9 D= 1.24655E-02 damaged=F rule_violation=F
+ANTENNA after1 rank=11 net=11 D= 7.41745E-03 damaged=F rule_violation=F
+ANTENNA after1 summary nets=11 gates=12 violations=0 violating_nets=0 damaged_nets=0 agree=11
+ANTENNA result violations_before=6 violations_after=0 damaged_before=2 damaged_after=0 maxD_before= 5.62892E+00 maxD_after= 7.71538E-01 time=.242
+ANTENNA line=15 design=d1 unit_um= 1.00000E-03
+ANTENNA layers diff=37 poly=24 licon=12 li1=12 mcon=16 met1=15 via=1 met2=2 via2=0 met3=0 via3=0 met4=0 via4=0 met5=0 hvi=1
+ANTENNA recipe icp_W=800.0 bias_W=10.0 vdc_V=-70.0 te_eV=4.00 ne_m3= 1.0000E+17 mion_amu=35.0 Ji_A_m2= 3.24539E+01 f_e=.494 Vp_V=34.45 Eion_eV=104.45 T_h_eV=122.08
+ANTENNA pidparams jc_ref= 1.6226948E+00 voc=10.0000 te=4.0000 tox=4.1000 thick_tox=11.4000 fn_a= 1.2500000E-06 fn_b= 2.3300000E+10 jph= 2.6932609E+03 js= 1.0000000E+00 toe=10.0000 vref=4.3833
+ANTENNA calibration qcrit_C_cm2= 4.8968380E-01 imb_c=.0100 imb_e=.0500 fe=.4944 ji= 3.2453897E+01 vt= 2.5850000E-02
+ANTENNA zhong sample=2 bias_W=0. vdc=16. Eion=18.5 dit_model= 8.900E+11 dit_meas= 8.900E+11 dit_charging= 8.900E+11 dvfb_model=-.9050 dvfb_meas=-.9050 dvfb_charging=-.9050
+ANTENNA zhong sample=3 bias_W=10. vdc=-70. Eion=104.5 dit_model= 4.400E+11 dit_meas= 4.400E+11 dit_charging= 4.400E+11 dvfb_model=-.6700 dvfb_meas=-.6700 dvfb_charging=-.6700
+ANTENNA zhong sample=4 bias_W=15. vdc=-132. Eion=166.5 dit_model= 2.648E+11 dit_meas= 2.400E+11 dit_charging= 2.648E+11 dvfb_model=-.5394 dvfb_meas=-.5700 dvfb_charging=-.5394
+ANTENNA zhong sample=5 bias_W=35. vdc=-203. Eion=237.5 dit_model= 8.100E+11 dit_meas= 8.100E+11 dit_charging= 1.480E+11 dvfb_model=-.8570 dvfb_meas=-.8570 dvfb_charging=-.4209
+ANTENNA zhong fit T_dit_eV=122.082 T_vfb_eV=286.040 E_th_eV=166.45 b_dit_per_eV= 9.3237E+09 b_vfb_V_per_eV=-6.1428E-03
+ANTENNA recipe blanket_dit_cm2= 4.4000E+11 ion_part= 0.0000E+00 blanket_dvfb_V=-.6700 charging_factor=.4944
+ANTENNA check net=1 gates=1 gate_area_um2= 6.30000E-02 diode_area_um2= 0.00000E+00 x=.4250 y=.0000
+ANTENNA check net=1 stage=poly kind=sidewall area_um2= 6.1560000E-01 ratio= 9.7714286E+00 limit= 5.0000000E+01 gate_um2= 6.30000E-02 diode_um2= 0.00000E+00 status=ok V_edge=3.699634 Q_edge= 6.21637E-03 V_ref_check_acoll_over_ag= 9.7714286E+00
+ANTENNA check net=1 stage=licon kind=surface area_um2= 2.8900000E-02 ratio= 4.5873016E-01 limit= 3.0000000E+00 gate_um2= 6.30000E-02 diode_um2= 0.00000E+00 status=ok V_edge=3.334401 Q_edge= 2.98481E-04 V_ref_check_acoll_over_ag= 4.5873016E-01
+ANTENNA check net=1 stage=li1 kind=sidewall area_um2= 1.3600000E-01 ratio= 2.1587302E+00 limit= 7.5000000E+01 gate_um2= 6.30000E-02 diode_um2= 0.00000E+00 status=ok V_edge=3.510281 Q_edge= 1.38991E-03 V_ref_check_acoll_over_ag= 2.1587302E+00
+ANTENNA check net=1 stage=mcon kind=surface area_um2= 2.8900000E-02 ratio= 4.5873016E-01 limit= 3.0000000E+00 gate_um2= 6.30000E-02 diode_um2= 0.00000E+00 status=ok V_edge=3.334401 Q_edge= 2.98481E-04 V_ref_check_acoll_over_ag= 4.5873016E-01
+ANTENNA check net=1 stage=met1 kind=sidewall area_um2= 3.6561600E+01 ratio= 5.8034286E+02 limit= 4.0000000E+02 gate_um2= 6.30000E-02 diode_um2= 0.00000E+00 status=VIOLATION V_edge=4.323764 Q_edge= 3.52929E-01 V_ref_check_acoll_over_ag= 5.8034286E+02
+ANTENNA check damage net=1 Qinj_C_cm2= 3.61132E-01 D= 7.37480E-01 site_r=1.000 Qinj_over_Qbd= 3.61132E-02 dVth_mV=7.37 rule_violation=T
+ANTENNA check net=2 gates=1 gate_area_um2= 6.30000E-02 diode_area_um2= 4.34700E-01 x=.4250 y=14.0000
+ANTENNA check net=2 stage=poly kind=sidewall area_um2= 6.1560000E-01 ratio= 9.7714286E+00 limit= 5.0000000E+01 gate_um2= 6.30000E-02 diode_um2= 0.00000E+00 status=ok V_edge=3.699634 Q_edge= 6.21637E-03 V_ref_check_acoll_over_ag= 9.7714286E+00
+ANTENNA check net=2 stage=licon kind=surface area_um2= 2.8900000E-02 ratio= 4.5873016E-01 limit= 3.0000000E+00 gate_um2= 6.30000E-02 diode_um2= 0.00000E+00 status=ok V_edge=3.334401 Q_edge= 2.98481E-04 V_ref_check_acoll_over_ag= 4.5873016E-01
+ANTENNA check net=2 stage=li1 kind=sidewall area_um2= 4.8700000E-01 ratio= 7.7301587E+00 limit= 4.5000000E+02 gate_um2= 6.30000E-02 diode_um2= 4.34700E-01 status=ok V_edge=.000008 Q_edge= 0.00000E+00 V_ref_check_acoll_over_ag= 7.7301587E+00
+ANTENNA check net=2 stage=mcon kind=surface area_um2= 2.8900000E-02 ratio= 4.5873016E-01 limit= 1.8000000E+01 gate_um2= 6.30000E-02 diode_um2= 4.34700E-01 status=ok V_edge=.000000 Q_edge= 0.00000E+00 V_ref_check_acoll_over_ag= 4.5873016E-01
+ANTENNA check net=2 stage=met1 kind=sidewall area_um2= 3.6561600E+01 ratio= 5.8034286E+02 limit= 1.3563400E+03 gate_um2= 6.30000E-02 diode_um2= 4.34700E-01 status=ok V_edge=.000601 Q_edge= 0.00000E+00 V_ref_check_acoll_over_ag= 5.8034286E+02
+ANTENNA check damage net=2 Qinj_C_cm2= 6.51485E-03 D= 1.33042E-02 site_r=1.000 Qinj_over_Qbd= 6.51485E-04 dVth_mV=.13 rule_violation=F
+ANTENNA check net=3 gates=1 gate_area_um2= 6.30000E-02 diode_area_um2= 0.00000E+00 x=.4250 y=28.0000
+ANTENNA check net=3 stage=poly kind=sidewall area_um2= 6.1560000E-01 ratio= 9.7714286E+00 limit= 5.0000000E+01 gate_um2= 6.30000E-02 diode_um2= 0.00000E+00 status=ok V_edge=3.699634 Q_edge= 6.21637E-03 V_ref_check_acoll_over_ag= 9.7714286E+00
+ANTENNA check net=3 stage=licon kind=surface area_um2= 2.8900000E-02 ratio= 4.5873016E-01 limit= 3.0000000E+00 gate_um2= 6.30000E-02 diode_um2= 0.00000E+00 status=ok V_edge=3.334401 Q_edge= 2.98481E-04 V_ref_check_acoll_over_ag= 4.5873016E-01
+ANTENNA check net=3 stage=li1 kind=sidewall area_um2= 1.3600000E-01 ratio= 2.1587302E+00 limit= 7.5000000E+01 gate_um2= 6.30000E-02 diode_um2= 0.00000E+00 status=ok V_edge=3.510281 Q_edge= 1.38991E-03 V_ref_check_acoll_over_ag= 2.1587302E+00
+ANTENNA check net=3 stage=mcon kind=surface area_um2= 2.8900000E-02 ratio= 4.5873016E-01 limit= 3.0000000E+00 gate_um2= 6.30000E-02 diode_um2= 0.00000E+00 status=ok V_edge=3.334401 Q_edge= 2.98481E-04 V_ref_check_acoll_over_ag= 4.5873016E-01
+ANTENNA check net=3 stage=met1 kind=sidewall area_um2= 5.6160000E-01 ratio= 8.9142857E+00 limit= 4.0000000E+02 gate_um2= 6.30000E-02 diode_um2= 0.00000E+00 status=ok V_edge=3.687568 Q_edge= 5.67553E-03 V_ref_check_acoll_over_ag= 8.9142857E+00
+ANTENNA check net=3 stage=via kind=surface area_um2= 2.2500000E-02 ratio= 3.5714286E-01 limit= 3.0000000E+00 gate_um2= 6.30000E-02 diode_um2= 0.00000E+00 status=ok V_edge=3.307548 Q_edge= 2.32744E-04 V_ref_check_acoll_over_ag= 3.5714286E-01
+ANTENNA check net=3 stage=met2 kind=sidewall area_um2= 1.4456160E+02 ratio= 2.2946286E+03 limit= 4.0000000E+02 gate_um2= 6.30000E-02 diode_um2= 0.00000E+00 status=VIOLATION V_edge=4.580418 Q_edge= 1.36594E+00 V_ref_check_acoll_over_ag= 2.2946286E+03
+ANTENNA check damage net=3 Qinj_C_cm2= 1.38005E+00 D= 2.81825E+00 site_r=1.000 Qinj_over_Qbd= 1.38005E-01 dVth_mV=28.18 rule_violation=T
+ANTENNA check net=4 gates=1 gate_area_um2= 6.30000E-02 diode_area_um2= 0.00000E+00 x=.4250 y=42.0000
+ANTENNA check net=4 stage=poly kind=sidewall area_um2= 6.1560000E-01 ratio= 9.7714286E+00 limit= 5.0000000E+01 gate_um2= 6.30000E-02 diode_um2= 0.00000E+00 status=ok V_edge=3.699634 Q_edge= 6.21637E-03 V_ref_check_acoll_over_ag= 9.7714286E+00
+ANTENNA check net=4 stage=licon kind=surface area_um2= 2.8900000E-02 ratio= 4.5873016E-01 limit= 3.0000000E+00 gate_um2= 6.30000E-02 diode_um2= 0.00000E+00 status=ok V_edge=3.334401 Q_edge= 2.98481E-04 V_ref_check_acoll_over_ag= 4.5873016E-01
+ANTENNA check net=4 stage=li1 kind=sidewall area_um2= 1.3600000E-01 ratio= 2.1587302E+00 limit= 7.5000000E+01 gate_um2= 6.30000E-02 diode_um2= 0.00000E+00 status=ok V_edge=3.510281 Q_edge= 1.38991E-03 V_ref_check_acoll_over_ag= 2.1587302E+00
+ANTENNA check net=4 stage=mcon kind=surface area_um2= 2.8900000E-02 ratio= 4.5873016E-01 limit= 3.0000000E+00 gate_um2= 6.30000E-02 diode_um2= 0.00000E+00 status=ok V_edge=3.334401 Q_edge= 2.98481E-04 V_ref_check_acoll_over_ag= 4.5873016E-01
+ANTENNA check net=4 stage=met1 kind=sidewall area_um2= 4.1616000E+00 ratio= 6.6057143E+01 limit= 4.0000000E+02 gate_um2= 6.30000E-02 diode_um2= 0.00000E+00 status=ok V_edge=3.968956 Q_edge= 4.12602E-02 V_ref_check_acoll_over_ag= 6.6057143E+01
+ANTENNA check damage net=4 Qinj_C_cm2= 4.94634E-02 D= 1.01011E-01 site_r=1.000 Qinj_over_Qbd= 4.94634E-03 dVth_mV=1.01 rule_violation=F
+ANTENNA check net=5 gates=1 gate_area_um2= 6.30000E-02 diode_area_um2= 0.00000E+00 x=.4250 y=56.0000
+ANTENNA check net=5 stage=poly kind=sidewall area_um2= 1.1415600E+01 ratio= 1.8120000E+02 limit= 5.0000000E+01 gate_um2= 6.30000E-02 diode_um2= 0.00000E+00 status=VIOLATION V_edge=4.126631 Q_edge= 1.11886E-01 V_ref_check_acoll_over_ag= 1.8120000E+02
+ANTENNA check damage net=5 Qinj_C_cm2= 1.11886E-01 D= 2.28486E-01 site_r=1.000 Qinj_over_Qbd= 1.11886E-02 dVth_mV=2.28 rule_violation=T
+ANTENNA check net=6 gates=1 gate_area_um2= 6.30000E-02 diode_area_um2= 0.00000E+00 x=.4250 y=70.0000
+ANTENNA check net=6 stage=poly kind=sidewall area_um2= 6.1560000E-01 ratio= 9.7714286E+00 limit= 5.0000000E+01 gate_um2= 6.30000E-02 diode_um2= 0.00000E+00 status=ok V_edge=3.699634 Q_edge= 6.21637E-03 V_ref_check_acoll_over_ag= 9.7714286E+00
+ANTENNA check net=6 stage=licon kind=surface area_um2= 2.8900000E-02 ratio= 4.5873016E-01 limit= 3.0000000E+00 gate_um2= 6.30000E-02 diode_um2= 0.00000E+00 status=ok V_edge=3.334401 Q_edge= 2.98481E-04 V_ref_check_acoll_over_ag= 4.5873016E-01
+ANTENNA check net=6 stage=li1 kind=sidewall area_um2= 8.1360000E+00 ratio= 1.2914286E+02 limit= 7.5000000E+01 gate_um2= 6.30000E-02 diode_um2= 0.00000E+00 status=VIOLATION V_edge=4.072412 Q_edge= 8.00633E-02 V_ref_check_acoll_over_ag= 1.2914286E+02
+ANTENNA check damage net=6 Qinj_C_cm2= 8.65782E-02 D= 1.76804E-01 site_r=1.000 Qinj_over_Qbd= 8.65782E-03 dVth_mV=1.77 rule_violation=T
+ANTENNA check net=7 gates=2 gate_area_um2= 1.26000E-01 diode_area_um2= 0.00000E+00 x=.4250 y=84.0000
+ANTENNA check net=7 stage=poly kind=sidewall area_um2= 6.1560000E-01 ratio= 9.7714286E+00 limit= 5.0000000E+01 gate_um2= 6.30000E-02 diode_um2= 0.00000E+00 status=ok V_edge=3.699634 Q_edge= 6.21637E-03 V_ref_check_acoll_over_ag= 9.7714286E+00
+ANTENNA check net=7 stage=poly kind=sidewall area_um2= 6.1560000E-01 ratio= 9.7714286E+00 limit= 5.0000000E+01 gate_um2= 6.30000E-02 diode_um2= 0.00000E+00 status=ok V_edge=3.699634 Q_edge= 6.21637E-03 V_ref_check_acoll_over_ag= 9.7714286E+00
+ANTENNA check net=7 stage=licon kind=surface area_um2= 2.8900000E-02 ratio= 4.5873016E-01 limit= 3.0000000E+00 gate_um2= 6.30000E-02 diode_um2= 0.00000E+00 status=ok V_edge=3.334401 Q_edge= 2.98481E-04 V_ref_check_acoll_over_ag= 4.5873016E-01
+ANTENNA check net=7 stage=licon kind=surface area_um2= 2.8900000E-02 ratio= 4.5873016E-01 limit= 3.0000000E+00 gate_um2= 6.30000E-02 diode_um2= 0.00000E+00 status=ok V_edge=3.334401 Q_edge= 2.98481E-04 V_ref_check_acoll_over_ag= 4.5873016E-01
+ANTENNA check net=7 stage=li1 kind=sidewall area_um2= 1.3600000E-01 ratio= 2.1587302E+00 limit= 7.5000000E+01 gate_um2= 6.30000E-02 diode_um2= 0.00000E+00 status=ok V_edge=3.510281 Q_edge= 1.38991E-03 V_ref_check_acoll_over_ag= 2.1587302E+00
+ANTENNA check net=7 stage=li1 kind=sidewall area_um2= 1.3600000E-01 ratio= 2.1587302E+00 limit= 7.5000000E+01 gate_um2= 6.30000E-02 diode_um2= 0.00000E+00 status=ok V_edge=3.510281 Q_edge= 1.38991E-03 V_ref_check_acoll_over_ag= 2.1587302E+00
+ANTENNA check net=7 stage=mcon kind=surface area_um2= 2.8900000E-02 ratio= 4.5873016E-01 limit= 3.0000000E+00 gate_um2= 6.30000E-02 diode_um2= 0.00000E+00 status=ok V_edge=3.334401 Q_edge= 2.98481E-04 V_ref_check_acoll_over_ag= 4.5873016E-01
+ANTENNA check net=7 stage=mcon kind=surface area_um2= 2.8900000E-02 ratio= 4.5873016E-01 limit= 3.0000000E+00 gate_um2= 6.30000E-02 diode_um2= 0.00000E+00 status=ok V_edge=3.334401 Q_edge= 2.98481E-04 V_ref_check_acoll_over_ag= 4.5873016E-01
+ANTENNA check net=7 stage=met1 kind=sidewall area_um2= 3.7022400E+01 ratio= 2.9382857E+02 limit= 4.0000000E+02 gate_um2= 1.26000E-01 diode_um2= 0.00000E+00 status=ok V_edge=4.206409 Q_edge= 1.80337E-01 V_ref_check_acoll_over_ag= 2.9382857E+02
+ANTENNA check damage net=7 Qinj_C_cm2= 1.88540E-01 D= 3.85025E-01 site_r=1.000 Qinj_over_Qbd= 1.88540E-02 dVth_mV=3.85 rule_violation=F
+ANTENNA check net=8 gates=1 gate_area_um2= 6.30000E-02 diode_area_um2= 0.00000E+00 x=.4250 y=98.0000
+ANTENNA check net=8 stage=poly kind=sidewall area_um2= 6.1560000E-01 ratio= 9.7714286E+00 limit= 5.0000000E+01 gate_um2= 6.30000E-02 diode_um2= 0.00000E+00 status=ok V_edge=3.699634 Q_edge= 6.21637E-03 V_ref_check_acoll_over_ag= 9.7714286E+00
+ANTENNA check net=8 stage=licon kind=surface area_um2= 2.8900000E-02 ratio= 4.5873016E-01 limit= 3.0000000E+00 gate_um2= 6.30000E-02 diode_um2= 0.00000E+00 status=ok V_edge=3.334401 Q_edge= 2.98481E-04 V_ref_check_acoll_over_ag= 4.5873016E-01
+ANTENNA check net=8 stage=li1 kind=sidewall area_um2= 6.6800000E-01 ratio= 1.0603175E+01 limit= 7.5000000E+01 gate_um2= 6.30000E-02 diode_um2= 0.00000E+00 status=ok V_edge=3.710434 Q_edge= 6.74075E-03 V_ref_check_acoll_over_ag= 1.0603175E+01
+ANTENNA check net=8 stage=mcon kind=surface area_um2= 2.3120000E-01 ratio= 3.6698413E+00 limit= 3.0000000E+00 gate_um2= 6.30000E-02 diode_um2= 0.00000E+00 status=VIOLATION V_edge=3.574680 Q_edge= 2.35342E-03 V_ref_check_acoll_over_ag= 3.6698413E+00
+ANTENNA check net=8 stage=met1 kind=sidewall area_um2= 2.4336000E+00 ratio= 3.8628571E+01 limit= 4.0000000E+02 gate_um2= 6.30000E-02 diode_um2= 0.00000E+00 status=ok V_edge=3.889673 Q_edge= 2.42626E-02 V_ref_check_acoll_over_ag= 3.8628571E+01
+ANTENNA check damage net=8 Qinj_C_cm2= 3.98716E-02 D= 8.14231E-02 site_r=1.000 Qinj_over_Qbd= 3.98716E-03 dVth_mV=.81 rule_violation=T
+ANTENNA check net=9 gates=1 gate_area_um2= 6.30000E-02 diode_area_um2= 0.00000E+00 x=-1.5750 y=112.0000
+ANTENNA check net=9 stage=poly kind=sidewall area_um2= 2.9880000E-01 ratio= 4.7428571E+00 limit= 5.0000000E+01 gate_um2= 6.30000E-02 diode_um2= 0.00000E+00 status=ok V_edge=3.606622 Q_edge= 3.03541E-03 V_ref_check_acoll_over_ag= 4.7428571E+00
+ANTENNA check damage net=9 Qinj_C_cm2= 3.03541E-03 D= 6.19871E-03 site_r=1.000 Qinj_over_Qbd= 3.03541E-04 dVth_mV=.06 rule_violation=F
+ANTENNA check net=10 gates=1 gate_area_um2= 6.30000E-02 diode_area_um2= 1.78500E-01 x=.4250 y=112.0000
+ANTENNA check net=10 stage=poly kind=sidewall area_um2= 6.1560000E-01 ratio= 9.7714286E+00 limit= 5.0000000E+01 gate_um2= 6.30000E-02 diode_um2= 0.00000E+00 status=ok V_edge=3.699634 Q_edge= 6.21637E-03 V_ref_check_acoll_over_ag= 9.7714286E+00
+ANTENNA check net=10 stage=licon kind=surface area_um2= 2.8900000E-02 ratio= 4.5873016E-01 limit= 3.0000000E+00 gate_um2= 6.30000E-02 diode_um2= 0.00000E+00 status=ok V_edge=3.334401 Q_edge= 2.98481E-04 V_ref_check_acoll_over_ag= 4.5873016E-01
+ANTENNA check net=10 stage=li1 kind=sidewall area_um2= 6.5000000E-01 ratio= 1.0317460E+01 limit= 4.5000000E+02 gate_um2= 6.30000E-02 diode_um2= 1.78500E-01 status=ok V_edge=.000026 Q_edge= 0.00000E+00 V_ref_check_acoll_over_ag= 1.0317460E+01
+ANTENNA check net=10 stage=mcon kind=surface area_um2= 2.8900000E-02 ratio= 4.5873016E-01 limit= 1.8000000E+01 gate_um2= 6.30000E-02 diode_um2= 1.78500E-01 status=ok V_edge=.000001 Q_edge= 0.00000E+00 V_ref_check_acoll_over_ag= 4.5873016E-01
+ANTENNA check net=10 stage=met1 kind=sidewall area_um2= 3.6561600E+01 ratio= 5.8034286E+02 limit= 7.9270000E+02 gate_um2= 6.30000E-02 diode_um2= 1.78500E-01 status=ok V_edge=.001490 Q_edge= 0.00000E+00 V_ref_check_acoll_over_ag= 5.8034286E+02
+ANTENNA check damage net=10 Qinj_C_cm2= 6.51485E-03 D= 1.33042E-02 site_r=1.000 Qinj_over_Qbd= 6.51485E-04 dVth_mV=.13 rule_violation=F
+ANTENNA check net=11 gates=1 gate_area_um2= 6.30000E-02 diode_area_um2= 0.00000E+00 x=.4250 y=126.0000
+ANTENNA check net=11 stage=poly kind=sidewall area_um2= 6.1560000E-01 ratio= 9.7714286E+00 limit= 5.0000000E+01 gate_um2= 6.30000E-02 diode_um2= 0.00000E+00 status=ok V_edge=9.575044 Q_edge= 7.90090E-04 V_ref_check_acoll_over_ag= 9.7714286E+00
+ANTENNA check net=11 stage=licon kind=surface area_um2= 2.8900000E-02 ratio= 4.5873016E-01 limit= 3.0000000E+00 gate_um2= 6.30000E-02 diode_um2= 0.00000E+00 status=ok V_edge=8.913945 Q_edge= 8.75031E-05 V_ref_check_acoll_over_ag= 4.5873016E-01
+ANTENNA check net=11 stage=li1 kind=sidewall area_um2= 1.3600000E-01 ratio= 2.1587302E+00 limit= 7.5000000E+01 gate_um2= 6.30000E-02 diode_um2= 0.00000E+00 status=ok V_edge=9.263741 Q_edge= 2.91147E-04 V_ref_check_acoll_over_ag= 2.1587302E+00
+ANTENNA check net=11 stage=mcon kind=surface area_um2= 2.8900000E-02 ratio= 4.5873016E-01 limit= 3.0000000E+00 gate_um2= 6.30000E-02 diode_um2= 0.00000E+00 status=ok V_edge=8.913945 Q_edge= 8.75031E-05 V_ref_check_acoll_over_ag= 4.5873016E-01
+ANTENNA check net=11 stage=met1 kind=sidewall area_um2= 3.6561600E+01 ratio= 5.8034286E+02 limit= 4.0000000E+02 gate_um2= 6.30000E-02 diode_um2= 0.00000E+00 status=VIOLATION V_edge=9.977377 Q_edge= 2.62571E-03 V_ref_check_acoll_over_ag= 5.8034286E+02
+ANTENNA check damage net=11 Qinj_C_cm2= 3.88195E-03 D= 2.20422E-02 site_r=1.000 Qinj_over_Qbd= 3.88195E-04 dVth_mV=.22 rule_violation=T
+ANTENNA check rank (physics D, worst site) vs rule:
+ANTENNA check rank=1 net=3 D= 2.81825E+00 damaged=T rule_violation=T
+ANTENNA check rank=2 net=1 D= 7.37480E-01 damaged=F rule_violation=T
+ANTENNA check rank=3 net=7 D= 3.85025E-01 damaged=F rule_violation=F
+ANTENNA check rank=4 net=5 D= 2.28486E-01 damaged=F rule_violation=T
+ANTENNA check rank=5 net=6 D= 1.76804E-01 damaged=F rule_violation=T
+ANTENNA check rank=6 net=4 D= 1.01011E-01 damaged=F rule_violation=F
+ANTENNA check rank=7 net=8 D= 8.14231E-02 damaged=F rule_violation=T
+ANTENNA check rank=8 net=11 D= 2.20422E-02 damaged=F rule_violation=T
+ANTENNA check rank=9 net=2 D= 1.33042E-02 damaged=F rule_violation=F
+ANTENNA check rank=10 net=10 D= 1.33042E-02 damaged=F rule_violation=F
+ANTENNA check rank=11 net=9 D= 6.19871E-03 damaged=F rule_violation=F
+ANTENNA check summary nets=11 gates=12 violations=6 violating_nets=6 damaged_nets=1 agree=6
+ANTENNA result violations_before=6 violations_after=6 damaged_before=1 damaged_after=1 maxD_before= 2.81825E+00 maxD_after= 2.81825E+00 time=.220
+ANTENNA line=16 design=d1 unit_um= 1.00000E-03
+ANTENNA layers diff=37 poly=24 licon=12 li1=12 mcon=16 met1=15 via=1 met2=2 via2=0 met3=0 via3=0 met4=0 via4=0 met5=0 hvi=1
+ANTENNA recipe icp_W=800.0 bias_W=15.0 vdc_V=-132.0 te_eV=4.00 ne_m3= 1.0000E+17 mion_amu=35.0 Ji_A_m2= 3.24539E+01 f_e=.298 Vp_V=34.45 Eion_eV=166.45 T_h_eV=122.08
+ANTENNA pidparams jc_ref= 1.6226948E+00 voc=10.0000 te=4.0000 tox=4.1000 thick_tox=11.4000 fn_a= 1.2500000E-06 fn_b= 2.3300000E+10 jph= 2.6932609E+03 js= 1.0000000E+00 toe=10.0000 vref=4.3833
+ANTENNA calibration qcrit_C_cm2= 4.8968380E-01 imb_c=.0100 imb_e=.0500 fe=.2975 ji= 3.2453897E+01 vt= 2.5850000E-02
+ANTENNA zhong sample=2 bias_W=0. vdc=16. Eion=18.5 dit_model= 8.900E+11 dit_meas= 8.900E+11 dit_charging= 8.900E+11 dvfb_model=-.9050 dvfb_meas=-.9050 dvfb_charging=-.9050
+ANTENNA zhong sample=3 bias_W=10. vdc=-70. Eion=104.5 dit_model= 4.400E+11 dit_meas= 4.400E+11 dit_charging= 4.400E+11 dvfb_model=-.6700 dvfb_meas=-.6700 dvfb_charging=-.6700
+ANTENNA zhong sample=4 bias_W=15. vdc=-132. Eion=166.5 dit_model= 2.648E+11 dit_meas= 2.400E+11 dit_charging= 2.648E+11 dvfb_model=-.5394 dvfb_meas=-.5700 dvfb_charging=-.5394
+ANTENNA zhong sample=5 bias_W=35. vdc=-203. Eion=237.5 dit_model= 8.100E+11 dit_meas= 8.100E+11 dit_charging= 1.480E+11 dvfb_model=-.8570 dvfb_meas=-.8570 dvfb_charging=-.4209
+ANTENNA zhong fit T_dit_eV=122.082 T_vfb_eV=286.040 E_th_eV=166.45 b_dit_per_eV= 9.3237E+09 b_vfb_V_per_eV=-6.1428E-03
+ANTENNA recipe blanket_dit_cm2= 2.6478E+11 ion_part= 0.0000E+00 blanket_dvfb_V=-.5394 charging_factor=.2975
+ANTENNA check net=1 gates=1 gate_area_um2= 6.30000E-02 diode_area_um2= 0.00000E+00 x=.4250 y=.0000
+ANTENNA check net=1 stage=poly kind=sidewall area_um2= 6.1560000E-01 ratio= 9.7714286E+00 limit= 5.0000000E+01 gate_um2= 6.30000E-02 diode_um2= 0.00000E+00 status=ok V_edge=3.633815 Q_edge= 3.75685E-03 V_ref_check_acoll_over_ag= 9.7714286E+00
+ANTENNA check net=1 stage=licon kind=surface area_um2= 2.8900000E-02 ratio= 4.5873016E-01 limit= 3.0000000E+00 gate_um2= 6.30000E-02 diode_um2= 0.00000E+00 status=ok V_edge=3.280352 Q_edge= 1.80183E-04 V_ref_check_acoll_over_ag= 4.5873016E-01
+ANTENNA check net=1 stage=li1 kind=sidewall area_um2= 1.3600000E-01 ratio= 2.1587302E+00 limit= 7.5000000E+01 gate_um2= 6.30000E-02 diode_um2= 0.00000E+00 status=ok V_edge=3.450689 Q_edge= 8.39469E-04 V_ref_check_acoll_over_ag= 2.1587302E+00
+ANTENNA check net=1 stage=mcon kind=surface area_um2= 2.8900000E-02 ratio= 4.5873016E-01 limit= 3.0000000E+00 gate_um2= 6.30000E-02 diode_um2= 0.00000E+00 status=ok V_edge=3.280352 Q_edge= 1.80183E-04 V_ref_check_acoll_over_ag= 4.5873016E-01
+ANTENNA check net=1 stage=met1 kind=sidewall area_um2= 3.6561600E+01 ratio= 5.8034286E+02 limit= 4.0000000E+02 gate_um2= 6.30000E-02 diode_um2= 0.00000E+00 status=VIOLATION V_edge=4.235628 Q_edge= 2.13864E-01 V_ref_check_acoll_over_ag= 5.8034286E+02
+ANTENNA check damage net=1 Qinj_C_cm2= 2.18821E-01 D= 4.46861E-01 site_r=1.000 Qinj_over_Qbd= 2.18821E-02 dVth_mV=4.47 rule_violation=T
+ANTENNA check net=2 gates=1 gate_area_um2= 6.30000E-02 diode_area_um2= 4.34700E-01 x=.4250 y=14.0000
+ANTENNA check net=2 stage=poly kind=sidewall area_um2= 6.1560000E-01 ratio= 9.7714286E+00 limit= 5.0000000E+01 gate_um2= 6.30000E-02 diode_um2= 0.00000E+00 status=ok V_edge=3.633815 Q_edge= 3.75685E-03 V_ref_check_acoll_over_ag= 9.7714286E+00
+ANTENNA check net=2 stage=licon kind=surface area_um2= 2.8900000E-02 ratio= 4.5873016E-01 limit= 3.0000000E+00 gate_um2= 6.30000E-02 diode_um2= 0.00000E+00 status=ok V_edge=3.280352 Q_edge= 1.80183E-04 V_ref_check_acoll_over_ag= 4.5873016E-01
+ANTENNA check net=2 stage=li1 kind=sidewall area_um2= 4.8700000E-01 ratio= 7.7301587E+00 limit= 4.5000000E+02 gate_um2= 6.30000E-02 diode_um2= 4.34700E-01 status=ok V_edge=.000005 Q_edge= 0.00000E+00 V_ref_check_acoll_over_ag= 7.7301587E+00
+ANTENNA check net=2 stage=mcon kind=surface area_um2= 2.8900000E-02 ratio= 4.5873016E-01 limit= 1.8000000E+01 gate_um2= 6.30000E-02 diode_um2= 4.34700E-01 status=ok V_edge=.000000 Q_edge= 0.00000E+00 V_ref_check_acoll_over_ag= 4.5873016E-01
+ANTENNA check net=2 stage=met1 kind=sidewall area_um2= 3.6561600E+01 ratio= 5.8034286E+02 limit= 1.3563400E+03 gate_um2= 6.30000E-02 diode_um2= 4.34700E-01 status=ok V_edge=.000360 Q_edge= 0.00000E+00 V_ref_check_acoll_over_ag= 5.8034286E+02
+ANTENNA check damage net=2 Qinj_C_cm2= 3.93703E-03 D= 8.03995E-03 site_r=1.000 Qinj_over_Qbd= 3.93703E-04 dVth_mV=.08 rule_violation=F
+ANTENNA check net=3 gates=1 gate_area_um2= 6.30000E-02 diode_area_um2= 0.00000E+00 x=.4250 y=28.0000
+ANTENNA check net=3 stage=poly kind=sidewall area_um2= 6.1560000E-01 ratio= 9.7714286E+00 limit= 5.0000000E+01 gate_um2= 6.30000E-02 diode_um2= 0.00000E+00 status=ok V_edge=3.633815 Q_edge= 3.75685E-03 V_ref_check_acoll_over_ag= 9.7714286E+00
+ANTENNA check net=3 stage=licon kind=surface area_um2= 2.8900000E-02 ratio= 4.5873016E-01 limit= 3.0000000E+00 gate_um2= 6.30000E-02 diode_um2= 0.00000E+00 status=ok V_edge=3.280352 Q_edge= 1.80183E-04 V_ref_check_acoll_over_ag= 4.5873016E-01
+ANTENNA check net=3 stage=li1 kind=sidewall area_um2= 1.3600000E-01 ratio= 2.1587302E+00 limit= 7.5000000E+01 gate_um2= 6.30000E-02 diode_um2= 0.00000E+00 status=ok V_edge=3.450689 Q_edge= 8.39469E-04 V_ref_check_acoll_over_ag= 2.1587302E+00
+ANTENNA check net=3 stage=mcon kind=surface area_um2= 2.8900000E-02 ratio= 4.5873016E-01 limit= 3.0000000E+00 gate_um2= 6.30000E-02 diode_um2= 0.00000E+00 status=ok V_edge=3.280352 Q_edge= 1.80183E-04 V_ref_check_acoll_over_ag= 4.5873016E-01
+ANTENNA check net=3 stage=met1 kind=sidewall area_um2= 5.6160000E-01 ratio= 8.9142857E+00 limit= 4.0000000E+02 gate_um2= 6.30000E-02 diode_um2= 0.00000E+00 status=ok V_edge=3.622154 Q_edge= 3.42985E-03 V_ref_check_acoll_over_ag= 8.9142857E+00
+ANTENNA check net=3 stage=via kind=surface area_um2= 2.2500000E-02 ratio= 3.5714286E-01 limit= 3.0000000E+00 gate_um2= 6.30000E-02 diode_um2= 0.00000E+00 status=ok V_edge=3.254325 Q_edge= 1.40489E-04 V_ref_check_acoll_over_ag= 3.5714286E-01
+ANTENNA check net=3 stage=met2 kind=sidewall area_um2= 1.4456160E+02 ratio= 2.2946286E+03 limit= 4.0000000E+02 gate_um2= 6.30000E-02 diode_um2= 0.00000E+00 status=VIOLATION V_edge=4.482373 Q_edge= 8.28919E-01 V_ref_check_acoll_over_ag= 2.2946286E+03
+ANTENNA check damage net=3 Qinj_C_cm2= 8.37446E-01 D= 1.71018E+00 site_r=1.000 Qinj_over_Qbd= 8.37446E-02 dVth_mV=17.10 rule_violation=T
+ANTENNA check net=4 gates=1 gate_area_um2= 6.30000E-02 diode_area_um2= 0.00000E+00 x=.4250 y=42.0000
+ANTENNA check net=4 stage=poly kind=sidewall area_um2= 6.1560000E-01 ratio= 9.7714286E+00 limit= 5.0000000E+01 gate_um2= 6.30000E-02 diode_um2= 0.00000E+00 status=ok V_edge=3.633815 Q_edge= 3.75685E-03 V_ref_check_acoll_over_ag= 9.7714286E+00
+ANTENNA check net=4 stage=licon kind=surface area_um2= 2.8900000E-02 ratio= 4.5873016E-01 limit= 3.0000000E+00 gate_um2= 6.30000E-02 diode_um2= 0.00000E+00 status=ok V_edge=3.280352 Q_edge= 1.80183E-04 V_ref_check_acoll_over_ag= 4.5873016E-01
+ANTENNA check net=4 stage=li1 kind=sidewall area_um2= 1.3600000E-01 ratio= 2.1587302E+00 limit= 7.5000000E+01 gate_um2= 6.30000E-02 diode_um2= 0.00000E+00 status=ok V_edge=3.450689 Q_edge= 8.39469E-04 V_ref_check_acoll_over_ag= 2.1587302E+00
+ANTENNA check net=4 stage=mcon kind=surface area_um2= 2.8900000E-02 ratio= 4.5873016E-01 limit= 3.0000000E+00 gate_um2= 6.30000E-02 diode_um2= 0.00000E+00 status=ok V_edge=3.280352 Q_edge= 1.80183E-04 V_ref_check_acoll_over_ag= 4.5873016E-01
+ANTENNA check net=4 stage=met1 kind=sidewall area_um2= 4.1616000E+00 ratio= 6.6057143E+01 limit= 4.0000000E+02 gate_um2= 6.30000E-02 diode_um2= 0.00000E+00 status=ok V_edge=3.893834 Q_edge= 2.49611E-02 V_ref_check_acoll_over_ag= 6.6057143E+01
+ANTENNA check damage net=4 Qinj_C_cm2= 2.99177E-02 D= 6.10960E-02 site_r=1.000 Qinj_over_Qbd= 2.99177E-03 dVth_mV=.61 rule_violation=F
+ANTENNA check net=5 gates=1 gate_area_um2= 6.30000E-02 diode_area_um2= 0.00000E+00 x=.4250 y=56.0000
+ANTENNA check net=5 stage=poly kind=sidewall area_um2= 1.1415600E+01 ratio= 1.8120000E+02 limit= 5.0000000E+01 gate_um2= 6.30000E-02 diode_um2= 0.00000E+00 status=VIOLATION V_edge=4.045828 Q_edge= 6.77340E-02 V_ref_check_acoll_over_ag= 1.8120000E+02
+ANTENNA check damage net=5 Qinj_C_cm2= 6.77340E-02 D= 1.38322E-01 site_r=1.000 Qinj_over_Qbd= 6.77340E-03 dVth_mV=1.38 rule_violation=T
+ANTENNA check net=6 gates=1 gate_area_um2= 6.30000E-02 diode_area_um2= 0.00000E+00 x=.4250 y=70.0000
+ANTENNA check net=6 stage=poly kind=sidewall area_um2= 6.1560000E-01 ratio= 9.7714286E+00 limit= 5.0000000E+01 gate_um2= 6.30000E-02 diode_um2= 0.00000E+00 status=ok V_edge=3.633815 Q_edge= 3.75685E-03 V_ref_check_acoll_over_ag= 9.7714286E+00
+ANTENNA check net=6 stage=licon kind=surface area_um2= 2.8900000E-02 ratio= 4.5873016E-01 limit= 3.0000000E+00 gate_um2= 6.30000E-02 diode_um2= 0.00000E+00 status=ok V_edge=3.280352 Q_edge= 1.80183E-04 V_ref_check_acoll_over_ag= 4.5873016E-01
+ANTENNA check net=6 stage=li1 kind=sidewall area_um2= 8.1360000E+00 ratio= 1.2914286E+02 limit= 7.5000000E+01 gate_um2= 6.30000E-02 diode_um2= 0.00000E+00 status=VIOLATION V_edge=3.993581 Q_edge= 4.84572E-02 V_ref_check_acoll_over_ag= 1.2914286E+02
+ANTENNA check damage net=6 Qinj_C_cm2= 5.23943E-02 D= 1.06996E-01 site_r=1.000 Qinj_over_Qbd= 5.23943E-03 dVth_mV=1.07 rule_violation=T
+ANTENNA check net=7 gates=2 gate_area_um2= 1.26000E-01 diode_area_um2= 0.00000E+00 x=.4250 y=84.0000
+ANTENNA check net=7 stage=poly kind=sidewall area_um2= 6.1560000E-01 ratio= 9.7714286E+00 limit= 5.0000000E+01 gate_um2= 6.30000E-02 diode_um2= 0.00000E+00 status=ok V_edge=3.633815 Q_edge= 3.75685E-03 V_ref_check_acoll_over_ag= 9.7714286E+00
+ANTENNA check net=7 stage=poly kind=sidewall area_um2= 6.1560000E-01 ratio= 9.7714286E+00 limit= 5.0000000E+01 gate_um2= 6.30000E-02 diode_um2= 0.00000E+00 status=ok V_edge=3.633815 Q_edge= 3.75685E-03 V_ref_check_acoll_over_ag= 9.7714286E+00
+ANTENNA check net=7 stage=licon kind=surface area_um2= 2.8900000E-02 ratio= 4.5873016E-01 limit= 3.0000000E+00 gate_um2= 6.30000E-02 diode_um2= 0.00000E+00 status=ok V_edge=3.280352 Q_edge= 1.80183E-04 V_ref_check_acoll_over_ag= 4.5873016E-01
+ANTENNA check net=7 stage=licon kind=surface area_um2= 2.8900000E-02 ratio= 4.5873016E-01 limit= 3.0000000E+00 gate_um2= 6.30000E-02 diode_um2= 0.00000E+00 status=ok V_edge=3.280352 Q_edge= 1.80183E-04 V_ref_check_acoll_over_ag= 4.5873016E-01
+ANTENNA check net=7 stage=li1 kind=sidewall area_um2= 1.3600000E-01 ratio= 2.1587302E+00 limit= 7.5000000E+01 gate_um2= 6.30000E-02 diode_um2= 0.00000E+00 status=ok V_edge=3.450689 Q_edge= 8.39469E-04 V_ref_check_acoll_over_ag= 2.1587302E+00
+ANTENNA check net=7 stage=li1 kind=sidewall area_um2= 1.3600000E-01 ratio= 2.1587302E+00 limit= 7.5000000E+01 gate_um2= 6.30000E-02 diode_um2= 0.00000E+00 status=ok V_edge=3.450689 Q_edge= 8.39469E-04 V_ref_check_acoll_over_ag= 2.1587302E+00
+ANTENNA check net=7 stage=mcon kind=surface area_um2= 2.8900000E-02 ratio= 4.5873016E-01 limit= 3.0000000E+00 gate_um2= 6.30000E-02 diode_um2= 0.00000E+00 status=ok V_edge=3.280352 Q_edge= 1.80183E-04 V_ref_check_acoll_over_ag= 4.5873016E-01
+ANTENNA check net=7 stage=mcon kind=surface area_um2= 2.8900000E-02 ratio= 4.5873016E-01 limit= 3.0000000E+00 gate_um2= 6.30000E-02 diode_um2= 0.00000E+00 status=ok V_edge=3.280352 Q_edge= 1.80183E-04 V_ref_check_acoll_over_ag= 4.5873016E-01
+ANTENNA check net=7 stage=met1 kind=sidewall area_um2= 3.7022400E+01 ratio= 2.9382857E+02 limit= 4.0000000E+02 gate_um2= 1.26000E-01 diode_um2= 0.00000E+00 status=ok V_edge=4.122670 Q_edge= 1.09214E-01 V_ref_check_acoll_over_ag= 2.9382857E+02
+ANTENNA check damage net=7 Qinj_C_cm2= 1.14171E-01 D= 2.33153E-01 site_r=1.000 Qinj_over_Qbd= 1.14171E-02 dVth_mV=2.33 rule_violation=F
+ANTENNA check net=8 gates=1 gate_area_um2= 6.30000E-02 diode_area_um2= 0.00000E+00 x=.4250 y=98.0000
+ANTENNA check net=8 stage=poly kind=sidewall area_um2= 6.1560000E-01 ratio= 9.7714286E+00 limit= 5.0000000E+01 gate_um2= 6.30000E-02 diode_um2= 0.00000E+00 status=ok V_edge=3.633815 Q_edge= 3.75685E-03 V_ref_check_acoll_over_ag= 9.7714286E+00
+ANTENNA check net=8 stage=licon kind=surface area_um2= 2.8900000E-02 ratio= 4.5873016E-01 limit= 3.0000000E+00 gate_um2= 6.30000E-02 diode_um2= 0.00000E+00 status=ok V_edge=3.280352 Q_edge= 1.80183E-04 V_ref_check_acoll_over_ag= 4.5873016E-01
+ANTENNA check net=8 stage=li1 kind=sidewall area_um2= 6.6800000E-01 ratio= 1.0603175E+01 limit= 7.5000000E+01 gate_um2= 6.30000E-02 diode_um2= 0.00000E+00 status=ok V_edge=3.644251 Q_edge= 4.07391E-03 V_ref_check_acoll_over_ag= 1.0603175E+01
+ANTENNA check net=8 stage=mcon kind=surface area_um2= 2.3120000E-01 ratio= 3.6698413E+00 limit= 3.0000000E+00 gate_um2= 6.30000E-02 diode_um2= 0.00000E+00 status=VIOLATION V_edge=3.512999 Q_edge= 1.42169E-03 V_ref_check_acoll_over_ag= 3.6698413E+00
+ANTENNA check net=8 stage=met1 kind=sidewall area_um2= 2.4336000E+00 ratio= 3.8628571E+01 limit= 4.0000000E+02 gate_um2= 6.30000E-02 diode_um2= 0.00000E+00 status=ok V_edge=3.817342 Q_edge= 1.46734E-02 V_ref_check_acoll_over_ag= 3.8628571E+01
+ANTENNA check damage net=8 Qinj_C_cm2= 2.41060E-02 D= 4.92277E-02 site_r=1.000 Qinj_over_Qbd= 2.41060E-03 dVth_mV=.49 rule_violation=T
+ANTENNA check net=9 gates=1 gate_area_um2= 6.30000E-02 diode_area_um2= 0.00000E+00 x=-1.5750 y=112.0000
+ANTENNA check net=9 stage=poly kind=sidewall area_um2= 2.9880000E-01 ratio= 4.7428571E+00 limit= 5.0000000E+01 gate_um2= 6.30000E-02 diode_um2= 0.00000E+00 status=ok V_edge=3.543895 Q_edge= 1.83386E-03 V_ref_check_acoll_over_ag= 4.7428571E+00
+ANTENNA check damage net=9 Qinj_C_cm2= 1.83386E-03 D= 3.74499E-03 site_r=1.000 Qinj_over_Qbd= 1.83386E-04 dVth_mV=.04 rule_violation=F
+ANTENNA check net=10 gates=1 gate_area_um2= 6.30000E-02 diode_area_um2= 1.78500E-01 x=.4250 y=112.0000
+ANTENNA check net=10 stage=poly kind=sidewall area_um2= 6.1560000E-01 ratio= 9.7714286E+00 limit= 5.0000000E+01 gate_um2= 6.30000E-02 diode_um2= 0.00000E+00 status=ok V_edge=3.633815 Q_edge= 3.75685E-03 V_ref_check_acoll_over_ag= 9.7714286E+00
+ANTENNA check net=10 stage=licon kind=surface area_um2= 2.8900000E-02 ratio= 4.5873016E-01 limit= 3.0000000E+00 gate_um2= 6.30000E-02 diode_um2= 0.00000E+00 status=ok V_edge=3.280352 Q_edge= 1.80183E-04 V_ref_check_acoll_over_ag= 4.5873016E-01
+ANTENNA check net=10 stage=li1 kind=sidewall area_um2= 6.5000000E-01 ratio= 1.0317460E+01 limit= 4.5000000E+02 gate_um2= 6.30000E-02 diode_um2= 1.78500E-01 status=ok V_edge=.000015 Q_edge= 0.00000E+00 V_ref_check_acoll_over_ag= 1.0317460E+01
+ANTENNA check net=10 stage=mcon kind=surface area_um2= 2.8900000E-02 ratio= 4.5873016E-01 limit= 1.8000000E+01 gate_um2= 6.30000E-02 diode_um2= 1.78500E-01 status=ok V_edge=.000001 Q_edge= 0.00000E+00 V_ref_check_acoll_over_ag= 4.5873016E-01
+ANTENNA check net=10 stage=met1 kind=sidewall area_um2= 3.6561600E+01 ratio= 5.8034286E+02 limit= 7.9270000E+02 gate_um2= 6.30000E-02 diode_um2= 1.78500E-01 status=ok V_edge=.000886 Q_edge= 0.00000E+00 V_ref_check_acoll_over_ag= 5.8034286E+02
+ANTENNA check damage net=10 Qinj_C_cm2= 3.93703E-03 D= 8.03995E-03 site_r=1.000 Qinj_over_Qbd= 3.93703E-04 dVth_mV=.08 rule_violation=F
+ANTENNA check net=11 gates=1 gate_area_um2= 6.30000E-02 diode_area_um2= 0.00000E+00 x=.4250 y=126.0000
+ANTENNA check net=11 stage=poly kind=sidewall area_um2= 6.1560000E-01 ratio= 9.7714286E+00 limit= 5.0000000E+01 gate_um2= 6.30000E-02 diode_um2= 0.00000E+00 status=ok V_edge=9.476052 Q_edge= 5.79153E-04 V_ref_check_acoll_over_ag= 9.7714286E+00
+ANTENNA check net=11 stage=licon kind=surface area_um2= 2.8900000E-02 ratio= 4.5873016E-01 limit= 3.0000000E+00 gate_um2= 6.30000E-02 diode_um2= 0.00000E+00 status=ok V_edge=8.797693 Q_edge= 5.74932E-05 V_ref_check_acoll_over_ag= 4.5873016E-01
+ANTENNA check net=11 stage=li1 kind=sidewall area_um2= 1.3600000E-01 ratio= 2.1587302E+00 limit= 7.5000000E+01 gate_um2= 6.30000E-02 diode_um2= 0.00000E+00 status=ok V_edge=9.150716 Q_edge= 1.99362E-04 V_ref_check_acoll_over_ag= 2.1587302E+00
+ANTENNA check net=11 stage=mcon kind=surface area_um2= 2.8900000E-02 ratio= 4.5873016E-01 limit= 3.0000000E+00 gate_um2= 6.30000E-02 diode_um2= 0.00000E+00 status=ok V_edge=8.797693 Q_edge= 5.74932E-05 V_ref_check_acoll_over_ag= 4.5873016E-01
+ANTENNA check net=11 stage=met1 kind=sidewall area_um2= 3.6561600E+01 ratio= 5.8034286E+02 limit= 4.0000000E+02 gate_um2= 6.30000E-02 diode_um2= 0.00000E+00 status=VIOLATION V_edge=9.963785 Q_edge= 2.52517E-03 V_ref_check_acoll_over_ag= 5.8034286E+02
+ANTENNA check damage net=11 Qinj_C_cm2= 3.41867E-03 D= 1.94116E-02 site_r=1.000 Qinj_over_Qbd= 3.41867E-04 dVth_mV=.19 rule_violation=T
+ANTENNA check rank (physics D, worst site) vs rule:
+ANTENNA check rank=1 net=3 D= 1.71018E+00 damaged=T rule_violation=T
+ANTENNA check rank=2 net=1 D= 4.46861E-01 damaged=F rule_violation=T
+ANTENNA check rank=3 net=7 D= 2.33153E-01 damaged=F rule_violation=F
+ANTENNA check rank=4 net=5 D= 1.38322E-01 damaged=F rule_violation=T
+ANTENNA check rank=5 net=6 D= 1.06996E-01 damaged=F rule_violation=T
+ANTENNA check rank=6 net=4 D= 6.10960E-02 damaged=F rule_violation=F
+ANTENNA check rank=7 net=8 D= 4.92277E-02 damaged=F rule_violation=T
+ANTENNA check rank=8 net=11 D= 1.94116E-02 damaged=F rule_violation=T
+ANTENNA check rank=9 net=2 D= 8.03995E-03 damaged=F rule_violation=F
+ANTENNA check rank=10 net=10 D= 8.03995E-03 damaged=F rule_violation=F
+ANTENNA check rank=11 net=9 D= 3.74499E-03 damaged=F rule_violation=F
+ANTENNA check summary nets=11 gates=12 violations=6 violating_nets=6 damaged_nets=1 agree=6
+ANTENNA result violations_before=6 violations_after=6 damaged_before=1 damaged_after=1 maxD_before= 1.71018E+00 maxD_after= 1.71018E+00 time=.246
+ANTENNA line=17 design=d1 unit_um= 1.00000E-03
+ANTENNA layers diff=37 poly=24 licon=12 li1=12 mcon=16 met1=15 via=1 met2=2 via2=0 met3=0 via3=0 met4=0 via4=0 met5=0 hvi=1
+ANTENNA recipe icp_W=800.0 bias_W=35.0 vdc_V=-203.0 te_eV=4.00 ne_m3= 1.0000E+17 mion_amu=35.0 Ji_A_m2= 3.24539E+01 f_e=.166 Vp_V=34.45 Eion_eV=237.45 T_h_eV=122.08
+ANTENNA pidparams jc_ref= 1.6226948E+00 voc=10.0000 te=4.0000 tox=4.1000 thick_tox=11.4000 fn_a= 1.2500000E-06 fn_b= 2.3300000E+10 jph= 2.6932609E+03 js= 1.0000000E+00 toe=10.0000 vref=4.3833
+ANTENNA calibration qcrit_C_cm2= 4.8968380E-01 imb_c=.0100 imb_e=.0500 fe=.1663 ji= 3.2453897E+01 vt= 2.5850000E-02
+ANTENNA zhong sample=2 bias_W=0. vdc=16. Eion=18.5 dit_model= 8.900E+11 dit_meas= 8.900E+11 dit_charging= 8.900E+11 dvfb_model=-.9050 dvfb_meas=-.9050 dvfb_charging=-.9050
+ANTENNA zhong sample=3 bias_W=10. vdc=-70. Eion=104.5 dit_model= 4.400E+11 dit_meas= 4.400E+11 dit_charging= 4.400E+11 dvfb_model=-.6700 dvfb_meas=-.6700 dvfb_charging=-.6700
+ANTENNA zhong sample=4 bias_W=15. vdc=-132. Eion=166.5 dit_model= 2.648E+11 dit_meas= 2.400E+11 dit_charging= 2.648E+11 dvfb_model=-.5394 dvfb_meas=-.5700 dvfb_charging=-.5394
+ANTENNA zhong sample=5 bias_W=35. vdc=-203. Eion=237.5 dit_model= 8.100E+11 dit_meas= 8.100E+11 dit_charging= 1.480E+11 dvfb_model=-.8570 dvfb_meas=-.8570 dvfb_charging=-.4209
+ANTENNA zhong fit T_dit_eV=122.082 T_vfb_eV=286.040 E_th_eV=166.45 b_dit_per_eV= 9.3237E+09 b_vfb_V_per_eV=-6.1428E-03
+ANTENNA recipe blanket_dit_cm2= 8.1000E+11 ion_part= 6.6198E+11 blanket_dvfb_V=-.8570 charging_factor=.1663
+ANTENNA check net=1 gates=1 gate_area_um2= 6.30000E-02 diode_area_um2= 0.00000E+00 x=.4250 y=.0000
+ANTENNA check net=1 stage=poly kind=sidewall area_um2= 6.1560000E-01 ratio= 9.7714286E+00 limit= 5.0000000E+01 gate_um2= 6.30000E-02 diode_um2= 0.00000E+00 status=ok V_edge=3.561130 Q_edge= 2.10980E-03 V_ref_check_acoll_over_ag= 9.7714286E+00
+ANTENNA check net=1 stage=licon kind=surface area_um2= 2.8900000E-02 ratio= 4.5873016E-01 limit= 3.0000000E+00 gate_um2= 6.30000E-02 diode_um2= 0.00000E+00 status=ok V_edge=3.220487 Q_edge= 1.01068E-04 V_ref_check_acoll_over_ag= 4.5873016E-01
+ANTENNA check net=1 stage=li1 kind=sidewall area_um2= 1.3600000E-01 ratio= 2.1587302E+00 limit= 7.5000000E+01 gate_um2= 6.30000E-02 diode_um2= 0.00000E+00 status=ok V_edge=3.384781 Q_edge= 4.71128E-04 V_ref_check_acoll_over_ag= 2.1587302E+00
+ANTENNA check net=1 stage=mcon kind=surface area_um2= 2.8900000E-02 ratio= 4.5873016E-01 limit= 3.0000000E+00 gate_um2= 6.30000E-02 diode_um2= 0.00000E+00 status=ok V_edge=3.220487 Q_edge= 1.01068E-04 V_ref_check_acoll_over_ag= 4.5873016E-01
+ANTENNA check net=1 stage=met1 kind=sidewall area_um2= 3.6561600E+01 ratio= 5.8034286E+02 limit= 4.0000000E+02 gate_um2= 6.30000E-02 diode_um2= 0.00000E+00 status=VIOLATION V_edge=4.138754 Q_edge= 1.20440E-01 V_ref_check_acoll_over_ag= 5.8034286E+02
+ANTENNA check damage net=1 Qinj_C_cm2= 1.23223E-01 D= 2.51638E-01 site_r=1.000 Qinj_over_Qbd= 1.23223E-02 dVth_mV=2.52 rule_violation=T
+ANTENNA check net=2 gates=1 gate_area_um2= 6.30000E-02 diode_area_um2= 4.34700E-01 x=.4250 y=14.0000
+ANTENNA check net=2 stage=poly kind=sidewall area_um2= 6.1560000E-01 ratio= 9.7714286E+00 limit= 5.0000000E+01 gate_um2= 6.30000E-02 diode_um2= 0.00000E+00 status=ok V_edge=3.561130 Q_edge= 2.10980E-03 V_ref_check_acoll_over_ag= 9.7714286E+00
+ANTENNA check net=2 stage=licon kind=surface area_um2= 2.8900000E-02 ratio= 4.5873016E-01 limit= 3.0000000E+00 gate_um2= 6.30000E-02 diode_um2= 0.00000E+00 status=ok V_edge=3.220487 Q_edge= 1.01068E-04 V_ref_check_acoll_over_ag= 4.5873016E-01
+ANTENNA check net=2 stage=li1 kind=sidewall area_um2= 4.8700000E-01 ratio= 7.7301587E+00 limit= 4.5000000E+02 gate_um2= 6.30000E-02 diode_um2= 4.34700E-01 status=ok V_edge=.000003 Q_edge= 0.00000E+00 V_ref_check_acoll_over_ag= 7.7301587E+00
+ANTENNA check net=2 stage=mcon kind=surface area_um2= 2.8900000E-02 ratio= 4.5873016E-01 limit= 1.8000000E+01 gate_um2= 6.30000E-02 diode_um2= 4.34700E-01 status=ok V_edge=.000000 Q_edge= 0.00000E+00 V_ref_check_acoll_over_ag= 4.5873016E-01
+ANTENNA check net=2 stage=met1 kind=sidewall area_um2= 3.6561600E+01 ratio= 5.8034286E+02 limit= 1.3563400E+03 gate_um2= 6.30000E-02 diode_um2= 4.34700E-01 status=ok V_edge=.000201 Q_edge= 0.00000E+00 V_ref_check_acoll_over_ag= 5.8034286E+02
+ANTENNA check damage net=2 Qinj_C_cm2= 2.21087E-03 D= 4.51490E-03 site_r=1.000 Qinj_over_Qbd= 2.21087E-04 dVth_mV=.05 rule_violation=F
+ANTENNA check net=3 gates=1 gate_area_um2= 6.30000E-02 diode_area_um2= 0.00000E+00 x=.4250 y=28.0000
+ANTENNA check net=3 stage=poly kind=sidewall area_um2= 6.1560000E-01 ratio= 9.7714286E+00 limit= 5.0000000E+01 gate_um2= 6.30000E-02 diode_um2= 0.00000E+00 status=ok V_edge=3.561130 Q_edge= 2.10980E-03 V_ref_check_acoll_over_ag= 9.7714286E+00
+ANTENNA check net=3 stage=licon kind=surface area_um2= 2.8900000E-02 ratio= 4.5873016E-01 limit= 3.0000000E+00 gate_um2= 6.30000E-02 diode_um2= 0.00000E+00 status=ok V_edge=3.220487 Q_edge= 1.01068E-04 V_ref_check_acoll_over_ag= 4.5873016E-01
+ANTENNA check net=3 stage=li1 kind=sidewall area_um2= 1.3600000E-01 ratio= 2.1587302E+00 limit= 7.5000000E+01 gate_um2= 6.30000E-02 diode_um2= 0.00000E+00 status=ok V_edge=3.384781 Q_edge= 4.71128E-04 V_ref_check_acoll_over_ag= 2.1587302E+00
+ANTENNA check net=3 stage=mcon kind=surface area_um2= 2.8900000E-02 ratio= 4.5873016E-01 limit= 3.0000000E+00 gate_um2= 6.30000E-02 diode_um2= 0.00000E+00 status=ok V_edge=3.220487 Q_edge= 1.01068E-04 V_ref_check_acoll_over_ag= 4.5873016E-01
+ANTENNA check net=3 stage=met1 kind=sidewall area_um2= 5.6160000E-01 ratio= 8.9142857E+00 limit= 4.0000000E+02 gate_um2= 6.30000E-02 diode_um2= 0.00000E+00 status=ok V_edge=3.549909 Q_edge= 1.92608E-03 V_ref_check_acoll_over_ag= 8.9142857E+00
+ANTENNA check net=3 stage=via kind=surface area_um2= 2.2500000E-02 ratio= 3.5714286E-01 limit= 3.0000000E+00 gate_um2= 6.30000E-02 diode_um2= 0.00000E+00 status=ok V_edge=3.195360 Q_edge= 7.87968E-05 V_ref_check_acoll_over_ag= 3.5714286E-01
+ANTENNA check net=3 stage=met2 kind=sidewall area_um2= 1.4456160E+02 ratio= 2.2946286E+03 limit= 4.0000000E+02 gate_um2= 6.30000E-02 diode_um2= 0.00000E+00 status=VIOLATION V_edge=4.374790 Q_edge= 4.67515E-01 V_ref_check_acoll_over_ag= 2.2946286E+03
+ANTENNA check damage net=3 Qinj_C_cm2= 4.72303E-01 D= 9.64507E-01 site_r=1.000 Qinj_over_Qbd= 4.72303E-02 dVth_mV=9.65 rule_violation=T
+ANTENNA check net=4 gates=1 gate_area_um2= 6.30000E-02 diode_area_um2= 0.00000E+00 x=.4250 y=42.0000
+ANTENNA check net=4 stage=poly kind=sidewall area_um2= 6.1560000E-01 ratio= 9.7714286E+00 limit= 5.0000000E+01 gate_um2= 6.30000E-02 diode_um2= 0.00000E+00 status=ok V_edge=3.561130 Q_edge= 2.10980E-03 V_ref_check_acoll_over_ag= 9.7714286E+00
+ANTENNA check net=4 stage=licon kind=surface area_um2= 2.8900000E-02 ratio= 4.5873016E-01 limit= 3.0000000E+00 gate_um2= 6.30000E-02 diode_um2= 0.00000E+00 status=ok V_edge=3.220487 Q_edge= 1.01068E-04 V_ref_check_acoll_over_ag= 4.5873016E-01
+ANTENNA check net=4 stage=li1 kind=sidewall area_um2= 1.3600000E-01 ratio= 2.1587302E+00 limit= 7.5000000E+01 gate_um2= 6.30000E-02 diode_um2= 0.00000E+00 status=ok V_edge=3.384781 Q_edge= 4.71128E-04 V_ref_check_acoll_over_ag= 2.1587302E+00
+ANTENNA check net=4 stage=mcon kind=surface area_um2= 2.8900000E-02 ratio= 4.5873016E-01 limit= 3.0000000E+00 gate_um2= 6.30000E-02 diode_um2= 0.00000E+00 status=ok V_edge=3.220487 Q_edge= 1.01068E-04 V_ref_check_acoll_over_ag= 4.5873016E-01
+ANTENNA check net=4 stage=met1 kind=sidewall area_um2= 4.1616000E+00 ratio= 6.6057143E+01 limit= 4.0000000E+02 gate_um2= 6.30000E-02 diode_um2= 0.00000E+00 status=ok V_edge=3.811049 Q_edge= 1.40330E-02 V_ref_check_acoll_over_ag= 6.6057143E+01
+ANTENNA check damage net=4 Qinj_C_cm2= 1.68160E-02 D= 3.43406E-02 site_r=1.000 Qinj_over_Qbd= 1.68160E-03 dVth_mV=.34 rule_violation=F
+ANTENNA check net=5 gates=1 gate_area_um2= 6.30000E-02 diode_area_um2= 0.00000E+00 x=.4250 y=56.0000
+ANTENNA check net=5 stage=poly kind=sidewall area_um2= 1.1415600E+01 ratio= 1.8120000E+02 limit= 5.0000000E+01 gate_um2= 6.30000E-02 diode_um2= 0.00000E+00 status=VIOLATION V_edge=3.956889 Q_edge= 3.81071E-02 V_ref_check_acoll_over_ag= 1.8120000E+02
+ANTENNA check damage net=5 Qinj_C_cm2= 3.81071E-02 D= 7.78197E-02 site_r=1.000 Qinj_over_Qbd= 3.81071E-03 dVth_mV=.78 rule_violation=T
+ANTENNA check net=6 gates=1 gate_area_um2= 6.30000E-02 diode_area_um2= 0.00000E+00 x=.4250 y=70.0000
+ANTENNA check net=6 stage=poly kind=sidewall area_um2= 6.1560000E-01 ratio= 9.7714286E+00 limit= 5.0000000E+01 gate_um2= 6.30000E-02 diode_um2= 0.00000E+00 status=ok V_edge=3.561130 Q_edge= 2.10980E-03 V_ref_check_acoll_over_ag= 9.7714286E+00
+ANTENNA check net=6 stage=licon kind=surface area_um2= 2.8900000E-02 ratio= 4.5873016E-01 limit= 3.0000000E+00 gate_um2= 6.30000E-02 diode_um2= 0.00000E+00 status=ok V_edge=3.220487 Q_edge= 1.01068E-04 V_ref_check_acoll_over_ag= 4.5873016E-01
+ANTENNA check net=6 stage=li1 kind=sidewall area_um2= 8.1360000E+00 ratio= 1.2914286E+02 limit= 7.5000000E+01 gate_um2= 6.30000E-02 diode_um2= 0.00000E+00 status=VIOLATION V_edge=3.906777 Q_edge= 2.72550E-02 V_ref_check_acoll_over_ag= 1.2914286E+02
+ANTENNA check damage net=6 Qinj_C_cm2= 2.94659E-02 D= 6.01733E-02 site_r=1.000 Qinj_over_Qbd= 2.94659E-03 dVth_mV=.60 rule_violation=T
+ANTENNA check net=7 gates=2 gate_area_um2= 1.26000E-01 diode_area_um2= 0.00000E+00 x=.4250 y=84.0000
+ANTENNA check net=7 stage=poly kind=sidewall area_um2= 6.1560000E-01 ratio= 9.7714286E+00 limit= 5.0000000E+01 gate_um2= 6.30000E-02 diode_um2= 0.00000E+00 status=ok V_edge=3.561130 Q_edge= 2.10980E-03 V_ref_check_acoll_over_ag= 9.7714286E+00
+ANTENNA check net=7 stage=poly kind=sidewall area_um2= 6.1560000E-01 ratio= 9.7714286E+00 limit= 5.0000000E+01 gate_um2= 6.30000E-02 diode_um2= 0.00000E+00 status=ok V_edge=3.561130 Q_edge= 2.10980E-03 V_ref_check_acoll_over_ag= 9.7714286E+00
+ANTENNA check net=7 stage=licon kind=surface area_um2= 2.8900000E-02 ratio= 4.5873016E-01 limit= 3.0000000E+00 gate_um2= 6.30000E-02 diode_um2= 0.00000E+00 status=ok V_edge=3.220487 Q_edge= 1.01068E-04 V_ref_check_acoll_over_ag= 4.5873016E-01
+ANTENNA check net=7 stage=licon kind=surface area_um2= 2.8900000E-02 ratio= 4.5873016E-01 limit= 3.0000000E+00 gate_um2= 6.30000E-02 diode_um2= 0.00000E+00 status=ok V_edge=3.220487 Q_edge= 1.01068E-04 V_ref_check_acoll_over_ag= 4.5873016E-01
+ANTENNA check net=7 stage=li1 kind=sidewall area_um2= 1.3600000E-01 ratio= 2.1587302E+00 limit= 7.5000000E+01 gate_um2= 6.30000E-02 diode_um2= 0.00000E+00 status=ok V_edge=3.384781 Q_edge= 4.71128E-04 V_ref_check_acoll_over_ag= 2.1587302E+00
+ANTENNA check net=7 stage=li1 kind=sidewall area_um2= 1.3600000E-01 ratio= 2.1587302E+00 limit= 7.5000000E+01 gate_um2= 6.30000E-02 diode_um2= 0.00000E+00 status=ok V_edge=3.384781 Q_edge= 4.71128E-04 V_ref_check_acoll_over_ag= 2.1587302E+00
+ANTENNA check net=7 stage=mcon kind=surface area_um2= 2.8900000E-02 ratio= 4.5873016E-01 limit= 3.0000000E+00 gate_um2= 6.30000E-02 diode_um2= 0.00000E+00 status=ok V_edge=3.220487 Q_edge= 1.01068E-04 V_ref_check_acoll_over_ag= 4.5873016E-01
+ANTENNA check net=7 stage=mcon kind=surface area_um2= 2.8900000E-02 ratio= 4.5873016E-01 limit= 3.0000000E+00 gate_um2= 6.30000E-02 diode_um2= 0.00000E+00 status=ok V_edge=3.220487 Q_edge= 1.01068E-04 V_ref_check_acoll_over_ag= 4.5873016E-01
+ANTENNA check net=7 stage=met1 kind=sidewall area_um2= 3.7022400E+01 ratio= 2.9382857E+02 limit= 4.0000000E+02 gate_um2= 1.26000E-01 diode_um2= 0.00000E+00 status=ok V_edge=4.030550 Q_edge= 6.14680E-02 V_ref_check_acoll_over_ag= 2.9382857E+02
+ANTENNA check damage net=7 Qinj_C_cm2= 6.42510E-02 D= 1.31209E-01 site_r=1.000 Qinj_over_Qbd= 6.42510E-03 dVth_mV=1.31 rule_violation=F
+ANTENNA check net=8 gates=1 gate_area_um2= 6.30000E-02 diode_area_um2= 0.00000E+00 x=.4250 y=98.0000
+ANTENNA check net=8 stage=poly kind=sidewall area_um2= 6.1560000E-01 ratio= 9.7714286E+00 limit= 5.0000000E+01 gate_um2= 6.30000E-02 diode_um2= 0.00000E+00 status=ok V_edge=3.561130 Q_edge= 2.10980E-03 V_ref_check_acoll_over_ag= 9.7714286E+00
+ANTENNA check net=8 stage=licon kind=surface area_um2= 2.8900000E-02 ratio= 4.5873016E-01 limit= 3.0000000E+00 gate_um2= 6.30000E-02 diode_um2= 0.00000E+00 status=ok V_edge=3.220487 Q_edge= 1.01068E-04 V_ref_check_acoll_over_ag= 4.5873016E-01
+ANTENNA check net=8 stage=li1 kind=sidewall area_um2= 6.6800000E-01 ratio= 1.0603175E+01 limit= 7.5000000E+01 gate_um2= 6.30000E-02 diode_um2= 0.00000E+00 status=ok V_edge=3.571172 Q_edge= 2.28795E-03 V_ref_check_acoll_over_ag= 1.0603175E+01
+ANTENNA check net=8 stage=mcon kind=surface area_um2= 2.3120000E-01 ratio= 3.6698413E+00 limit= 3.0000000E+00 gate_um2= 6.30000E-02 diode_um2= 0.00000E+00 status=VIOLATION V_edge=3.444817 Q_edge= 7.98052E-04 V_ref_check_acoll_over_ag= 3.6698413E+00
+ANTENNA check net=8 stage=met1 kind=sidewall area_um2= 2.4336000E+00 ratio= 3.8628571E+01 limit= 4.0000000E+02 gate_um2= 6.30000E-02 diode_um2= 0.00000E+00 status=ok V_edge=3.737586 Q_edge= 8.24651E-03 V_ref_check_acoll_over_ag= 3.8628571E+01
+ANTENNA check damage net=8 Qinj_C_cm2= 1.35434E-02 D= 2.76574E-02 site_r=1.000 Qinj_over_Qbd= 1.35434E-03 dVth_mV=.28 rule_violation=T
+ANTENNA check net=9 gates=1 gate_area_um2= 6.30000E-02 diode_area_um2= 0.00000E+00 x=-1.5750 y=112.0000
+ANTENNA check net=9 stage=poly kind=sidewall area_um2= 2.9880000E-01 ratio= 4.7428571E+00 limit= 5.0000000E+01 gate_um2= 6.30000E-02 diode_um2= 0.00000E+00 status=ok V_edge=3.474573 Q_edge= 1.02954E-03 V_ref_check_acoll_over_ag= 4.7428571E+00
+ANTENNA check damage net=9 Qinj_C_cm2= 1.02954E-03 D= 2.10245E-03 site_r=1.000 Qinj_over_Qbd= 1.02954E-04 dVth_mV=.02 rule_violation=F
+ANTENNA check net=10 gates=1 gate_area_um2= 6.30000E-02 diode_area_um2= 1.78500E-01 x=.4250 y=112.0000
+ANTENNA check net=10 stage=poly kind=sidewall area_um2= 6.1560000E-01 ratio= 9.7714286E+00 limit= 5.0000000E+01 gate_um2= 6.30000E-02 diode_um2= 0.00000E+00 status=ok V_edge=3.561130 Q_edge= 2.10980E-03 V_ref_check_acoll_over_ag= 9.7714286E+00
+ANTENNA check net=10 stage=licon kind=surface area_um2= 2.8900000E-02 ratio= 4.5873016E-01 limit= 3.0000000E+00 gate_um2= 6.30000E-02 diode_um2= 0.00000E+00 status=ok V_edge=3.220487 Q_edge= 1.01068E-04 V_ref_check_acoll_over_ag= 4.5873016E-01
+ANTENNA check net=10 stage=li1 kind=sidewall area_um2= 6.5000000E-01 ratio= 1.0317460E+01 limit= 4.5000000E+02 gate_um2= 6.30000E-02 diode_um2= 1.78500E-01 status=ok V_edge=.000009 Q_edge= 0.00000E+00 V_ref_check_acoll_over_ag= 1.0317460E+01
+ANTENNA check net=10 stage=mcon kind=surface area_um2= 2.8900000E-02 ratio= 4.5873016E-01 limit= 1.8000000E+01 gate_um2= 6.30000E-02 diode_um2= 1.78500E-01 status=ok V_edge=.000000 Q_edge= 0.00000E+00 V_ref_check_acoll_over_ag= 4.5873016E-01
+ANTENNA check net=10 stage=met1 kind=sidewall area_um2= 3.6561600E+01 ratio= 5.8034286E+02 limit= 7.9270000E+02 gate_um2= 6.30000E-02 diode_um2= 1.78500E-01 status=ok V_edge=.000492 Q_edge= 0.00000E+00 V_ref_check_acoll_over_ag= 5.8034286E+02
+ANTENNA check damage net=10 Qinj_C_cm2= 2.21087E-03 D= 4.51490E-03 site_r=1.000 Qinj_over_Qbd= 2.21087E-04 dVth_mV=.05 rule_violation=F
+ANTENNA check net=11 gates=1 gate_area_um2= 6.30000E-02 diode_area_um2= 0.00000E+00 x=.4250 y=126.0000
+ANTENNA check net=11 stage=poly kind=sidewall area_um2= 6.1560000E-01 ratio= 9.7714286E+00 limit= 5.0000000E+01 gate_um2= 6.30000E-02 diode_um2= 0.00000E+00 status=ok V_edge=9.354987 Q_edge= 3.92722E-04 V_ref_check_acoll_over_ag= 9.7714286E+00
+ANTENNA check net=11 stage=licon kind=surface area_um2= 2.8900000E-02 ratio= 4.5873016E-01 limit= 3.0000000E+00 gate_um2= 6.30000E-02 diode_um2= 0.00000E+00 status=ok V_edge=8.665033 Q_edge= 3.51297E-05 V_ref_check_acoll_over_ag= 4.5873016E-01
+ANTENNA check net=11 stage=li1 kind=sidewall area_um2= 1.3600000E-01 ratio= 2.1587302E+00 limit= 7.5000000E+01 gate_um2= 6.30000E-02 diode_um2= 0.00000E+00 status=ok V_edge=9.018928 Q_edge= 1.26716E-04 V_ref_check_acoll_over_ag= 2.1587302E+00
+ANTENNA check net=11 stage=mcon kind=surface area_um2= 2.8900000E-02 ratio= 4.5873016E-01 limit= 3.0000000E+00 gate_um2= 6.30000E-02 diode_um2= 0.00000E+00 status=ok V_edge=8.665033 Q_edge= 3.51297E-05 V_ref_check_acoll_over_ag= 4.5873016E-01
+ANTENNA check net=11 stage=met1 kind=sidewall area_um2= 3.6561600E+01 ratio= 5.8034286E+02 limit= 4.0000000E+02 gate_um2= 6.30000E-02 diode_um2= 0.00000E+00 status=VIOLATION V_edge=9.939426 Q_edge= 2.35391E-03 V_ref_check_acoll_over_ag= 5.8034286E+02
+ANTENNA check damage net=11 Qinj_C_cm2= 2.94361E-03 D= 1.67142E-02 site_r=1.000 Qinj_over_Qbd= 2.94361E-04 dVth_mV=.17 rule_violation=T
+ANTENNA check rank (physics D, worst site) vs rule:
+ANTENNA check rank=1 net=3 D= 9.64507E-01 damaged=F rule_violation=T
+ANTENNA check rank=2 net=1 D= 2.51638E-01 damaged=F rule_violation=T
+ANTENNA check rank=3 net=7 D= 1.31209E-01 damaged=F rule_violation=F
+ANTENNA check rank=4 net=5 D= 7.78197E-02 damaged=F rule_violation=T
+ANTENNA check rank=5 net=6 D= 6.01733E-02 damaged=F rule_violation=T
+ANTENNA check rank=6 net=4 D= 3.43406E-02 damaged=F rule_violation=F
+ANTENNA check rank=7 net=8 D= 2.76574E-02 damaged=F rule_violation=T
+ANTENNA check rank=8 net=11 D= 1.67142E-02 damaged=F rule_violation=T
+ANTENNA check rank=9 net=2 D= 4.51490E-03 damaged=F rule_violation=F
+ANTENNA check rank=10 net=10 D= 4.51490E-03 damaged=F rule_violation=F
+ANTENNA check rank=11 net=9 D= 2.10245E-03 damaged=F rule_violation=F
+ANTENNA check summary nets=11 gates=12 violations=6 violating_nets=6 damaged_nets=0 agree=5
+ANTENNA result violations_before=6 violations_after=6 damaged_before=0 damaged_after=0 maxD_before= 9.64507E-01 maxD_after= 9.64507E-01 time=.243
+ANTENNA line=19 design=d1 unit_um= 1.00000E-03
+ANTENNA layers diff=37 poly=24 licon=12 li1=12 mcon=16 met1=15 via=1 met2=2 via2=0 met3=0 via3=0 met4=0 via4=0 met5=0 hvi=1
+ANTENNA recipe icp_W=800.0 bias_W=.0 vdc_V=16.0 te_eV=4.00 ne_m3= 1.0000E+17 mion_amu=35.0 Ji_A_m2= 3.24539E+01 f_e=1.000 Vp_V=34.45 Eion_eV=18.45 T_h_eV=122.08
+ANTENNA pidparams jc_ref= 1.6226948E+00 voc=10.0000 te=4.0000 tox=4.1000 thick_tox=11.4000 fn_a= 1.2500000E-06 fn_b= 2.3300000E+10 jph= 2.6932609E+03 js= 1.0000000E+00 toe=10.0000 vref=4.3833
+ANTENNA calibration qcrit_C_cm2= 4.8968380E-01 imb_c=.0500 imb_e=.0500 fe=1.0000 ji= 3.2453897E+01 vt= 2.5850000E-02
+ANTENNA zhong sample=2 bias_W=0. vdc=16. Eion=18.5 dit_model= 8.900E+11 dit_meas= 8.900E+11 dit_charging= 8.900E+11 dvfb_model=-.9050 dvfb_meas=-.9050 dvfb_charging=-.9050
+ANTENNA zhong sample=3 bias_W=10. vdc=-70. Eion=104.5 dit_model= 4.400E+11 dit_meas= 4.400E+11 dit_charging= 4.400E+11 dvfb_model=-.6700 dvfb_meas=-.6700 dvfb_charging=-.6700
+ANTENNA zhong sample=4 bias_W=15. vdc=-132. Eion=166.5 dit_model= 2.648E+11 dit_meas= 2.400E+11 dit_charging= 2.648E+11 dvfb_model=-.5394 dvfb_meas=-.5700 dvfb_charging=-.5394
+ANTENNA zhong sample=5 bias_W=35. vdc=-203. Eion=237.5 dit_model= 8.100E+11 dit_meas= 8.100E+11 dit_charging= 1.480E+11 dvfb_model=-.8570 dvfb_meas=-.8570 dvfb_charging=-.4209
+ANTENNA zhong fit T_dit_eV=122.082 T_vfb_eV=286.040 E_th_eV=166.45 b_dit_per_eV= 9.3237E+09 b_vfb_V_per_eV=-6.1428E-03
+ANTENNA recipe blanket_dit_cm2= 8.9000E+11 ion_part= 0.0000E+00 blanket_dvfb_V=-.9050 charging_factor=1.0000
+ANTENNA check net=1 gates=1 gate_area_um2= 6.30000E-02 diode_area_um2= 0.00000E+00 x=.4250 y=.0000
+ANTENNA check net=1 stage=poly kind=sidewall area_um2= 6.1560000E-01 ratio= 9.7714286E+00 limit= 5.0000000E+01 gate_um2= 6.30000E-02 diode_um2= 0.00000E+00 status=ok V_edge=3.794772 Q_edge= 1.24950E-02 V_ref_check_acoll_over_ag= 9.7714286E+00
+ANTENNA check net=1 stage=licon kind=surface area_um2= 2.8900000E-02 ratio= 4.5873016E-01 limit= 3.0000000E+00 gate_um2= 6.30000E-02 diode_um2= 0.00000E+00 status=ok V_edge=3.412258 Q_edge= 6.00982E-04 V_ref_check_acoll_over_ag= 4.5873016E-01
+ANTENNA check net=1 stage=li1 kind=sidewall area_um2= 1.3600000E-01 ratio= 2.1587302E+00 limit= 7.5000000E+01 gate_um2= 6.30000E-02 diode_um2= 0.00000E+00 status=ok V_edge=3.596267 Q_edge= 2.79638E-03 V_ref_check_acoll_over_ag= 2.1587302E+00
+ANTENNA check net=1 stage=mcon kind=surface area_um2= 2.8900000E-02 ratio= 4.5873016E-01 limit= 3.0000000E+00 gate_um2= 6.30000E-02 diode_um2= 0.00000E+00 status=ok V_edge=3.412258 Q_edge= 6.00982E-04 V_ref_check_acoll_over_ag= 4.5873016E-01
+ANTENNA check net=1 stage=met1 kind=sidewall area_um2= 3.6561600E+01 ratio= 5.8034286E+02 limit= 4.0000000E+02 gate_um2= 6.30000E-02 diode_um2= 0.00000E+00 status=VIOLATION V_edge=4.451838 Q_edge= 7.06465E-01 V_ref_check_acoll_over_ag= 5.8034286E+02
+ANTENNA check damage net=1 Qinj_C_cm2= 7.22958E-01 D= 1.47638E+00 site_r=.000 Qinj_over_Qbd= 7.22958E-02 dVth_mV=14.76 rule_violation=T
+ANTENNA check net=2 gates=1 gate_area_um2= 6.30000E-02 diode_area_um2= 4.34700E-01 x=.4250 y=14.0000
+ANTENNA check net=2 stage=poly kind=sidewall area_um2= 6.1560000E-01 ratio= 9.7714286E+00 limit= 5.0000000E+01 gate_um2= 6.30000E-02 diode_um2= 0.00000E+00 status=ok V_edge=3.794772 Q_edge= 1.24950E-02 V_ref_check_acoll_over_ag= 9.7714286E+00
+ANTENNA check net=2 stage=licon kind=surface area_um2= 2.8900000E-02 ratio= 4.5873016E-01 limit= 3.0000000E+00 gate_um2= 6.30000E-02 diode_um2= 0.00000E+00 status=ok V_edge=3.412258 Q_edge= 6.00982E-04 V_ref_check_acoll_over_ag= 4.5873016E-01
+ANTENNA check net=2 stage=li1 kind=sidewall area_um2= 4.8700000E-01 ratio= 7.7301587E+00 limit= 4.5000000E+02 gate_um2= 6.30000E-02 diode_um2= 4.34700E-01 status=ok V_edge=.000016 Q_edge= 0.00000E+00 V_ref_check_acoll_over_ag= 7.7301587E+00
+ANTENNA check net=2 stage=mcon kind=surface area_um2= 2.8900000E-02 ratio= 4.5873016E-01 limit= 1.8000000E+01 gate_um2= 6.30000E-02 diode_um2= 4.34700E-01 status=ok V_edge=.000001 Q_edge= 0.00000E+00 V_ref_check_acoll_over_ag= 4.5873016E-01
+ANTENNA check net=2 stage=met1 kind=sidewall area_um2= 3.6561600E+01 ratio= 5.8034286E+02 limit= 1.3563400E+03 gate_um2= 6.30000E-02 diode_um2= 4.34700E-01 status=ok V_edge=.001231 Q_edge= 0.00000E+00 V_ref_check_acoll_over_ag= 5.8034286E+02
+ANTENNA check damage net=2 Qinj_C_cm2= 1.30960E-02 D= 2.67438E-02 site_r=.000 Qinj_over_Qbd= 1.30960E-03 dVth_mV=.27 rule_violation=F
+ANTENNA check net=3 gates=1 gate_area_um2= 6.30000E-02 diode_area_um2= 0.00000E+00 x=.4250 y=28.0000
+ANTENNA check net=3 stage=poly kind=sidewall area_um2= 6.1560000E-01 ratio= 9.7714286E+00 limit= 5.0000000E+01 gate_um2= 6.30000E-02 diode_um2= 0.00000E+00 status=ok V_edge=3.794772 Q_edge= 1.24950E-02 V_ref_check_acoll_over_ag= 9.7714286E+00
+ANTENNA check net=3 stage=licon kind=surface area_um2= 2.8900000E-02 ratio= 4.5873016E-01 limit= 3.0000000E+00 gate_um2= 6.30000E-02 diode_um2= 0.00000E+00 status=ok V_edge=3.412258 Q_edge= 6.00982E-04 V_ref_check_acoll_over_ag= 4.5873016E-01
+ANTENNA check net=3 stage=li1 kind=sidewall area_um2= 1.3600000E-01 ratio= 2.1587302E+00 limit= 7.5000000E+01 gate_um2= 6.30000E-02 diode_um2= 0.00000E+00 status=ok V_edge=3.596267 Q_edge= 2.79638E-03 V_ref_check_acoll_over_ag= 2.1587302E+00
+ANTENNA check net=3 stage=mcon kind=surface area_um2= 2.8900000E-02 ratio= 4.5873016E-01 limit= 3.0000000E+00 gate_um2= 6.30000E-02 diode_um2= 0.00000E+00 status=ok V_edge=3.412258 Q_edge= 6.00982E-04 V_ref_check_acoll_over_ag= 4.5873016E-01
+ANTENNA check net=3 stage=met1 kind=sidewall area_um2= 5.6160000E-01 ratio= 8.9142857E+00 limit= 4.0000000E+02 gate_um2= 6.30000E-02 diode_um2= 0.00000E+00 status=ok V_edge=3.782111 Q_edge= 1.14087E-02 V_ref_check_acoll_over_ag= 8.9142857E+00
+ANTENNA check net=3 stage=via kind=surface area_um2= 2.2500000E-02 ratio= 3.5714286E-01 limit= 3.0000000E+00 gate_um2= 6.30000E-02 diode_um2= 0.00000E+00 status=ok V_edge=3.384196 Q_edge= 4.68673E-04 V_ref_check_acoll_over_ag= 3.5714286E-01
+ANTENNA check net=3 stage=met2 kind=sidewall area_um2= 1.4456160E+02 ratio= 2.2946286E+03 limit= 4.0000000E+02 gate_um2= 6.30000E-02 diode_um2= 0.00000E+00 status=VIOLATION V_edge=4.723171 Q_edge= 2.72802E+00 V_ref_check_acoll_over_ag= 2.2946286E+03
+ANTENNA check damage net=3 Qinj_C_cm2= 2.75639E+00 D= 5.62892E+00 site_r=.000 Qinj_over_Qbd= 2.75639E-01 dVth_mV=56.29 rule_violation=T
+ANTENNA check net=4 gates=1 gate_area_um2= 6.30000E-02 diode_area_um2= 0.00000E+00 x=.4250 y=42.0000
+ANTENNA check net=4 stage=poly kind=sidewall area_um2= 6.1560000E-01 ratio= 9.7714286E+00 limit= 5.0000000E+01 gate_um2= 6.30000E-02 diode_um2= 0.00000E+00 status=ok V_edge=3.794772 Q_edge= 1.24950E-02 V_ref_check_acoll_over_ag= 9.7714286E+00
+ANTENNA check net=4 stage=licon kind=surface area_um2= 2.8900000E-02 ratio= 4.5873016E-01 limit= 3.0000000E+00 gate_um2= 6.30000E-02 diode_um2= 0.00000E+00 status=ok V_edge=3.412258 Q_edge= 6.00982E-04 V_ref_check_acoll_over_ag= 4.5873016E-01
+ANTENNA check net=4 stage=li1 kind=sidewall area_um2= 1.3600000E-01 ratio= 2.1587302E+00 limit= 7.5000000E+01 gate_um2= 6.30000E-02 diode_um2= 0.00000E+00 status=ok V_edge=3.596267 Q_edge= 2.79638E-03 V_ref_check_acoll_over_ag= 2.1587302E+00
+ANTENNA check net=4 stage=mcon kind=surface area_um2= 2.8900000E-02 ratio= 4.5873016E-01 limit= 3.0000000E+00 gate_um2= 6.30000E-02 diode_um2= 0.00000E+00 status=ok V_edge=3.412258 Q_edge= 6.00982E-04 V_ref_check_acoll_over_ag= 4.5873016E-01
+ANTENNA check net=4 stage=met1 kind=sidewall area_um2= 4.1616000E+00 ratio= 6.6057143E+01 limit= 4.0000000E+02 gate_um2= 6.30000E-02 diode_um2= 0.00000E+00 status=ok V_edge=4.077802 Q_edge= 8.28034E-02 V_ref_check_acoll_over_ag= 6.6057143E+01
+ANTENNA check damage net=4 Qinj_C_cm2= 9.92968E-02 D= 2.02777E-01 site_r=.000 Qinj_over_Qbd= 9.92968E-03 dVth_mV=2.03 rule_violation=F
+ANTENNA check net=5 gates=1 gate_area_um2= 6.30000E-02 diode_area_um2= 0.00000E+00 x=.4250 y=56.0000
+ANTENNA check net=5 stage=poly kind=sidewall area_um2= 1.1415600E+01 ratio= 1.8120000E+02 limit= 5.0000000E+01 gate_um2= 6.30000E-02 diode_um2= 0.00000E+00 status=VIOLATION V_edge=4.243863 Q_edge= 2.24301E-01 V_ref_check_acoll_over_ag= 1.8120000E+02
+ANTENNA check damage net=5 Qinj_C_cm2= 2.24301E-01 D= 4.58052E-01 site_r=.000 Qinj_over_Qbd= 2.24301E-02 dVth_mV=4.58 rule_violation=T
+ANTENNA check net=6 gates=1 gate_area_um2= 6.30000E-02 diode_area_um2= 0.00000E+00 x=.4250 y=70.0000
+ANTENNA check net=6 stage=poly kind=sidewall area_um2= 6.1560000E-01 ratio= 9.7714286E+00 limit= 5.0000000E+01 gate_um2= 6.30000E-02 diode_um2= 0.00000E+00 status=ok V_edge=3.794772 Q_edge= 1.24950E-02 V_ref_check_acoll_over_ag= 9.7714286E+00
+ANTENNA check net=6 stage=licon kind=surface area_um2= 2.8900000E-02 ratio= 4.5873016E-01 limit= 3.0000000E+00 gate_um2= 6.30000E-02 diode_um2= 0.00000E+00 status=ok V_edge=3.412258 Q_edge= 6.00982E-04 V_ref_check_acoll_over_ag= 4.5873016E-01
+ANTENNA check net=6 stage=li1 kind=sidewall area_um2= 8.1360000E+00 ratio= 1.2914286E+02 limit= 7.5000000E+01 gate_um2= 6.30000E-02 diode_um2= 0.00000E+00 status=VIOLATION V_edge=4.186731 Q_edge= 1.60566E-01 V_ref_check_acoll_over_ag= 1.2914286E+02
+ANTENNA check damage net=6 Qinj_C_cm2= 1.73662E-01 D= 3.54641E-01 site_r=.000 Qinj_over_Qbd= 1.73662E-02 dVth_mV=3.55 rule_violation=T
+ANTENNA check net=7 gates=2 gate_area_um2= 1.26000E-01 diode_area_um2= 0.00000E+00 x=.4250 y=84.0000
+ANTENNA check net=7 stage=poly kind=sidewall area_um2= 6.1560000E-01 ratio= 9.7714286E+00 limit= 5.0000000E+01 gate_um2= 6.30000E-02 diode_um2= 0.00000E+00 status=ok V_edge=3.794772 Q_edge= 1.24950E-02 V_ref_check_acoll_over_ag= 9.7714286E+00
+ANTENNA check net=7 stage=poly kind=sidewall area_um2= 6.1560000E-01 ratio= 9.7714286E+00 limit= 5.0000000E+01 gate_um2= 6.30000E-02 diode_um2= 0.00000E+00 status=ok V_edge=3.794772 Q_edge= 1.24950E-02 V_ref_check_acoll_over_ag= 9.7714286E+00
+ANTENNA check net=7 stage=licon kind=surface area_um2= 2.8900000E-02 ratio= 4.5873016E-01 limit= 3.0000000E+00 gate_um2= 6.30000E-02 diode_um2= 0.00000E+00 status=ok V_edge=3.412258 Q_edge= 6.00982E-04 V_ref_check_acoll_over_ag= 4.5873016E-01
+ANTENNA check net=7 stage=licon kind=surface area_um2= 2.8900000E-02 ratio= 4.5873016E-01 limit= 3.0000000E+00 gate_um2= 6.30000E-02 diode_um2= 0.00000E+00 status=ok V_edge=3.412258 Q_edge= 6.00982E-04 V_ref_check_acoll_over_ag= 4.5873016E-01
+ANTENNA check net=7 stage=li1 kind=sidewall area_um2= 1.3600000E-01 ratio= 2.1587302E+00 limit= 7.5000000E+01 gate_um2= 6.30000E-02 diode_um2= 0.00000E+00 status=ok V_edge=3.596267 Q_edge= 2.79638E-03 V_ref_check_acoll_over_ag= 2.1587302E+00
+ANTENNA check net=7 stage=li1 kind=sidewall area_um2= 1.3600000E-01 ratio= 2.1587302E+00 limit= 7.5000000E+01 gate_um2= 6.30000E-02 diode_um2= 0.00000E+00 status=ok V_edge=3.596267 Q_edge= 2.79638E-03 V_ref_check_acoll_over_ag= 2.1587302E+00
+ANTENNA check net=7 stage=mcon kind=surface area_um2= 2.8900000E-02 ratio= 4.5873016E-01 limit= 3.0000000E+00 gate_um2= 6.30000E-02 diode_um2= 0.00000E+00 status=ok V_edge=3.412258 Q_edge= 6.00982E-04 V_ref_check_acoll_over_ag= 4.5873016E-01
+ANTENNA check net=7 stage=mcon kind=surface area_um2= 2.8900000E-02 ratio= 4.5873016E-01 limit= 3.0000000E+00 gate_um2= 6.30000E-02 diode_um2= 0.00000E+00 status=ok V_edge=3.412258 Q_edge= 6.00982E-04 V_ref_check_acoll_over_ag= 4.5873016E-01
+ANTENNA check net=7 stage=met1 kind=sidewall area_um2= 3.7022400E+01 ratio= 2.9382857E+02 limit= 4.0000000E+02 gate_um2= 1.26000E-01 diode_um2= 0.00000E+00 status=ok V_edge=4.327982 Q_edge= 3.61316E-01 V_ref_check_acoll_over_ag= 2.9382857E+02
+ANTENNA check damage net=7 Qinj_C_cm2= 3.77809E-01 D= 7.71538E-01 site_r=.000 Qinj_over_Qbd= 3.77809E-02 dVth_mV=7.72 rule_violation=F
+ANTENNA check net=8 gates=1 gate_area_um2= 6.30000E-02 diode_area_um2= 0.00000E+00 x=.4250 y=98.0000
+ANTENNA check net=8 stage=poly kind=sidewall area_um2= 6.1560000E-01 ratio= 9.7714286E+00 limit= 5.0000000E+01 gate_um2= 6.30000E-02 diode_um2= 0.00000E+00 status=ok V_edge=3.794772 Q_edge= 1.24950E-02 V_ref_check_acoll_over_ag= 9.7714286E+00
+ANTENNA check net=8 stage=licon kind=surface area_um2= 2.8900000E-02 ratio= 4.5873016E-01 limit= 3.0000000E+00 gate_um2= 6.30000E-02 diode_um2= 0.00000E+00 status=ok V_edge=3.412258 Q_edge= 6.00982E-04 V_ref_check_acoll_over_ag= 4.5873016E-01
+ANTENNA check net=8 stage=li1 kind=sidewall area_um2= 6.6800000E-01 ratio= 1.0603175E+01 limit= 7.5000000E+01 gate_um2= 6.30000E-02 diode_um2= 0.00000E+00 status=ok V_edge=3.806106 Q_edge= 1.35483E-02 V_ref_check_acoll_over_ag= 1.0603175E+01
+ANTENNA check net=8 stage=mcon kind=surface area_um2= 2.3120000E-01 ratio= 3.6698413E+00 limit= 3.0000000E+00 gate_um2= 6.30000E-02 diode_um2= 0.00000E+00 status=VIOLATION V_edge=3.663732 Q_edge= 4.73342E-03 V_ref_check_acoll_over_ag= 3.6698413E+00
+ANTENNA check net=8 stage=met1 kind=sidewall area_um2= 2.4336000E+00 ratio= 3.8628571E+01 limit= 4.0000000E+02 gate_um2= 6.30000E-02 diode_um2= 0.00000E+00 status=ok V_edge=3.994401 Q_edge= 4.87156E-02 V_ref_check_acoll_over_ag= 3.8628571E+01
+ANTENNA check damage net=8 Qinj_C_cm2= 8.00933E-02 D= 1.63561E-01 site_r=.000 Qinj_over_Qbd= 8.00933E-03 dVth_mV=1.64 rule_violation=T
+ANTENNA check net=9 gates=1 gate_area_um2= 6.30000E-02 diode_area_um2= 0.00000E+00 x=-1.5750 y=112.0000
+ANTENNA check net=9 stage=poly kind=sidewall area_um2= 2.9880000E-01 ratio= 4.7428571E+00 limit= 5.0000000E+01 gate_um2= 6.30000E-02 diode_um2= 0.00000E+00 status=ok V_edge=3.697213 Q_edge= 6.10415E-03 V_ref_check_acoll_over_ag= 4.7428571E+00
+ANTENNA check damage net=9 Qinj_C_cm2= 6.10415E-03 D= 1.24655E-02 site_r=.000 Qinj_over_Qbd= 6.10415E-04 dVth_mV=.12 rule_violation=F
+ANTENNA check net=10 gates=1 gate_area_um2= 6.30000E-02 diode_area_um2= 1.78500E-01 x=.4250 y=112.0000
+ANTENNA check net=10 stage=poly kind=sidewall area_um2= 6.1560000E-01 ratio= 9.7714286E+00 limit= 5.0000000E+01 gate_um2= 6.30000E-02 diode_um2= 0.00000E+00 status=ok V_edge=3.794772 Q_edge= 1.24950E-02 V_ref_check_acoll_over_ag= 9.7714286E+00
+ANTENNA check net=10 stage=licon kind=surface area_um2= 2.8900000E-02 ratio= 4.5873016E-01 limit= 3.0000000E+00 gate_um2= 6.30000E-02 diode_um2= 0.00000E+00 status=ok V_edge=3.412258 Q_edge= 6.00982E-04 V_ref_check_acoll_over_ag= 4.5873016E-01
+ANTENNA check net=10 stage=li1 kind=sidewall area_um2= 6.5000000E-01 ratio= 1.0317460E+01 limit= 4.5000000E+02 gate_um2= 6.30000E-02 diode_um2= 1.78500E-01 status=ok V_edge=.000052 Q_edge= 0.00000E+00 V_ref_check_acoll_over_ag= 1.0317460E+01
+ANTENNA check net=10 stage=mcon kind=surface area_um2= 2.8900000E-02 ratio= 4.5873016E-01 limit= 1.8000000E+01 gate_um2= 6.30000E-02 diode_um2= 1.78500E-01 status=ok V_edge=.000002 Q_edge= 0.00000E+00 V_ref_check_acoll_over_ag= 4.5873016E-01
+ANTENNA check net=10 stage=met1 kind=sidewall area_um2= 3.6561600E+01 ratio= 5.8034286E+02 limit= 7.9270000E+02 gate_um2= 6.30000E-02 diode_um2= 1.78500E-01 status=ok V_edge=.003108 Q_edge= 0.00000E+00 V_ref_check_acoll_over_ag= 5.8034286E+02
+ANTENNA check damage net=10 Qinj_C_cm2= 1.30960E-02 D= 2.67438E-02 site_r=.000 Qinj_over_Qbd= 1.30960E-03 dVth_mV=.27 rule_violation=F
+ANTENNA check net=11 gates=1 gate_area_um2= 6.30000E-02 diode_area_um2= 0.00000E+00 x=.4250 y=126.0000
+ANTENNA check net=11 stage=poly kind=sidewall area_um2= 6.1560000E-01 ratio= 9.7714286E+00 limit= 5.0000000E+01 gate_um2= 6.30000E-02 diode_um2= 0.00000E+00 status=ok V_edge=9.698127 Q_edge= 1.15259E-03 V_ref_check_acoll_over_ag= 9.7714286E+00
+ANTENNA check net=11 stage=licon kind=surface area_um2= 2.8900000E-02 ratio= 4.5873016E-01 limit= 3.0000000E+00 gate_um2= 6.30000E-02 diode_um2= 0.00000E+00 status=ok V_edge=9.074677 Q_edge= 1.53731E-04 V_ref_check_acoll_over_ag= 4.5873016E-01
+ANTENNA check net=11 stage=li1 kind=sidewall area_um2= 1.3600000E-01 ratio= 2.1587302E+00 limit= 7.5000000E+01 gate_um2= 6.30000E-02 diode_um2= 0.00000E+00 status=ok V_edge=9.414962 Q_edge= 4.76636E-04 V_ref_check_acoll_over_ag= 2.1587302E+00
+ANTENNA check net=11 stage=mcon kind=surface area_um2= 2.8900000E-02 ratio= 4.5873016E-01 limit= 3.0000000E+00 gate_um2= 6.30000E-02 diode_um2= 0.00000E+00 status=ok V_edge=9.074677 Q_edge= 1.53731E-04 V_ref_check_acoll_over_ag= 4.5873016E-01
+ANTENNA check net=11 stage=met1 kind=sidewall area_um2= 3.6561600E+01 ratio= 5.8034286E+02 limit= 4.0000000E+02 gate_um2= 6.30000E-02 diode_um2= 0.00000E+00 status=VIOLATION V_edge=9.988470 Q_edge= 2.71052E-03 V_ref_check_acoll_over_ag= 5.8034286E+02
+ANTENNA check damage net=11 Qinj_C_cm2= 4.64721E-03 D= 2.63874E-02 site_r=.000 Qinj_over_Qbd= 4.64721E-04 dVth_mV=.26 rule_violation=T
+ANTENNA check rank (physics D, worst site) vs rule:
+ANTENNA check rank=1 net=3 D= 5.62892E+00 damaged=T rule_violation=T
+ANTENNA check rank=2 net=1 D= 1.47638E+00 damaged=T rule_violation=T
+ANTENNA check rank=3 net=7 D= 7.71538E-01 damaged=F rule_violation=F
+ANTENNA check rank=4 net=5 D= 4.58052E-01 damaged=F rule_violation=T
+ANTENNA check rank=5 net=6 D= 3.54641E-01 damaged=F rule_violation=T
+ANTENNA check rank=6 net=4 D= 2.02777E-01 damaged=F rule_violation=F
+ANTENNA check rank=7 net=8 D= 1.63561E-01 damaged=F rule_violation=T
+ANTENNA check rank=8 net=2 D= 2.67438E-02 damaged=F rule_violation=F
+ANTENNA check rank=9 net=10 D= 2.67438E-02 damaged=F rule_violation=F
+ANTENNA check rank=10 net=11 D= 2.63874E-02 damaged=F rule_violation=T
+ANTENNA check rank=11 net=9 D= 1.24655E-02 damaged=F rule_violation=F
+ANTENNA check summary nets=11 gates=12 violations=6 violating_nets=6 damaged_nets=2 agree=7
+ANTENNA result violations_before=6 violations_after=6 damaged_before=2 damaged_after=2 maxD_before= 5.62892E+00 maxD_after= 5.62892E+00 time=.245

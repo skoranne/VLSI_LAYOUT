@@ -33,6 +33,7 @@ module ControlModule
   use TRSOptimizerModule
   use LayerMeasureModule, only: LayerMeasures, MeasureDisjointBoxes, MeasuresToString
   use WaferWarpModule
+  use AntennaPIDModule
   use PropertyTableModule
   use FASCLModule
   use FASCLConnectModule
@@ -612,6 +613,97 @@ contains
        error stop 'exec waferwarp: assert_rtol failed'
     end if
   end subroutine WaferWarpRef
+
+  !> `exec antenna <db> [layer=gds ...] [key=value ...]`: sky130 antenna ratios, plasma charging
+  !> damage (PID) solver and repair (antenna_pid.f90). Layers default to the sky130 GDS numbers.
+  subroutine AntennaRef( args, line_no, design_dbs, ht )
+    use iso_c_binding, only: c_char, c_double, c_int32_t, c_null_char
+    character(len=*), intent(in) :: args
+    integer, intent(in) :: line_no
+    type(Design), intent(inout), target :: design_dbs(:)
+    type(hash_type), intent(inout) :: ht
+    interface
+       integer(c_int32_t) function fdef_layout_dbu( path, dbu ) bind(C, name='fdef_layout_dbu')
+         import :: c_char, c_double, c_int32_t
+         character(kind=c_char), intent(in) :: path(*)
+         real(c_double), intent(out) :: dbu
+       end function fdef_layout_dbu
+    end interface
+    character(len=:), allocatable :: db, msg
+    character(len=32) :: gds(NLAYER)
+    integer :: sp, status, dbi, li, l, i
+    logical :: found
+    type(AntParams) :: p
+    type(AntLayout) :: lay
+    real(c_double) :: ldbu
+    real(real64) :: u
+    sp = index( args, ' ' )
+    if( sp == 0 ) sp = len(args) + 1
+    db = args(1:sp-1)
+    gds = LAYER_GDS
+    call AntennaParseArgs( args(min(sp, len(args)+1):), p, gds, status, msg )
+    if( status /= 0 ) then
+       call AntennaUsage()
+       write(*,'(A,A)') 'ERROR: ', msg
+       error stop 'exec antenna: bad arguments'
+    end if
+    call hash_get( ht, db, dbi, found )
+    if( .not. found ) then
+       write(*,'(A,A)') 'ERROR: exec antenna: unknown design ', db
+       return
+    end if
+    u = p%unit_um
+    if( u <= 0 ) then
+       u = 0.001_real64
+       if( allocated( design_dbs(dbi)%fileName ) ) then
+          if( fdef_layout_dbu( trim(design_dbs(dbi)%fileName)//c_null_char, ldbu ) == 0 ) then
+             if( ldbu > 0 ) u = 1.0_real64 / ldbu
+          end if
+       end if
+    end if
+    do l = 1, NLAYER
+       call hash_get( design_dbs(dbi)%ht, trim(gds(l)), li, found )
+       if( .not. found ) cycle
+       associate( LY => design_dbs(dbi)%layers(li) )
+         if( LayerIsAnyAngle( LY ) ) then
+            write(*,'(A,A)') 'ERROR: exec antenna: any-angle layers are not supported: ', trim(gds(l))
+            return
+         end if
+         if( LY%is_compact ) call LayerExpand( LY )
+         if( LY%n_used > 0 .and. NeedsHealing( LY ) ) call PreprocessLayer( LY )
+         do i = 1, LY%n_used
+            call AntLayoutAdd( lay, l, real( LY%layer_boxes(i)%x1, real64 )*u, real( LY%layer_boxes(i)%y1, real64 )*u, &
+                 real( LY%layer_boxes(i)%x2, real64 )*u, real( LY%layer_boxes(i)%y2, real64 )*u )
+         end do
+       end associate
+    end do
+    write(*,'(A,I0,A,A,A,ES12.5)') 'ANTENNA line=', line_no, ' design=', db, ' unit_um=', u
+    call AntennaRun( lay, p, status, msg )
+    if( status /= 0 ) then
+       write(*,'(A,A)') 'ERROR: ', msg
+       error stop 'exec antenna: assert_violations failed'
+    end if
+  end subroutine AntennaRef
+
+  !> db:layer operands of an exec antenna line (for the liveness / demand-load scan)
+  function AntennaRefsString( args ) result( s )
+    character(len=*), intent(in) :: args
+    character(len=:), allocatable :: s
+    character(len=:), allocatable :: db, msg
+    character(len=32) :: gds(NLAYER)
+    type(AntParams) :: p
+    integer :: sp, status, l
+    sp = index( trim(adjustl(args)), ' ' )
+    if( sp == 0 ) sp = len_trim(adjustl(args)) + 1
+    db = adjustl(args)
+    db = db(1:sp-1)
+    gds = LAYER_GDS
+    call AntennaParseArgs( adjustl(args(min(sp+1, len(args)+1):)), p, gds, status, msg )
+    s = ''
+    do l = 1, NLAYER
+       s = s//' '//db//':'//trim(gds(l))
+    end do
+  end function AntennaRefsString
 
   subroutine MetricCountRef( ref, line_no, design_dbs, ht )
     character(len=*), intent(in) :: ref
@@ -1367,6 +1459,11 @@ contains
                      line_number-1, dag_last_use, dag_whole_db, dag_has_flush, compact_on )
                 rest = adjustl(rest(pos:))
              end do
+             cycle read_loop
+          else if( trim(rest(1:pos-1)) == 'antenna' ) then
+             !> exec antenna <db> [layer=gds ...] [key=value ...]: sky130 antenna check, plasma
+             !> charging damage solver and repair (antenna_pid.f90)
+             call AntennaRef( trim(adjustl(rest(pos+1:))), line_number, design_dbs, ht )
              cycle read_loop
           else if( trim(rest(1:pos-1)) == 'waferwarp' ) then
              !> exec waferwarp <db:tsv_layer> [key=value ...]: wafer bow from the TSV density of
@@ -3593,6 +3690,9 @@ contains
              !> every exec that reads db:layer operands must record a use, or the GC frees the
              !> layer right after its defining op (exec count then printed count=0)
              call dag_record_refs_in_str( rest, line_no, last_use, db_refs )
+          case ('antenna')
+             !> the layers are named by GDS number in key=value form: record db:layer for each
+             call dag_record_refs_in_str( AntennaRefsString( rest ), line_no, last_use, db_refs )
           case ('hierextent', 'hierinfo', 'netxcheck')
              t1 = ''
              read(rest, *, iostat=ios) t1

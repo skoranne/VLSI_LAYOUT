@@ -229,6 +229,91 @@ The deck and listing stay on disk for inspection or for a re-run outside MAGPARS
 - The TSV layer must be Manhattan. Any-angle layers are not handled.
 - A mesh of 48 x 192 (18k grids) takes about 1-2 minutes in NASTRAN-95.
 
+### Antenna check, plasma-induced damage and repair (`exec antenna`, sky130)
+
+```
+decl design d1 = chip.gds
+exec antenna d1 out=run/ant repair=auto assert_violations=0
+exec antenna d1 out=run/b35 bias=35 repair=none
+```
+
+`exec antenna` builds connectivity for a sky130 layout, stage by stage through the fabrication sequence. At each stage it checks the PDK antenna rules. It also runs a physics solver for plasma charging and gate-oxide damage, then repairs the violations by inserting diodes and jumpers and checks the result again. The code is `src/antenna_pid.f90`, and the command is dispatched from `AntennaRef` in `controlparser.f90`. The regression is `src/regress/antenna` (see its README). The full write-up (physics, calibration, repair, validation, with TikZ figures) is `docs/antenna/ch_antenna.tex`; build it with `python3 docs/antenna/make_figs.py` and `pdflatex -output-directory=docs/antenna docs/antenna/antenna_standalone.tex` (twice).
+
+**Connectivity.**
+- The stages are poly → licon → li1 → mcon → met1 → via → met2 → … → via4 → met5.
+- At stage k the net is the union of the shapes from poly up to layer k. A cut joins the conductor below it to the conductor above. Conductors are joined by touching or overlapping boxes.
+- Gates are diff ∩ poly. Source/drain diffusion is diff − poly, and it gives diode area (protection) when it is connected at the stage.
+- A gate under `hvi` uses the thick oxide.
+
+**Rules.** The rules are those of `sky130A.tech` (magic, partial model):
+- sidewall ratio = Σ exposed perimeter × thickness / gate area: poly 50, li1 75, met1–met5 400;
+- surface ratio for cuts = area / gate area: licon 3, mcon 3, via 3, via2–via4 6;
+- with diode area A_d connected, the limit becomes max(ratio, slope·A_d + offset):
+
+  | layers | slope | offset |
+  |---|---|---|
+  | met1–met5 | 2200 | 400 |
+  | li1 | 0 | 450 |
+  | mcon, via | 0 | 18 |
+  | via2–via4 | 0 | 36 |
+  | poly, licon | no diode credit | |
+
+**Physics.** The solver follows Zhong, *Plasma-induced damage in MOS devices*, PhD thesis, NJIT, 2001: ch. 4, Table 4.1 and eqs. 4.1/4.2.
+- During the etch of each stage, the exposed antenna (area A_X) collects the net plasma current: the ion–electron imbalance J_c = J_i·imb(r)·f_e. J_i is the Bohm current of an ICP plasma with density n_e(P) and electron temperature T_e.
+- The node charges to the potential V that balances
+
+  A_X J_c (1 − e^((V−V_oc)/T_e)) = Σ A_gate J_FN(V/t_ox) + A_d J_D(V)
+
+  - J_FN is Fowler–Nordheim tunnelling with A = 1.25e-6 A/V² and B = 2.33e10 V/m. The oxides are 4.1 nm (thin) and 11.4 nm (thick).
+  - J_D is the reverse photo/leakage current of the diode, which clamps V, plus its forward current.
+- The solver bisects for V at each (net, stage, wafer site) in an OpenMP loop. The injected charge Q = J_FN·t_oe (overetch time) accumulates over the stages.
+- Outputs per gate:
+  - Q_inj, and Q_inj / Q_bd;
+  - the damage index D = Q_inj / Q_crit (D > 1 means damaged; Q_crit is scaled by t_thin/t_ox for thick oxide);
+  - ΔV_th = D · `dvth` mV.
+- **Calibration to the PDK.**
+  - D = 1 at met1 ratio 400 at the wafer edge with the reference recipe.
+  - The diode photocurrent J_ph is set so that the diode credit matches the met slope of 2200/µm².
+- **Recipe dependence.** This is fitted to Table 4.1 (ICP 800 W, SF6/O2, rf bias 0/10/15/35 W → V_dc +16/−70/−132/−203 V).
+  - Electron charging falls as f_e = exp(−(16 − V_dc)/T), following eqs. 4.1/4.2.
+  - An ion-bombardment term starts above E_ion = V_p − V_dc ≈ 166 eV.
+  - The run prints the fit against the measured D_it and δV_fb.
+- The wafer profile is imb(r) = imb_c + (imb_e − imb_c)(r/R)², over `sites` radii. The per-site maximum D goes to `<out>_wafer.csv`.
+
+**Repair** (`repair=auto|diode|jumper|none`):
+- For each violation, the number of diode_2 cells needed comes from the rule. If it is ≤ `maxdiodes` and the layer has diode credit, diodes are inserted: diff 0.69 × 0.63 + nsdm + licon + an li1 strap to the gate's li1, placed by a clearance search around the gate.
+- Otherwise a jumper is inserted. It cuts the longest box of the violating layer next to the gate and bridges the gap on the layer two levels up, through the cuts, so the gate sees only the short piece until the upper layer is etched.
+- The edits are written to `<out>_repair.csv` (`op,layer,x1,y1,x2,y2` in µm). The check repeats for up to `maxpass` passes.
+- `regress/antenna/gen_antenna_layout.py --repair` applies the CSV to a GDS.
+
+| key | default | meaning |
+|---|---|---|
+| `diff=… met5= hvi=` | sky130 GDS (65:20 … 72:20, 75:20) | layer for each role, as `layer:datatype` |
+| `icp bias vdc` | 800 W, 0 W, from Table 4.1 | ICP power, rf bias power, DC self-bias (overrides bias) |
+| `te ne0 mion` | 4 eV, 1e17 m⁻³, 35 amu | electron temperature, density at 800 W, ion mass |
+| `imb_c imb_e sites` | 0.01, 0.05, 5 | current imbalance at the wafer centre and edge, number of radii |
+| `voc toe` | 10 V, 10 s | open-circuit (floating) potential, overetch time per stage |
+| `tox thick_tox qbd dvth` | 4.1 nm, 11.4 nm, 10 C/cm², 10 mV | oxide, charge to breakdown, ΔV_th at D = 1 |
+| `jph js qcrit` | from the PDK calibration, 1e-4 A/cm² | diode photocurrent (A/cm²), diode saturation current, critical charge (C/cm²) |
+| `repair maxdiodes maxpass` | auto, 1, 3 | repair mode, diodes per net before a jumper is used, passes |
+| `out unit` | antenna, from the GDS | file prefix, µm per database unit |
+| `assert_violations` | −1 (off) | `error stop` if violations after repair ≠ this value |
+
+**Output lines.**
+- `ANTENNA check net=… stage=…` gives area, ratio, limit, status, V_edge and Q_edge.
+- `ANTENNA check damage net=…` gives Q_inj, D, Q_inj/Q_bd, ΔV_th and the rule verdict.
+- A rank list sorts the nets by physics D next to the rule verdict, and `summary … agree=` counts the nets where rule and physics agree.
+- The same lines appear for each repair pass as `after<k>`, and the run ends with `ANTENNA result`.
+- On the test layout the rule flags six nets but physics flags two (met1 580/400 and met2 2295/400). Small poly, li1 and mcon overruns, and the thick-oxide case, stay below D = 1, and a net that drives two gates (ratio 294) ranks third by D.
+
+**Limits.**
+- The layout is flattened and must be Manhattan. Any-angle layers are rejected.
+- Only the partial (per-layer) magic model is used, not cumulative/PAR/CAR LEF rules or PWL diode tables. N-diodes only (the diff under a diode needs nsdm in the layout to be meaningful).
+- The plasma model is lumped, with one recipe for every stage.
+- The fit uses four 15 nm-oxide samples. Sample #4 is about 10 % off and serves as the prediction check.
+- Q_crit and J_ph are calibrated to the PDK rules rather than measured, so D is a relative ranking. Treat it as an absolute lifetime figure only after silicon calibration.
+- Diode placement is a local clearance search: it checks diff/poly/li1/licon spacing, but it is not a DRC-clean placer, so run DRC afterwards.
+
 ## MAGVIEWER
 
 `MAGVIEWER` (`MAGVIEWER.exe`) is an OpenGL/GLFW layout viewer for VLSI designs backed by a compressed spatial index (16-bit quantized R-Tree + BoxCodec/Zstd chunks + per-layer LRU cache).

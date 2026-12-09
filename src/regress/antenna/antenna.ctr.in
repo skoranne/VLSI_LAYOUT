@@ -1,0 +1,19 @@
+# sky130 antenna check, plasma-induced-damage (PID) charging solver and repair
+# (exec antenna, src/antenna_pid.f90). run_antenna.py fills @GDS@ (gen_antenna_layout.py) and
+# @TMP@, runs MAGPARSER and checks the ANTENNA lines against hand-computed ratios, an independent
+# re-solve of every charging balance, the Zhong (2001) Table 4.1 calibration and KLayout.
+program ANTENNA_REGRESSION
+var temp_folder @TMP@/
+var temporary_layers 2
+decl design d1 = @GDS@
+decl memory t1 = nothing
+exec init t1:nothing
+# R0: reference recipe (ICP 800 W, no bias = Table 4.1 sample #2), repair until clean
+exec antenna d1 out=@TMP@/R0 repair=auto assert_violations=0
+# B10/B15/B35: rf bias 10/15/35 W (V_dc -70/-132/-203 V), check only
+exec antenna d1 out=@TMP@/B10 bias=10 repair=none
+exec antenna d1 out=@TMP@/B15 bias=15 repair=none
+exec antenna d1 out=@TMP@/B35 bias=35 repair=none
+# U: uniform plasma across the wafer (imb_c = imb_e): every site equal
+exec antenna d1 out=@TMP@/U imb_c=0.05 imb_e=0.05 repair=none
+end
