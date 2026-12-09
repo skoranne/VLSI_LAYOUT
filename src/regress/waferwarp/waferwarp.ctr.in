@@ -1,0 +1,29 @@
+# Wafer warpage from a TSV layout through NASTRAN MODERN (exec waferwarp, src/wafer_warp.f90).
+# run_waferwarp.py fills @DIE@ (the TSV test die, gen_tsv_die.py) and @TMP@ (work directory),
+# runs MAGPARSER and checks the WAFERWARP lines against closed forms computed independently.
+# Layer 2/0 = TSVs (10 um squares, 40 um pitch, four 3x3 mm blocks; die-average density 0.0225).
+# Defaults: 300 mm wafer, 775 um thick, 50 um TSV depth, dT = -375 K (400 C -> 25 C), Si/Cu.
+program WAFERWARP_REGRESSION
+var temp_folder @TMP@/
+var temporary_layers 2
+decl design d1 = @DIE@
+decl memory t1 = nothing
+exec init t1:nothing
+exec measure d1:2:0
+# --- U: uniform die-average density over the whole wafer: constant curvature, exact for any
+#     mesh (laminate = Timoshenko bimetal). Self-checking: assert_rtol stops the run.
+exec waferwarp d1:2:0 tiling=uniform nr=8 nt=32 assert_rtol=1e-5 out=@TMP@/U1
+exec waferwarp d1:2:0 tiling=uniform nr=8 nt=32 liner=1 assert_rtol=1e-5 out=@TMP@/U2
+# --- S: thickness ladder (uniform): laminate -> Stoney as d/t -> 0
+exec waferwarp d1:2:0 tiling=uniform nr=8 nt=32 thick=150 assert_rtol=1e-5 out=@TMP@/S1
+exec waferwarp d1:2:0 tiling=uniform nr=8 nt=32 thick=400 assert_rtol=1e-5 out=@TMP@/S2
+exec waferwarp d1:2:0 tiling=uniform nr=8 nt=32 thick=1600 assert_rtol=1e-5 out=@TMP@/S3
+exec waferwarp d1:2:0 tiling=uniform nr=8 nt=32 thick=6400 assert_rtol=1e-5 out=@TMP@/S4
+# --- M: stepped dies, 3 mm edge exclusion (no closed form): mesh convergence, die-average map
+exec waferwarp d1:2:0 tiling=die submap=die nr=6 nt=24 out=@TMP@/M1
+exec waferwarp d1:2:0 tiling=die submap=die nr=12 nt=48 out=@TMP@/M2
+exec waferwarp d1:2:0 tiling=die submap=die nr=24 nt=96 out=@TMP@/M3
+exec waferwarp d1:2:0 tiling=die submap=die nr=48 nt=192 out=@TMP@/M4
+# --- T: same mesh as M4 with the in-die 16x16 tile density map
+exec waferwarp d1:2:0 tiling=die submap=tile nr=48 nt=192 out=@TMP@/T4
+end

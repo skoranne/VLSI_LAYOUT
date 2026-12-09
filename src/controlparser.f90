@@ -32,6 +32,7 @@ module ControlModule
   use LayoutDBLoaderModule
   use TRSOptimizerModule
   use LayerMeasureModule, only: LayerMeasures, MeasureDisjointBoxes, MeasuresToString
+  use WaferWarpModule
   use PropertyTableModule
   use FASCLModule
   use FASCLConnectModule
@@ -495,6 +496,122 @@ contains
     write(*,'(A,I0,A,A,A,A,A,F0.2)') 'MEASURE line=', line_no, ' layer=', ref, ' ', MeasuresToString(m), &
          ' time=', t1 - t0
   end subroutine MeasureLayerRef
+
+  !> `exec waferwarp <db:layer> [key=value ...]`: TSV density map of one die from the healed layer,
+  !> NASTRAN wafer model, WAFERWARP report lines. ERROR (and error stop under
+  !> abort_on_assert_zero-style use: assert_rtol) when the run or the check fails.
+  subroutine WaferWarpRef( args, line_no, design_dbs, ht )
+    use iso_c_binding, only: c_char, c_double, c_int32_t, c_null_char
+    character(len=*), intent(in) :: args
+    integer, intent(in) :: line_no
+    type(Design), intent(inout), target :: design_dbs(:)
+    type(hash_type), intent(inout) :: ht
+    interface
+       integer(c_int32_t) function fdef_layout_dbu( path, dbu ) bind(C, name='fdef_layout_dbu')
+         import :: c_char, c_double, c_int32_t
+         character(kind=c_char), intent(in) :: path(*)
+         real(c_double), intent(out) :: dbu
+       end function fdef_layout_dbu
+    end interface
+    character(len=:), allocatable :: ref, msg
+    integer :: c, dbi, li, sp, status, i
+    logical :: found
+    type(WaferParams) :: p
+    type(DieMap) :: dm
+    type(WaferResult) :: r
+    type(LayerMeasures) :: m
+    real(c_double) :: ldbu
+    real(real64) :: u, ox, oy, wdie, hdie
+    sp = index( args, ' ' )
+    if( sp == 0 ) sp = len(args) + 1
+    ref = args(1:sp-1)
+    c = index( ref, ':' )
+    if( c == 0 ) then
+       call WaferWarpUsage()
+       write(*,'(A,A)') 'ERROR: exec waferwarp: expected db:layer, got ', ref
+       return
+    end if
+    call WaferWarpParseArgs( args(min(sp, len(args)+1):), p, status, msg )
+    if( status /= 0 ) then
+       call WaferWarpUsage()
+       write(*,'(A,A)') 'ERROR: ', msg
+       error stop 'exec waferwarp: bad arguments'
+    end if
+    call hash_get( ht, ref(1:c-1), dbi, found )
+    if( .not. found ) then
+       write(*,'(A,A)') 'ERROR: exec waferwarp: unknown design ', ref(1:c-1)
+       return
+    end if
+    call hash_get( design_dbs(dbi)%ht, ref(c+1:), li, found )
+    if( .not. found ) then
+       write(*,'(A,I0,A,A,A)') 'WAFERWARP line=', line_no, ' layer=', ref, ' missing'
+       return
+    end if
+    !> layout unit: unit= or the file's database unit (GDSII/OASIS), else 1 nm
+    u = p%unit_um
+    if( u <= 0 ) then
+       u = 0.001_real64
+       if( allocated( design_dbs(dbi)%fileName ) ) then
+          if( fdef_layout_dbu( trim(design_dbs(dbi)%fileName)//c_null_char, ldbu ) == 0 ) then
+             if( ldbu > 0 ) u = 1.0_real64 / ldbu
+          end if
+       end if
+    end if
+    associate( E => design_dbs(dbi)%DESIGN_EXTENT, L => design_dbs(dbi)%layers(li) )
+      ox = real( E%x1, real64 ) * u; oy = real( E%y1, real64 ) * u
+      wdie = real( E%x2 - E%x1, real64 ) * u; hdie = real( E%y2 - E%y1, real64 ) * u
+      if( p%die_w_mm > 0 ) wdie = 1000.0_real64 * p%die_w_mm
+      if( p%die_h_mm > 0 ) hdie = 1000.0_real64 * p%die_h_mm
+      if( wdie <= 0 .or. hdie <= 0 ) then
+         write(*,'(A)') 'ERROR: exec waferwarp: empty design extent; give die=WxH'
+         return
+      end if
+      if( LayerIsAnyAngle( L ) ) then
+         write(*,'(A)') 'ERROR: exec waferwarp: any-angle TSV layers are not supported'
+         return
+      end if
+      if( L%is_compact ) call LayerExpand( L )
+      if( L%n_used > 0 .and. NeedsHealing( L ) ) call PreprocessLayer( L )
+      call MeasureDisjointBoxes( L%layer_boxes, L%n_used, m )
+      call DieMapInit( dm, p%tiles, wdie, hdie )
+      do i = 1, L%n_used
+         call DieMapAddBox( dm, real( L%layer_boxes(i)%x1, real64 )*u - ox, real( L%layer_boxes(i)%y1, real64 )*u - oy, &
+              real( L%layer_boxes(i)%x2, real64 )*u - ox, real( L%layer_boxes(i)%y2, real64 )*u - oy )
+      end do
+    end associate
+    call DieMapFinish( dm, real( m%perimeter, real64 )*u, p%liner_um )
+    write(*,'(A,I0,A,A,A,ES12.5,A,F0.3,A,F0.3,A,I0,A,ES12.5,A,F0.4)') 'WAFERWARP line=', line_no, ' layer=', ref, &
+         ' unit_um=', u, ' die_mm=', wdie/1000, 'x', hdie/1000, ' boxes=', dm%nbox, ' tsv_area_um2=', dm%area_um2, &
+         ' liner_share=', dm%liner_share
+    write(*,'(A,F0.6,A,F0.6,A,F0.6)') 'WAFERWARP density die_avg=', dm%f_avg, ' tile_min=', minval(dm%dens), &
+         ' tile_max=', maxval(dm%dens)
+    call WaferWarpRun( p, dm, r, status, msg )
+    if( status == 1 ) then
+       write(*,'(A,A)') 'ERROR: ', msg
+       error stop 'exec waferwarp failed'
+    end if
+    write(*,'(A,A,A,I0,A,I0,A,I0,A,F0.6,A,F0.6)') 'WAFERWARP model deck=', trim(p%out)//'.inp', ' grids=', r%ngrid, &
+         ' elements=', r%nelem, ' compositions=', r%nprop, ' f_die=', r%f_die, ' f_wafer=', r%f_wafer
+    write(*,'(A,ES17.9,A,ES17.9,A,ES17.9,A,ES17.9)') 'WAFERWARP closed_form kappa_laminate=', r%kappa_lam, &
+         ' bow_laminate_um=', r%bow_lam, ' kappa_stoney=', r%kappa_stoney, ' bow_stoney_um=', r%bow_stoney
+    write(*,'(A,2ES12.4,A,2ES12.4)') 'WAFERWARP closed_form stress_tsv_layer_MPa(bot,top)=', r%s_lam_tsv, &
+         ' stress_si_MPa(bot,top)=', r%s_lam_si
+    if( .not. p%run ) return
+    write(*,'(A,ES14.6,A,ES14.6,A,ES14.6,A,ES14.6,A,ES14.6,A,F0.2)') 'WAFERWARP nastran bow_um=', r%bow, &
+         ' warp_um=', r%warp, ' kappa_fit=', r%kappa_fit, ' w_center=', r%w_center, ' w_edge=', r%w_edge, &
+         ' time=', r%seconds
+    write(*,'(A,ES14.6,A,ES14.6)') 'WAFERWARP ratio bow/laminate=', r%bow / merge( r%bow_lam, 1.0_real64, r%bow_lam /= 0 ), &
+         ' bow/stoney=', r%bow / merge( r%bow_stoney, 1.0_real64, r%bow_stoney /= 0 )
+    write(*,'(A,2ES12.4,A,2ES12.4,A,2ES12.4,A,ES12.4)') 'WAFERWARP stress_MPa tsv_layer(min,max)=', r%s_tsv, &
+         ' si(min,max)=', r%s_si, ' centre_tsv(bot,top)=', r%s_tsv_c, ' cu_centre=', r%s_cu_c
+    if( abs( r%bow ) > 0.2_real64 * p%thick_um ) write(*,'(A,F0.2,A)') &
+         'WARNING: waferwarp: |bow| = ', abs( r%bow ) / p%thick_um, &
+         ' x thickness: the linear (small-deflection) answer overestimates a large-deflection wafer'
+    if( status == 2 ) then
+       write(*,'(A,A)') 'ERROR: ', msg
+       error stop 'exec waferwarp: assert_rtol failed'
+    end if
+  end subroutine WaferWarpRef
 
   subroutine MetricCountRef( ref, line_no, design_dbs, ht )
     character(len=*), intent(in) :: ref
@@ -1250,6 +1367,11 @@ contains
                      line_number-1, dag_last_use, dag_whole_db, dag_has_flush, compact_on )
                 rest = adjustl(rest(pos:))
              end do
+             cycle read_loop
+          else if( trim(rest(1:pos-1)) == 'waferwarp' ) then
+             !> exec waferwarp <db:tsv_layer> [key=value ...]: wafer bow from the TSV density of
+             !> the layer through a NASTRAN MODERN subprocess (wafer_warp.f90)
+             call WaferWarpRef( trim(adjustl(rest(pos+1:))), line_number, design_dbs, ht )
              cycle read_loop
           else if( trim(rest(1:pos-1)) == 'count' ) then
              rest = adjustl(rest(pos+1:))
@@ -3466,7 +3588,8 @@ contains
              if( eqp > 0 ) then
                 call dag_record_refs_in_str( rest(eqp+1:), line_no, last_use, db_refs )
              end if
-          case ('measure', 'count', 'area', 'bbox', 'oasout', 'propdump', 'propinfo', 'netinfo', 'defcheck')
+          case ('measure', 'count', 'area', 'bbox', 'oasout', 'propdump', 'propinfo', 'netinfo', 'defcheck', &
+                'waferwarp')
              !> every exec that reads db:layer operands must record a use, or the GC frees the
              !> layer right after its defining op (exec count then printed count=0)
              call dag_record_refs_in_str( rest, line_no, last_use, db_refs )
