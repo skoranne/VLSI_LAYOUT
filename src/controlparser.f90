@@ -33,6 +33,7 @@ module ControlModule
   use TRSOptimizerModule
   use LayerMeasureModule, only: LayerMeasures, MeasureDisjointBoxes, MeasuresToString
   use WaferWarpModule
+  use EbeamPecModule
   use PropertyTableModule
   use FASCLModule
   use FASCLConnectModule
@@ -612,6 +613,120 @@ contains
        error stop 'exec waferwarp: assert_rtol failed'
     end if
   end subroutine WaferWarpRef
+
+  !> `exec ebeampec <db:layer> [key=value ...]`: e-beam proximity-effect correction of the healed
+  !> layer (ebeam_pec.f90 + src/ebeampec/ebeampec.py): one dose per box, EBEAMPEC report lines.
+  subroutine EbeamPecRef( args, line_no, design_dbs, ht )
+    use iso_c_binding, only: c_char, c_double, c_int32_t, c_null_char
+    character(len=*), intent(in) :: args
+    integer, intent(in) :: line_no
+    type(Design), intent(inout), target :: design_dbs(:)
+    type(hash_type), intent(inout) :: ht
+    interface
+       integer(c_int32_t) function fdef_layout_dbu( path, dbu ) bind(C, name='fdef_layout_dbu')
+         import :: c_char, c_double, c_int32_t
+         character(kind=c_char), intent(in) :: path(*)
+         real(c_double), intent(out) :: dbu
+       end function fdef_layout_dbu
+    end interface
+    character(len=:), allocatable :: ref, msg
+    integer :: c, dbi, li, sp, status, lnum, ios
+    integer(int64) :: i
+    logical :: found
+    type(EbeamParams) :: p
+    type(EbeamResult) :: r
+    real(c_double) :: ldbu
+    real(real64) :: u
+    real(real64), allocatable :: bx(:, :)
+    sp = index( args, ' ' )
+    if( sp == 0 ) sp = len(args) + 1
+    ref = args(1:sp-1)
+    c = index( ref, ':' )
+    if( c == 0 ) then
+       call EbeamPecUsage()
+       write(*,'(A,A)') 'ERROR: exec ebeampec: expected db:layer, got ', ref
+       return
+    end if
+    call EbeamPecParseArgs( args(min(sp, len(args)+1):), p, status, msg )
+    if( status /= 0 ) then
+       call EbeamPecUsage()
+       write(*,'(A,A)') 'ERROR: ', msg
+       error stop 'exec ebeampec: bad arguments'
+    end if
+    call hash_get( ht, ref(1:c-1), dbi, found )
+    if( .not. found ) then
+       write(*,'(A,A)') 'ERROR: exec ebeampec: unknown design ', ref(1:c-1)
+       return
+    end if
+    call hash_get( design_dbs(dbi)%ht, ref(c+1:), li, found )
+    if( .not. found ) then
+       write(*,'(A,I0,A,A,A)') 'EBEAMPEC line=', line_no, ' layer=', ref, ' missing'
+       return
+    end if
+    u = p%unit_um
+    if( u <= 0 ) then
+       u = 0.001_real64
+       if( allocated( design_dbs(dbi)%fileName ) ) then
+          if( fdef_layout_dbu( trim(design_dbs(dbi)%fileName)//c_null_char, ldbu ) == 0 ) then
+             if( ldbu > 0 ) u = 1.0_real64 / ldbu
+          end if
+       end if
+    end if
+    p%unit_um = u
+    lnum = 0
+    sp = index( ref(c+1:), ':' )
+    if( sp > 0 ) then
+       read(ref(c+1:c+sp-1),*,iostat=ios) lnum
+    else
+       read(ref(c+1:),*,iostat=ios) lnum
+    end if
+    associate( L => design_dbs(dbi)%layers(li) )
+      if( LayerIsAnyAngle( L ) ) then
+         write(*,'(A)') 'ERROR: exec ebeampec: any-angle layers are not supported (Manhattan boxes only)'
+         return
+      end if
+      if( L%is_compact ) call LayerExpand( L )
+      if( L%n_used > 0 .and. NeedsHealing( L ) ) call PreprocessLayer( L )
+      if( L%n_used == 0 ) then
+         write(*,'(A,I0,A,A,A)') 'EBEAMPEC line=', line_no, ' layer=', ref, ' empty'
+         return
+      end if
+      allocate( bx(4, L%n_used) )
+      do i = 1, L%n_used
+         bx(1, i) = real( L%layer_boxes(i)%x1, real64 ) * u
+         bx(2, i) = real( L%layer_boxes(i)%y1, real64 ) * u
+         bx(3, i) = real( L%layer_boxes(i)%x2, real64 ) * u
+         bx(4, i) = real( L%layer_boxes(i)%y2, real64 ) * u
+      end do
+      write(*,'(A,I0,A,A,A,ES12.5,A,I0,A,4(F0.3,:,","))') 'EBEAMPEC line=', line_no, ' layer=', ref, ' unit_um=', u, &
+           ' boxes=', L%n_used, ' bbox_um=', minval(bx(1,:)), minval(bx(2,:)), maxval(bx(3,:)), maxval(bx(4,:))
+      call EbeamPecRun( p, int( L%n_used, int64 ), bx, lnum, r, status, msg )
+    end associate
+    if( status == 1 ) then
+       write(*,'(A,A)') 'ERROR: ', msg
+       error stop 'exec ebeampec failed'
+    end if
+    if( .not. p%run ) return
+    write(*,'(A,G0.6,A,G0.6,A,G0.6,A,G0.6,A,G0.6,A,G0.4)') 'EBEAMPEC psf alpha_um=', p%alpha, ' beta_um=', p%beta, &
+         ' eta=', p%eta, ' gamma_um=', p%gamma, ' nu=', p%nu, ' thresh=', p%thresh
+    write(*,'(A,A,A,A,A,A,A,I0,A,I0,A,I0,A,I0,A,ES10.3)') 'EBEAMPEC solve backend=', trim(r%backend), &
+         ' device=', trim(r%device), ' grid=', trim(r%grid), ' edge_ctrl=', r%edge_ctrl, ' interior_ctrl=', &
+         r%interior_ctrl, ' matvecs=', r%matvecs, ' gmres_info=', r%info, ' resid=', r%resid
+    write(*,'(A,F0.6,A,F0.6,A,F0.6)') 'EBEAMPEC dose min=', r%dose_min, ' max=', r%dose_max, ' mean=', r%dose_mean
+    write(*,'(A,F0.6,A,F0.6,A,ES10.3,A,F0.3)') 'EBEAMPEC before edge_energy_min=', r%before_edge(1), &
+         ' max=', r%before_edge(2), ' rms_rel=', r%before_rms, ' cd_err_nm=', r%before_cd_nm
+    write(*,'(A,F0.6,A,F0.6,A,ES10.3,A,F0.4)') 'EBEAMPEC after  edge_energy_min=', r%after_edge(1), &
+         ' max=', r%after_edge(2), ' rms_rel=', r%after_rms, ' cd_err_nm=', r%after_cd_nm
+    if( p%classes > 0 ) write(*,'(A,I0,A,ES10.3,A,F0.4)') 'EBEAMPEC classes=', p%classes, ' rms_rel=', r%quant_rms, &
+         ' cd_err_nm=', r%quant_cd_nm
+    write(*,'(A,F0.3,A,F0.3,A,F0.3,A,F0.3,A,A)') 'EBEAMPEC time setup_s=', r%setup_s, ' solve_s=', r%solve_s, &
+         ' total_s=', r%total_s, ' remote_wall_s=', r%wall_s, ' dose_file=', trim(p%out)//'.dose'
+    if( len_trim(r%layout) > 0 ) write(*,'(A,A)') 'EBEAMPEC layout=', trim(r%layout)
+    if( status == 2 ) then
+       write(*,'(A,A)') 'ERROR: ', msg
+       error stop 'exec ebeampec: assertion failed'
+    end if
+  end subroutine EbeamPecRef
 
   subroutine MetricCountRef( ref, line_no, design_dbs, ht )
     character(len=*), intent(in) :: ref
@@ -1372,6 +1487,11 @@ contains
              !> exec waferwarp <db:tsv_layer> [key=value ...]: wafer bow from the TSV density of
              !> the layer through a NASTRAN MODERN subprocess (wafer_warp.f90)
              call WaferWarpRef( trim(adjustl(rest(pos+1:))), line_number, design_dbs, ht )
+             cycle read_loop
+          else if( trim(rest(1:pos-1)) == 'ebeampec' ) then
+             !> exec ebeampec <db:layer> [key=value ...]: e-beam proximity-effect correction,
+             !> one dose per box (ebeam_pec.f90 -> src/ebeampec/ebeampec.py, CPU or ssh GPU host)
+             call EbeamPecRef( trim(adjustl(rest(pos+1:))), line_number, design_dbs, ht )
              cycle read_loop
           else if( trim(rest(1:pos-1)) == 'count' ) then
              rest = adjustl(rest(pos+1:))
@@ -3589,7 +3709,7 @@ contains
                 call dag_record_refs_in_str( rest(eqp+1:), line_no, last_use, db_refs )
              end if
           case ('measure', 'count', 'area', 'bbox', 'oasout', 'propdump', 'propinfo', 'netinfo', 'defcheck', &
-                'waferwarp')
+                'waferwarp', 'ebeampec')
              !> every exec that reads db:layer operands must record a use, or the GC frees the
              !> layer right after its defining op (exec count then printed count=0)
              call dag_record_refs_in_str( rest, line_no, last_use, db_refs )

@@ -229,6 +229,107 @@ The deck and listing stay on disk for inspection or for a re-run outside MAGPARS
 - The TSV layer must be Manhattan. Any-angle layers are not handled.
 - A mesh of 48 x 192 (18k grids) takes about 1-2 minutes in NASTRAN-95.
 
+### E-beam proximity-effect correction (`exec ebeampec`, CPU or GPU, cuPhoton calibration)
+
+```ctr
+decl design d1 = chip.oas
+exec ebeampec d1:15:0 alpha=0.03 beta=30 eta=0.7 classes=256 out=run/pec
+exec ebeampec d1:15:0 classes=256 backend=gpu host=spark-bc08.local out=run/pec_gpu
+```
+
+This command computes one exposure dose per shape of a layer so that the absorbed energy at every
+shape edge reaches the resist threshold. This is proximity-effect correction (PEC) for e-beam
+lithography. The Fortran side is `src/ebeam_pec.f90` (module `EbeamPecModule`) and `EbeamPecRef`
+in `controlparser.f90`. The numerics are in the Python driver `src/ebeampec/ebeampec.py`. The
+regression is `src/regress/ebeampec`.
+
+**Inputs** are `key=value` pairs. Lengths are in um.
+
+| key | default | meaning |
+|-----|---------|---------|
+| `alpha`, `beta`, `eta` | 0.03, 30, 0.7 | forward range, backscatter range, backscatter/forward energy ratio (100 kV on Si) |
+| `gamma`, `nu` | 0, 0 | optional third Gaussian: range and weight relative to the forward term |
+| `thresh` | 0.5 | resist threshold in half-plane units. The edge of a large pad at dose 1 absorbs 1/2 |
+| `interior` | 2 | target factor for a box with no boundary edge (inside a healed large shape) |
+| `grid` | beta/10 | backscatter grid pitch |
+| `tol` | 1e-10 | GMRES relative tolerance |
+| `classes` | 0 | number of logarithmic dose classes, reported after quantisation (0 means continuous) |
+| `exact` | 0 | `1`: every Gaussian by exact erf instead of the grid (small patterns only) |
+| `correct` | 1 | `0`: report the uniform-dose exposure only |
+| `backend` | cpu | `cpu` (NumPy/SciPy) or `gpu` (CuPy: cuSPARSE, cuFFT, cupyx GMRES) |
+| `host` | local | ssh host for the solve. The driver and shape table are copied there with scp and the results copied back |
+| `python`, `remote_python` | `python3`, `~/venv_cuphoton/bin/python` | interpreters, local and on the host |
+| `driver` | `$EBEAMPEC_DRIVER`, else `<exe dir>/ebeampec/ebeampec.py` | driver path |
+| `unit` | file dbu | um per layout unit |
+| `layer_out` | source layer | layer number of the dose layout |
+| `out` | ebeampec | file prefix |
+| `run` | 1 | `run=0` writes the shape table only |
+| `assert_resid`, `assert_dose=lo:hi` | off | stop with an error when the residual or any dose is outside the bound |
+
+**Outputs.**
+
+- `EBEAMPEC` lines:
+  - the solve: backend, device, grid, number of control points, matvecs, residual;
+  - the dose min, max and mean;
+  - the edge energy min, max and rms, and the CD error estimate, before PEC (uniform dose) and
+    after it;
+  - with `classes`, the same after quantisation;
+  - timings.
+- Files:
+  - `<out>.shapes`: the box table;
+  - `<out>.dose`: index, dose, class, energy before, energy after, edge or interior, per box;
+  - `<out>.report`;
+  - `<out>.log`;
+  - `<out>_dose.oas`, when gdstk is installed: the boxes with datatype = dose class and GDS
+    property 1 = dose. This is the usual hand-off to e-beam data preparation.
+
+**Model.**
+
+- **PSF.** psf(r) = Σ w_k exp(-r²/s_k²)/(π s_k²), with s = (α, β[, γ]) and
+  w = (1, η[, ν])/(1+η[+ν]).
+- **Exact box energy.** The energy at a point from a box is exact and separable:
+  ¼[erf((x2-x)/s) - erf((x1-x)/s)][erf((y2-y)/s) - erf((y1-y)/s)].
+- **Control points.** Each box gets one control point: the midpoint of its longest edge that lies
+  on the true pattern boundary. Edges shared by healed, abutting boxes are skipped. The target
+  there is T. A box with no such edge uses its centre, with target `interior`·T.
+- **Linear system.** The doses solve A D = t. Forward scattering (s < 3h) is a sparse matrix of
+  exact erf terms, cut off at 6 s and found through an STR R-tree. Backscattering is applied as
+  three steps: rasterise the dose-weighted coverage with exact pixel fractions, FFT-convolve with
+  the pixel-integrated Gaussian, then sample bilinearly at the control points. GMRES solves the
+  system matrix-free with a Jacobi preconditioner.
+- **CD estimate.** The CD error is 2·max |E − T| / (D · Σ w_k/(s_k√π)), the forward-scatter edge
+  slope, over the edge control points.
+- **Closed forms reproduced by the regression:**
+  - isolated line: E = [erf(w/α) + η erf(w/β)]/(2(1+η));
+  - pad edge: 1/2;
+  - grating dose: (1+η)/(1+2ηw/p).
+
+**cuPhoton.** NVIDIA's cuPhoton (PyPI `cuphoton`, an astronomy imaging toolkit) is used where its
+model *is* the PEC model:
+
+- its `xpois` kernel basis is a sum of Gaussians, exactly the double-Gaussian proximity PSF;
+- `ebeampec.py calibrate --ref pattern.npy --img exposure.npy --pixel h` fits the PSF weights to an
+  exposure image with `cuphoton.xpois.solve_constant_kernel`, which uses GPU normal equations on
+  CuPy, and scans β. η comes from the fitted energy fractions;
+- on a synthetic exposure it recovers β within 0.06 % and η within 0.02 %: 7–16 s on the GB10,
+  65 s on the CPU. The 960k-shape benchmark solves in 1.5 s on the GB10 against 4.1 s on this host (see the regression README).
+
+The correction itself does not call cuPhoton, which has no public convolution or linear-solver
+API. It uses CuPy's cuFFT and cuSPARSE directly; cuPhoton uses the same cupyx FFT internally.
+cuPhoton needs CUDA 13, so it runs on the DGX GB10 (`~/venv_cuphoton` on spark-bc08). It does not
+run on this host's K600, where its CPU path is still available in `~/venv_cuphoton_host`.
+
+**Limits.**
+
+- One dose per box. Long boxes are not fragmented, so the dose is right at the control point and
+  only approximate along a long edge or at line ends and corners. Fragment the layer first, for
+  example with `size`/`grid` operations, for finer control.
+- The PSF is radially symmetric and the same everywhere. There is no resist development model,
+  no fogging and no charging, and the threshold is a single energy level.
+- Layers must be Manhattan.
+- Healing changes how boxes are cut, so doses belong to the healed boxes, not the drawn polygons.
+- Remote runs need passwordless ssh. The ssh and scp round trip (about 3–4 s) dominates small jobs.
+
 ## MAGVIEWER
 
 `MAGVIEWER` (`MAGVIEWER.exe`) is an OpenGL/GLFW layout viewer for VLSI designs backed by a compressed spatial index (16-bit quantized R-Tree + BoxCodec/Zstd chunks + per-layer LRU cache).
