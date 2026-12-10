@@ -83,6 +83,18 @@ module AntennaPIDModule
   !> cut size of the cut above each conductor (jumper), um
   real(dp), parameter :: CUTUP(NLAYER) = [0._dp, 0.17_dp, 0._dp, 0.17_dp, 0._dp, 0.15_dp, 0._dp, 0.2_dp, &
        0._dp, 0.2_dp, 0._dp, 0.8_dp, 0._dp, 0._dp, 0._dp]
+  !> rules=pdk: SkyWater PDK antenna table (docs/rules/antenna, Table Ig S8P12-10R/S8PIR-10R, = sky130 tech
+  !> LEF PWL): EGAR = EA/A_gate - K*A_diode - bonus <= MAX_EGAR, i.e. limit = MAX + K*A_d + bonus (A_d > 0);
+  !> thickness = FLT column; via1 6 (36). The magic sky130A.tech table (rules=magic, the default) reads the
+  !> metal K / bonus columns as slope 2200 / offset 400, uses via1 3 (18) and the magic heights.
+  real(dp), parameter :: PDK_THICK(NLAYER) = [0.12_dp, 0.18_dp, 0.61_dp, 0.10_dp, 0.34_dp, 0.35_dp, 0.27_dp, &
+       0.35_dp, 0.42_dp, 0.8_dp, 0.39_dp, 0.8_dp, 0.505_dp, 1.2_dp, 0.0_dp]
+  real(dp), parameter :: PDK_RATIO(NLAYER) = [0._dp, 50._dp, 3._dp, 75._dp, 3._dp, 400._dp, 6._dp, 400._dp, &
+       6._dp, 400._dp, 6._dp, 400._dp, 6._dp, 400._dp, 0._dp]
+  real(dp), parameter :: PDK_K(NLAYER) = [-1._dp, -1._dp, -1._dp, 450._dp, 18._dp, 400._dp, 36._dp, 400._dp, &
+       36._dp, 400._dp, 36._dp, 400._dp, 36._dp, 400._dp, -1._dp]
+  real(dp), parameter :: PDK_BONUS(NLAYER) = [0._dp, 0._dp, 0._dp, 0._dp, 0._dp, 2200._dp, 0._dp, 2200._dp, &
+       0._dp, 2200._dp, 0._dp, 2200._dp, 0._dp, 2200._dp, 0._dp]
   real(dp), parameter :: DIODE_AREA = 0.4347_dp      !> sky130_fd_sc_hd__diode_2 ANTENNADIFFAREA
   real(dp), parameter :: DIODE_W = 0.69_dp, DIODE_H = 0.63_dp
   real(dp), parameter :: QE = 1.602176634e-19_dp, ME = 9.1093837e-31_dp, AMU = 1.66053907e-27_dp
@@ -112,6 +124,9 @@ module AntennaPIDModule
      character(len=16) :: repair = 'auto'       !> auto | diode | jumper | none
      character(len=512) :: out = 'antenna'
      logical :: verbose = .false.
+     logical :: pdk_rules = .false.             !> rules=pdk: SkyWater PDK / tech LEF table (see PDK_*)
+     logical :: csv = .false.                   !> csv=1: <out>_<tag>_gates.csv / _recs.csv
+     logical :: quiet = .false.                 !> quiet=1: no per-net text lines
      real(dp) :: assert_violations = -1.0_dp    !> >= 0: fail unless the repaired layout has this many
   end type AntParams
 
@@ -232,6 +247,18 @@ contains
        case( 'verbose' )
           read(val,*,iostat=ios) x
           p%verbose = ( x /= 0 )
+       case( 'rules' )
+          select case( trim(val) )
+          case( 'pdk', 'lef' ); p%pdk_rules = .true.
+          case( 'magic' );      p%pdk_rules = .false.
+          case default;         ios = 1
+          end select
+       case( 'csv' )
+          read(val,*,iostat=ios) x
+          p%csv = ( x /= 0 )
+       case( 'quiet' )
+          read(val,*,iostat=ios) x
+          p%quiet = ( x /= 0 )
        case default
           status = 1; msg = 'antenna: unknown key "'//trim(key)//'"'; return
        end select
@@ -318,52 +345,97 @@ contains
   !> all pairs (i in A, j in B) whose boxes intersect with positive area (mode 0) or overlap/touch
   !> along an edge of positive length (mode 1). same = .true.: A is B, report i < j only.
   subroutine find_pairs( A, B, mode, same, np, pa, pb )
+    !> Uniform-grid hash of B (CSR). The former x-sorted window used the widest box of B as the
+    !> search margin, which is O(n^2) on real layouts (full-row met1/li1 rails, met4/met5 straps
+    !> span the die). A pair is reported once, from the grid cell that holds the lower-left corner
+    !> of the (closed) intersection of the two boxes; pairs come out grouped by ascending i.
     real(dp), intent(in) :: A(:, :), B(:, :)
     integer, intent(in) :: mode
     logical, intent(in) :: same
     integer, intent(out) :: np
     integer, allocatable, intent(inout) :: pa(:), pb(:)
-    integer, allocatable :: idx(:), t(:)
-    real(dp), allocatable :: kx(:)
-    real(dp) :: maxw, dx, dy
-    integer :: na, nb, i, j, s, lo, hi, mid
+    integer, allocatable :: t(:), head(:), cell(:)
+    real(dp) :: dx, dy, x0, y0, cs, px, py, w, h
+    integer :: na, nb, i, j, s, nx, ny, ix, iy, ix1, ix2, iy1, iy2, c, jx, jy
+    integer(int64) :: tot, ncell
     logical :: hit
     na = size(A, 2); nb = size(B, 2); np = 0
     if( .not. allocated(pa) ) allocate( pa(1024), pb(1024) )
     if( na == 0 .or. nb == 0 ) return
-    allocate( idx(nb), kx(nb) )
-    kx = B(1, :)
-    call sort_index( kx, idx )
-    maxw = maxval( B(3, :) - B(1, :) )
-    do i = 1, na
-       !> first sorted position with x1 >= A.x1 - maxw - eps
-       lo = 1; hi = nb + 1
-       do while( lo < hi )
-          mid = (lo + hi) / 2
-          if( kx(idx(mid)) < A(1, i) - maxw - GEPS ) then
-             lo = mid + 1
-          else
-             hi = mid
-          end if
+    x0 = minval( B(1, :) ) - 1.0_dp; y0 = minval( B(2, :) ) - 1.0_dp
+    w = maxval( B(3, :) ) - x0 + 1.0_dp; h = maxval( B(4, :) ) - y0 + 1.0_dp
+    !> cell size: about 4 boxes per cell on average, at least the mean box extent
+    cs = max( sqrt( w * h / real( max(nb, 1), dp ) * 4.0_dp ), &
+         sum( max( B(3, :) - B(1, :), B(4, :) - B(2, :) ) ) / real( nb, dp ), 1.0e-3_dp )
+    do
+       nx = int( w / cs ) + 1; ny = int( h / cs ) + 1
+       ncell = int( nx, int64 ) * int( ny, int64 )
+       tot = 0
+       do j = 1, nb
+          tot = tot + int( int( (B(3, j) - x0) / cs ) - int( (B(1, j) - x0) / cs ) + 1, int64 ) * &
+               int( int( (B(4, j) - y0) / cs ) - int( (B(2, j) - y0) / cs ) + 1, int64 )
        end do
-       do s = lo, nb
-          j = idx(s)
-          if( kx(j) > A(3, i) + GEPS ) exit
-          if( same .and. j <= i ) cycle
-          dx = ovl( A(1, i), A(3, i), B(1, j), B(3, j) )
-          dy = ovl( A(2, i), A(4, i), B(2, j), B(4, j) )
-          if( mode == 0 ) then
-             hit = dx > GEPS .and. dy > GEPS
-          else
-             hit = ( dx > GEPS .and. dy > -GEPS ) .or. ( dy > GEPS .and. dx > -GEPS )
-          end if
-          if( .not. hit ) cycle
-          np = np + 1
-          if( np > size(pa) ) then
-             allocate( t(2*size(pa)) ); t(1:size(pa)) = pa; call move_alloc( t, pa )
-             allocate( t(2*size(pb)) ); t(1:size(pb)) = pb; call move_alloc( t, pb )
-          end if
-          pa(np) = i; pb(np) = j
+       if( ncell <= 4_int64 * nb + 1024 .and. tot <= 16_int64 * nb + 4096 ) exit
+       cs = cs * 1.5_dp
+    end do
+    allocate( head(ncell + 1), cell(tot) )
+    head = 0
+    do j = 1, nb
+       do iy = int( (B(2, j) - y0) / cs ), int( (B(4, j) - y0) / cs )
+          do ix = int( (B(1, j) - x0) / cs ), int( (B(3, j) - x0) / cs )
+             c = iy * nx + ix + 1
+             head(c + 1) = head(c + 1) + 1
+          end do
+       end do
+    end do
+    do c = 2, int( ncell ) + 1
+       head(c) = head(c) + head(c - 1)
+    end do
+    !> head(c)+1 .. head(c+1): entries of cell c (fill with a running cursor in head(c))
+    do c = int( ncell ), 1, -1
+       head(c + 1) = head(c)
+    end do
+    head(1) = 0
+    do j = 1, nb
+       do iy = int( (B(2, j) - y0) / cs ), int( (B(4, j) - y0) / cs )
+          do ix = int( (B(1, j) - x0) / cs ), int( (B(3, j) - x0) / cs )
+             c = iy * nx + ix + 1
+             head(c + 1) = head(c + 1) + 1
+             cell(head(c + 1)) = j
+          end do
+       end do
+    end do
+    !> now head(c+1) is the end of cell c and head(c) its start (exclusive)
+    do i = 1, na
+       ix1 = max( 0, int( (A(1, i) - x0) / cs ) ); ix2 = min( nx - 1, int( (A(3, i) - x0) / cs ) )
+       iy1 = max( 0, int( (A(2, i) - y0) / cs ) ); iy2 = min( ny - 1, int( (A(4, i) - y0) / cs ) )
+       if( A(3, i) < x0 .or. A(4, i) < y0 ) cycle
+       do iy = iy1, iy2
+          do ix = ix1, ix2
+             c = iy * nx + ix + 1
+             do s = head(c) + 1, head(c + 1)
+                j = cell(s)
+                if( same .and. j <= i ) cycle
+                dx = ovl( A(1, i), A(3, i), B(1, j), B(3, j) )
+                dy = ovl( A(2, i), A(4, i), B(2, j), B(4, j) )
+                if( mode == 0 ) then
+                   hit = dx > GEPS .and. dy > GEPS
+                else
+                   hit = ( dx > GEPS .and. dy > -GEPS ) .or. ( dy > GEPS .and. dx > -GEPS )
+                end if
+                if( .not. hit ) cycle
+                !> report only from the cell of the intersection's lower-left corner
+                px = max( A(1, i), B(1, j) ); py = max( A(2, i), B(2, j) )
+                jx = min( nx - 1, max( 0, int( (px - x0) / cs ) ) ); jy = min( ny - 1, max( 0, int( (py - y0) / cs ) ) )
+                if( jx /= ix .or. jy /= iy ) cycle
+                np = np + 1
+                if( np > size(pa) ) then
+                   allocate( t(2*size(pa)) ); t(1:size(pa)) = pa; call move_alloc( t, pa )
+                   allocate( t(2*size(pb)) ); t(1:size(pb)) = pb; call move_alloc( t, pb )
+                end if
+                pa(np) = i; pb(np) = j
+             end do
+          end do
        end do
     end do
   end subroutine find_pairs
@@ -450,7 +522,7 @@ contains
     type(Nodes), intent(out) :: nd
     real(dp), allocatable :: lb(:, :), pb(:, :), pieces(:, :), dpcs(:, :), hb(:, :)
     integer, allocatable :: lsrc(:), psrc(:), pa(:), pq(:), dsrc(:), hsrc(:)
-    integer :: l, i, j, k, np, npc, nd_diff, ip, ng
+    integer :: l, i, j, k, np, npc, nd_diff, ip, ng, kp
     real(dp), allocatable :: gtmp(:, :), gatmp(:)
     integer, allocatable :: gptmp(:)
     real(dp) :: dx, dy
@@ -460,9 +532,12 @@ contains
     allocate( dpcs(4, 64), dsrc(64) ); nd_diff = 0
     allocate( gtmp(4, 64), gatmp(64), gptmp(64) ); ng = 0
     call find_pairs( lb, pb, 0, .false., np, pa, pq )
+    kp = 1
     do i = 1, size(lb, 2)
        allocate( pieces(4, 1) ); pieces(:, 1) = lb(:, i); npc = 1
-       do k = 1, np
+       do while( kp <= np )                  !> find_pairs groups the pairs by ascending i
+          if( pa(kp) > i ) exit
+          k = kp; kp = kp + 1
           if( pa(k) /= i ) cycle
           j = pq(k)
           call rect_subtract( pieces, npc, pb(:, j) )
@@ -786,7 +861,7 @@ contains
           r = uf_find( nd%parent, i )
           if( rep(r) == 0 ) cycle
           if( STYLE(l) == 2 ) then
-             sa(r) = sa(r) + nd%ep(i) * THICK(l)
+             sa(r) = sa(r) + nd%ep(i) * merge( PDK_THICK(l), THICK(l), p%pdk_rules )
           else
              sa(r) = sa(r) + ( nd%b(3, i) - nd%b(1, i) ) * ( nd%b(4, i) - nd%b(2, i) )
           end if
@@ -806,8 +881,13 @@ contains
             R1%stage = l; R1%net = res%gate_net(g); R1%rep = rep(r)
             R1%area = sa(r); R1%ag_thin = sgt(r); R1%ag_thick = sgk(r); R1%ad = sd(r)
             R1%ratio = sa(r) / ( sgt(r) + sgk(r) )
-            dlim = RRATIO(l)
-            if( RSLOPE(l) >= 0 .and. sd(r) > 0 ) dlim = max( RRATIO(l), RSLOPE(l) * sd(r) + ROFFSET(l) )
+            if( p%pdk_rules ) then
+               dlim = PDK_RATIO(l)
+               if( PDK_K(l) >= 0 .and. sd(r) > 0 ) dlim = PDK_RATIO(l) + PDK_K(l) * sd(r) + PDK_BONUS(l)
+            else
+               dlim = RRATIO(l)
+               if( RSLOPE(l) >= 0 .and. sd(r) > 0 ) dlim = max( RRATIO(l), RSLOPE(l) * sd(r) + ROFFSET(l) )
+            end if
             R1%limit = dlim
             R1%viol = R1%ratio > dlim * ( 1.0_dp + 1.0e-9_dp )
             allocate( R1%v(ns), R1%q(ns) )
@@ -872,62 +952,96 @@ contains
   ! reporting
   ! ------------------------------------------------------------------------------------------
   subroutine report( tag, res, p, ph )
+    !> Linear in nets + gates + records (the per-net scans over all gates / records were
+    !> O(nnet * ngate) and did not finish on routed blocks). With csv=1 the gates and the
+    !> (net, stage) records also go to <out>_<tag>_gates.csv / <out>_<tag>_recs.csv; quiet=1
+    !> drops the per-net text lines (summary only).
     character(len=*), intent(in) :: tag
     type(AntResult), intent(in) :: res
     type(AntParams), intent(in) :: p
     type(Physics), intent(in) :: ph
-    integer :: n, k, g, s, ng, worst
-    real(dp) :: ag, ad, qmax, x, y
+    integer :: n, k, g, s, worst, u
+    real(dp), allocatable :: ag(:), ad(:), gx(:), gy(:), qmx(:)
+    integer, allocatable :: ng(:), rstart(:), rnext(:), rlast(:)
     integer, allocatable :: order(:)
     real(dp), allocatable :: key(:)
     character(len=12) :: st
-    do n = 1, res%nnet
-       ng = 0; ag = 0; x = huge(1.0_dp); y = huge(1.0_dp)
+    allocate( ag(res%nnet), ad(res%nnet), gx(res%nnet), gy(res%nnet), qmx(res%nnet), ng(res%nnet) )
+    ag = 0; ad = 0; ng = 0; qmx = 0; gx = huge(1.0_dp); gy = huge(1.0_dp)
+    do g = 1, res%ngate
+       n = res%gate_net(g)
+       ng(n) = ng(n) + 1; ag(n) = ag(n) + res%gate_area(g)
+       qmx(n) = max( qmx(n), maxval( res%qtot(g, :) ) )
+       if( res%gate_box(2, g) < gy(n) - GEPS .or. ( abs(res%gate_box(2, g) - gy(n)) <= GEPS .and. &
+            res%gate_box(1, g) < gx(n) ) ) then
+          gx(n) = res%gate_box(1, g); gy(n) = res%gate_box(2, g)
+       end if
+    end do
+    !> records per net as linked lists in record order
+    allocate( rstart(res%nnet), rlast(res%nnet), rnext(max(1, res%nrec)) )
+    rstart = 0; rlast = 0; rnext = 0
+    do k = 1, res%nrec
+       n = res%rec(k)%net
+       ad(n) = max( ad(n), res%rec(k)%ad )
+       if( rstart(n) == 0 ) then
+          rstart(n) = k
+       else
+          rnext(rlast(n)) = k
+       end if
+       rlast(n) = k
+    end do
+    if( p%csv ) then
+       open( newunit=u, file=trim(p%out)//'_'//trim(tag)//'_gates.csv', status='replace', action='write' )
+       write(u,'(A)') 'gate,net,x1,y1,x2,y2,area_um2,tox_nm'
        do g = 1, res%ngate
-          if( res%gate_net(g) /= n ) cycle
-          ng = ng + 1; ag = ag + res%gate_area(g)
-          if( res%gate_box(2, g) < y - GEPS .or. ( abs(res%gate_box(2, g) - y) <= GEPS .and. res%gate_box(1, g) < x ) ) then
-             x = res%gate_box(1, g); y = res%gate_box(2, g)
-          end if
+          write(u,'(I0,A,I0,6(A,F0.4))') g, ',', res%gate_net(g), ',', res%gate_box(1, g), ',', res%gate_box(2, g), &
+               ',', res%gate_box(3, g), ',', res%gate_box(4, g), ',', res%gate_area(g), ',', res%gate_tox(g)
        end do
-       ad = 0
+       close( u )
+       open( newunit=u, file=trim(p%out)//'_'//trim(tag)//'_recs.csv', status='replace', action='write' )
+       write(u,'(A)') 'net,stage,rep_gate,area_um2,ratio,limit,gate_um2,diode_um2,viol'
        do k = 1, res%nrec
-          if( res%rec(k)%net == n ) ad = max( ad, res%rec(k)%ad )
-       end do
-       write(*,'(A,A,A,I0,A,I0,A,ES12.5,A,ES12.5,A,F0.4,A,F0.4)') 'ANTENNA ', tag, ' net=', n, ' gates=', ng, &
-            ' gate_area_um2=', ag, ' diode_area_um2=', ad, ' x=', x, ' y=', y
-       do k = 1, res%nrec
-          if( res%rec(k)%net /= n ) cycle
           associate( R1 => res%rec(k) )
-            st = 'ok'
-            if( R1%viol ) st = 'VIOLATION'
-            worst = maxloc( R1%q, 1 )
-            write(*,'(A,A,A,I0,A,A,A,A,A,ES14.7,A,ES14.7,A,ES14.7,A,ES12.5,A,ES12.5,A,A,A,F0.6,A,ES12.5,A,ES14.7)') &
-                 'ANTENNA ', tag, ' net=', n, ' stage=', trim(LAYER_NAME(R1%stage)), ' kind=', &
-                 trim(merge('sidewall', 'surface ', STYLE(R1%stage) == 2)), ' area_um2=', R1%area, &
-                 ' ratio=', R1%ratio, ' limit=', R1%limit, ' gate_um2=', R1%ag_thin + R1%ag_thick, &
-                 ' diode_um2=', R1%ad, ' status=', trim(st), ' V_edge=', R1%v(size(R1%v)), &
-                 ' Q_edge=', R1%q(size(R1%q)), ' V_ref_check_acoll_over_ag=', R1%area / ( R1%ag_thin + R1%ag_thick )
+            write(u,'(I0,A,A,A,I0,5(A,ES16.9),A,L1)') R1%net, ',', trim(LAYER_NAME(R1%stage)), ',', R1%rep, ',', &
+                 R1%area, ',', R1%ratio, ',', R1%limit, ',', R1%ag_thin + R1%ag_thick, ',', R1%ad, ',', R1%viol
           end associate
        end do
-       qmax = 0
-       do g = 1, res%ngate
-          if( res%gate_net(g) == n ) qmax = max( qmax, maxval( res%qtot(g, :) ) )
+       close( u )
+    end if
+    if( .not. p%quiet ) then
+       do n = 1, res%nnet
+          write(*,'(A,A,A,I0,A,I0,A,ES12.5,A,ES12.5,A,F0.4,A,F0.4)') 'ANTENNA ', tag, ' net=', n, ' gates=', ng(n), &
+               ' gate_area_um2=', ag(n), ' diode_area_um2=', ad(n), ' x=', gx(n), ' y=', gy(n)
+          k = rstart(n)
+          do while( k > 0 )
+             associate( R1 => res%rec(k) )
+               st = 'ok'
+               if( R1%viol ) st = 'VIOLATION'
+               worst = maxloc( R1%q, 1 )
+               write(*,'(A,A,A,I0,A,A,A,A,A,ES14.7,A,ES14.7,A,ES14.7,A,ES12.5,A,ES12.5,A,A,A,F0.6,A,ES12.5,A,ES14.7)') &
+                    'ANTENNA ', tag, ' net=', n, ' stage=', trim(LAYER_NAME(R1%stage)), ' kind=', &
+                    trim(merge('sidewall', 'surface ', STYLE(R1%stage) == 2)), ' area_um2=', R1%area, &
+                    ' ratio=', R1%ratio, ' limit=', R1%limit, ' gate_um2=', R1%ag_thin + R1%ag_thick, &
+                    ' diode_um2=', R1%ad, ' status=', trim(st), ' V_edge=', R1%v(size(R1%v)), &
+                    ' Q_edge=', R1%q(size(R1%q)), ' V_ref_check_acoll_over_ag=', R1%area / ( R1%ag_thin + R1%ag_thick )
+             end associate
+             k = rnext(k)
+          end do
+          write(*,'(A,A,A,I0,A,ES12.5,A,ES12.5,A,F0.3,A,ES12.5,A,F0.2,A,L1)') 'ANTENNA ', tag, ' damage net=', n, &
+               ' Qinj_C_cm2=', qmx(n), ' D=', res%dmax(n), ' site_r=', ph%r(res%dsite(n)), ' Qinj_over_Qbd=', qmx(n) / p%qbd, &
+               ' dVth_mV=', res%dmax(n) * p%dvth_ref_mv, ' rule_violation=', res%net_viol(n)
        end do
-       write(*,'(A,A,A,I0,A,ES12.5,A,ES12.5,A,F0.3,A,ES12.5,A,F0.2,A,L1)') 'ANTENNA ', tag, ' damage net=', n, &
-            ' Qinj_C_cm2=', qmax, ' D=', res%dmax(n), ' site_r=', ph%r(res%dsite(n)), ' Qinj_over_Qbd=', qmax / p%qbd, &
-            ' dVth_mV=', res%dmax(n) * p%dvth_ref_mv, ' rule_violation=', res%net_viol(n)
-    end do
-    !> ranking by physics, with the rule verdict next to it
-    allocate( key(res%nnet), order(res%nnet) )
-    key = -res%dmax
-    call sort_index( key, order )
-    write(*,'(A,A,A)') 'ANTENNA ', tag, ' rank (physics D, worst site) vs rule:'
-    do k = 1, res%nnet
-       n = order(k)
-       write(*,'(A,A,A,I0,A,I0,A,ES12.5,A,L1,A,L1)') 'ANTENNA ', tag, ' rank=', k, ' net=', n, ' D=', res%dmax(n), &
-            ' damaged=', res%dmax(n) > 1.0_dp, ' rule_violation=', res%net_viol(n)
-    end do
+       !> ranking by physics, with the rule verdict next to it
+       allocate( key(res%nnet), order(res%nnet) )
+       key = -res%dmax
+       call sort_index( key, order )
+       write(*,'(A,A,A)') 'ANTENNA ', tag, ' rank (physics D, worst site) vs rule:'
+       do k = 1, res%nnet
+          n = order(k)
+          write(*,'(A,A,A,I0,A,I0,A,ES12.5,A,L1,A,L1)') 'ANTENNA ', tag, ' rank=', k, ' net=', n, ' D=', res%dmax(n), &
+               ' damaged=', res%dmax(n) > 1.0_dp, ' rule_violation=', res%net_viol(n)
+       end do
+    end if
     write(*,'(A,A,A,I0,A,I0,A,I0,A,I0,A,I0,A,I0)') 'ANTENNA ', tag, ' summary nets=', res%nnet, ' gates=', res%ngate, &
          ' violations=', res%nviol, ' violating_nets=', count( res%net_viol ), ' damaged_nets=', res%ndamaged, &
          ' agree=', count( res%net_viol .eqv. ( res%dmax > 1.0_dp ) )
@@ -946,9 +1060,9 @@ contains
     do s = 1, p%nsite
        dm = 0; nd = 0
        block
-         logical :: hit(res%nnet)
+         logical, allocatable :: hit(:)
          real(dp) :: dg
-         hit = .false.
+         allocate( hit(res%nnet) ); hit = .false.
          do g = 1, res%ngate
             dg = res%qtot(g, s) / ( ph%qcrit * ph%tthin / res%gate_tox(g) )
             dm = max( dm, dg )
@@ -1057,6 +1171,11 @@ contains
       integer, intent(in) :: ll
       real(dp), intent(in) :: ratio, ad
       n = 0
+      if( p%pdk_rules ) then
+         if( PDK_K(ll) <= 0 ) return
+         n = max( 1, ceiling( ( ( ratio - PDK_RATIO(ll) - PDK_BONUS(ll) ) / PDK_K(ll) - ad ) / DIODE_AREA - 1.0e-12_dp ) )
+         return
+      end if
       if( RSLOPE(ll) < 0 ) return
       if( RSLOPE(ll) == 0 ) then
          if( ROFFSET(ll) >= ratio ) n = 1
