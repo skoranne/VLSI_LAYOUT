@@ -186,7 +186,7 @@ end
     euler!(p, R, angle; pfrac=0.5, effective=true)
 
 Euler (clothoid) bend. With `effective=true` R is the effective radius (same end point as a
-circular bend of radius R, as in gdsfactory/Luceda); otherwise R is the minimum radius.
+circular bend of radius R, as in gdsfactory); otherwise R is the minimum radius.
 """
 function euler!(p::Path, R, angle; pfrac=0.5, effective::Bool=true)
     angle == 0 && return p

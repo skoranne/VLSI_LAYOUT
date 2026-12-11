@@ -67,7 +67,7 @@ layer stack (core, slab/rib, heater, metal) plus per-layer z ranges from the tec
 the 2D cross-section as rectangles in (s, z). Example: the ring cell cut at x = 0 gives the bus
 [1.05, 1.55] µm, the gap, then the ring [1.75, 2.25] µm (KLayout-verified).
 
-Poynting-like eigenmode solver, design only:
+Cross-section eigenmode solver, design only:
 
 - **Input**: YAML holding the wavelength, the material indices (or Sellmeier coefficients), the
   stack (layer → z0, z1, material), the cut intervals (from `pic_xsect`), the simulation window
@@ -89,7 +89,7 @@ Poynting-like eigenmode solver, design only:
 - **Integration**: `exec xsect` writes CSV. A Julia driver reads it together with the stack
   YAML, so the solver can sit in JuliaXLS and call `pic_xsect` in-process.
 
-## 4. Rubyx-like circuit (S-matrix / SPICE) simulator (design only)
+## 4. Circuit (S-matrix / SPICE) simulator (design only)
 
 - **Netlist**: instances of compact models with optical ports (2 polarisation × 2 direction
   modes) and electrical terminals.

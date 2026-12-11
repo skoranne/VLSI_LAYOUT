@@ -2,7 +2,7 @@
 
 Host: NVIDIA GB10 (sm_121, unified memory), Julia 1.13.4, CUDA.jl 6 (CUDACore 6.6),
 KernelAbstractions 0.10. MEEP 1.36.0 (conda-forge `pymeep` nompi, OpenMP, 8 threads)
-in `/scratch1/skoranne/PNR_EXPERIMENT/luceda_pic/envs/meep`. Both codes run the same
+in `/scratch1/skoranne/PNR_EXPERIMENT/pic_curvilinear/envs/meep`. Both codes run the same
 `SimSpec`, which carries the geometry from the MagPhotonics PCells, the sources, monitors,
 frequencies, resolution and Courant number 0.5. MEEP has subpixel averaging on.
 Native FDTD uses Float32 fields, FP64 DFT accumulators, and Kottke smoothing (×8

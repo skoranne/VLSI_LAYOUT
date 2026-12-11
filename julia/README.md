@@ -30,7 +30,7 @@ Optional components, all auto-detected:
   `make -f Makefile.nvf libmagpic.so` from `src/`), else `src/db/liblayoutdb.so`.
   It provides `ldb_ow_*` for OASIS output, `mpr_*` for region Booleans, sizing, exact
   `mpr_write`, and `pic_check` / `pic_xsect` for width/space checks and cross-sections.
-* **MEEP**: a private conda env at `/scratch1/skoranne/PNR_EXPERIMENT/luceda_pic/envs/meep`
+* **MEEP**: a private conda env at `/scratch1/skoranne/PNR_EXPERIMENT/pic_curvilinear/envs/meep`
   (pymeep 1.36 nompi, conda-forge, linux-aarch64), or `$MEEP_PYTHON`.
 * **CUDA.jl** for the GPU backend. On the GB10 (sm_121) CUDA.jl 6 works out of the box.
 

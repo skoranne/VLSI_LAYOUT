@@ -26,7 +26,7 @@ if harm is None:
 else:
     sim.run(mp.after_sources(harm), until=200.0)
 t2 = time.time()
-out = open("/scratch1/skoranne/PNR_EXPERIMENT/luceda_pic/VLSI_LAYOUT/julia/bench/runs/straight2d/meep_result.txt", "w")
+out = open("/scratch1/skoranne/PNR_EXPERIMENT/pic_curvilinear/VLSI_LAYOUT/julia/bench/runs/straight2d/meep_result.txt", "w")
 def w(name, arr):
     arr = np.asarray(arr).ravel()
     if np.iscomplexobj(arr):

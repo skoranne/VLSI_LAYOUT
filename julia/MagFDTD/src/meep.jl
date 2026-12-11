@@ -4,7 +4,7 @@
 # self-contained and can be re-run or inspected by hand.
 
 "Python interpreter of the MEEP env (env MEEP_PYTHON overrides)."
-meep_python() = get(ENV, "MEEP_PYTHON", "/scratch1/skoranne/PNR_EXPERIMENT/luceda_pic/envs/meep/bin/python")
+meep_python() = get(ENV, "MEEP_PYTHON", "/scratch1/skoranne/PNR_EXPERIMENT/pic_curvilinear/envs/meep/bin/python")
 has_meep() = isfile(meep_python()) && success(pipeline(`$(meep_python()) -c "import meep"`; stdout=devnull, stderr=devnull))
 
 _pyf(x) = repr(Float64(x))
