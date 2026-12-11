@@ -34,6 +34,7 @@ module ControlModule
   use LayerMeasureModule, only: LayerMeasures, MeasureDisjointBoxes, MeasuresToString
   use WaferWarpModule
   use AntennaPIDModule
+  use DRCSky130Module
   use PropertyTableModule
   use FASCLModule
   use FASCLConnectModule
@@ -704,6 +705,144 @@ contains
        s = s//' '//db//':'//trim(gds(l))
     end do
   end function AntennaRefsString
+
+  !> `exec drc <db> [key=value ...]`: sky130 periphery BEOL DRC with KLayout sky130A_mr.drc
+  !> semantics (drc_sky130.f90 -> db/drc_engine.cpp). source=file (default for a design read from
+  !> GDSII/OASIS) lets the engine read the raw polygons; source=layers checks the MAGPARSER boxes.
+  subroutine DrcRef( args, line_no, design_dbs, ht )
+    use iso_c_binding, only: c_int32_t, c_int64_t, c_double, c_null_char
+    character(len=*), intent(in) :: args
+    integer, intent(in) :: line_no
+    type(Design), intent(inout), target :: design_dbs(:)
+    type(hash_type), intent(inout) :: ht
+    interface
+       integer(c_int32_t) function fdef_layout_dbu( path, dbu ) bind(C, name='fdef_layout_dbu')
+         import :: c_double, c_int32_t
+         character(len=1), intent(in) :: path(*)
+         real(c_double), intent(out) :: dbu
+       end function fdef_layout_dbu
+    end interface
+    character(len=:), allocatable :: db, msg, src
+    character(len=32) :: gds(DRC_NLAYER)
+    integer :: sp, status, dbi, li, l
+    integer(int64) :: i, n, k, chunk
+    logical :: found
+    type(DrcParams) :: p
+    integer(c_int64_t) :: h, total
+    integer(c_int32_t), allocatable :: buf(:)
+    real(c_double) :: ldbu
+    real(real64) :: u
+    sp = index( args, ' ' )
+    if( sp == 0 ) sp = len(args) + 1
+    db = args(1:sp-1)
+    do l = 1, DRC_NLAYER
+       gds(l) = DRC_LAYER_GDS(l)
+    end do
+    call DrcParseArgs( args(min(sp, len(args)+1):), p, gds, status, msg )
+    if( status /= 0 ) then
+       call DrcUsage()
+       write(*,'(A,A)') 'ERROR: ', msg
+       error stop 'exec drc: bad arguments'
+    end if
+    call hash_get( ht, db, dbi, found )
+    if( .not. found ) then
+       write(*,'(A,A)') 'ERROR: exec drc: unknown design ', db
+       return
+    end if
+    src = p%source
+    if( len(src) == 0 ) then
+       src = 'layers'
+       if( allocated( design_dbs(dbi)%fileName ) ) then
+          n = len_trim( design_dbs(dbi)%fileName )
+          if( n > 4 ) then
+             if( design_dbs(dbi)%fileName(n-3:n) == '.oas' .or. design_dbs(dbi)%fileName(n-3:n) == '.gds' .or. &
+                  design_dbs(dbi)%fileName(n-3:n) == '.OAS' .or. design_dbs(dbi)%fileName(n-3:n) == '.GDS' ) src = 'file'
+          end if
+       end if
+    end if
+    write(*,'(A,I0,A,A,A,A)') 'DRC line=', line_no, ' design=', db, ' rules=sky130 source=', src
+    u = 0.001_real64
+    if( allocated( design_dbs(dbi)%fileName ) ) then
+       if( fdef_layout_dbu( trim(design_dbs(dbi)%fileName)//c_null_char, ldbu ) == 0 ) then
+          if( ldbu > 0 ) u = 1.0_real64 / ldbu
+       end if
+    end if
+    h = fdrc_create( real( u, c_double ) )
+    if( src == 'file' ) then
+       if( .not. allocated( design_dbs(dbi)%fileName ) ) then
+          write(*,'(A)') 'ERROR: exec drc: source=file needs a design read from GDSII/OASIS'
+          call fdrc_destroy( h )
+          return
+       end if
+       if( fdrc_load_file( h, trim(design_dbs(dbi)%fileName)//c_null_char ) < 0 ) then
+          call fdrc_destroy( h )
+          error stop 'exec drc: cannot read the layout file'
+       end if
+    else
+       chunk = 1048576_int64
+       allocate( buf(4*chunk) )
+       do l = 1, DRC_NLAYER
+          call hash_get( design_dbs(dbi)%ht, trim(gds(l)), li, found )
+          if( .not. found ) cycle
+          associate( LY => design_dbs(dbi)%layers(li) )
+            if( LayerIsAnyAngle( LY ) ) then
+               write(*,'(A,A)') 'ERROR: exec drc: any-angle layers are not supported: ', trim(gds(l))
+               call fdrc_destroy( h )
+               return
+            end if
+            if( LY%is_compact ) call LayerExpand( LY )
+            if( LY%n_used > 0 .and. NeedsHealing( LY ) ) call PreprocessLayer( LY )
+            k = 0
+            do i = 1, LY%n_used
+               buf(4*k+1) = int( LY%layer_boxes(i)%x1, c_int32_t )
+               buf(4*k+2) = int( LY%layer_boxes(i)%y1, c_int32_t )
+               buf(4*k+3) = int( LY%layer_boxes(i)%x2, c_int32_t )
+               buf(4*k+4) = int( LY%layer_boxes(i)%y2, c_int32_t )
+               k = k + 1
+               if( k == chunk ) then
+                  call fdrc_add_boxes( h, trim(DRC_LAYER_NAME(l))//c_null_char, buf, k )
+                  k = 0
+               end if
+            end do
+            if( k > 0 ) call fdrc_add_boxes( h, trim(DRC_LAYER_NAME(l))//c_null_char, buf, k )
+            write(*,'(A,A,A,A,A,I0)') 'DRC layer ', trim(DRC_LAYER_NAME(l)), ' <- ', db//':'//trim(gds(l)), &
+                 ' boxes=', LY%n_used
+          end associate
+       end do
+       deallocate( buf )
+    end if
+    total = fdrc_run( h, trim(p%opts)//c_null_char )
+    call fdrc_destroy( h )
+    if( p%assert_violations >= 0 ) then
+       if( total /= p%assert_violations ) then
+          write(*,'(A,I0,A,I0)') 'ERROR: exec drc: assert_violations=', p%assert_violations, ' but found ', total
+          error stop 'exec drc: assert_violations failed'
+       end if
+       write(*,'(A,I0)') 'DRC assert_violations ok: ', total
+    end if
+  end subroutine DrcRef
+
+  !> db:layer operands of an exec drc line (for the liveness / demand-load scan)
+  function DrcRefsString( args ) result( s )
+    character(len=*), intent(in) :: args
+    character(len=:), allocatable :: s
+    character(len=:), allocatable :: db, msg
+    character(len=32) :: gds(DRC_NLAYER)
+    type(DrcParams) :: p
+    integer :: sp, status, l
+    sp = index( trim(adjustl(args)), ' ' )
+    if( sp == 0 ) sp = len_trim(adjustl(args)) + 1
+    db = adjustl(args)
+    db = db(1:sp-1)
+    do l = 1, DRC_NLAYER
+       gds(l) = DRC_LAYER_GDS(l)
+    end do
+    call DrcParseArgs( adjustl(args(min(sp+1, len(args)+1):)), p, gds, status, msg )
+    s = ''
+    do l = 1, DRC_NLAYER
+       s = s//' '//db//':'//trim(gds(l))
+    end do
+  end function DrcRefsString
 
   subroutine MetricCountRef( ref, line_no, design_dbs, ht )
     character(len=*), intent(in) :: ref
@@ -1464,6 +1603,11 @@ contains
              !> exec antenna <db> [layer=gds ...] [key=value ...]: sky130 antenna check, plasma
              !> charging damage solver and repair (antenna_pid.f90)
              call AntennaRef( trim(adjustl(rest(pos+1:))), line_number, design_dbs, ht )
+             cycle read_loop
+          else if( trim(rest(1:pos-1)) == 'drc' ) then
+             !> exec drc <db> [key=value ...]: sky130 periphery BEOL DRC, KLayout sky130A_mr.drc
+             !> semantics (drc_sky130.f90, db/drc_engine.cpp)
+             call DrcRef( trim(adjustl(rest(pos+1:))), line_number, design_dbs, ht )
              cycle read_loop
           else if( trim(rest(1:pos-1)) == 'waferwarp' ) then
              !> exec waferwarp <db:tsv_layer> [key=value ...]: wafer bow from the TSV density of
@@ -3693,6 +3837,8 @@ contains
           case ('antenna')
              !> the layers are named by GDS number in key=value form: record db:layer for each
              call dag_record_refs_in_str( AntennaRefsString( rest ), line_no, last_use, db_refs )
+          case ('drc')
+             call dag_record_refs_in_str( DrcRefsString( rest ), line_no, last_use, db_refs )
           case ('hierextent', 'hierinfo', 'netxcheck')
              t1 = ''
              read(rest, *, iostat=ios) t1
