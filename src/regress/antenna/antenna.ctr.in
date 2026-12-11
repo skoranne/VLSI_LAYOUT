@@ -9,11 +9,11 @@ decl design d1 = @GDS@
 decl memory t1 = nothing
 exec init t1:nothing
 # R0: reference recipe (ICP 800 W, no bias = Table 4.1 sample #2), repair until clean
-exec antenna d1 out=@TMP@/R0 repair=auto assert_violations=0
+exec antenna d1 out=@TMP@/R0 repair=auto assert_violations=0 rules=magic
 # B10/B15/B35: rf bias 10/15/35 W (V_dc -70/-132/-203 V), check only
-exec antenna d1 out=@TMP@/B10 bias=10 repair=none
-exec antenna d1 out=@TMP@/B15 bias=15 repair=none
-exec antenna d1 out=@TMP@/B35 bias=35 repair=none
+exec antenna d1 out=@TMP@/B10 bias=10 repair=none rules=magic
+exec antenna d1 out=@TMP@/B15 bias=15 repair=none rules=magic
+exec antenna d1 out=@TMP@/B35 bias=35 repair=none rules=magic
 # U: uniform plasma across the wafer (imb_c = imb_e): every site equal
-exec antenna d1 out=@TMP@/U imb_c=0.05 imb_e=0.05 repair=none
+exec antenna d1 out=@TMP@/U imb_c=0.05 imb_e=0.05 repair=none rules=magic
 end

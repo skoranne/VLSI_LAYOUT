@@ -298,7 +298,7 @@ exec antenna d1 out=run/b35 bias=35 repair=none
 | `repair maxdiodes maxpass` | auto, 1, 3 | repair mode, diodes per net before a jumper is used, passes |
 | `out unit` | antenna, from the GDS | file prefix, µm per database unit |
 | `assert_violations` | −1 (off) | `error stop` if violations after repair ≠ this value |
-| `rules` | magic | rule table: `magic` (sky130A.tech antenna section) or `pdk` / `lef` (SkyWater PDK Table Ig = tech LEF PWLs: limit = MAX + K·A_diode + bonus, FLT thicknesses 0.35/0.8/1.2 µm, via1 6/36) |
+| `rules` | pdk | rule table: `pdk` / `lef` (default) (SkyWater PDK Table Ig = tech LEF PWLs: limit = MAX + K·A_diode + bonus, FLT thicknesses 0.35/0.8/1.2 µm, via1 6/36) or `magic` (sky130A.tech antenna section; the regression in `src/regress/antenna` uses it, its expected ratios and limits are from that table) |
 | `csv quiet` | 0, 0 | `csv=1` also writes `<out>_<tag>_gates.csv` and `_recs.csv`; `quiet=1` drops the per-net text lines |
 
 **Output lines.**

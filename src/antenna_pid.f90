@@ -85,7 +85,7 @@ module AntennaPIDModule
        0._dp, 0.2_dp, 0._dp, 0.8_dp, 0._dp, 0._dp, 0._dp]
   !> rules=pdk: SkyWater PDK antenna table (docs/rules/antenna, Table Ig S8P12-10R/S8PIR-10R, = sky130 tech
   !> LEF PWL): EGAR = EA/A_gate - K*A_diode - bonus <= MAX_EGAR, i.e. limit = MAX + K*A_d + bonus (A_d > 0);
-  !> thickness = FLT column; via1 6 (36). The magic sky130A.tech table (rules=magic, the default) reads the
+  !> thickness = FLT column; via1 6 (36); this is the default. The magic sky130A.tech table (rules=magic) reads the
   !> metal K / bonus columns as slope 2200 / offset 400, uses via1 3 (18) and the magic heights.
   real(dp), parameter :: PDK_THICK(NLAYER) = [0.12_dp, 0.18_dp, 0.61_dp, 0.10_dp, 0.34_dp, 0.35_dp, 0.27_dp, &
        0.35_dp, 0.42_dp, 0.8_dp, 0.39_dp, 0.8_dp, 0.505_dp, 1.2_dp, 0.0_dp]
@@ -124,7 +124,7 @@ module AntennaPIDModule
      character(len=16) :: repair = 'auto'       !> auto | diode | jumper | none
      character(len=512) :: out = 'antenna'
      logical :: verbose = .false.
-     logical :: pdk_rules = .false.             !> rules=pdk: SkyWater PDK / tech LEF table (see PDK_*)
+     logical :: pdk_rules = .true.              !> rules=pdk (default): SkyWater PDK / tech LEF table (see PDK_*)
      logical :: csv = .false.                   !> csv=1: <out>_<tag>_gates.csv / _recs.csv
      logical :: quiet = .false.                 !> quiet=1: no per-net text lines
      real(dp) :: assert_violations = -1.0_dp    !> >= 0: fail unless the repaired layout has this many
