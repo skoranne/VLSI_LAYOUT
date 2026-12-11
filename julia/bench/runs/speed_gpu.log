@@ -1,0 +1,3 @@
+2D 2000x2000     gpu    2498.6 Mcell/s  (1 threads)
+3D 200x200x200   gpu    1829.5 Mcell/s  (1 threads)
+3D 400x300x150   gpu    2248.9 Mcell/s  (1 threads)

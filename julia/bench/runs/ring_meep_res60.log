@@ -1,0 +1,3 @@
+analytic (straight-wg n_g=3.1420, L=2πR): FSR = 0.010131 1/um = 24.339 nm @1550
+meep  resonances λ(nm) [Q]: 1591.889 [7732], 1566.735 [8923], 1542.379 [10251], 1518.714 [11747]
+meep  FSR=0.010089 1/um (24.239 nm) err vs analytic -0.41%; steps=300000 t_run=743.8s 325 Mcell/s
