@@ -1,0 +1,11 @@
+[deps]
+CUDA = "052768ef-5323-5732-b1bb-66c8b64840ba"
+KernelAbstractions = "63c18a36-062a-441e-b654-da1e3ab1ce7c"
+MagFDTD = "a3c5e7d2-1b4f-4e8a-9c6d-2f7b8e1a0d34"
+MagPhotonics = "6f0b3c1e-2d7a-4c55-9a51-3b8e2f4a7c10"
+Statistics = "10745b16-79ce-11e8-11f9-7d13ad32a3b2"
+Test = "8dfed614-e22c-5e08-85e1-65c5234f0b40"
+
+[sources]
+MagFDTD = {path = "MagFDTD"}
+MagPhotonics = {path = "MagPhotonics"}
