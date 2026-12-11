@@ -55,6 +55,8 @@ struct CheckEnv {
     double dbu = 0.001;   // um per dbu
     int threads = 0;      // 0 = hardware concurrency (cap 16)
     bool quiet = true;
+    int64_t mem_mb = 1024;  // band workspace budget: fewer bands run at once when their estimated
+                            // working sets would exceed it (results do not depend on it)
 };
 
 // ---- single-layer distance checks (SPEC 3, 4, 5) -------------------------------------------------
@@ -120,5 +122,7 @@ void check_min_area(const CheckEnv& env, const Layer& L, int64_t limit, std::vec
 void check_min_hole(const CheckEnv& env, const Layer& L, int64_t limit, std::vector<Marker>& out);
 // Merged-outline vertices off the grid (dbu): the *_OFFGRID rules.
 void check_offgrid(const CheckEnv& env, const Layer& L, int32_t grid, std::vector<Marker>& out);
+// Drop the cached spatial index of L (call before freeing or refilling a layer's shapes).
+void release_layer_index(const Layer& L);
 
 }  // namespace drc

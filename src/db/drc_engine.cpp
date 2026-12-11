@@ -9,6 +9,11 @@
 #include "drc_checks.hpp"
 #include "layoutdb.h"
 #include "oasis_writer.hpp"
+#include <cstring>
+#include <cstdlib>
+#if defined(__GLIBC__)
+#include <malloc.h>
+#endif
 
 #include <algorithm>
 #include <chrono>
@@ -120,11 +125,89 @@ static const RuleDef kRules[] = {
 };
 
 
+// GDS layer/datatype of the DRC layers
+struct DrcLayerMap { int l, d; const char* name; };
+static const DrcLayerMap kDrcLayers[] = {
+    {67, 20, "li1"}, {66, 44, "licon"}, {67, 44, "mcon"}, {68, 20, "met1"}, {68, 44, "via"}, {69, 20, "met2"},
+    {69, 44, "via2"}, {70, 20, "met3"}, {70, 44, "via3"}, {71, 20, "met4"}, {71, 44, "via4"}, {72, 20, "met5"},
+    {81, 2, "areaid_ce"}};
+static const int kNL = (int)(sizeof(kDrcLayers) / sizeof(kDrcLayers[0]));
+static int slot_of(const std::string& n) {
+    for (int i = 0; i < kNL; ++i) if (n == kDrcLayers[i].name) return i;
+    return -1;
+}
+
 struct Engine {
     double dbu = 0.001;   // um per dbu
     std::map<std::string, Layer> layers;
     Layer& L(const std::string& n) { Layer& x = layers[n]; x.name = n; return x; }
+    // A flat OASIS file made only of rectangles is read on demand: run() streams the layers of
+    // each rule group just before the group and frees them after their last use, so only a few
+    // layers are in memory at a time. lazy_path is empty when everything is already loaded.
+    std::string lazy_path;
+    long long count[kNL] = {};      // boxes per DRC layer in the file
+    bool loaded[kNL] = {};
+    int passes = 0;
 };
+
+// One streaming pass over a flat OASIS file: rectangles on the DRC layers are counted, and those
+// on the layers with a non-null dst are appended there. A non-rectangle element on a DRC layer
+// sets need_full (its exact outline is needed: the caller falls back to the layout model).
+struct StreamPass {
+    std::vector<Box>* dst[kNL] = {};
+    long long count[kNL] = {};
+    bool need_full = false;
+    signed char idx[256 * 64];
+    StreamPass() {
+        memset(idx, -1, sizeof idx);
+        for (int i = 0; i < kNL; ++i) idx[kDrcLayers[i].l * 64 + kDrcLayers[i].d] = (signed char)i;
+    }
+};
+static void stream_cb(void* ud, const char*, int layer, int dt, int kind, int64_t x1, int64_t y1, int64_t x2, int64_t y2) {
+    auto* c = (StreamPass*)ud;
+    if (c->need_full || layer < 0 || layer >= 256 || dt < 0 || dt >= 64) return;
+    int k = c->idx[layer * 64 + dt];
+    if (k < 0) return;
+    if (kind != 2) { c->need_full = true; return; }
+    if (x2 <= x1 || y2 <= y1) return;   // zero-area boxes carry no geometry
+    c->count[k]++;
+    if (c->dst[k]) c->dst[k]->push_back(Box{(int32_t)x1, (int32_t)y1, (int32_t)x2, (int32_t)y2});
+}
+// stream the given layers of E.lazy_path into E (exact reserve from the counting pass)
+static bool stream_layers(Engine& E, const std::vector<int>& slots) {
+    if (slots.empty()) return true;
+    StreamPass sp;
+    for (int k : slots) {
+        std::vector<Box>& v = E.L(kDrcLayers[k].name).boxes;
+        release_layer_index(E.L(kDrcLayers[k].name));
+        v.reserve(v.size() + (size_t)E.count[k]);
+        sp.dst[k] = &v;
+    }
+    char err[512] = {0};
+    int rc = ldb_stream_boxes(E.lazy_path.c_str(), stream_cb, &sp, err, sizeof err);
+    E.passes++;
+    if (rc != 0 || sp.need_full) { printf("DRC ERROR: re-reading %s failed: %s\n", E.lazy_path.c_str(), err); return false; }
+    for (int k : slots) E.loaded[k] = true;
+    return true;
+}
+// hand freed heap pages (band workspaces of the worker threads, freed layers) back to the OS so
+// that later rule groups do not inherit them
+static void trim_heap() {
+#if defined(__GLIBC__)
+    malloc_trim(0);
+#endif
+}
+static void free_layer(Engine& E, int k) {
+    if (E.lazy_path.empty()) return;   // layers given through the API stay (drc_run may run again)
+    Layer& L = E.L(kDrcLayers[k].name);
+    release_layer_index(L);
+    std::vector<Box>().swap(L.boxes);
+    std::vector<std::vector<Pt>>().swap(L.polys);
+    E.loaded[k] = false;
+    trim_heap();
+}
+// boxes kept in memory at once when the layers are read on demand (16 bytes each)
+static const long long kLoadBudget = 24000000;
 
 static int32_t um(double dbu, double v) { return (int32_t)std::llround(v / dbu); }
 
@@ -132,6 +215,7 @@ struct Opts {
     std::string markers, csv, only;
     bool quiet = false;
     int threads = 0;
+    long long mem_mb = 1024;
     std::set<std::string> want;
     bool on(const std::string& id) const { return want.empty() || want.count(id); }
 };
@@ -149,6 +233,7 @@ static Opts parse_opts(const char* s) {
         else if (k == "only" || k == "rules_only") o.only = v;
         else if (k == "quiet") o.quiet = (v != "0");
         else if (k == "threads") o.threads = atoi(v.c_str());
+        else if (k == "mem_mb") o.mem_mb = atoll(v.c_str());
     }
     if (!o.only.empty()) {
         std::stringstream ss(o.only); std::string t;
@@ -159,11 +244,11 @@ static Opts parse_opts(const char* s) {
 
 static int64_t run(Engine& E, const Opts& O) {
     const double dbu = E.dbu;
-    CheckEnv env; env.dbu = dbu; env.threads = O.threads; env.quiet = O.quiet;
+    CheckEnv env; env.dbu = dbu; env.threads = O.threads; env.quiet = O.quiet; env.mem_mb = O.mem_mb;
     std::map<std::string, std::vector<Marker>> res;
     std::map<std::string, double> secs;
     double t0 = now_s();
-    if (E.layers.count("areaid_ce") && !E.layers["areaid_ce"].empty())
+    if ((E.layers.count("areaid_ce") && !E.layers["areaid_ce"].empty()) || E.count[slot_of("areaid_ce")] > 0)
         printf("DRC WARNING: areaid:ce (81/2) present: core-area rule variants (li.7/li.8, m2.4_b, ...) are not modelled; "
                "the periphery values are applied everywhere\n");
     Layer &li = E.L("li1"), &licon = E.L("licon"), &mcon = E.L("mcon"), &m1 = E.L("met1"), &v1 = E.L("via"),
@@ -171,10 +256,20 @@ static int64_t run(Engine& E, const Opts& O) {
           &v4 = E.L("via4"), &m5 = E.L("met5");
     const int32_t grid = std::max<int32_t>(1, um(dbu, 0.005));
     // run one rule: f(out) appends the markers of rule `id`
+    const bool memdbg = getenv("DRC_MEMDEBUG") != nullptr;
+    auto hwm_reset = [&]() { if (FILE* q = fopen("/proc/self/clear_refs", "w")) { fputs("5", q); fclose(q); } };
+    auto hwm_mb = [&]() -> long {
+        long v = -1; char line[256];
+        if (FILE* q = fopen("/proc/self/status", "r")) { while (fgets(line, sizeof line, q)) if (!strncmp(line, "VmHWM:", 6)) v = atol(line + 6) / 1024; fclose(q); }
+        return v;
+    };
     auto rule = [&](const char* id, auto f) {
         if (!O.on(id)) return;
         double t = now_s();
+        long base = memdbg ? (hwm_reset(), hwm_mb()) : 0;
         f(res[id]);
+        trim_heap();
+        if (memdbg) fprintf(stderr, "  mem %-10s base %ld peak %ld MB\n", id, base, hwm_mb());
         secs[id] += now_s() - t;
     };
     auto width = [&](const char* id, Layer& X, double v) { rule(id, [&](std::vector<Marker>& o) { check_width(env, X, um(dbu, v), o); }); };
@@ -211,18 +306,56 @@ static int64_t run(Engine& E, const Opts& O) {
     };
     auto offgrid = [&](const char* id, Layer& X) { rule(id, [&](std::vector<Marker>& o) { check_offgrid(env, X, grid, o); }); };
 
+    // rule groups in run order and the layers each reads; on-demand layers are streamed in
+    // before a group (with the next groups' layers while they fit the budget) and freed after
+    // their last group, together with their off-grid check
+    static const char* kStage[][2] = {{"li1", "licon"}, {"mcon", "li1"}, {"met1", "mcon"}, {"via", "met1"},
+                                      {"met2", "via"}, {"via2", "met2"}, {"met3", "via2"}, {"via3", "met3"},
+                                      {"met4", "via3"}, {"via4", "met4"}, {"met5", "via4"}};
+    const int nst = (int)(sizeof(kStage) / sizeof(kStage[0]));
+    bool ok_load = true;
+    auto stage = [&](int i) {
+        if (E.lazy_path.empty() || !ok_load) return;
+        std::vector<int> want;
+        auto add = [&](int k) { if (k >= 0 && !E.loaded[k] && std::find(want.begin(), want.end(), k) == want.end()) want.push_back(k); };
+        for (auto* n : kStage[i]) add(slot_of(n));
+        if (want.empty()) return;
+        long long live = 0;
+        for (int k = 0; k < kNL; ++k) if (E.loaded[k]) live += E.count[k];
+        for (int k : want) live += E.count[k];
+        for (int j = i + 1; j < nst; ++j)
+            for (auto* n : kStage[j]) {
+                int k = slot_of(n);
+                if (E.loaded[k] || std::find(want.begin(), want.end(), k) != want.end()) continue;
+                if (live + E.count[k] > kLoadBudget) { j = nst; break; }
+                live += E.count[k];
+                want.push_back(k);
+            }
+        if (!stream_layers(E, want)) ok_load = false;
+    };
+    auto done = [&](const char* name, const char* og_id) {
+        int k = slot_of(name);
+        offgrid(og_id, E.L(name));
+        free_layer(E, k);
+    };
+
     // li (deck 888-924)
+    stage(0);
     width("li.1", li, 0.17);
     space("li.3", li, 0.17, true, false);
     adj("li.5", li, licon, 0.08, 0, false);
     area("li.6", li, 0.0561);
+    done("licon", "licon_OFFGRID");
     // mcon (deck 935-976)
+    stage(1);
     nonrect("ct.1", mcon);
     width("ct.1_a", mcon, 0.17);
     maxlen("ct.1_b", mcon, 0.17);
     space("ct.2", mcon, 0.19, false, false);
     notcov("ct.4", mcon, li);
+    done("li1", "li_OFFGRID");
     // met1 (deck 979-1061)
+    stage(2);
     width("m1.1", m1, 0.14);
     huge("m1.2", "m1.3ab", m1, 0.14, 0.28);
     encl("791_m1.4", m1, mcon, 0.03);
@@ -230,7 +363,9 @@ static int64_t run(Engine& E, const Opts& O) {
     area("m1.6", m1, 0.083);
     hole("m1.7", m1, 0.14);
     adj("m1.5", m1, mcon, 0.06, 0, false);
+    done("mcon", "ct_OFFGRID");
     // via (deck 1064-1132)
+    stage(3);
     nonrect("via.1a", v1);
     width("via.1a_a", v1, 0.15);
     maxlen("via.1a_b", v1, 0.15);
@@ -238,7 +373,9 @@ static int64_t run(Engine& E, const Opts& O) {
     rule("via.4a", [&](std::vector<Marker>& o) { check_enclosure_exact_width(env, m1, v1, um(dbu, 0.15), um(dbu, 0.055), o); });
     rule("via.4a_a", [&](std::vector<Marker>& o) { check_square_edges_outside(env, v1, um(dbu, 0.15), m1, o); });
     adj("via.5a", m1, v1, 0.085, 0.15, true);
+    done("met1", "m1_OFFGRID");
     // met2 (deck 1135-1188)
+    stage(4);
     width("m2.1", m2, 0.14);
     huge("m2.2", "m2.3ab", m2, 0.14, 0.28);
     area("m2.6", m2, 0.0676);
@@ -246,7 +383,9 @@ static int64_t run(Engine& E, const Opts& O) {
     encl("m2.4", m2, v1, 0.055);
     notcov("m2.4_a", v1, m2);
     adj("m2.5", m2, v1, 0.085, 0, false);
+    done("via", "via_OFFGRID");
     // via2 (deck 1191-1249)
+    stage(5);
     nonrect("via2.1a", v2);
     width("via2.1a_a", v2, 0.2);
     maxlen("via2.1a_b", v2, 0.2);
@@ -254,14 +393,18 @@ static int64_t run(Engine& E, const Opts& O) {
     encl("via2.4", m2, v2, 0.04);
     notcov("via2.4_a", v2, m2);
     adj("via2.5", m2, v2, 0.085, 0, false);
+    done("met2", "m2_OFFGRID");
     // met3 (deck 1252-1286)
+    stage(6);
     width("m3.1", m3, 0.3);
     huge("m3.2", "m3.3cd", m3, 0.3, 0.4);
     encl("m3.4", m3, v2, 0.065);
     notcov("m3.4_a", v2, m3);
     area("m3.6", m3, 0.240);
     hole("m3.7", m3, 0.2);
+    done("via2", "via2_OFFGRID");
     // via3 (deck 1289-1335)
+    stage(7);
     nonrect("via3.1", v3);
     width("via3.1_a", v3, 0.2);
     maxlen("via3.1_b", v3, 0.2);
@@ -269,31 +412,38 @@ static int64_t run(Engine& E, const Opts& O) {
     encl("via3.4", m3, v3, 0.06);
     notcov("via3.4_a", v3, m3);
     adj("via3.5", m3, v3, 0.09, 0, false);
+    done("met3", "m3_OFFGRID");
     // met4 (deck 1338-1373)
+    stage(8);
     width("m4.1", m4, 0.3);
     huge("m4.2", "m4.5ab", m4, 0.3, 0.4);
     area("m4.4a", m4, 0.240);
     encl("m4.3", m4, v3, 0.065);
     notcov("m4.3_a", v3, m4);
     hole("m4.7", m4, 0.2);
+    done("via3", "via3_OFFGRID");
     // via4 (deck 1376-1423)
+    stage(9);
     nonrect("via4.1", v4);
     width("via4.1_a", v4, 0.8);
     maxlen("via4.1_b", v4, 0.8);
     space("via4.2", v4, 0.8, false, true);
     encl("via4.4", m4, v4, 0.19);
     notcov("via4.4_a", v4, m4);
+    done("met4", "m4_OFFGRID");
     // met5 (deck 1426-1447)
+    stage(10);
     width("m5.1", m5, 1.6);
     space("m5.2", m5, 1.6, false, false);
     encl("m5.3", m5, v4, 0.31);
     notcov("m5.3_a", v4, m5);
     area("m5.4", m5, 4.0);
     hole("m5.7", m5, 0.14);
-    // off-grid vertices (deck 1495-1590)
-    offgrid("licon_OFFGRID", licon); offgrid("li_OFFGRID", li); offgrid("ct_OFFGRID", mcon); offgrid("m1_OFFGRID", m1);
-    offgrid("via_OFFGRID", v1); offgrid("m2_OFFGRID", m2); offgrid("via2_OFFGRID", v2); offgrid("m3_OFFGRID", m3);
-    offgrid("via3_OFFGRID", v3); offgrid("m4_OFFGRID", m4); offgrid("via4_OFFGRID", v4); offgrid("m5_OFFGRID", m5);
+    done("via4", "via4_OFFGRID");
+    done("met5", "m5_OFFGRID");
+    // (off-grid vertices, deck 1495-1590: run with each layer's last group above)
+    if (!ok_load) { printf("DRC ERROR: layout re-read failed, results incomplete\n"); fflush(stdout); return -1; }
+    if (!E.lazy_path.empty() && !O.quiet) printf("DRC layers read on demand: %d pass(es) over %s\n", E.passes, E.lazy_path.c_str());
 
     // report
     int64_t total = 0;
@@ -389,16 +539,12 @@ void drc_add_polygon(void* h, const char* layer, const int32_t* xy, int64_t npts
 }
 }
 
-static const struct { int l, d; const char* name; } kDrcLayers[] = {
-    {67, 20, "li1"}, {66, 44, "licon"}, {67, 44, "mcon"}, {68, 20, "met1"}, {68, 44, "via"}, {69, 20, "met2"},
-    {69, 44, "via2"}, {70, 20, "met3"}, {70, 44, "via3"}, {71, 20, "met4"}, {71, 44, "via4"}, {72, 20, "met5"},
-    {81, 2, "areaid_ce"}};
 struct DrcLoadCtx { void* h; long long nonman = 0, polys = 0, boxes = 0; };
 // one flattened shape: rectangles go to drc_add_boxes, other Manhattan rings to drc_add_polygon
 static void drc_load_cb(void* ud, const char*, int layer, int dt, int, int npts, const int64_t* xs, const int64_t* ys) {
     auto* c = (DrcLoadCtx*)ud;
     const char* name = nullptr;
-    for (auto& m : kDrcLayers) if (m.l == layer && m.d == dt) name = m.name;
+    for (auto& m : drc::kDrcLayers) if (m.l == layer && m.d == dt) name = m.name;
     if (!name || npts < 3) return;
     int n = npts;
     if (n > 1 && xs[0] == xs[n - 1] && ys[0] == ys[n - 1]) --n;
@@ -421,10 +567,78 @@ static void drc_load_cb(void* ud, const char*, int layer, int dt, int, int npts,
     c->polys++;
 }
 
+// OASIS START record: magic, record id 1, version a-string, unit (OASIS real, grid steps per um).
+// Returns 0 when it cannot be read.
+static double oasis_start_unit(const char* path) {
+    FILE* fp = fopen(path, "rb");
+    if (!fp) return 0;
+    unsigned char b[256];
+    size_t n = fread(b, 1, sizeof b, fp);
+    fclose(fp);
+    static const char magic[] = "%SEMI-OASIS\r\n";
+    if (n < 16 || memcmp(b, magic, 13) != 0) return 0;
+    size_t p = 13;
+    auto uv = [&](uint64_t& v) {
+        v = 0; int sh = 0;
+        while (p < n) { unsigned char c = b[p++]; v |= (uint64_t)(c & 0x7f) << sh; sh += 7; if (!(c & 0x80)) return true; if (sh > 63) return false; }
+        return false;
+    };
+    uint64_t rec, len, t, a, d;
+    if (!uv(rec) || rec != 1 || !uv(len) || p + len > n) return 0;
+    p += len;
+    if (!uv(t)) return 0;
+    switch (t) {
+        case 0: return uv(a) ? (double)a : 0;
+        case 2: return uv(a) && a ? 1.0 / (double)a : 0;
+        case 4: return uv(a) && uv(d) && d ? (double)a / (double)d : 0;
+        case 6: { if (p + 4 > n) return 0; float f; memcpy(&f, b + p, 4); return f; }
+        case 7: { if (p + 8 > n) return 0; double g; memcpy(&g, b + p, 8); return g; }
+        default: return 0;   // negative units are invalid
+    }
+}
+
 extern "C" {
 int64_t drc_load_file(void* h, const char* path) {
     auto* e = (drc::Engine*)h;
     char err[512] = {0};
+    if (!getenv("DRC_NO_STREAM")) {
+        // flat rectangle-only OASIS: stream it. Files over 64 MB are only counted here; run()
+        // reads their layers group by group.
+        FILE* fp = fopen(path, "rb");
+        long long fsz = 0;
+        if (fp) { fseek(fp, 0, SEEK_END); fsz = ftell(fp); fclose(fp); }
+        // DRC_LAZY=1 / DRC_NO_LAZY=1 force either mode (testing)
+        const bool now = (fsz < (64ll << 20) && !getenv("DRC_LAZY")) || getenv("DRC_NO_LAZY");
+        drc::StreamPass sp;
+        size_t before[drc::kNL];
+        for (int k = 0; k < drc::kNL; ++k) {
+            before[k] = e->L(drc::kDrcLayers[k].name).boxes.size();
+            if (now) sp.dst[k] = &e->L(drc::kDrcLayers[k].name).boxes;
+        }
+        int rc = ldb_stream_boxes(path, drc::stream_cb, &sp, err, sizeof err);
+        if (rc == 0 && !sp.need_full) {
+            long long tot = 0;
+            for (int k = 0; k < drc::kNL; ++k) {
+                tot += sp.count[k];
+                e->count[k] += sp.count[k];
+                if (now) e->L(drc::kDrcLayers[k].name).boxes.shrink_to_fit();
+            }
+            e->passes = 1;
+            if (!now) e->lazy_path = path;
+            double upm = oasis_start_unit(path);   // the stream reports no unit
+            if (upm > 0) e->dbu = 1.0 / upm;
+            printf("DRC input %s: %lld box(es), 0 rectilinear polygon(s) (raw shapes, streamed%s), dbu=%g um\n", path, tot,
+                   now ? "" : "; layers read on demand", e->dbu);
+            fflush(stdout);
+            return tot;
+        }
+        for (int k = 0; k < drc::kNL; ++k) {   // undo a partial load, then read the layout model
+            std::vector<drc::Box>& v = e->L(drc::kDrcLayers[k].name).boxes;
+            v.resize(before[k]);
+            v.shrink_to_fit();
+        }
+        err[0] = 0;
+    }
     ldb_file_t* f = ldb_open(path, err, sizeof err);
     if (!f) { printf("DRC ERROR: %s\n", err); return -1; }
     double upm = ldb_dbu_per_micron(f);

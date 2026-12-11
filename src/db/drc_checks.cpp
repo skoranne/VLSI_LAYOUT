@@ -11,13 +11,18 @@
 //     the window is built with a sweep line (segment tree over x), and the markers whose bounding
 //     box starts inside the band are kept. A marker that reaches too close to the window border
 //     (or depends on a merged polygon that is cut by the window) makes the band "unresolved"; the
-//     band is then redone with a doubled halo. Bands run in parallel (std::thread).
+//     band is then redone with a doubled halo. Bands run in parallel (std::thread); a memory gate
+//     (CheckEnv::mem_mb) holds bands back while the estimated working sets in flight exceed it.
 //   * Edges are axis-parallel and directed with the interior on the right. Merged outlines are
 //     made of maximal edges; rings are traced from them (corner-touching material is joined, i.e.
 //     one polygon, for merged layers; separated for Boolean NOT results).
 //   * The two-edge relation (width / space / enclosure, Euclidean or projection), near parts and
 //     shielding follow SPEC section 3.
 #include "drc_checks.hpp"
+#if defined(__GLIBC__)
+#include <malloc.h>
+#endif
+#include <condition_variable>
 
 #include <algorithm>
 #include <array>
@@ -570,6 +575,12 @@ struct LayerIndex {
         }
         for (uint32_t id : tall) { Box bb = bbox(id); if (bb.y2 >= a && bb.y1 <= b) ids.push_back(id); }
     }
+    // number of shapes gather(a, b) would return, at most (bbox y1 <= b and y1 >= a - T, plus tall)
+    size_t count_upto(i64 a, i64 b) const {
+        auto lo = std::lower_bound(y1s.begin(), y1s.end(), (i32)std::max<i64>(INT32_MIN, a - T));
+        auto hi = std::upper_bound(y1s.begin(), y1s.end(), (i32)std::min<i64>(INT32_MAX, b));
+        return (size_t)(hi - lo) + tall.size();
+    }
     // material boxes of a shape
     template <class F> void boxes_of(uint32_t id, F f) const {
         if (id < nb) f(L->boxes[id]);
@@ -601,6 +612,15 @@ static std::shared_ptr<LayerIndex> index_of(const Layer& L) {
     return p;
 }
 
+}  // namespace
+
+void release_layer_index(const Layer& L) {
+    std::lock_guard<std::mutex> lk(g_idx_mu);
+    g_idx.erase(std::remove_if(g_idx.begin(), g_idx.end(), [&](const std::pair<IdxKey, std::shared_ptr<LayerIndex>>& e) { return e.first.L == &L; }),
+                g_idx.end());
+}
+
+namespace {
 // ------------------------------------------------------------------------------------------------
 // bands
 struct Window { i64 Y0, Y1, W0, W1; };
@@ -622,13 +642,35 @@ template <class F> static void parallel_for(int n, int nt, F f) {
 }
 
 // f(Window, std::vector<Marker>& out) -> bool resolved. Markers must be owned (bb.y1 in [Y0,Y1)).
+// Bands whose estimated working set (shapes of X in the window times bytes_per_shape) would push
+// the total of the bands in flight over env.mem_mb wait; one band always runs. malloc_trim is
+// called only between checks, from the calling thread: called from the workers, MAGPARSER
+// segfaulted in 6 of 300 runs of a small layout, and in none of 300 without it).
+static void trim_heap() {
+#if defined(__GLIBC__)
+    malloc_trim(0);
+#endif
+}
+
+struct MemGate {
+    std::mutex mu; std::condition_variable cv;
+    int64_t inflight = 0, budget = 0;
+    void acquire(int64_t b) {
+        std::unique_lock<std::mutex> lk(mu);
+        cv.wait(lk, [&] { return inflight == 0 || inflight + b <= budget; });
+        inflight += b;
+    }
+    void release(int64_t b) { { std::lock_guard<std::mutex> lk(mu); inflight -= b; } cv.notify_all(); }
+};
+
 template <class F>
-static void run_bands(const CheckEnv& env, const LayerIndex& X, i64 halo, F f, std::vector<Marker>& out, const char* what) {
+static void run_bands(const CheckEnv& env, const LayerIndex& X, i64 halo, F f, std::vector<Marker>& out, const char* what,
+                      int64_t bytes_per_shape = 400) {
     if (X.empty()) return;
     i64 ylo = X.ymin, yhi = X.ymax + 1;
     size_t n = X.nb + X.np;
-    // band height: at least 2 halos and 20 um, about 4 bands per thread or 40k shapes per band
-    i64 H = std::max<i64>(2 * halo, 20000);
+    // band height: at least 2 halos and 8 um, about 4 bands per thread or 40k shapes per band
+    i64 H = std::max<i64>(2 * halo, 8000);
     i64 target = std::max<i64>((i64)(n / 40000), 4 * (i64)nthreads(env));
     H = std::max<i64>(H, (yhi - ylo) / std::max<i64>(1, target) + 1);
     int nb = (int)((yhi - ylo + H - 1) / H);
@@ -636,9 +678,24 @@ static void run_bands(const CheckEnv& env, const LayerIndex& X, i64 halo, F f, s
     std::vector<std::vector<Marker>> res(nb);
     std::atomic<int> retries(0);
     double t0 = now_s();
-    parallel_for(nb, nthreads(env), [&](int b) {
+    // estimated working set of each band; the worker count is capped so that the average band
+    // fits the budget (every worker's malloc arena keeps the pages of its largest band until the
+    // heap is trimmed after the check), and the gate keeps the bands in flight within it
+    MemGate gate; gate.budget = std::max<int64_t>(1, env.mem_mb) << 20;
+    std::vector<int64_t> est(nb);
+    int64_t est_sum = 0;
+    for (int b = 0; b < nb; ++b) {
+        i64 y0 = ylo + (i64)b * H, y1 = b == nb - 1 ? yhi : std::min(yhi, y0 + H);
+        est[b] = (int64_t)X.count_upto(y0 - halo, y1 + halo) * bytes_per_shape;
+        est_sum += est[b];
+    }
+    const int64_t est_avg = std::max<int64_t>(1, est_sum / nb);
+    const int workers = (int)std::max<int64_t>(1, std::min<int64_t>(nthreads(env), gate.budget / est_avg));
+    parallel_for(nb, workers, [&](int b) {
         Window w; w.Y0 = ylo + (i64)b * H; w.Y1 = std::min(yhi, w.Y0 + H);
         if (b == nb - 1) w.Y1 = std::max(w.Y1, yhi);
+        gate.acquire(est[b]);
+        struct Rel { MemGate& g; int64_t e; ~Rel() { g.release(e); } } rel{gate, est[b]};
         i64 h = halo;
         const i64 gY0 = w.Y0, gY1 = w.Y1;
         for (;;) {
@@ -653,6 +710,7 @@ static void run_bands(const CheckEnv& env, const LayerIndex& X, i64 halo, F f, s
             h *= 2;
         }
     });
+    trim_heap();   // on the calling thread, after the workers are done
     size_t tot = 0;
     for (auto& r : res) tot += r.size();
     out.reserve(out.size() + tot);
@@ -977,20 +1035,21 @@ static void space_shapes(const std::vector<RShape>& S, const Merged& MW, const W
         if (m.bb.y2 > w.W1 - d - 2 || piece_of_incomplete) unresolved = true;
         out.push_back(m);
     };
-    // fast path: edges of isolated shapes are merged edges
+    // fast path: edges of isolated shapes are merged edges. A shape that crosses the window border
+    // is clipped there, so a merged edge belongs to an isolated shape when it lies on one of its
+    // edges (same line and interior side), not only when it equals it.
     {
-        std::unordered_set<uint64_t> isoE;
-        auto ek = [](const Seg& e) { return (uint64_t)std::hash<i64>()(((i64)e.x1 * 1000003 + e.y1) * 1000003 + e.x2) ^ ((uint64_t)(uint32_t)e.y2 << 17); };
-        std::vector<Seg> all;
-        std::unordered_map<uint64_t, std::vector<Seg>> exact;
+        auto ek = [](const AE& a) { return ((uint64_t)(uint32_t)a.c << 3) | ((uint64_t)a.h << 1) | (uint64_t)(a.nrm > 0); };
+        std::unordered_map<uint64_t, std::vector<std::pair<i32, i32>>> onLine;
         for (size_t i = 0; i < n; ++i) {
             if (!iso[i]) continue;
-            for (auto& e : S[i].edges) exact[ek(e)].push_back(e);
+            for (auto& e : S[i].edges) { AE a = toAE(e); onLine[ek(a)].push_back({a.lo, a.hi}); }
         }
         auto isIso = [&](const Seg& e) {
-            auto it = exact.find(ek(e));
-            if (it == exact.end()) return false;
-            for (auto& f : it->second) if (f.x1 == e.x1 && f.y1 == e.y1 && f.x2 == e.x2 && f.y2 == e.y2) return true;
+            AE a = toAE(e);
+            auto it = onLine.find(ek(a));
+            if (it == onLine.end()) return false;
+            for (auto& f : it->second) if (f.first <= a.lo && a.hi <= f.second) return true;
             return false;
         };
         const std::vector<Seg>& E = MW.E;
@@ -1092,7 +1151,9 @@ static void raw_shapes(const LayerIndex& X, const std::vector<uint32_t>& ids, st
     }
 }
 
-static const i64 kHalo = 8000;
+// base halo: a window is redone with a doubled halo while it has unresolved geometry, so this only
+// sets the first try (2 um resolves every band of the test designs; 8 um cost 1.6x in time and memory)
+static const i64 kHalo = 2000;
 
 }  // namespace
 
@@ -1523,7 +1584,7 @@ void check_enclosure(const CheckEnv& env, const Layer& outer, const Layer& inner
         }
         dedupe_pairs(o);
         return ok;
-    }, res, "enclosure");
+    }, res, "enclosure", 1200);
     dedupe_pairs(res);
     out.insert(out.end(), res.begin(), res.end());
 }
@@ -1614,7 +1675,7 @@ void check_enclosure_exact_width(const CheckEnv& env, const Layer& outer, const 
         }
         dedupe_pairs(o);
         return ok;
-    }, res, "enclosure_exact_width");
+    }, res, "enclosure_exact_width", 1200);
     dedupe_pairs(res);
     out.insert(out.end(), res.begin(), res.end());
 }
@@ -1702,7 +1763,7 @@ void check_adjacent_enclosure(const CheckEnv& env, const Layer& outer, const Lay
             o.push_back(make_poly(b, 0));
         }
         return ok;
-    }, res, "adjacent_enclosure");
+    }, res, "adjacent_enclosure", 1200);
     out.insert(out.end(), res.begin(), res.end());
 }
 
@@ -1925,11 +1986,13 @@ void check_max_length(const CheckEnv& env, const Layer& L, int32_t l, bool merge
         bool ok = true;
         for (auto& e : E) {
             i64 len = std::llabs((i64)e.x2 - e.x1) + std::llabs((i64)e.y2 - e.y1);
-            if (len <= l) continue;
+            // an edge that reaches the top of the window may be longer than it looks here
+            const bool cut = std::max(e.y1, e.y2) > w.W1;
+            if (len <= l && !cut) continue;
             Marker m = make_edge(e);
             if (m.bb.y1 < w.Y0 || m.bb.y1 >= w.Y1) continue;
-            if (m.bb.y2 > w.W1) ok = false;
-            o.push_back(m);
+            if (cut) ok = false;
+            if (len > l) o.push_back(m);
         }
         dedupe_pairs(o);
         return ok;
@@ -1972,16 +2035,28 @@ void check_min_hole(const CheckEnv& env, const Layer& L, int64_t limit, std::vec
     run_bands(env, *X, kHalo, [&](const Window& w, std::vector<Marker>& o) {
         std::vector<uint32_t> ids; std::vector<Box> bx;
         window_material(*X, w, ids, bx);
+        if (bx.empty()) return true;
+        // A hole that starts in the band but reaches above the window is open at the clipped top
+        // edge. Capping the window with a strip of material turns such pockets into holes: a pocket
+        // that touches the cap is either a true hole cut by the window or no hole at all, so the band
+        // is redone with a larger halo when its in-window area is still below the limit.
+        i32 cx1 = INT32_MAX, cx2 = INT32_MIN, ytop = INT32_MIN;
+        for (auto& b : bx) { cx1 = std::min(cx1, b.x1); cx2 = std::max(cx2, b.x2); ytop = std::max(ytop, b.y2); }
+        const bool capped = ytop > w.W1;   // material reaches the clipped top
+        const i32 capY = ytop;
+        if (capped) bx.push_back(Box{cx1 - 1, capY, cx2 + 1, capY + 1});
         Merged M;
-        build_merged(bx, w.W0, w.W1, true, true, 4000, M);
+        build_merged(bx, w.W0, (i64)capY + 1, true, true, 4000, M);
+        bool ok = true;
         for (size_t r = 0; r < M.rings.size(); ++r) {
             if (M.rarea2[r] <= 0) continue;
             i64 a = M.rarea2[r] / 2;
             const Box& b = M.rbb[r];
             if (b.y1 < w.Y0 || b.y1 >= w.Y1) continue;
+            if (capped && b.y2 >= capY) { if (a < limit) ok = false; continue; }   // pocket under the cap
             if (a < limit) o.push_back(make_poly(b, a * env.dbu * env.dbu));
         }
-        return true;
+        return ok;
     }, res, "min_hole");
     out.insert(out.end(), res.begin(), res.end());
 }

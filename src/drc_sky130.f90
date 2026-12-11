@@ -66,7 +66,7 @@ contains
 
   subroutine DrcUsage()
     write(*,'(A)') 'usage: exec drc <db> [rules=sky130] [source=file|layers] [only=id,...] [markers=out.oas]'
-    write(*,'(A)') '                [csv=out.csv] [threads=N] [quiet=1] [assert_violations=N] [<layer>=<gds> ...]'
+    write(*,'(A)') '                [csv=out.csv] [threads=N] [mem_mb=1024] [quiet=1] [assert_violations=N] [<layer>=<gds> ...]'
     write(*,'(A)') '  layers: li1 licon mcon met1 via met2 via2 met3 via3 met4 via4 met5 areaid_ce'
   end subroutine DrcUsage
 
@@ -119,7 +119,7 @@ contains
              msg = 'exec drc: bad assert_violations value '//v
              return
           end if
-       case ('markers', 'csv', 'only', 'threads', 'quiet')
+       case ('markers', 'csv', 'only', 'threads', 'quiet', 'mem_mb')
           p%opts = p%opts//' '//k//'='//v
        case default
           hit = .false.

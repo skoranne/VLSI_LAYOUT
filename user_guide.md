@@ -316,6 +316,80 @@ exec antenna d1 out=run/b35 bias=35 repair=none
 - Q_crit and J_ph are calibrated to the PDK rules rather than measured, so D is a relative ranking. Treat it as an absolute lifetime figure only after silicon calibration.
 - Diode placement is a local clearance search: it checks diff/poly/li1/licon spacing, but it is not a DRC-clean placer, so run DRC afterwards.
 
+### sky130 BEOL DRC (`exec drc`, `db_drc`)
+
+```
+decl design d1 = chip.oas
+exec drc d1 csv=run/chip_drc.csv markers=run/chip_drc.oas quiet=1
+exec drc d1 only=m1.2,m1.3ab,791_m1.4 threads=8
+exec drc d1 source=layers met1=68:20 assert_violations=0
+```
+
+`exec drc` runs the sky130 periphery back-end-of-line rules (li1 through met5, plus the off-grid
+checks) on a flat layout. The aim is to report what the open_pdks KLayout deck `sky130A_mr.drc`
+reports when it runs with `beol=true feol=false offgrid=true floating_metal=false seal=false`: the
+same rule IDs, the same count per rule and the same marker edge pairs, to the database unit.
+
+The command is parsed in `src/drc_sky130.f90` and dispatched from `DrcRef` in `controlparser.f90`.
+The engine is C++: `src/db/drc_engine.cpp` holds the loader, the rule table and the reports, and
+`src/db/drc_checks.cpp` holds the geometric checks. The rule table, with PDK page and deck line
+for each rule, is `src/db/DRC_SKY130.md`. The behaviour of each check is specified in
+`src/db/SPEC_edge_checks.md`. The same engine is available outside MAGPARSER as `src/db/db_drc`:
+
+```
+db_drc in.{oas,gds} [markers=out.oas] [csv=out.csv] [only=id,...] [threads=N] [quiet=1]
+```
+
+**Syntax.** `exec drc <db> [key=value ...]`. `<db>` is a design declared with `decl design`.
+
+| key | default | meaning |
+|---|---|---|
+| `source` | `file` for a `.gds`/`.oas` design, else `layers` | `file`: the engine reads the layout file itself, so polygons keep their exact outlines. `layers`: it checks the MAGPARSER boxes of the design (after healing); use this for a derived design or one read from `.mag`/`.bin` |
+| `<layer>=<gds>` | sky130 numbers | with `source=layers` only: the MAGPARSER layer that feeds a DRC layer, e.g. `met1=68:20`. The DRC layers are `li1 licon mcon met1 via met2 via2 met3 via3 met4 via4 met5 areaid_ce` (67:20, 66:44, 67:44, 68:20, 68:44, 69:20, 69:44, 70:20, 70:44, 71:20, 71:44, 72:20, 81:2) |
+| `only` | all rules | comma-separated rule IDs to run, e.g. `only=li.5,m1.5` |
+| `csv` | none | one line per marker: `rule,x1,y1,x2,y2,value` and the two marker edges `e1x1 … e2y2`, in µm |
+| `markers` | none | marker OASIS file: cell `DRC_MARKERS`, one layer per rule (`1000 + rule index`, named by rule ID), each marker as its bounding box |
+| `threads` | all cores, at most 16 | worker threads for the banded checks |
+| `mem_mb` | 1024 | band workspace budget in MB: fewer bands run at once when their estimated working sets would exceed it (results do not depend on it) |
+| `quiet` | 0 | `quiet=1` prints only the rules that have markers |
+| `assert_violations` | off | `error stop` unless the total marker count equals this value |
+| `rules` | `sky130` | the only rule set |
+
+**Output.**
+- `DRC input <file>: N box(es), M rectilinear polygon(s)` reports what was read (`streamed` for a flat rectangle-only OASIS file, see below).
+- `DRC rule=<id> count=<n> min_value=<v> first=(x,y) desc="..."` is printed for each rule, and `DRC total=<n> time=<s>` at the end.
+- `exec drc` returns the total marker count. With `assert_violations` it stops when the total is different.
+
+**Rule coverage.** There are 84 rule IDs in `DRC_SKY130.md`:
+- width, spacing (with notches), huge-metal spacing (m1.3ab, m2.3ab, m3.3cd, m4.5ab), and minimum area and hole area for every metal;
+- enclosure of each cut, euclidian, plus the two-adjacent-sides projection rules li.5, m1.5, via.5a, m2.5, via2.5 and via3.5;
+- cut-not-covered rules, cut size and rectangularity (`*.1`, `*.1_a`, `*.1_b`), and cut spacing;
+- the `*_OFFGRID` vertex checks on the 0.005 µm grid.
+
+**Limitations.**
+- **Periphery values only.** `areaid_ce` (81:2) relaxations (li.7/li.8, m2.4_b, …) are not modelled. A warning is printed when the layer is present.
+- **No front-end rules.** FEOL (diff, poly, licon-to-poly/diff, wells, implants), floating metal, seal ring and density rules are not checked.
+- **Flat, Manhattan input.**
+  - A hierarchical file is flattened.
+  - Non-Manhattan polygons are skipped, with a warning.
+  - With `source=layers`, any-angle layers are rejected.
+  - Paths are read as their outlines.
+- **`source=layers` checks the box union.** Merged checks (width, spacing, enclosure) match `source=file`. Rules that look at individual input shapes may differ when polygons were broken into boxes: non-rectangular cuts, cut edge length, per-shape enclosure, and off-grid vertices. The regression reports `source=layers` on the unit layout but does not gate on it. Use `source=file` to match KLayout.
+
+**Memory and speed.**
+- **Flat rectangle-only OASIS** (the usual output of a flattening step) is streamed. Boxes go from the parser straight into compact per-layer arrays, 16 bytes per box, without building the layout model.
+- **Files over 64 MB** are only counted when loaded. Each rule group (li, mcon, met1, via, …, met5) then reads its layers in another streaming pass just before it runs. While the total stays under 24 M boxes, the next groups' layers are read in the same pass. Each layer is freed, together with its off-grid check, after the last group that uses it.
+- **Peak memory** is about two layers plus the band workspace. The checks run in horizontal bands with a halo; a band is redone with a doubled halo while it has unresolved geometry, so the results do not depend on the band layout. The bands in flight are limited by `mem_mb`, and the heap is trimmed after each check.
+- **Other inputs** (GDSII, hierarchical OASIS, OASIS with polygons or paths on a DRC layer) go through the layoutdb model as before.
+- **Example.** On spark (20 cores), `icache` (54.3 M boxes, 156 MB OASIS, 18 markers equal to KLayout's) runs in 1:35 with a 2.0 GB peak RSS. Before streaming it took 2:36 with a 7.1 GB peak. The rest of that peak is mostly the loaded layers and their indexes, not band workspace: `mem_mb=512` gives 1.99 GB and takes 2:04 (see `src/regress/drc/README.md`).
+
+**Regression.** `src/regress/drc/run_drc.py` checks the engine against KLayout as a black box; see `src/regress/drc/README.md`:
+
+```
+cd src && python3 regress/drc/run_drc.py --exe ./MAGPARSER.exe --seeds 1,2,3
+python3 regress/drc/compare_drc.py kl.lyrdb ours.csv --tol 0      # any layout: KLayout markers vs exec drc CSV
+```
+
 ## MAGVIEWER
 
 `MAGVIEWER` (`MAGVIEWER.exe`) is an OpenGL/GLFW layout viewer for VLSI designs backed by a compressed spatial index (16-bit quantized R-Tree + BoxCodec/Zstd chunks + per-layer LRU cache).
