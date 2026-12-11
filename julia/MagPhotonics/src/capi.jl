@@ -138,24 +138,34 @@ end
 """
     write_oasis(path, layout; cellname="TOP", dbu=0.001) -> path
 
-Write through the repo's C++ OASIS writer (ldb_ow_*). Polygons with holes are written
-exactly with mpr_write when libmagpic.so is available, otherwise keyholed.
+Write through the repo's C++ OASIS writer (ldb_ow_*). With `exact=true` and libmagpic.so
+available, each layer is merged into an all-angle region and written exactly with mpr_write
+(holes kept, trapezoid records); otherwise polygons are written one by one (keyholed).
 """
-function write_oasis(path::AbstractString, layout::Dict{Layer,Vector{IPolygon}}; cellname="TOP", dbu=0.001)
+function write_oasis(path::AbstractString, layout::Dict{Layer,Vector{IPolygon}}; cellname="TOP", dbu=0.001, exact::Bool=true)
     fo = capi_sym(:ldb_ow_open); fo == C_NULL && error("ldb_ow_open not available (build src/db/liblayoutdb.so)")
     ow = ccall(fo, Ptr{Cvoid}, (Cstring, Float64), path, 1 / dbu)
     ow == C_NULL && error("ldb_ow_open failed for $path")
     ccall(capi_sym(:ldb_ow_begin_cell), Cvoid, (Ptr{Cvoid}, Cstring), ow, cellname)
-    fpoly = capi_sym(:ldb_ow_polygon)
-    for l in sort(collect(keys(layout))), p in layout[l]
-        ring = keyhole(p)
-        xs = first.(ring); ys = last.(ring)
-        ccall(fpoly, Cvoid, (Ptr{Cvoid}, Cint, Cint, Cint, Ptr{Int64}, Ptr{Int64}), ow, l.layer, l.datatype, length(ring), xs, ys)
+    fpoly = capi_sym(:ldb_ow_polygon); fmw = capi_sym(:mpr_write)
+    for l in sort(collect(keys(layout)))
+        if exact && fmw != C_NULL
+            # exact region (merged, holes kept) through the all-angle engine
+            r = Region(layout[l])
+            rc = ccall(fmw, Cint, (Ptr{Cvoid}, Ptr{Cvoid}, Int32, Int32), ow, r.h, l.layer, l.datatype)
+            rc != 0 && error("mpr_write returned $rc")
+            continue
+        end
+        for p in layout[l]
+            ring = keyhole(p)
+            xs = first.(ring); ys = last.(ring)
+            ccall(fpoly, Cvoid, (Ptr{Cvoid}, Cint, Cint, Cint, Ptr{Int64}, Ptr{Int64}), ow, l.layer, l.datatype, length(ring), xs, ys)
+        end
     end
     ccall(capi_sym(:ldb_ow_end_cell), Cvoid, (Ptr{Cvoid},), ow)
     rc = ccall(capi_sym(:ldb_ow_close), Cint, (Ptr{Cvoid}, Ptr{Int64}), ow, C_NULL)
     rc != 0 && error("ldb_ow_close returned $rc")
     path
 end
-write_oasis(path::AbstractString, c::Component; dbu=0.001) =
-    write_oasis(path, flatten(c; dbu=dbu); cellname=replace(c.name, "=" => "", "." => "p"), dbu=dbu)
+write_oasis(path::AbstractString, c::Component; dbu=0.001, exact::Bool=true) =
+    write_oasis(path, flatten(c; dbu=dbu); cellname=replace(c.name, "=" => "", "." => "p"), dbu=dbu, exact=exact)

@@ -209,7 +209,15 @@ all_cells() = [
             @test region_area(r) > 0
             g = region_size(r, 100)
             @test region_area(g) > region_area(r)
-            @test region_area(g - r) == region_area(g) - region_area(r)
+            # snap rounding of all-angle edges: identity holds to a few dbu^2 per edge
+            @test abs(region_area(g - r) - (region_area(g) - region_area(r))) <= 1e-5 * region_area(g)
+            # round trip through mpr_get preserves the exact area
+            @test sum(area, region_polygons(r)) == region_area(r)
+            # area of the merged MZI equals the (non-overlapping) polygon sum to snap precision
+            @test abs(region_area(r) - sum(area, fl[LAYER_WG])) <= 1e-6 * region_area(r)
+            # ring with hole survives as one polygon with one hole
+            rr = region_polygons(Region(flatten(ring())[LAYER_WG]))
+            @test count(p -> length(p.holes) == 1, rr) == 1
         end
     end
     if has_capi(:pic_check)

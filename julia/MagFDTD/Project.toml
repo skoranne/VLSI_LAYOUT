@@ -1,0 +1,24 @@
+name = "MagFDTD"
+uuid = "a3c5e7d2-1b4f-4e8a-9c6d-2f7b8e1a0d34"
+authors = ["VLSI_LAYOUT photonics"]
+version = "0.1.0"
+
+[deps]
+KernelAbstractions = "63c18a36-062a-441e-b654-da1e3ab1ce7c"
+LinearAlgebra = "37e2e46d-f89d-539d-b4ee-838fcccc9c8e"
+MagPhotonics = "6f0b3c1e-2d7a-4c55-9a51-3b8e2f4a7c10"
+Printf = "de0858da-6303-5e67-8744-51eddeeeb8d7"
+SparseArrays = "2f01184e-e22b-5df5-ae63-d93ebab69eaf"
+
+[sources]
+MagPhotonics = {path = "../MagPhotonics"}
+
+[extras]
+CUDA = "052768ef-5323-5732-b1bb-66c8b64840ba"
+Test = "8dfed614-e22c-5e08-85e1-65c5234f0b40"
+
+[targets]
+test = ["Test", "CUDA"]
+
+[compat]
+julia = "1.11"
