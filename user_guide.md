@@ -139,6 +139,102 @@ exec defcheck bs:met1 self bsd           # the db's own file as the DEF (also bs
 View the errors on the layout with `MAGVIEWER.exe mkBubblesort.oas --errors bs_errors.oas`.
 The CLI equivalent is `db_netxcheck mkBubblesort.oas bs_errors.oas --csv bs_errors.csv`.
 
+### Photonics layers: `REGION`, PIC checks and cross-sections
+
+Photonic layouts are all-angle: rings, arc and Euler bends, tapers, rotated cells. Set
+`var anyangle 1` before loading such a design. Layers with slanted edges then load as exact
+canonical trapezoids, and Booleans and sizing on them run on the exact all-angle engine
+(joint snap rounding at 1 dbu). Results match KLayout at the same dbu up to residues thinner
+than 2 dbu, and are exact where no rounding is involved (merge, cell extraction, shrink).
+
+**Region statements.** A region is a named layer value. Every operation writes a new region,
+so the source layers are never modified.
+
+```ctr
+var anyangle 1
+decl hierdesign d = chip.oas
+REGION wg   = d:L1_D0                      # copy of a layer
+REGION ring = d:L1_D0 CELL RING            # cell-scoped: the hierarchy below cell RING only
+REGION u    = wg + d:L2_D0                 # + OR, * AND, - NOT, ^ XOR (also OR AND NOT XOR)
+REGION all  = d:L1_D0 OR d:L2_D0 OR d:L3_D0  # group op over several layers
+REGION clad = wg SIZE 2 MODE 2             # um; MODE 0..5 = KLayout sized() corner modes
+REGION halo = wg SIZE 1.5 ROUND 128        # round joins, 128 segments per full circle
+REGION core = wg SIZE -0.2                 # negative SIZE shrinks; GROW d / SHRINK d too
+REGION trench = wg SIZE 3 - clad           # operators apply strictly left to right
+REGION win  = wg BBOX -15 -15 15 15        # clip to a window (um)
+REGION m    = wg MERGE
+REGION lit  = RING 0 0 9.75 10.25 720      # literal geometry: BOX x0 y0 x1 y1,
+REGION dot  = CIRCLE 50 50 5 256           #   POLYGON x y x y ..., RING cx cy r0 r1 n,
+                                           #   CIRCLE cx cy r n (um)
+o:L10_D0 = REGION u                        # region -> layer of any db (output layer)
+```
+
+A region `r` is the layer `region:r` of the memory db `region`. You can use it anywhere a layer
+is expected, for example `exec oasout region:u u.oas 10 0`, or as an operand of `exec run`.
+
+Operands are region names or `db:layer`. Operators apply strictly left to right:
+`wg SIZE 3 - wg SIZE 1` means `((wg SIZE 3) - wg) SIZE 1`. Use a separate `REGION` for each
+sub-term.
+
+`CELL c` needs a `decl design`/`decl hierdesign` of the db; library files of a multi-file
+`hierdesign` are not attached. Lengths are in um.
+
+How REGION statements run:
+
+- A compile-time pass (`src/pic_ctr.f90`) runs after m4 and TRS and before the DAG liveness
+  scan. It lowers every `REGION` statement to plain CTR and echoes the result between
+  `--- BEGIN/END REGION LOWERING ---`:
+  - `decl memory region = nothing`, plus `var temporary_layers 2`, so that empty results are
+    empty layers;
+  - `exec run region:r = A op B`;
+  - `exec run ... SIZE nothing d`;
+  - `var grow_mode m [nseg]` around a `MODE`/`ROUND` op, restoring the previous mode afterwards;
+  - `decl celldesign __cell_<db>_<c> = <c> <file>`;
+  - `exec shapes ...`.
+- The same primitives are available directly:
+  - `decl celldesign d = CELL file.oas`: cell-scoped flatten, both box and any-angle layers;
+  - `var grow_mode m [nseg]`: corner mode of isotropic any-angle GROW/SHRINK/SIZE;
+    default 2, 6 means round;
+  - `exec shapes db:layer <geometry>`.
+- Isotropic any-angle sizing builds one offset contour per loop. Each corner gets the
+  corner-mode join, and the contours are resolved with the positive winding rule.
+  `MAGPARSER_MORPH_COLLAR=1` selects the previous per-edge collar union instead.
+
+**Checks on curved geometry.** These are Euclidean edge-pair checks with KLayout conventions:
+a pair is reported when its distance is below the limit, and edges meeting at 90 degrees or
+more are ignored.
+
+```ctr
+exec widthcheck region:wg 0.4 region:wv       # interior-facing pairs  < 0.4 um
+exec spacecheck region:ring 0.2 region:sv     # exterior-facing pairs  < 0.2 um (ring-bus gap)
+exec sepcheck region:wg region:ht 0.5 region:sep
+exec run t:nothing = region:sv ASSERT_ZERO nothing
+```
+
+Each check prints `INFO: PICCHECK <check> <layers> limit_dbu= violations= dmin_dbu=`. The
+optional last argument receives the violating edge pairs as marker polygons, so `ASSERT_ZERO`
+or `exec oasout` can use them. The checks run in `db/pic_geom.cpp`.
+
+**Waveguide cross-sections.** Use these for a mode solver:
+
+```ctr
+exec xsect region:ring 0 -12 0 12 csv=xsect.csv   # cut (x0,y0)-(x1,y1), um
+```
+
+It prints `XSECT <layer> k s0 s1 width` for each interval of the cut inside the layer, in um
+from the first point, and optionally writes them as CSV. Cut each layer of the stack (core,
+slab, heater) to get the 2D cross-section geometry; see `docs/pic/PIC_DESIGN_NOTES.md`.
+
+**Regression.** `src/regress/pic/run_pic_regression.sh [WORKDIR] [--quick]` runs:
+
+- `ctr/region_pic.ctr`, which is self-checking and compares source digests before and after;
+- KLayout ground truth (`kl_region_ctr_check.py`, `kl_region_check.py`);
+- the router checks.
+
+The router itself (`db_picroute`, C ABI `pic_router_*`) is documented in `docs/pic/ROUTER.md`.
+The in-process C ABI for JuliaXLS and other FFI callers is `src/db/pic_api.h`
+(`libmagpic.so`: `make -f Makefile.nvf libmagpic.so` in `src/`).
+
 ## MAGVIEWER
 
 `MAGVIEWER` (`MAGVIEWER.exe`) is an OpenGL/GLFW layout viewer for VLSI designs backed by a compressed spatial index (16-bit quantized R-Tree + BoxCodec/Zstd chunks + per-layer LRU cache).

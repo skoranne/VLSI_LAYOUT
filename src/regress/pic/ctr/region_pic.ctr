@@ -1,0 +1,85 @@
+# REGION regression on photonic geometry (all-angle engine). Self-checking: abort on
+# ASSERT_ZERO / ASSERT_THIN failure. Region results go to region_pic_out.oas for the KLayout
+# comparison (kl_region_ctr_check.py).
+var anyangle 1
+var abort_on_assert_zero 2
+decl hierdesign d = pic_test.oas
+decl memory t = nothing
+# sources (copied first: checked unchanged at the end)
+REGION wg0 = d:L1_D0
+REGION ht0 = d:L2_D0
+REGION wg = d:L1_D0
+REGION ht = d:L2_D0
+# Booleans, word and symbol forms, group op over three operands
+REGION u = wg + ht
+REGION i = wg AND ht
+REGION n = wg - ht
+REGION x = wg ^ ht
+REGION g3 = d:L1_D0 OR d:L2_D0 OR wg
+# sizing: KLayout corner modes, round joins, shrink, closing chain
+REGION clad = wg SIZE 2 MODE 2
+REGION clad0 = wg SIZE 1 MODE 0
+REGION cladr = wg SIZE 1.5 ROUND 128
+REGION sh = wg SIZE -0.2
+# operators apply strictly left to right: (wg SIZE 3) - clad1
+REGION clad1 = wg SIZE 1
+REGION trench = wg SIZE 3 - clad1
+REGION close = wg GROW 0.3 SHRINK 0.3
+REGION closeg = wg GROW 0.3
+# derived layers: heater over cladding only, clipped window, merge
+REGION hc = ht * clad
+REGION win = wg BBOX -15 -15 15 15
+REGION m = wg MERGE
+# cell-scoped extraction (ring cell in its own coordinates)
+REGION rc = d:L1_D0 CELL RING
+REGION mc = d:L1_D0 CELL MZI
+# literal geometry
+REGION lit = RING 0 0 9.75 10.25 720
+REGION litc = CIRCLE 50 50 5 256
+# ---- self checks
+# OR identity on the same snapped operands: u = n + i + (ht - wg)
+REGION bn = ht - wg
+REGION u2 = n + i + bn
+REGION du = u ^ u2
+exec run t:nothing = region:du ASSERT_THIN nothing 2
+# XOR = OR - AND
+REGION x2 = u - i
+REGION dx = x ^ x2
+exec run t:nothing = region:dx ASSERT_THIN nothing 2
+# closing contains the source up to snap-rounding slivers
+REGION cc = wg - close
+exec run t:nothing = region:cc ASSERT_THIN nothing 2
+# cell-scoped ring cell == literal ring + bus (same 720-gon; vertices may round differently by 1 dbu)
+REGION bus = BOX -20 -10.95 20 -10.45
+REGION litb = lit + bus
+REGION dr = rc ^ litb
+exec run t:nothing = region:dr ASSERT_THIN nothing 1
+# sources untouched (exact)
+REGION dw = wg0 ^ d:L1_D0
+REGION dh = ht0 ^ d:L2_D0
+exec run t:nothing = region:dw ASSERT_ZERO nothing
+exec run t:nothing = region:dh ASSERT_ZERO nothing
+# source digests after all ops (MAGPARSER_LAYER_DIGEST=1: equal to those of wg0 / ht0)
+REGION wgend = d:L1_D0
+REGION htend = d:L2_D0
+# ---- curved-geometry checks
+# width: the 720-gon ring of the cell-scoped ring cell is 499.08 nm wide at its narrowest
+# (vertex rounding): clean at 0.499, flagged at 0.5. Whole layer at 0.4: the acute corners of
+# the merged layer (arc ends, taper tips, crossings), compared with KLayout by count.
+exec widthcheck region:rc 0.499 region:wv_ok
+exec run t:nothing = region:wv_ok ASSERT_ZERO nothing
+exec widthcheck region:rc 0.5 region:wvr
+exec widthcheck region:wg 0.4 region:wv
+# ring-bus gap 200 nm (cell-scoped ring cell): clean at 0.2, flagged at 0.201
+exec spacecheck region:rc 0.2 region:sv_ok
+exec run t:nothing = region:sv_ok ASSERT_ZERO nothing
+exec spacecheck region:rc 0.201 region:sv
+exec sepcheck region:wg region:ht 0.5 region:sep
+# waveguide cross-sections for the mode solver: bus + ring cut at x = 0
+exec xsect region:rc 0 -12 0 12 csv=xsect_ring.csv
+exec xsect region:wg -40 -50 -20 -10
+# output to separate layers
+decl memory o = nothing
+o:wgout = REGION u
+# mapped outputs on layers >= 110 (unmapped region layers are numbered by slot, < 64)
+exec oasout region region_pic_out.oas [ u=110:0 i=111:0 n=112:0 x=113:0 g3=114:0 clad=120:0 clad0=121:0 cladr=122:0 sh=123:0 trench=124:0 close=125:0 closeg=129:0 hc=126:0 win=127:0 m=128:0 rc=130:0 mc=131:0 lit=132:0 litc=133:0 wv=140:0 wvr=143:0 sv=141:0 sep=142:0 ]

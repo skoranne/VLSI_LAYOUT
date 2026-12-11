@@ -38,6 +38,8 @@ module ControlModule
   use TechStackModule
   use PropOasisModule
   use AnyAngleOpsModule
+  use PicCtrModule
+  use TrapMorphModule, only: TrapMorphSetCorner, TrapMorphGetCorner
   use ArrayStmtModule, only: ArrayDeclToHier
   use TrapCompactModule, only: TrapColdBytes
   use iso_fortran_env, only: int32, int64, real64
@@ -81,9 +83,10 @@ contains
     end if
   end subroutine LoadDesignFileByExt
 
-  subroutine LoadDesignFileByExtHier(load_design, MAX_LAYERS, filter_ht, filter_prefix, lib_files, n_libs)
+  subroutine LoadDesignFileByExtHier(load_design, MAX_LAYERS, filter_ht, filter_prefix, lib_files, n_libs, view_cell)
     type(Design), intent(inout) :: load_design
     integer, intent(in) :: MAX_LAYERS
+    character(len=*), intent(in), optional :: view_cell   !> cell-scoped extraction (decl celldesign)
     type(hash_type), intent(in), optional, target :: filter_ht
     character(len=*), intent(in), optional :: filter_prefix
     character(len=*), intent(in), optional :: lib_files(:)
@@ -104,6 +107,13 @@ contains
     filtered = present(filter_ht) .and. present(filter_prefix)
     if(lower_ext == 'gds' .or. lower_ext == 'gdsii' .or. lower_ext == 'oas' .or. lower_ext == 'oasis') then
        write(*,*) 'INFO: CTR loading GDSII/OASIS design (hierarchical flatten): ', trim(fn)
+       if( present(view_cell) ) then
+          write(*,*) 'INFO: CTR cell-scoped extraction below cell ', trim(view_cell)
+          call LoadLayoutDBFileHier(load_design, MAX_LAYERS, view_cell=trim(view_cell))
+          if( AnyAngleEnabled() ) call LoadAnyAngleLayers(load_design, fn, cell=trim(view_cell))
+          call PostProcessDesign(load_design, MAX_LAYERS, min(hash_nitems(load_design%ht), MAX_LAYERS), .false.)
+          return
+       end if
        if( filtered ) then
           if( nlibs > 0 .and. present(lib_files) ) then
              call LoadLayoutDBFileHier(load_design, MAX_LAYERS, filter_ht=filter_ht, filter_prefix=filter_prefix, &
@@ -714,6 +724,30 @@ contains
        write(*,'(A)') '--- END TRS OPTIMIZATION ---'
     end if
 
+    !> REGION statements (pic_ctr.f90) lower to plain decl/var/exec lines before the DAG scan,
+    !> so liveness and DAG GC see the region layers like any other layer.
+    block
+      integer :: nreg, rst
+      character(len=1100) :: reg_file
+      reg_file = trim(expanded_file) // '.region.ctr'
+      call PicLowerFile( trim(expanded_file), trim(reg_file), nreg, rst )
+      if( rst /= 0 ) error stop 'REGION lowering failed (syntax)'
+      if( nreg > 0 ) then
+         write(*,'(A,I0,A)') '--- BEGIN REGION LOWERING (', nreg, ' statements) ---'
+         open(newunit=echo_unit, file=trim(reg_file), status='old', action='read', iostat=echo_ios)
+         if (echo_ios == 0) then
+            do
+               read(echo_unit, '(A)', iostat=echo_ios) echo_line
+               if (echo_ios /= 0) exit
+               write(*,'(A)') trim(echo_line)
+            end do
+            close(echo_unit)
+         end if
+         write(*,'(A)') '--- END REGION LOWERING ---'
+         expanded_file = reg_file
+      end if
+    end block
+
     !> Always build the liveness tables: `var dag_gc 1` can switch GC on later in the file
     !> even when MAGPARSER_DAG_GC=0, and GC with empty tables would clear every layer.
     call dag_liveness_scan( trim(expanded_file), dag_last_use, dag_db_refs, dag_whole_db, dag_has_flush, dag_has_tech )
@@ -816,6 +850,26 @@ contains
              else
                 write(*,*) 'WARNING: VAR not parsed correctly on line: ', line_number
              end if
+          else if( trim(rest(1:pos-1)) == 'grow_mode' ) then
+             !> var grow_mode m [nseg]: corner mode of isotropic any-angle GROW/SHRINK/SIZE
+             !> (KLayout Region.sized modes 0..5, default 2; 6 = round joins, nseg per circle)
+             rest = trim( adjustl( rest(pos+1:)))
+             block
+               integer :: gm, gn, om, on
+               call TrapMorphGetCorner( om, on )
+               gn = on
+               read(rest, *, iostat=ios) gm, gn
+               if( ios /= 0 ) then
+                  gn = on
+                  read(rest, *, iostat=ios) gm
+               end if
+               if( ios == 0 ) then
+                  call TrapMorphSetCorner( gm, gn )
+                  write(*,'(A,I0,A,I0)') ' INFO: VAR grow_mode = ', gm, ' nseg = ', gn
+               else
+                  write(*,*) 'WARNING: VAR not parsed correctly on line: ', line_number
+               end if
+             end block
           else if( trim(rest(1:pos-1)) == 'netxcheck' ) then
              !> var netxcheck 0|1|strict: cross-check CONNECT on a DEF2OASIS file against its net
              !> properties (default 1; strict stops on shorts / opens)
@@ -1069,6 +1123,28 @@ contains
              end block
              if( len_trim(current_tech) > 0 ) call ApplyTechAliases( design_dbs(db_count), current_tech )
              db_count = db_count + 1
+          else if( trim(rest(1:pos-1)) == 'celldesign' ) then
+             !> decl celldesign d = CELL file.oas : the hierarchy below CELL only, flattened
+             !> into CELL's coordinates (cell-scoped extraction; REGION ... CELL lowers to it)
+             rest = adjustl(rest(pos+1:))
+             pos = index( rest, ' ' )
+             call hash_put( ht, trim(rest(1:pos-1)) , db_count, ins )
+             if( .not. ins ) write (*,*) 'Duplicate db handle seen: ', trim(rest(1:pos-1))
+             allocate( design_dbs( db_count )%designName, source = trim(adjustl(rest(1:pos-1))))
+             keyword = adjustl(rest(pos+2:))
+             block
+               character(len=1024) :: cname, fname_tmp
+               integer :: q
+               q = index(trim(keyword), ' ')
+               if( q == 0 ) error stop "decl celldesign d = CELL file"
+               cname = keyword(1:q-1)
+               fname_tmp = adjustl(keyword(q+1:))
+               call ExpandEnvVars(fname_tmp)
+               design_dbs(db_count)%fileName = trim(fname_tmp)
+               call LoadDesignFileByExtHier(design_dbs(db_count), MAX_LAYERS, view_cell=trim(cname))
+             end block
+             if( len_trim(current_tech) > 0 ) call ApplyTechAliases( design_dbs(db_count), current_tech )
+             db_count = db_count + 1
           else if( trim(rest(1:pos-1)) == 'memory' ) then
              rest = adjustl(rest(pos+1:))             
              pos = index( rest, ' ' )
@@ -1171,6 +1247,12 @@ contains
                    write(*,*) 'ERROR: hierinfo unknown db: ', trim(rest)
                 end if
              end if
+             cycle read_loop
+          else if( trim(rest(1:pos-1)) == 'shapes' .or. trim(rest(1:pos-1)) == 'widthcheck' .or. &
+                   trim(rest(1:pos-1)) == 'spacecheck' .or. trim(rest(1:pos-1)) == 'sepcheck' .or. &
+                   trim(rest(1:pos-1)) == 'xsect' ) then
+             call RunPicCommand( trim(rest(1:pos-1)), trim(adjustl(rest(pos+1:))), ht, design_dbs, &
+                  line_number-1, real(used_precision, real64) )
              cycle read_loop
           else if( trim(rest(1:pos-1)) == 'measure' ) then
              !> exec measure d1:LAYER [d1:LAYER ...]: rotation-invariant measurements of the
@@ -1610,7 +1692,8 @@ contains
                         end if
                         banded_done = .true.
                      end if
-                     if( ( .not. banded_done ) .and. ( aa_any .or. AnyAngleForce() ) .and. associated( lhs_layer ) ) then
+                     if( ( .not. banded_done ) .and. ( aa_any .or. AnyAngleForce() .or. primary_operator == 'ASSERT_THIN' ) &
+                          .and. associated( lhs_layer ) ) then
                         aa_op = AnyAngleOpFromName( primary_operator, .not. associated( rhs2_layer ) )
                         if( aa_op >= 0 .and. ( aa_op == TOP_SELF2 .or. associated( rhs2_layer ) ) ) then
                            if( rhs1_layer%n_used == 0 .and. rhs1_layer%n_traps == 0 .and. .not. rhs1_layer%is_compact ) &
@@ -1674,7 +1757,7 @@ contains
                            call CopyLayer( lhs_layer, rhs1_layer )
                            call MergeHealLayer( lhs_layer )
                            banded_done = .true.
-                        else if( aa_any .and. primary_operator == 'ASSERT_THIN' ) then
+                        else if( primary_operator == 'ASSERT_THIN' ) then   !> also on box layers (thin, not zero)
                            !> m:az = X ASSERT_THIN nothing k : X may only consist of slivers thinner
                            !> than 2k dbu (X SHRINK k is empty). Chained Booleans on rotated data are
                            !> snap-rounded once per level, so an identity of depth k can leave such
@@ -2126,6 +2209,142 @@ contains
     end if
     L => dbs(idb)%layers(il)
   end subroutine ResolveLayerSpec
+
+  !> db:layer of an existing db; the layer is created (empty) when the db has no such layer
+  subroutine ResolveOrCreateLayer( spec, ht, dbs, L, status, msg )
+    character(len=*), intent(in) :: spec
+    type(hash_type), intent(in) :: ht
+    type(Design), intent(inout), target :: dbs(:)
+    type(Layer), pointer, intent(out) :: L
+    integer, intent(out) :: status
+    character(len=:), allocatable, intent(out) :: msg
+    integer :: p, idb, il
+    logical :: found, ins
+    L => null(); status = 0; msg = ''
+    p = index( spec, ':' )
+    if( p == 0 ) then
+       status = 1; msg = 'expected db:layer, got "'//trim(spec)//'"'; return
+    end if
+    call hash_get( ht, spec(1:p-1), idb, found )
+    if( .not. found ) then
+       status = 1; msg = 'unknown db "'//spec(1:p-1)//'"'; return
+    end if
+    call hash_get( dbs(idb)%ht, trim(spec(p+1:)), il, found )
+    if( .not. found ) then
+       il = hash_nitems( dbs(idb)%ht ) + 1
+       call hash_put( dbs(idb)%ht, trim(spec(p+1:)), il, ins )
+       call ensure_layer_capacity( dbs(idb), il )
+       dbs(idb)%layerNames(il) = 'MTL_'//trim(spec(p+1:))
+       if( .not. allocated( dbs(idb)%layers(il)%fileName ) ) &
+            allocate( dbs(idb)%layers(il)%fileName, source = trim(dbs(idb)%designName)//'_MTL_'//trim(spec(p+1:)) )
+    end if
+    L => dbs(idb)%layers(il)
+  end subroutine ResolveOrCreateLayer
+
+  !> exec shapes L <geometry> | widthcheck A limit [M] | spacecheck A limit [M] |
+  !> sepcheck A B limit [M] | xsect A x0 y0 x1 y1 [csv=FILE]   (lengths in um)
+  subroutine RunPicCommand( cmd, args, ht, dbs, lineno, prec )
+    character(len=*), intent(in) :: cmd, args
+    type(hash_type), intent(in) :: ht
+    type(Design), intent(inout), target :: dbs(:)
+    integer, intent(in) :: lineno
+    real(real64), intent(in) :: prec
+    type(Layer), pointer :: A, B, M
+    character(len=:), allocatable :: msg
+    character(len=1024) :: t(8), csv
+    integer :: status, nt, ios, k, kind
+    integer(int64) :: nviol, nint_out
+    real(real64) :: lim, dmin, c(4)
+    A => null(); B => null(); M => null()
+    t = ''
+    nt = 0
+    block
+      character(len=:), allocatable :: r
+      integer :: q
+      r = trim(adjustl(args))
+      do while( len_trim(r) > 0 .and. nt < 8 .and. cmd /= 'shapes' )
+         q = index(r, ' ')
+         if( q == 0 ) q = len_trim(r) + 1
+         nt = nt + 1
+         t(nt) = r(1:q-1)
+         r = trim(adjustl(r(q:)))
+      end do
+      if( cmd == 'shapes' ) then
+         q = index(r, ' ')
+         if( q == 0 ) then
+            write(*,'(A,I0)') 'ERROR: exec shapes needs: L geometry, line ', lineno
+            error stop 'exec shapes syntax'
+         end if
+         call ResolveOrCreateLayer( r(1:q-1), ht, dbs, A, status, msg )
+         if( status /= 0 ) then
+            write(*,'(A,A,A,I0)') 'ERROR: exec shapes: ', msg, ' line ', lineno
+            error stop 'exec shapes'
+         end if
+         call PicShapesToLayer( A, r(q+1:), prec, status )
+         if( status /= 0 ) then
+            write(*,'(A,I0)') 'ERROR: exec shapes: bad geometry, line ', lineno
+            error stop 'exec shapes geometry'
+         end if
+         return
+      end if
+    end block
+    select case (cmd)
+    case ('widthcheck', 'spacecheck', 'sepcheck')
+       kind = 0
+       if( cmd == 'spacecheck' ) kind = 1
+       if( cmd == 'sepcheck' ) kind = 2
+       k = 2
+       call ResolveLayerSpec( t(1), ht, dbs, A, status, msg )
+       if( status == 0 .and. kind == 2 ) then
+          call ResolveLayerSpec( t(2), ht, dbs, B, status, msg )
+          k = 3
+       end if
+       if( status /= 0 .or. .not. associated(A) ) then
+          write(*,'(A,A,A,A,A,I0)') 'ERROR: exec ', cmd, ': ', msg, ' line ', lineno
+          error stop 'exec check'
+       end if
+       read(t(k), *, iostat=ios) lim
+       if( ios /= 0 ) error stop 'exec check: limit (um) expected'
+       if( len_trim(t(k+1)) > 0 ) then
+          call ResolveOrCreateLayer( t(k+1), ht, dbs, M, status, msg )
+          if( status /= 0 ) error stop 'exec check: marker layer'
+       end if
+       if( associated(M) ) then
+          if( associated(B) ) then
+             call PicCheckLayers( kind, A, B, lim * prec, M, cmd//' '//trim(t(1))//' '//trim(t(2)), nviol, dmin, status )
+          else
+             call PicCheckLayers( kind, A, limit=lim * prec, M=M, label=cmd//' '//trim(t(1)), nviol=nviol, &
+                  dmin=dmin, status=status )
+          end if
+       else
+          if( associated(B) ) then
+             call PicCheckLayers( kind, A, B, lim * prec, label=cmd//' '//trim(t(1))//' '//trim(t(2)), &
+                  nviol=nviol, dmin=dmin, status=status )
+          else
+             call PicCheckLayers( kind, A, limit=lim * prec, label=cmd//' '//trim(t(1)), nviol=nviol, &
+                  dmin=dmin, status=status )
+          end if
+       end if
+       if( status /= 0 ) write(*,'(A,A,A,I0)') 'ERROR: exec ', cmd, ' failed, line ', lineno
+    case ('xsect')
+       call ResolveLayerSpec( t(1), ht, dbs, A, status, msg )
+       if( status /= 0 .or. .not. associated(A) ) then
+          write(*,'(A,A,A,I0)') 'ERROR: exec xsect: ', msg, ' line ', lineno
+          error stop 'exec xsect'
+       end if
+       do k = 1, 4
+          read(t(k+1), *, iostat=ios) c(k)
+          if( ios /= 0 ) error stop 'exec xsect L x0 y0 x1 y1 [csv=FILE] (um)'
+       end do
+       csv = ''
+       if( len_trim(t(6)) > 4 ) then
+          if( t(6)(1:4) == 'csv=' ) csv = t(6)(5:)
+       end if
+       call PicXsectLayer( A, c(1) * prec, c(2) * prec, c(3) * prec, c(4) * prec, prec, trim(t(1)), &
+            trim(csv), nint_out, status )
+       if( status /= 0 ) write(*,'(A,I0)') 'ERROR: exec xsect failed, line ', lineno
+    end select
+  end subroutine RunPicCommand
 
   subroutine RunFASCLStatement( text, ht, dbs, line_no )
     character(len=*), intent(in) :: text
@@ -2601,7 +2820,7 @@ contains
                 do i = 1, min( hash_nitems( dbs(idb)%ht ), size( dbs(idb)%layers ) )
                    L => dbs(idb)%layers(i)
                    call LayerExpand( L, build_tree=.false. )     !> the writer streams boxes only
-                   if( L%n_used == 0 ) cycle
+                   if( L%n_used == 0 .and. L%n_traps == 0 ) cycle   !> any-angle layers hold traps
                    lname = trim( dbs(idb)%layerNames(i) )
                    if( len(lname) > 4 ) then
                       if( lname(1:4) == 'MTL_' ) lname = lname(5:)
@@ -3088,10 +3307,17 @@ contains
              if( eqp > 0 ) then
                 call dag_record_refs_in_str( rest(eqp+1:), line_no, last_use, db_refs )
              end if
-          case ('measure', 'count', 'area', 'bbox', 'oasout', 'propdump', 'propinfo', 'netinfo', 'defcheck')
+          case ('measure', 'count', 'area', 'bbox', 'oasout', 'propdump', 'propinfo', 'netinfo', 'defcheck', &
+                'widthcheck', 'spacecheck', 'sepcheck', 'xsect', 'shapes')
              !> every exec that reads db:layer operands must record a use, or the GC frees the
              !> layer right after its defining op (exec count then printed count=0)
              call dag_record_refs_in_str( rest, line_no, last_use, db_refs )
+             if( trim(sub) == 'oasout' ) then
+                !> exec oasout DB file: every layer of DB is read here
+                t1 = ''
+                read(rest, *, iostat=ios) t1
+                if( len_trim(t1) > 0 .and. index(t1, ':') == 0 ) call hash_put( whole_db, trim(t1), 1, ins )
+             end if
           case ('hierextent', 'hierinfo', 'netxcheck')
              t1 = ''
              read(rest, *, iostat=ios) t1

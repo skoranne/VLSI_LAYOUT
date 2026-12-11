@@ -64,6 +64,8 @@ typedef void (*ldb_poly_cb)(void* ud, const char* cell, int layer, int datatype,
                             int npts, const int64_t* xs, const int64_t* ys);
 int ldb_iterate_polygons(ldb_file_t* f, ldb_poly_cb cb, void* ud);
 int ldb_iterate_polygons_flat(ldb_file_t* f, ldb_poly_cb cb, void* ud);
+/* Flat polygons of the hierarchy below one cell (NULL/"": all top cells); -2: no such cell. */
+int ldb_iterate_polygons_flat_cell(ldb_file_t* f, const char* cell, ldb_poly_cb cb, void* ud);
 
 /* Iterate TEXT elements (DBU coordinates). str is UTF-8 (OASIS TEXT) or ASCII (GDSII STRING). */
 typedef void (*ldb_text_cb)(void* ud, const char* cell, int layer, int texttype,

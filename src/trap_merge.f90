@@ -50,7 +50,7 @@ module TrapMergeModule
   !> Region predicates of the sweep on the packed winding pair (WA, WB) of the snapped operands.
   !> TOP_NONZERO is the single-operand merge (W /= 0, any packing).
   integer(int32), parameter, public :: TOP_NONZERO = 0, TOP_OR = 1, TOP_AND = 2, TOP_NOT = 3, &
-       TOP_XOR = 4, TOP_BNOTA = 5, TOP_SELF2 = 6, TOP_A = 7, TOP_B = 8
+       TOP_XOR = 4, TOP_BNOTA = 5, TOP_SELF2 = 6, TOP_A = 7, TOP_B = 8, TOP_POSITIVE = 9
   integer(int64), parameter :: K32 = 4294967296_int64       ! 2**32, operand B weight
   integer, parameter :: MAXOPS = 8                            !< ops per multi-op sweep
 
@@ -143,7 +143,7 @@ contains
   !> nbands <= 0 picks 8 bands per thread. status: 0 ok, 2 coordinate out of range.
   !> oriented = .true. keeps the given orientation (ccw adds +1, cw adds -1; non-zero winding):
   !> cw holes inside ccw hulls are subtracted, as in DXF/curvilinear inputs.
-  subroutine TrapMergePolygons(npoly, poff, px, py, traps, ntrap, st, status, nbands, oriented)
+  subroutine TrapMergePolygons(npoly, poff, px, py, traps, ntrap, st, status, nbands, oriented, op)
     integer(int64), intent(in) :: npoly, poff(:), px(:), py(:)
     type(Trapezoid), allocatable, intent(out) :: traps(:)
     integer(int64), intent(out) :: ntrap
@@ -151,6 +151,7 @@ contains
     integer, intent(out) :: status
     integer, intent(in), optional :: nbands
     logical, intent(in), optional :: oriented
+    integer(int32), intent(in), optional :: op     !> region rule (default TOP_NONZERO; TOP_POSITIVE)
     type(FragSet) :: E, F
     real(real64) :: t0, t1
     integer :: nb
@@ -167,7 +168,11 @@ contains
     st%edges = E%n
     call TrapSnapRound(E, F, st)
     call free_set(E)
-    call TrapSweepUnion(F, nb, traps, ntrap, st)
+    if (present(op)) then
+       call TrapSweepUnion(F, nb, traps, ntrap, st, op)
+    else
+       call TrapSweepUnion(F, nb, traps, ntrap, st)
+    end if
     st%t_total = omp_get_wtime() - t0
   end subroutine TrapMergePolygons
 
@@ -585,6 +590,7 @@ contains
     case (TOP_SELF2); r = abs(wa) >= 2
     case (TOP_A);     r = wa /= 0
     case (TOP_B);     r = wb /= 0
+    case (TOP_POSITIVE); r = wa > 0        !> single operand, positive winding (offset contours)
     case default;     r = .false.
     end select
   end function TrapInside

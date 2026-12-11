@@ -40,6 +40,7 @@ module AnyAngleOpsModule
   public :: TOP_OR, TOP_AND, TOP_NOT, TOP_XOR, TOP_BNOTA, TOP_SELF2
   public :: AnyAngleTopo, AnyAngleTopoCode, AnyAngleMorph
   public :: AnyAnglePredCode, AnyAngleParsePredArgs, AnyAnglePredicate
+  public :: AnyAngleLayerTraps, AnyAngleStoreTraps
   public :: AnyAngleBoolean, AnyAngleMeasure, AnyAngleDigest, AnyAngleOpFromChar, AnyAngleOpFromName
 
   logical, save :: anyangle_on = .false., anyangle_env_read = .false.
@@ -67,6 +68,20 @@ module AnyAngleOpsModule
        integer(c_size_t), value :: errsz
        type(c_ptr) :: h
      end function ldb_polys_load2
+     function ldb_polys_load3(path, nlibs, libs, nsel, layers, dts, win, cell, err, errsz) result(h) &
+          bind(c, name='ldb_polys_load3')
+       import :: c_ptr, c_char, c_int, c_size_t
+       character(kind=c_char), intent(in) :: path(*)
+       integer(c_int), value :: nlibs
+       type(c_ptr), intent(in) :: libs(*)
+       integer(c_int), value :: nsel
+       integer(c_int), intent(in) :: layers(*), dts(*)
+       type(c_ptr), value :: win
+       character(kind=c_char), intent(in) :: cell(*)
+       character(kind=c_char), intent(inout) :: err(*)
+       integer(c_size_t), value :: errsz
+       type(c_ptr) :: h
+     end function ldb_polys_load3
      function ldb_polys_count(h, k, nvert) result(n) bind(c, name='ldb_polys_count')
        import :: c_ptr, c_int, c_int64_t
        type(c_ptr), value :: h
@@ -192,11 +207,13 @@ contains
   !> Re-read the layers of d that have non-Manhattan shapes exactly, as canonical trapezoids.
   !> lib_files: the library files of `decl hierdesign d = LIB... TOP` (cells of TOP are
   !> resolved through them; without them a wrapper top file re-reads as empty).
-  subroutine LoadAnyAngleLayers(d, path, lib_files, n_libs)
+  subroutine LoadAnyAngleLayers(d, path, lib_files, n_libs, cell)
     type(Design), intent(inout), target :: d
     character(len=*), intent(in) :: path
     character(len=*), intent(in), optional :: lib_files(:)
     integer, intent(in), optional :: n_libs
+    character(len=*), intent(in), optional :: cell     !> flatten from this cell only (decl celldesign)
+    character(kind=c_char), allocatable :: ccell(:)
     character(kind=c_char), allocatable, target :: libbuf(:)
     type(c_ptr), allocatable :: libp(:)
     integer :: nl, ll, off
@@ -242,8 +259,16 @@ contains
     err = c_null_char
     nl = 0
     if (present(lib_files) .and. present(n_libs)) nl = n_libs
-    if (nl > 0) then
-       allocate(libbuf(sum([(len_trim(lib_files(q)) + 1, q = 1, nl)])), libp(nl))
+    allocate(ccell(1)); ccell(1) = c_null_char
+    if (present(cell)) then
+       deallocate(ccell); allocate(ccell(len_trim(cell) + 1))
+       do q = 1, len_trim(cell)
+          ccell(q) = cell(q:q)
+       end do
+       ccell(len_trim(cell) + 1) = c_null_char
+    end if
+    if (nl > 0 .or. size(ccell) > 1) then
+       allocate(libbuf(max(1, sum([(len_trim(lib_files(q)) + 1, q = 1, nl)]))), libp(max(nl, 1)))
        off = 0
        do q = 1, nl
           ll = len_trim(lib_files(q))
@@ -254,7 +279,7 @@ contains
           libp(q) = c_loc(libbuf(off + 1))
           off = off + ll + 1
        end do
-       h = ldb_polys_load2(cpath, int(nl, c_int), libp, int(nsel, c_int), lay, dt, c_null_ptr, &
+       h = ldb_polys_load3(cpath, int(nl, c_int), libp, int(nsel, c_int), lay, dt, c_null_ptr, ccell, &
             err, int(size(err), c_size_t))
     else
        h = ldb_polys_load(cpath, int(nsel, c_int), lay, dt, err, int(size(err), c_size_t))
@@ -993,6 +1018,22 @@ contains
   end subroutine AnyAnglePredicate
 
   !> Canonical trapezoids of a layer: its own (any-angle) or its boxes merged exactly.
+  !> canonical trapezoids of a layer (boxes merged); PIC checks / cross-sections (pic_ctr.f90)
+  subroutine AnyAngleLayerTraps(L, t, n, status)
+    type(Layer), intent(inout), target :: L
+    type(Trapezoid), allocatable, intent(out) :: t(:)
+    integer(int64), intent(out) :: n
+    integer, intent(out) :: status
+    call layer_traps(L, t, n, status)
+  end subroutine AnyAngleLayerTraps
+
+  subroutine AnyAngleStoreTraps(L, t, n)
+    type(Layer), intent(inout), target :: L
+    type(Trapezoid), intent(in) :: t(:)
+    integer(int64), intent(in) :: n
+    call store_traps(L, t, n)
+  end subroutine AnyAngleStoreTraps
+
   subroutine layer_traps(L, t, n, status)
     type(Layer), intent(inout), target :: L
     type(Trapezoid), allocatable, intent(out) :: t(:)

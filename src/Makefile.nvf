@@ -137,6 +137,43 @@ db/liblayoutdb.a: FORCE
 FORCE:
 .PHONY: FORCE
 
+# libmagpic.so: in-process C ABI for JuliaXLS / FFI (db/pic_api.h): the exact all-angle region
+# engine (region_capi.f90 + trap_*), the C++ layout DB and the PIC router / checks.  The Fortran
+# sources are recompiled position-independent and CPU-only (the trap engine is CPU code) into
+# picso/, so the main build's objects and .mod files are untouched.
+PICSO_F90 = commonmodule.f90 version_mod.f90 systeminfo.f90 systeminfo_gpu.f90 hashtable.f90 geometry.f90 profiler.f90 \
+            compact_layer.f90 wide_int.f90 exact_predicates.f90 trapezoid.f90 trap_arena.f90 \
+            trap_merge.f90 trap_pnum.f90 trap_morph.f90 region_capi.f90
+PICSO_OBJS = $(addprefix picso/,$(PICSO_F90:.f90=.o))
+PICSO_FFLAGS ?= -O3 -g -fpic -Mpreprocess -mp -U_CUDA -U__NVCOMPILER -U__NVCOMPILER_LLVM__
+picso/%.o: %.f90
+	@mkdir -p picso
+	$(FORTRAN_COMPILER) $(PICSO_FFLAGS) -module picso -c $< -o $@
+# module dependencies inside picso/ (a changed module interface must rebuild its users)
+picso/systeminfo.o: picso/commonmodule.o picso/version_mod.o
+picso/systeminfo_gpu.o: picso/systeminfo.o
+picso/hashtable.o: picso/systeminfo.o
+picso/geometry.o: picso/hashtable.o
+picso/compact_layer.o: picso/commonmodule.o picso/geometry.o picso/profiler.o
+picso/exact_predicates.o: picso/wide_int.o
+picso/trapezoid.o: picso/wide_int.o picso/exact_predicates.o
+picso/trap_arena.o: picso/trapezoid.o
+picso/trap_merge.o: picso/wide_int.o picso/exact_predicates.o picso/trapezoid.o picso/trap_arena.o picso/compact_layer.o
+picso/trap_pnum.o: picso/trapezoid.o picso/wide_int.o picso/compact_layer.o
+picso/trap_morph.o: picso/trapezoid.o picso/trap_merge.o picso/trap_pnum.o
+picso/region_capi.o: picso/trapezoid.o picso/trap_merge.o picso/trap_pnum.o picso/trap_morph.o picso/wide_int.o
+picso/gpu_morton_cpu.o: gpu_morton.cu
+	@mkdir -p picso
+	g++ -O3 -fPIC -c -x c++ gpu_morton.cu -o $@
+picso/systeminfo_macos.o: systeminfo_macos.c
+	@mkdir -p picso
+	gcc -O2 -fPIC -c systeminfo_macos.c -o $@
+.PHONY: libmagpic.so
+libmagpic.so: db/liblayoutdb.a
+	$(MAKE) -f Makefile.nvf -j1 $(PICSO_OBJS) picso/gpu_morton_cpu.o picso/systeminfo_macos.o
+	$(FORTRAN_COMPILER) -mp -shared -o $@ $(PICSO_OBJS) picso/gpu_morton_cpu.o picso/systeminfo_macos.o \
+	   -Wl,--whole-archive db/liblayoutdb.a -Wl,--no-whole-archive $(LDFLAGS) -lz -lstdc++ $(ZSTD_LIBS) -lpthread $(NVCOMP_LDLIBS) $(NVCOMP_CUDART)
+
 MAGPARSER.exe: mainmagparser.o $(LIBRARY) db/liblayoutdb.a
 	$(FORTRAN_COMPILER) $(FCFLAGS) $^ -o $@ $(LDFLAGS) $(LDLIBS)
 

@@ -462,13 +462,12 @@ extern "C" int ldb_iterate_polygons(ldb_file_t* fh, ldb_poly_cb cb, void* ud){
 // is mapped by the composed placement map and rounded once (flat_xform.hpp), so rotated,
 // mirrored and magnified placements give the exact transformed outline. Paths (kind 1) are
 // emitted as their outline polygons (ldbflat::path_outline), not as centrelines.
-extern "C" int ldb_iterate_polygons_flat(ldb_file_t* fh, ldb_poly_cb cb, void* ud){
-    auto* f=(LdbFile*)fh; if(!f||!cb) return -1;
+static int ldb_iterate_polygons_flat_roots(LdbFile* f, const std::vector<std::string>& roots, ldb_poly_cb cb, void* ud){
     std::unordered_set<std::string> on_stack;
     std::vector<int64_t> xs, ys;
     std::vector<std::vector<LdbPoint>> outl;
-    for(size_t root: ldb_flat_roots(f)){
-        const char* top_cell = f->cells[root].name.c_str();
+    for(const std::string& root_name: roots){
+        const char* top_cell = root_name.c_str();
         auto emit_pts = [&](const ldbflat::Affine& acc, int layer, int datatype, int kind, const std::vector<LdbPoint>& pts){
             xs.resize(pts.size()); ys.resize(pts.size());
             for(size_t i=0;i<pts.size();i++) acc.apply(pts[i].x, pts[i].y, xs[i], ys[i]);
@@ -494,9 +493,25 @@ extern "C" int ldb_iterate_polygons_flat(ldb_file_t* fh, ldb_poly_cb cb, void* u
                 for(auto& b: ldb_load_boxes_on_demand(c)) emit_box(acc, b);
             }
         };
-        ldb_flat_walk(f, f->cells[root].name, ldbflat::Affine(), on_stack, leaf);
+        ldb_flat_walk(f, root_name, ldbflat::Affine(), on_stack, leaf);
     }
     return 0;
+}
+
+extern "C" int ldb_iterate_polygons_flat(ldb_file_t* fh, ldb_poly_cb cb, void* ud){
+    auto* f=(LdbFile*)fh; if(!f||!cb) return -1;
+    std::vector<std::string> roots;
+    for(size_t r: ldb_flat_roots(f)) roots.push_back(f->cells[r].name);
+    return ldb_iterate_polygons_flat_roots(f, roots, cb, ud);
+}
+
+// Cell-scoped flat polygons: the hierarchy below `cell` only (cell-scoped extraction, CTR
+// `decl celldesign`). Returns -2 when the cell exists neither in f nor in its libraries.
+extern "C" int ldb_iterate_polygons_flat_cell(ldb_file_t* fh, const char* cell, ldb_poly_cb cb, void* ud){
+    auto* f=(LdbFile*)fh; if(!f||!cb) return -1;
+    if(!cell || !*cell) return ldb_iterate_polygons_flat(fh, cb, ud);
+    if(!ldb_find_cell_with_libs(f, cell)) return -2;
+    return ldb_iterate_polygons_flat_roots(f, {std::string(cell)}, cb, ud);
 }
 
 extern "C" int ldb_iterate_texts(ldb_file_t* fh, ldb_text_cb cb, void* ud) {
