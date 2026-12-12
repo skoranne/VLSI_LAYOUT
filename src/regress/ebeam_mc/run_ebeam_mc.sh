@@ -45,5 +45,15 @@ case "$LAYER" in
   LI1|POLY) run_one "$LAYER" ;;
   *) echo "unknown layer $LAYER"; exit 2 ;;
 esac
+
+# GEANT4/G4CMP reference calibration (photon refs; phonon ref marked unavailable in bridge)
+echo "== GEANT4/G4CMP calibration =="
+"$JULIA" --startup-file=no "$HERE/calibrate_geant4.jl" --out "$OUT/calibration" > "$OUT/calibration.log" 2>&1
+rc=$?
+if [ $rc -eq 0 ] && grep -q "CALIBRATION PASS" "$OUT/calibration.log"; then
+  echo "[PASS] calibration $(grep CALIBRATION "$OUT/calibration.log" | tail -1)"
+else
+  echo "[FAIL] calibration"; tail -10 "$OUT/calibration.log" | sed 's/^/  /'; fails=$((fails+1))
+fi
 echo "== ebeam_mc: $fails failure(s) =="
 exit "$fails"

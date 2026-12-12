@@ -195,86 +195,19 @@ function simulate_cpu(mask,x0,y0,nx,ny,pixel_nm,thickness_nm,nprimary,energy_keV
     return dose, phonon_map, photon_map, (nphonon=nphonon,nphoton=nphoton,nback=nback)
 end
 
+const _HAS_CUDA = Ref(false)
 function simulate_gpu(mask,x0,y0,nx,ny,pixel_nm,thickness_nm,nprimary,energy_keV,seed)
-    # Optional CUDA path; fall back to CPU if unavailable.
-    has_cuda = false
-    try
-        @eval using CUDA
-        has_cuda = Base.invokelatest(CUDA.functional)
-    catch
-        has_cuda = false
-    end
-    if !has_cuda
-        @warn "CUDA.jl not available/functional; falling back to CPU"
-        return simulate_cpu(mask,x0,y0,nx,ny,pixel_nm,thickness_nm,nprimary,energy_keV,seed)
+    if !_HAS_CUDA[]
+        try
+            Base.include(Main, joinpath(@__DIR__, "ebeam_mc_gpu.jl"))
+            _HAS_CUDA[] = true
+        catch e
+            @warn "CUDA GPU path unavailable; falling back to CPU" exception=e
+            return simulate_cpu(mask,x0,y0,nx,ny,pixel_nm,thickness_nm,nprimary,energy_keV,seed)
+        end
     end
     @info "CUDA available; running GPU Monte Carlo" nprimary
-    # GPU kernel defined via eval so file parses without CUDA.jl installed.
-    gpu_impl = quote
-        dose_d = CUDA.zeros(Float64,$nx,$ny)
-        phonon_d = CUDA.zeros(Float64,$nx,$ny)
-        photon_d = CUDA.zeros(Float64,$nx,$ny)
-        mask_d = CUDA.CuArray(UInt8.($mask))
-        function kernel!(dose,phonon,photon,mask_d,nprimary,nx,ny,x0,y0,pixel_nm,thickness_nm,energy_keV,seed)
-            tid = (CUDA.blockIdx().x-1) * CUDA.blockDim().x + CUDA.threadIdx().x
-            stride = CUDA.gridDim().x * CUDA.blockDim().x
-            st = UInt64(seed) ⊻ UInt64(tid)*0x9E3779B97F4A7C15
-            randf() = begin
-                st ⊻= st << 13; st ⊻= st >> 7; st ⊻= st << 17
-                Float64(st & 0x000fffffffffffff) / Float64(0x0010000000000000)
-            end
-            p = Int(tid)
-            while p <= nprimary
-                ix = Int(floor(randf()*nx)) + 1; iy = Int(floor(randf()*ny)) + 1
-                ix = max(1,min(nx,ix)); iy=max(1,min(ny,iy))
-                if mask_d[ix,iy] == 0x1
-                    x=x0 + (ix-0.5)*pixel_nm; y=y0 + (iy-0.5)*pixel_nm; z=0.0
-                    ux=0.0; uy=0.0; uz=1.0; E=energy_keV
-                    steps=0
-                    while E > 0.5 && z >= -50.0 && z <= thickness_nm+50.0 && steps < 2000
-                        mfp = 8.0 + 0.15*E
-                        s = -mfp*log(max(1e-12, randf()))
-                        x += s*ux; y += s*uy; z += s*uz
-                        theta = acos(clamp(1.0 - (0.002*randf())/(E/50.0 + 0.05), -1.0, 1.0))
-                        phi = 2*pi*randf()
-                        ct=cos(theta); stt=sin(theta); cp=cos(phi); sp=sin(phi)
-                        if abs(uz) < 0.999
-                            nxv = -uy; nyv = ux; nzv = 0.0
-                            nl = sqrt(nxv*nxv+nyv*nyv+nzv*nzv); nxv/=nl; nyv/=nl; nzv/=nl
-                            vx = nyv*uz-nzv*uy; vy = nzv*ux-nxv*uz; vz = nxv*uy-nyv*ux
-                            ux2 = ux*ct + (nxv*cp + vx*sp)*stt
-                            uy2 = uy*ct + (nyv*cp + vy*sp)*stt
-                            uz2 = uz*ct + (nzv*cp + vz*sp)*stt
-                            ux,uy,uz = ux2,uy2,uz2
-                        else
-                            ux = stt*cp; uy = stt*sp; uz = sign(uz)*ct
-                        end
-                        dE = min(E, 0.02 + 0.0015*E + 0.02*randf())
-                        E -= dE
-                        phn = 0.65*dE
-                        pho = (randf() < 0.02 ? 0.10*dE : 0.0)
-                        ixp = Int(floor((x-x0)/pixel_nm))+1
-                        iyp = Int(floor((y-y0)/pixel_nm))+1
-                        if 1<=ixp<=nx && 1<=iyp<=ny
-                            CUDA.@atomic dose[ixp,iyp] += dE
-                            CUDA.@atomic phonon[ixp,iyp] += phn
-                            CUDA.@atomic photon[ixp,iyp] += pho
-                        end
-                        if z < 0 || z > thickness_nm; break; end
-                        steps += 1
-                    end
-                end
-                p += stride
-            end
-            return
-        end
-        threads=256
-        blocks=min(cld($nprimary,threads), 1024)
-        CUDA.@cuda threads=threads blocks=blocks kernel!(dose_d,phonon_d,photon_d,mask_d,$nprimary,$nx,$ny,$x0,$y0,$pixel_nm,$thickness_nm,$energy_keV,$seed)
-        CUDA.synchronize()
-        (Array(dose_d), Array(phonon_d), Array(photon_d), (nphonon=Int(round(sum(Array(phonon_d) .> 0))), nphoton=Int(round(sum(Array(photon_d) .> 0))), nback=-1))
-    end
-    return Base.invokelatest(eval, gpu_impl)
+    return Base.invokelatest(_simulate_gpu_cuda, mask,x0,y0,nx,ny,pixel_nm,thickness_nm,nprimary,energy_keV,seed)
 end
 
 function write_matrix(path, A)
