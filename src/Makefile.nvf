@@ -17,6 +17,7 @@ endif
 HDF5_FC ?= $(if $(NVHPC_BIN),$(NVHPC_BIN)/nvfortran,nvfortran)
 FORTRAN_COMPILER ?= $(if $(NVHPC_BIN),$(NVHPC_BIN)/nvfortran,nvfortran)
 NVCC ?= $(if $(wildcard $(NVHPC_CUDA_BIN)/nvcc),$(NVHPC_CUDA_BIN)/nvcc,nvcc)
+CXX ?= g++
 # Debug flags (commented out, but easily swappable)
 # FCFLAGS = -check bounds -check all -traceback -O3 -parallel -qopenmp -qopt-report=3 -xHost 
 # Use -pg
@@ -84,12 +85,29 @@ BOOST_DIR ?= /scratch1/skoranne/OSS_EDA_TOOLS/boost/boost
 LDFLAGS = $(if $(wildcard $(EXTRA_LIBDIR)),-L$(EXTRA_LIBDIR))
 # ZSTD_LIBS: override where only the runtime libzstd.so.1 exists, e.g. ZSTD_LIBS=-l:libzstd.so.1
 ZSTD_LIBS ?= -lzstd
-LDLIBS = db/liblayoutdb.a -lz -lstdc++ -lsnappy $(ZSTD_LIBS) -lpthread
+LDLIBS = db/liblayoutdb.a -lz -lstdc++ -lsnappy $(ZSTD_LIBS) -lpthread $(TSV_G4_LDLIBS)
 # nvCOMP for GPU OASIS CBLOCK decompression (auto-detected; NVCOMP=0 to disable).
 # nvfortran -cuda already links cudart, so only libnvcomp is added here.
 include db/nvcomp.mk
 LDLIBS += $(NVCOMP_LDLIBS)
 #LDLIBS = -lz -lhdf5_fortran -lhdf5
+# --- Optional GEANT4/G4CMP TSV simulation (photon/phonon) ---
+USE_GEANT4 ?= 0
+USE_G4CMP ?= 1
+TSV_G4_CXXFLAGS =
+TSV_G4_LDLIBS =
+ifeq ($(USE_GEANT4),1)
+  GEANT4_CONFIG ?= $(shell command -v geant4-config 2>/dev/null)
+  TSV_G4_CXXFLAGS += -DUSE_GEANT4 $(shell $(GEANT4_CONFIG) --cflags 2>/dev/null)
+  TSV_G4_LDLIBS += $(shell $(GEANT4_CONFIG) --libs 2>/dev/null)
+  ifeq ($(USE_G4CMP),1)
+    G4CMP_HOME ?= $(HOME)/opt/geant4-g4cmp/G4CMP
+    TSV_G4_CXXFLAGS += -DUSE_G4CMP -I$(G4CMP_HOME)/include -I$(G4CMP_HOME)/include/G4CMP
+    TSV_G4_LDLIBS += -L$(G4CMP_HOME)/lib -L$(G4CMP_HOME)/lib64 -lG4cmp
+  endif
+endif
+TSV_OBJS = tsv/tsv_geant4_bridge.o
+
 # --- Library Definition ---
 LIBRARY = libmagparser.a
 
@@ -102,10 +120,13 @@ box_codec.o:	box_codec.f90
 	$(FORTRAN_COMPILER) -Mpreprocess -c $(BOX_CODEC_OPT) -g $(CUDA_FLAG) $(if $(filter 0,$(GPU)),$(FCOMP_GPU)) box_codec.f90
 
 # Create a list of all object files that will be compiled
-ALL_OBJS = $(LIB_OBJS) mainmagparser.o test_contour.o
+ALL_OBJS = $(LIB_OBJS) $(TSV_OBJS) mainmagparser.o test_contour.o
 
 # Derive a list of dependency (.d) files from the object list
 DEP_FILES = $(ALL_OBJS:.o=.d)
+
+tsv/tsv_geant4_bridge.o: tsv/tsv_geant4_bridge.cpp tsv/tsv_geant4_bridge.hpp
+	$(CXX) -O2 -std=c++17 -fPIC $(TSV_G4_CXXFLAGS) -c $< -o $@
 
 # --- Phony Targets ---
 # Tells Make these aren't actual files to generate
