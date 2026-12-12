@@ -36,6 +36,7 @@ module ControlModule
   use FASCLModule
   use FASCLConnectModule
   use TechStackModule
+  use TSVSimModule, only: tsv_sim_available, tsv_sim_run, tsv_sim_report
   use PropOasisModule
   use AnyAngleOpsModule
   use ArrayStmtModule, only: ArrayDeclToHier
@@ -2386,6 +2387,35 @@ contains
              call ApplyTechAliases( dbs(idb), trim(tok(2)) )
           end if
        end if
+    case( 'tsvsim' )
+       !> exec tsvsim <phonon|photon|optical|charge> <energy_eV> <n_events> <radius_um> <pitch_um> <depth_um> <temp_K> <nx> <ny>
+       !> GEANT4/G4CMP TSV transport (Brandt et al., arXiv:1403.4984v1; https://github.com/G4CMP/G4CMP.git)
+       block
+         character(len=32) :: primary
+         real(8) :: energy, radius_um, pitch_um, depth_um, tempK
+         integer :: nev, nxv, nyv
+         logical :: ok
+         character(len=512) :: tmsg
+         call tsv_sim_report()
+         primary = 'photon'; if (ntok >= 1 .and. len_trim(tok(1))>0) primary = trim(tok(1))
+         energy = 1000.0d0; if (ntok >= 2) read(tok(2),*,err=91) energy
+         nev = 100; if (ntok >= 3) read(tok(3),*,err=91) nev
+         radius_um = 2.5d0; if (ntok >= 4) read(tok(4),*,err=91) radius_um
+         pitch_um = 20.0d0; if (ntok >= 5) read(tok(5),*,err=91) pitch_um
+         depth_um = 100.0d0; if (ntok >= 6) read(tok(6),*,err=91) depth_um
+         tempK = 0.06d0; if (ntok >= 7) read(tok(7),*,err=91) tempK
+         nxv = 1; if (ntok >= 8) read(tok(8),*,err=91) nxv
+         nyv = 1; if (ntok >= 9) read(tok(9),*,err=91) nyv
+         call tsv_sim_run(primary, energy, nev, radius_um, pitch_um, depth_um, tempK, nxv, nyv, ok, tmsg)
+         if (ok) then
+            write(*,'(A)') 'TSVSIM '//trim(tmsg)
+         else
+            status = 1; msg = trim(tmsg)
+         end if
+         goto 92
+91       status = 1; msg = 'exec tsvsim: bad numeric argument'
+92       continue
+       end block
     case( 'netxcheck' )
        !> exec netxcheck <db> [errors.oas|-] [csv=report.csv] [strict]
        !> shape-level cross-check of the db's DEF2OASIS file against its net properties
