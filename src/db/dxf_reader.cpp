@@ -725,6 +725,41 @@ bool read(const std::string& path, const Options& o, Drawing& D, std::string& er
     return true;
 }
 
+void view_entity(const std::vector<std::pair<int, std::string>>& rec, double tol, EntityView& v) {
+    v.closed.clear(); v.open.clear();
+    if (rec.empty() || rec[0].first != 0) return;
+    Ent e; e.type = trim(rec[0].second);
+    size_t k = 1;
+    while (k < rec.size() && rec[k].first != 0) { e.g.push_back({rec[k].first, trim(rec[k].second)}); ++k; }
+    while (k < rec.size()) {   // VERTEX sub-records (SEQEND and anything else ignored)
+        std::string t = trim(rec[k].second);
+        ++k;
+        Ent x; x.type = t;
+        while (k < rec.size() && rec[k].first != 0) { x.g.push_back({rec[k].first, trim(rec[k].second)}); ++k; }
+        if (t == "VERTEX") e.sub.push_back(std::move(x));
+    }
+    Options o;
+    Drawing D;
+    Builder B(o, D);
+    Affine I;
+    B.entity(e, I, "", 0);
+    tol = std::max(tol, 1e-12);
+    for (auto& L : D.loops) {
+        std::vector<Vec> pts;
+        for (auto& p : L.pieces) flat_piece(D, p, 1.0, tol, pts);
+        v.closed.push_back(std::move(pts));
+    }
+    auto open_path = [&](const std::vector<Piece>& ps, bool closed) {
+        std::vector<Vec> pts;
+        for (auto& p : ps) flat_piece(D, p, 1.0, tol, pts);
+        if (ps.empty()) return;
+        if (closed) v.closed.push_back(std::move(pts));
+        else { pts.push_back(ps.back().p1); v.open.push_back(std::move(pts)); }
+    };
+    for (auto& c : B.open) open_path(c.p, false);
+    for (auto& w : B.wide) open_path(w.p, w.closed);
+}
+
 bool write_curvi(const Drawing& D, const std::string& path, std::string& err) {
     FILE* f = std::fopen(path.c_str(), "w");
     if (!f) { err = "cannot write " + path; return false; }

@@ -90,3 +90,4 @@ sample `.oas`/`.gds` files are Git LFS pointers, not real layouts.
 - `ANYANGLE_ENGINE_GUIDE.tex`: the any-angle engine; its chapter `docs/datalake/ch_def_oasis_datalake.tex`
   covers the LEF/DEF data lake and the net cross-check (`db_netxcheck`, `CONNECT`, `MAGVIEWER --errors`).
 - `src/db/DEF_OASIS_SCHEMA.md`: the DEF2OASIS data-lake schema.
+- `src/db/DXF_OASIS_SCHEMA.md`: the lossless DXF <-> OASIS data lake (`db_dxf2oasis`, `db_oasis2dxf`).

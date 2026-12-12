@@ -104,4 +104,13 @@ bool read(const std::string& path, const Options& o, Drawing& D, std::string& er
 //   CURVI v1 / LAYER name / LOOP npieces depth / N deg nctrl / K knots... / C x y w (nctrl)
 bool write_curvi(const Drawing& D, const std::string& path, std::string& err);
 
+// Drawing view of one entity in its own block coordinates (OCS flip applied, INSERT not
+// expanded): flattened closed loops and open polylines in drawing units, chord sagitta <= tol
+// (drawing units). rec = the entity's (group code, value) pairs, starting with (0, TYPE);
+// POLYLINE VERTEX / SEQEND records may follow. Wide polylines give their centre line.
+struct EntityView {
+    std::vector<std::vector<Vec>> closed, open;
+};
+void view_entity(const std::vector<std::pair<int, std::string>>& rec, double tol, EntityView& v);
+
 }  // namespace dxf

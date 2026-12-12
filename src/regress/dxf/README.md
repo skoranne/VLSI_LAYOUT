@@ -21,6 +21,8 @@ Conventions of the reader:
 - Units come from `$INSUNITS` (overridden by `--unit`).
 - Curves are flattened with a chord sagitta of at most `--tol` dbu.
 - Loop nesting depth d goes to datatype `base + d`; the region is D0 − (D1 − (D2 − …)).
+  With `--keyhole` the region itself is written on `base`: each filled loop with its holes
+  joined by zero-width keyhole cuts (`src/db/keyhole.hpp`; tested by `src/regress/keyhole/`).
 - Open LINE/ARC/SPLINE chains are stitched into loops by matching endpoints on the dbu grid.
 - Wide polylines become per-segment rectangles with butt ends.
 
