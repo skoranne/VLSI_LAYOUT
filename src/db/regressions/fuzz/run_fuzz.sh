@@ -59,15 +59,15 @@ ASAN_LIMIT_S="${ASAN_LIMIT_S:-2}"
 expect() {
     case "$1" in
     bomb_rect.oas|bomb_dim.oas|cblock_big.oas|ovf.oas|layer_big.oas|ptlist_count.oas|dup_cell.oas|dup_cell.gds) echo e ;;
-    deep.oas) case "$2" in 1|4|5|6|8) echo e ;; 3) echo x ;; *) echo o ;; esac ;;
+    deep.oas) case "$2" in 1|4|5|6|8|10) echo e ;; 3) echo x ;; *) echo o ;; esac ;;
     cycle.oas) echo o ;;
-    dag.oas) case "$2" in 1|5|6) echo y ;; *) echo o ;; esac ;;
-    slow_1_56_m1.bin) case "$2" in 1|5|6) echo e ;; *) echo x ;; esac ;;   # 2^40-shape DAG
+    dag.oas) case "$2" in 1|5|6|10) echo y ;; *) echo o ;; esac ;;
+    slow_1_56_m1.bin) case "$2" in 1|5|6|10) echo e ;; *) echo x ;; esac ;;   # 2^40-shape DAG
     *) echo x ;;
     esac
 }
 for f in $(cut -d' ' -f1 "$WORK/bombs.list"); do
-    for mode in 0 1 2 3 4 5 6 8; do
+    for mode in 0 1 2 3 4 5 6 8 10; do
         exp=$(expect "$f" "$mode")
         # plain build: bounded memory (ulimit -v 3 GB) and time; peak RSS from /usr/bin/time
         out=$( (ulimit -v 3000000; LDB_FUZZ_CAP=2000000 timeout 20 /usr/bin/time -f "MAXRSS_KB %M" \

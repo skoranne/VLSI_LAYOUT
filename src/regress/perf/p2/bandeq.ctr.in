@@ -1,0 +1,35 @@
+program P2_BANDEQ
+# P2 regression: exact banded any-angle Booleans equal the one-pass ones (run.sh fills @...@).
+# One-pass results r*1, banded results r*2 (var anyangle_band); every r*1 ^ r*2 must be empty
+# (ASSERT_ZERO, abort level 2). run.sh also compares the LAYER_DIGEST and MEASURE lines (PNUM
+# polygon counts, holes, vertices, exact area) of r*1 and r*2, and MAGPARSER_AA_BAND_CHECK=1
+# compares each banded result with the one-pass result record for record (AABANDCHECK).
+var temp_folder @WORK@/
+var temporary_layers 2
+var anyangle 1
+var trs_rules none
+var abort_on_assert_zero 2
+decl design d = @DESIGN@
+decl memory m = nothing
+exec init m:nothing
+var anyangle_band 0
+exec run m:o1 = d:1:0 + d:2:0
+exec run m:a1 = d:1:0 * d:2:0
+exec run m:n1 = d:1:0 @ d:2:0
+exec run m:x1 = d:1:0 ^ d:2:0
+var anyangle_band @BAND@
+exec run m:o2 = d:1:0 + d:2:0
+exec run m:a2 = d:1:0 * d:2:0
+exec run m:n2 = d:1:0 @ d:2:0
+exec run m:x2 = d:1:0 ^ d:2:0
+var anyangle_band 0
+exec run m:eo = m:o1 ^ m:o2
+exec run m:eo = m:eo ASSERT_ZERO m:nothing
+exec run m:ea = m:a1 ^ m:a2
+exec run m:ea = m:ea ASSERT_ZERO m:nothing
+exec run m:en = m:n1 ^ m:n2
+exec run m:en = m:en ASSERT_ZERO m:nothing
+exec run m:ex = m:x1 ^ m:x2
+exec run m:ex = m:ex ASSERT_ZERO m:nothing
+exec measure m:o1 m:o2 m:a1 m:a2 m:n1 m:n2 m:x1 m:x2
+end

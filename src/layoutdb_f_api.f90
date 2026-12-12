@@ -8,6 +8,7 @@ module layoutdb_f_api
   integer(c_int), parameter :: LDB_OPEN_PROPERTY_F   = 2
   integer(c_int), parameter :: LDB_OPEN_LOW_MEMORY_F = 4
   integer(c_int), parameter :: LDB_OPEN_SHAPES_F     = 8
+  integer(c_int), parameter :: LDB_OPEN_GEOMETRY_ONLY_F = 16   !> boxes + placements only
 
   type, bind(C) :: ldb_extent_c
      integer(c_int64_t) :: xmin, ymin, xmax, ymax
@@ -160,6 +161,51 @@ module layoutdb_f_api
        type(c_ptr), value :: f
        character(kind=c_char), dimension(*), intent(in) :: cell
      end function ldb_cell_placements_c
+
+     !> Layer-major flatten plan (db/layoutdb_hier.h, db/layoutdb_flatplan.cpp)
+     function ldb_flat_plan_create_c(f, top_cell, consume, consumed) bind(C, name="ldb_flat_plan_create")
+       import :: c_ptr, c_char, c_int
+       type(c_ptr) :: ldb_flat_plan_create_c
+       type(c_ptr), value :: f
+       character(kind=c_char), dimension(*), intent(in) :: top_cell
+       integer(c_int), value :: consume
+       integer(c_int), intent(out) :: consumed
+     end function ldb_flat_plan_create_c
+
+     function ldb_flat_plan_nlayers_c(p) bind(C, name="ldb_flat_plan_nlayers")
+       import :: c_ptr, c_int
+       integer(c_int) :: ldb_flat_plan_nlayers_c
+       type(c_ptr), value :: p
+     end function ldb_flat_plan_nlayers_c
+
+     function ldb_flat_plan_layer_c(p, i, layer, datatype, nboxes) bind(C, name="ldb_flat_plan_layer")
+       import :: c_ptr, c_int, c_int64_t
+       integer(c_int) :: ldb_flat_plan_layer_c
+       type(c_ptr), value :: p
+       integer(c_int), value :: i
+       integer(c_int), intent(out) :: layer, datatype
+       integer(c_int64_t), intent(out) :: nboxes
+     end function ldb_flat_plan_layer_c
+
+     function ldb_flat_plan_fill_i32_c(p, i, dst, n, ext, bad) bind(C, name="ldb_flat_plan_fill_i32")
+       import :: c_ptr, c_int, c_int64_t
+       integer(c_int) :: ldb_flat_plan_fill_i32_c
+       type(c_ptr), value :: p
+       integer(c_int), value :: i
+       type(c_ptr), value :: dst
+       integer(c_int64_t), value :: n
+       integer(c_int64_t), intent(out) :: ext(4), bad(5)
+     end function ldb_flat_plan_fill_i32_c
+
+     subroutine ldb_flat_plan_free_c(p) bind(C, name="ldb_flat_plan_free")
+       import :: c_ptr
+       type(c_ptr), value :: p
+     end subroutine ldb_flat_plan_free_c
+
+     function ldb_last_error_c() bind(C, name="ldb_last_error")
+       import :: c_ptr
+       type(c_ptr) :: ldb_last_error_c
+     end function ldb_last_error_c
 
      function ldb_iterate_placements_c(f, cell, cb, ud) bind(C, name="ldb_iterate_placements")
        import :: c_ptr, c_funptr, c_int, c_char

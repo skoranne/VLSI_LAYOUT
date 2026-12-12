@@ -34,7 +34,7 @@ program test_compact_layer
      nbad = 0; nmissing = 0
      !$omp parallel do reduction(+:nbad,nmissing) schedule(static)
      do i = 1, n
-        if (.not. key_present(cl%keys, CompactKeyOf(cl, boxes(i)))) nmissing = nmissing + 1
+        if (.not. key_present(cl%keys(1:cl%n), CompactKeyOf(cl, boxes(i)))) nmissing = nmissing + 1
      end do
      t0 = omp_get_wtime()
      call CompactDecode(cl, dec)
@@ -43,7 +43,7 @@ program test_compact_layer
      do i = 1, cl%n
         if (CompactKeyOf(cl, dec(i)) /= cl%keys(i)) nbad = nbad + 1
      end do
-     allocate(keys_hot, source=cl%keys)
+     allocate(keys_hot, source=cl%keys(1:cl%n))   ! hot arrays may be longer than n
      t0 = omp_get_wtime()
      call CompactPack(cl)
      t_pack = omp_get_wtime() - t0
@@ -51,7 +51,7 @@ program test_compact_layer
      t0 = omp_get_wtime()
      call CompactUnpack(cl)
      t_unpack = omp_get_wtime() - t0
-     if (any(cl%keys /= keys_hot)) then
+     if (any(cl%keys(1:cl%n) /= keys_hot)) then
         write(*,*) 'FAIL: unpack keys differ'
         nfail = nfail + 1
      end if

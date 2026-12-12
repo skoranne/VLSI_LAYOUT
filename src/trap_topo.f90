@@ -58,6 +58,15 @@ module TrapTopoModule
      real(real64) :: t_pnum = 0, t_pairs = 0, t_cover = 0, t_total = 0
   end type TrapTopoStats
 
+  !> Scratch arrays of one piece-coverage test (piece_cover). They only grow, and coverage() keeps
+  !> one per OpenMP thread for the whole loop, so the per-piece test allocates nothing (it used to
+  !> allocate and free 12 arrays per piece). Passed by reference, never copied or returned.
+  type :: CoverWork
+     integer(int64), allocatable :: rows(:), rdum(:), ykey(:), byy(:), act(:), jj(:), ord(:), &
+          wrk(:), bad(:), k2(:), v2(:)
+     type(Trapezoid), allocatable :: cl(:)
+  end type CoverWork
+
   !> pieces of one layer with bounding boxes and a uniform grid over them (CSR)
   type :: PieceGrid
      integer(int64) :: n = 0, nx = 0, ny = 0, cs = 1, gx0 = 0, gy0 = 0
@@ -270,7 +279,7 @@ contains
     integer(int8), intent(inout) :: f_ov(:), f_t1(:), f_t2(:)
     integer(int64), allocatable, intent(out) :: pa_(:), pb_(:)
     integer(int64), intent(out) :: np
-    integer(int64), allocatable :: cand(:), tmp(:)
+    integer(int64), allocatable :: cand(:), tmp(:), la(:), lb(:)
     integer(int64) :: i, j, nc, nb, a, b, nt, tid, off, k
     integer :: kc
     type :: Buf
@@ -280,12 +289,13 @@ contains
     type(Buf), allocatable :: TBF(:)
     nt = omp_get_max_threads()
     allocate(TBF(nt))
-    do tid = 1, nt
-       allocate(TBF(tid)%a(256), TBF(tid)%b(256)); TBF(tid)%n = 0
-    end do
-    !$omp parallel private(cand, nc, i, j, a, b, kc, tid, tmp, nb)
+    ! Each thread collects its pairs in private arrays (la, lb, nb) and hands them to TBF(tid) once
+    ! at the end: TBF(tid)%n and the descriptors of neighbouring threads share cache lines, so
+    ! updating TBF(tid) per pair made the threads write to the same lines.
+    !$omp parallel private(cand, nc, i, j, a, b, kc, tid, tmp, nb, la, lb)
     tid = omp_get_thread_num() + 1
-    allocate(cand(64))
+    allocate(cand(64), la(256), lb(256))
+    nb = 0
     !$omp do schedule(dynamic, 512)
     do i = 1, nA
        call grid_query(GB, GA%x1(i), GA%y1(i), GA%x2(i), GA%y2(i), cand, nc)
@@ -303,21 +313,23 @@ contains
              !$omp atomic write
              f_ov(a) = 1_int8
              b = labB(cand(j))
-             nb = TBF(tid)%n
              if (nb > 0) then
-                if (TBF(tid)%a(nb) == a .and. TBF(tid)%b(nb) == b) cycle
+                if (la(nb) == a .and. lb(nb) == b) cycle
              end if
-             if (nb == size(TBF(tid)%a, kind=int64)) then
-                allocate(tmp(2 * nb)); tmp(1:nb) = TBF(tid)%a(1:nb); call move_alloc(tmp, TBF(tid)%a)
-                allocate(tmp(2 * nb)); tmp(1:nb) = TBF(tid)%b(1:nb); call move_alloc(tmp, TBF(tid)%b)
+             if (nb == size(la, kind=int64)) then
+                allocate(tmp(2 * nb)); tmp(1:nb) = la(1:nb); call move_alloc(tmp, la)
+                allocate(tmp(2 * nb)); tmp(1:nb) = lb(1:nb); call move_alloc(tmp, lb)
              end if
-             TBF(tid)%n = nb + 1
-             TBF(tid)%a(nb + 1) = a; TBF(tid)%b(nb + 1) = b
+             nb = nb + 1
+             la(nb) = a; lb(nb) = b
           end select
        end do
     end do
     !$omp end do
     deallocate(cand)
+    TBF(tid)%n = nb
+    call move_alloc(la, TBF(tid)%a)
+    call move_alloc(lb, TBF(tid)%b)
     !$omp end parallel
     ! gather, sort by (a, b) and make unique
     np = 0
@@ -327,6 +339,7 @@ contains
     allocate(pa_(max(np, 1_int64)), pb_(max(np, 1_int64)))
     off = 0
     do tid = 1, nt
+       if (TBF(tid)%n == 0) cycle              ! (a thread of a smaller team never allocated)
        pa_(off + 1:off + TBF(tid)%n) = TBF(tid)%a(1:TBF(tid)%n)
        pb_(off + 1:off + TBF(tid)%n) = TBF(tid)%b(1:TBF(tid)%n)
        off = off + TBF(tid)%n
@@ -394,18 +407,32 @@ contains
     integer(int64), intent(in) :: nP, labP(:)
     type(PieceGrid), intent(in) :: GP, GQ
     integer(int8), intent(inout) :: out(:), bnd(:)
+    !$omp parallel
+    call coverage_worker(tP, nP, labP, GP, tQ, GQ, out, bnd)
+    !$omp end parallel
+  end subroutine coverage
+
+  !> Body of coverage()'s parallel region, run by every thread: the candidate list and the
+  !> CoverWork scratch are locals of this call, i.e. private to the thread, and are reused for
+  !> every piece the thread takes (orphaned worksharing loop).
+  subroutine coverage_worker(tP, nP, labP, GP, tQ, GQ, out, bnd)
+    type(Trapezoid), intent(in) :: tP(:), tQ(:)
+    integer(int64), intent(in) :: nP, labP(:)
+    type(PieceGrid), intent(in) :: GP, GQ
+    integer(int8), intent(inout) :: out(:), bnd(:)
     integer(int64), allocatable :: cand(:)
+    type(CoverWork) :: ws
     integer(int64) :: i, nc
-    logical :: o, b
-    !$omp parallel private(cand, nc, i, o, b)
+    logical :: o, b, hook
+    hook = associated(trap_topo_cover_hook)
     allocate(cand(64))
     !$omp do schedule(dynamic, 256)
     do i = 1, nP
        call grid_query(GQ, GP%x1(i) - 1, GP%y1(i) - 1, GP%x2(i) + 1, GP%y2(i) + 1, cand, nc)
-       if (associated(trap_topo_cover_hook)) then
+       if (hook) then
           call trap_topo_cover_hook(tP(i), GP%x1(i), GP%x2(i), tQ, GQ%x1, GQ%x2, cand, nc, o, b)
        else
-          call TrapTopoPieceCover(tP(i), GP%x1(i), GP%x2(i), tQ, GQ%x1, GQ%x2, cand, nc, o, b)
+          call piece_cover(tP(i), GP%x1(i), GP%x2(i), tQ, GQ%x1, GQ%x2, cand, nc, o, b, ws)
        end if
        if (o) then
           !$omp atomic write
@@ -418,8 +445,34 @@ contains
     end do
     !$omp end do
     deallocate(cand)
-    !$omp end parallel
-  end subroutine coverage
+  end subroutine coverage_worker
+
+  !> Grow-only scratch: a(1:n) usable afterwards (contents not kept).
+  subroutine ws_need_i64(a, n)
+    integer(int64), allocatable, intent(inout) :: a(:)
+    integer(int64), intent(in) :: n
+    integer(int64) :: old
+    old = 0
+    if (allocated(a)) then
+       old = size(a, kind=int64)
+       if (old >= n) return
+       deallocate(a)
+    end if
+    allocate(a(max(n, 2_int64 * old, 16_int64)))      ! hotpath-ok: grow-only, amortised
+  end subroutine ws_need_i64
+
+  subroutine ws_need_trap(a, n)
+    type(Trapezoid), allocatable, intent(inout) :: a(:)
+    integer(int64), intent(in) :: n
+    integer(int64) :: old
+    old = 0
+    if (allocated(a)) then
+       old = size(a, kind=int64)
+       if (old >= n) return
+       deallocate(a)
+    end if
+    allocate(a(max(n, 2_int64 * old, 16_int64)))      ! hotpath-ok: grow-only, amortised
+  end subroutine ws_need_trap
 
   !> Coverage of one piece p by the candidate pieces cand(1:nc) of Q (see the module header).
   !> qx1/qx2: integer x extents of the pieces of Q. outside = some part of p of positive area lies
@@ -439,8 +492,16 @@ contains
     type(Trapezoid), intent(in) :: p, tQ(:)
     integer(int64), intent(in) :: px1, px2, nc, cand(:), qx1(:), qx2(:)
     logical, intent(out) :: outside, boundary
-    integer(int64), allocatable :: rows(:), rdum(:), ykey(:), byy(:), act(:), jj(:), ord(:), wrk(:), bad(:)
-    type(Trapezoid), allocatable :: cl(:)
+    type(CoverWork) :: ws
+    call piece_cover(p, px1, px2, tQ, qx1, qx2, cand, nc, outside, boundary, ws)
+  end subroutine TrapTopoPieceCover
+
+  !> TrapTopoPieceCover with caller-owned scratch ws (grown here as needed).
+  subroutine piece_cover(p, px1, px2, tQ, qx1, qx2, cand, nc, outside, boundary, ws)
+    type(Trapezoid), intent(in) :: p, tQ(:)
+    integer(int64), intent(in) :: px1, px2, nc, cand(:), qx1(:), qx2(:)
+    logical, intent(out) :: outside, boundary
+    type(CoverWork), intent(inout), target :: ws
     type(Trapezoid) :: pc, g, tmp
     type(TrapSide) :: prev
     integer(int64) :: nr, j, s, r0, r1, m, ylo, yhi, xlo, xhi, q, nby, ip, na, nn, nbad, i
@@ -449,7 +510,10 @@ contains
     outside = .false.; boundary = .false.
     ylo = int(p%y1, int64) - 1; yhi = int(p%y2, int64) + 1
     xlo = px1 - 2; xhi = px2 + 2
-    allocate(rows(2 * nc + 4), rdum(2 * nc + 4), ykey(max(nc, 1_int64)), byy(max(nc, 1_int64)))
+    call ws_need_i64(ws%rows, 2 * nc + 4); call ws_need_i64(ws%rdum, 2 * nc + 4)
+    call ws_need_i64(ws%ykey, max(nc, 1_int64)); call ws_need_i64(ws%byy, max(nc, 1_int64))
+    call ws_need_i64(ws%k2, 2 * nc + 4); call ws_need_i64(ws%v2, 2 * nc + 4)
+    associate (rows => ws%rows, rdum => ws%rdum, ykey => ws%ykey, byy => ws%byy)
     rows(1) = ylo; rows(2) = p%y1; rows(3) = p%y2; rows(4) = yhi; nr = 4
     nby = 0
     do j = 1, nc
@@ -465,7 +529,7 @@ contains
           nby = nby + 1; byy(nby) = j; ykey(nby) = tQ(q)%y1
        end if
     end do
-    call sort_by_key(rows, rdum, nr)
+    call sort_by_key(rows, rdum, nr, ws%k2, ws%v2)
     m = 0
     do j = 1, nr
        if (m > 0) then
@@ -474,9 +538,11 @@ contains
        m = m + 1; rows(m) = rows(j)
     end do
     nr = m
-    call sort_by_key(ykey, byy, nby)                         ! candidates by y1 (entry order)
-    allocate(act(max(nby, 1_int64)), jj(max(nby, 1_int64)), ord(max(nby, 1_int64)), wrk(max(nby, 1_int64)), &
-             bad(max(nby, 1_int64)), cl(max(nby, 1_int64)))
+    call sort_by_key(ykey, byy, nby, ws%k2, ws%v2)           ! candidates by y1 (entry order)
+    call ws_need_i64(ws%act, max(nby, 1_int64)); call ws_need_i64(ws%jj, max(nby, 1_int64))
+    call ws_need_i64(ws%ord, max(nby, 1_int64)); call ws_need_i64(ws%wrk, max(nby, 1_int64))
+    call ws_need_i64(ws%bad, max(nby, 1_int64)); call ws_need_trap(ws%cl, max(nby, 1_int64))
+    associate (act => ws%act, jj => ws%jj, ord => ws%ord, wrk => ws%wrk, bad => ws%bad, cl => ws%cl)
     na = 0; ip = 1
     do s = 1, nr - 1
        r0 = rows(s); r1 = rows(s + 1)
@@ -529,7 +595,9 @@ contains
           end if
        end do
     end do
-  end subroutine TrapTopoPieceCover
+    end associate
+    end associate
+  end subroutine piece_cover
 
   !> a before b in a slab [r0, r1]: left side of a left of b's at r0, or equal there and at r1.
   pure logical function left_before(a, b, r0, r1) result(lt)
@@ -592,13 +660,12 @@ contains
   end subroutine sort_slab
 
   !> Stable sort of key(1:n) ascending, val(1:n) carried along (bottom-up merge sort).
-  subroutine sort_by_key(key, val, n)
-    integer(int64), intent(inout) :: key(:), val(:)
+  !> k2, v2: scratch of size >= n (the caller's CoverWork, so no allocation per call).
+  subroutine sort_by_key(key, val, n, k2, v2)
+    integer(int64), intent(inout) :: key(:), val(:), k2(:), v2(:)
     integer(int64), intent(in) :: n
-    integer(int64), allocatable :: k2(:), v2(:)
     integer(int64) :: w, lo, mid, hi, a, b, r
     if (n < 2) return
-    allocate(k2(n), v2(n))
     w = 1
     do while (w < n)
        lo = 1

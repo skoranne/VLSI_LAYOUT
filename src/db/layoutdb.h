@@ -24,6 +24,10 @@ typedef struct {
                                      (lossless model re-encoding, ldb_iterate_polygons); can take
                                      several times the box memory on flat polygon-heavy files.
                                      GDSII always keeps them (except with LOW_MEMORY). */
+#define LDB_OPEN_GEOMETRY_ONLY 16u /* boxes and placements only: no properties (not even placement
+                                     names), texts or exact polygons. For consumers that only
+                                     flatten boxes (the MAGPARSER loader); overrides PROPERTY,
+                                     SHAPES and the OASIS strict-mode property retention. */
 
 typedef struct {
     uint32_t flags;

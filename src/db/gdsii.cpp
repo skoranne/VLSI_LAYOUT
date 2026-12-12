@@ -4,6 +4,8 @@
 #include <ctime>
 #include <cstdio>
 #include "fracture.hpp"
+#include <sys/mman.h>
+#include <unistd.h>
 
 // GDSII stream parser: records [2-byte len][1-byte type][1-byte dtype][data]
 // Extracts BGNSTR/STRNAME/ENDSTR, BOUNDARY/BOX/PATH geometry, SREF/AREF with
@@ -38,6 +40,18 @@ static double be_real8(const uint8_t* p){
     return sign * m * pow(16.0, (double)exp);
 }
 
+// The file is mapped read-only: pages already parsed can be dropped from this process (they are
+// read back from the page cache / file if needed again, e.g. by the lossless write-back), so a
+// large GDSII file does not stay resident in full while the model is built.
+static void drop_parsed_pages(const uint8_t* base, size_t& released, size_t upto) {
+    static const size_t page = (size_t)sysconf(_SC_PAGESIZE);
+    const size_t step = (size_t)64 << 20;
+    if (upto < released + step) return;
+    const size_t end = (upto / page) * page;
+    if (end > released) madvise((void*)(base + released), end - released, MADV_DONTNEED);
+    released = end;
+}
+
 bool parse_gdsii(LdbFile* f) {
     const uint8_t* p=(const uint8_t*)f->map; size_t n=f->size; size_t off=0;
     LdbCell* cur=nullptr; int cur_layer=0, cur_dtype=0; bool in_elem=false; int elem_type=0;
@@ -57,7 +71,9 @@ bool parse_gdsii(LdbFile* f) {
     int64_t width=0, bgn_extn=0, end_extn=0; int pathtype=0;
     // TEXT (kept in the model unless low-memory)
     int texttype=0; std::string text_str;
-    const bool keep_texts = (f->open_flags & LDB_OPEN_LOW_MEMORY) == 0;
+    // LDB_OPEN_GEOMETRY_ONLY: boxes and placements only (no texts, exact polygons or properties)
+    const bool geometry_only = (f->open_flags & LDB_OPEN_GEOMETRY_ONLY) != 0;
+    const bool keep_texts = (f->open_flags & LDB_OPEN_LOW_MEMORY) == 0 && !geometry_only;
     std::vector<ldbgeom::Pt> verts; std::vector<ldbgeom::Rect> rects;
 
     auto reset_elem = [&](){
@@ -68,6 +84,26 @@ bool parse_gdsii(LdbFile* f) {
         texttype=0; text_str.clear();
     };
 
+    // Pre-count the placements and shape elements of every structure (a scan of the record
+    // headers only), so each structure's vectors are allocated once at their final size instead
+    // of growing by copies (a top structure with millions of placements otherwise holds the old
+    // and the new array at once).
+    std::vector<std::pair<size_t, size_t>> str_counts;   // (placements, shape elements)
+    size_t released_scan = 0, released = 0;
+    for (size_t o = 0; o + 4 <= n; ) {
+        const uint16_t rl = be16(p + o);
+        if (rl < 4 || o + rl > n) break;                     // the main loop reports it
+        const uint8_t rt = p[o + 2];
+        if (rt == BGNSTR) str_counts.push_back({ 0, 0 });
+        else if (!str_counts.empty() && (rt == SREF || rt == AREF)) ++str_counts.back().first;
+        else if (!str_counts.empty() && (rt == BOUNDARY || rt == PATH || rt == BOX)) ++str_counts.back().second;
+        else if (rt == ENDLIB) break;
+        o += rl;
+        drop_parsed_pages(p, released_scan, o);
+    }
+    if (released_scan > 0) madvise((void*)p, released_scan, MADV_DONTNEED);
+    size_t n_str = 0;
+
     while (off+4 <= n) {
         uint16_t reclen = be16(p+off);
         if (reclen < 4 || off+reclen > n) { f->error="truncated GDSII record"; return false; }
@@ -75,6 +111,11 @@ bool parse_gdsii(LdbFile* f) {
         const uint8_t* data=p+off+4; size_t dlen=reclen-4;
         if (rtype==BGNSTR) {
             f->cells.push_back(LdbCell{}); cur=&f->cells.back(); in_elem=false; reset_elem();
+            if (n_str < str_counts.size()) {
+                cur->instances.reserve(str_counts[n_str].first);
+                cur->boxes.reserve(str_counts[n_str].second);
+            }
+            ++n_str;
         } else if (rtype==STRNAME && cur) {
             cur->name.assign((const char*)data,(const char*)data+dlen);
             while(!cur->name.empty() && cur->name.back()==0) cur->name.pop_back();
@@ -83,6 +124,11 @@ bool parse_gdsii(LdbFile* f) {
             f->cell_index[cur->name]=f->cells.size()-1;
         } else if (rtype==ENDSTR) {
             reset_elem();
+            // LDB_OPEN_LOW_MEMORY: the structure is complete, put it into its low-memory form now
+            // (as apply_low_memory would after the whole file) so that the expanded boxes of all
+            // structures never coexist
+            if (cur && (f->open_flags & LDB_OPEN_LOW_MEMORY))
+                ldb_low_memory_cell(*cur, f->cells.size() - 1, f->large_cell_box_threshold);
         } else if (rtype==ENDEL) {
             // finalize element
             if(cur && in_elem && elem_type==TEXT && keep_texts && !xypts.empty()){
@@ -113,13 +159,13 @@ bool parse_gdsii(LdbFile* f) {
                         inst.tr.dy = (xypts[1].second - xypts[0].second);
                     }
                 }
-                for(auto& pv : elem_props){
+                if(!geometry_only) for(auto& pv : elem_props){
                     std::vector<std::string> vals{std::to_string(pv.first), pv.second};
                     std::string nm = ldb_instance_name_from_property("S_GDS_PROPERTY", vals);
                     if(!nm.empty() && inst.name.empty()) inst.name = nm;
                     inst.props.push_back({"S_GDS_PROPERTY", vals[0] + " " + pv.second});
                 }
-                cur->instances.push_back(inst);
+                cur->instances.push_back(std::move(inst));
             }
             reset_elem();
         } else if (rtype==BOUNDARY || rtype==PATH || rtype==SREF || rtype==AREF || rtype==TEXT || rtype==NODE || rtype==BOX) {
@@ -166,7 +212,7 @@ bool parse_gdsii(LdbFile* f) {
                         ldb_extent_add_point(lext, r[0],r[1]); ldb_extent_add_point(lext, r[2],r[3]);
                         ldb_extent_add_point(cur->cell_ext, r[0],r[1]); ldb_extent_add_point(cur->cell_ext, r[2],r[3]);
                     }
-                    {
+                    if(!geometry_only){
                         LdbPolyElem pe; pe.layer=cur_layer; pe.datatype=cur_dtype; pe.kind=kind;
                         if(elem_type==PATH){
                             pe.width=width; pe.pathtype=pathtype;
@@ -221,6 +267,7 @@ bool parse_gdsii(LdbFile* f) {
             off += reclen; break;
         }
         off += reclen;
+        drop_parsed_pages(p, released, off);
     }
     f->gds_raw_len = off;
     if (n_round_paths)

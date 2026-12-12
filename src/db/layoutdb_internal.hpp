@@ -121,6 +121,9 @@ struct LdbFile {
     std::vector<uint8_t> hier_reject;            // (layer & 1023) << 8 | (dt & 255), lazily sized
     uint64_t hier_reject_gen = 0;
     std::unordered_map<std::string, std::pair<uint64_t, bool>> hier_live_memo;
+    // ldb_flat_plan_create(consume=1) took the cells' geometry and placements apart: the model
+    // can no longer be iterated (the iterators then fail instead of returning nothing).
+    bool cells_consumed = false;
 };
 
 static inline bool ldb_hier_rejected(const LdbFile* f, int layer, int dt) {
@@ -132,6 +135,9 @@ static inline bool ldb_cell_nonempty(const LdbCell& c) {
     return !c.boxes.empty() || !c.boxes_compact.empty() || c.boxes_on_disk ||
            !c.instances.empty() || !c.polys.empty() || !c.texts.empty();
 }
+
+// Low-memory form of one cell (layoutdb.cpp; see LDB_OPEN_LOW_MEMORY): idx names its spill file.
+void ldb_low_memory_cell(LdbCell& c, size_t idx, uint64_t threshold);
 
 // Throws LdbLimitError when the flat expansion below `top` (placements + shapes, saturating,
 // computed in O(cells + instances)) exceeds LDB_MAX_FLAT (see ldb_guard.hpp; 0 = unlimited).

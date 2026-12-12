@@ -101,6 +101,154 @@ contains
     buffer%pairs(2, buffer%count) = j
   end subroutine push_edge
 
+  !> Pair search of PerformMergeWithOverlapDetection (body of its parallel region, every thread).
+  !> The thread's edge buffer (and overlap id buffer) and overlap sums are locals of this call while the loop runs
+  !> (moved in from / back to the shared per-thread arrays once): updating buffers(tid)%count and
+  !> overlap_areas(tid) per pair wrote cache lines shared with the neighbouring threads' entries.
+  !> Per thread the additions happen in the same order, so the sums are bit-identical.
+  subroutine overlap_edges_worker(sorted_boxes, num_boxes, tree_nodes, root_index, buffers, area_buffers, &
+       overlap_areas, overlap_perimeters, any_ovf)
+    type(Box), intent(in)        :: sorted_boxes(:)
+    integer(kind=int64), intent(in) :: num_boxes, root_index
+    type(RTreeNode), intent(in)  :: tree_nodes(:)
+    type(EdgeBuffer), intent(inout) :: buffers(:)
+    type(IntBuffer), intent(inout) :: area_buffers(:)
+    real(kind=real64), intent(inout) :: overlap_areas(:), overlap_perimeters(:)
+    logical, intent(inout) :: any_ovf
+    type(EdgeBuffer) :: eb
+    type(IntBuffer) :: ib
+    real(kind=real64) :: oa, op
+    integer(kind=int64) :: i, k, Stack(K_RTREE_DFS_STACK), StackPtr, lo, hi
+    logical             :: overlapx, overlapy, got, ovf, lovf
+    type(Box)           :: tempBox, boxI, boxK
+    integer :: tid
+    tid = omp_get_thread_num() + 1
+    call move_alloc(buffers(tid)%pairs, eb%pairs)
+    eb%count = buffers(tid)%count; eb%capacity = buffers(tid)%capacity
+    call move_alloc(area_buffers(tid)%data, ib%data); ib%count = area_buffers(tid)%count
+    oa = overlap_areas(tid); op = overlap_perimeters(tid); lovf = .false.
+    !$omp do schedule(dynamic)
+    do i = 1, num_boxes
+       boxI = sorted_boxes(i)
+
+       ovf = .false.
+       call RTreeQueryStart(tree_nodes, root_index, boxI, .true., Stack, StackPtr)
+       do
+             call RTreeQueryNextLeaf(tree_nodes, boxI, .true., Stack, StackPtr, lo, hi, got, ovf)
+             if (.not. got) exit
+                do k = lo, hi
+                   if (k <= i) cycle
+                   boxK = sorted_boxes(k)
+
+                   ! Inlined box_interact
+                   overlapx = max(boxI%x1, boxK%x1) <= min(boxI%x2, boxK%x2)
+                   overlapy = max(boxI%y1, boxK%y1) <= min(boxI%y2, boxK%y2)
+
+                   if (overlapx .and. overlapy) then
+                      call push_edge(eb, i, k)
+
+                      ! Calculate intersection box manually
+                      tempBox%x1 = max(boxI%x1, boxK%x1)
+                      tempBox%y1 = max(boxI%y1, boxK%y1)
+                      tempBox%x2 = min(boxI%x2, boxK%x2)
+                      tempBox%y2 = min(boxI%y2, boxK%y2)
+
+                      ! Inlined area/perimeter logic
+                      if (box_area(tempBox) > 0.0) then
+                         oa = oa + box_area(tempBox)
+
+                         ! --- NEW: Record sparse overlap IDs ---
+                         call push_int(ib, i)
+                         call push_int(ib, k)
+                      else
+                         op = op + box_perimeter(tempBox)
+                      end if
+                   end if
+                end do
+       end do
+       if (ovf) lovf = .true.
+    end do
+    !$omp end do nowait
+    call move_alloc(eb%pairs, buffers(tid)%pairs)
+    buffers(tid)%count = eb%count; buffers(tid)%capacity = eb%capacity
+    call move_alloc(ib%data, area_buffers(tid)%data); area_buffers(tid)%count = ib%count
+    overlap_areas(tid) = oa; overlap_perimeters(tid) = op
+    if (lovf) then
+       !$omp atomic write
+       any_ovf = .true.
+    end if
+  end subroutine overlap_edges_worker
+
+  !> Pair search of PerformMerge (body of its parallel region, run by every thread).
+  !> The thread's edge buffer and overlap sums are locals of this call while the loop runs
+  !> (moved in from / back to the shared per-thread arrays once): updating buffers(tid)%count and
+  !> overlap_areas(tid) per pair wrote cache lines shared with the neighbouring threads' entries.
+  !> Per thread the additions happen in the same order, so the sums are bit-identical.
+  subroutine merge_edges_worker(sorted_boxes, num_boxes, tree_nodes, root_index, buffers, &
+       overlap_areas, overlap_perimeters, any_ovf)
+    type(Box), intent(in)        :: sorted_boxes(:)
+    integer(kind=int64), intent(in) :: num_boxes, root_index
+    type(RTreeNode), intent(in)  :: tree_nodes(:)
+    type(EdgeBuffer), intent(inout) :: buffers(:)
+    real(kind=real64), intent(inout) :: overlap_areas(:), overlap_perimeters(:)
+    logical, intent(inout) :: any_ovf
+    type(EdgeBuffer) :: eb
+    real(kind=real64) :: oa, op
+    integer(kind=int64) :: i, k, Stack(K_RTREE_DFS_STACK), StackPtr, lo, hi
+    logical             :: overlapx, overlapy, got, ovf, lovf
+    type(Box)           :: tempBox, boxI, boxK
+    integer :: tid
+    tid = omp_get_thread_num() + 1
+    call move_alloc(buffers(tid)%pairs, eb%pairs)
+    eb%count = buffers(tid)%count; eb%capacity = buffers(tid)%capacity
+    oa = overlap_areas(tid); op = overlap_perimeters(tid); lovf = .false.
+    !$omp do schedule(dynamic, 1024)
+    do i = 1, num_boxes
+       boxI = sorted_boxes(i)
+
+       ovf = .false.
+       call RTreeQueryStart(tree_nodes, root_index, boxI, .true., Stack, StackPtr)
+       do
+             call RTreeQueryNextLeaf(tree_nodes, boxI, .true., Stack, StackPtr, lo, hi, got, ovf)
+             if (.not. got) exit
+                do k = lo, hi
+                   if (k <= i) cycle
+                   boxK = sorted_boxes(k)
+
+                   ! Inlined box_interact
+                   overlapx = max(boxI%x1, boxK%x1) <= min(boxI%x2, boxK%x2)
+                   overlapy = max(boxI%y1, boxK%y1) <= min(boxI%y2, boxK%y2)
+
+                   if (overlapx .and. overlapy) then
+                      call push_edge(eb, i, k)
+
+                      ! Calculate intersection box manually
+                      tempBox%x1 = max(boxI%x1, boxK%x1)
+                      tempBox%y1 = max(boxI%y1, boxK%y1)
+                      tempBox%x2 = min(boxI%x2, boxK%x2)
+                      tempBox%y2 = min(boxI%y2, boxK%y2)
+
+                      ! Inlined area/perimeter logic
+                      if (box_area(tempBox) > 0.0) then
+                         oa = oa + box_area(tempBox)
+                      else
+                         op = op + box_perimeter(tempBox)
+                      end if
+                   end if
+                end do
+       end do
+       if (ovf) lovf = .true.
+    end do
+    !$omp end do nowait
+    call move_alloc(eb%pairs, buffers(tid)%pairs)
+    buffers(tid)%count = eb%count; buffers(tid)%capacity = eb%capacity
+    overlap_areas(tid) = oa; overlap_perimeters(tid) = op
+    if (lovf) then
+       !$omp atomic write
+       any_ovf = .true.
+    end if
+  end subroutine merge_edges_worker
+
   subroutine process_edges(uf,eb)
     ! We fix the first dimension to 2, and leave the second as assumed-shape
     type(UnionFind), intent(inout) :: uf
@@ -175,49 +323,10 @@ contains
     end if
 
     any_ovf = .false.
-    !$omp parallel do private(i, k, Stack, StackPtr, lo, hi, got, ovf, &
-    !$omp   overlapx, overlapy, boxI, boxK, tempBox, tid) schedule(dynamic) reduction(.or.:any_ovf)
-    do i = 1, num_boxes
-       tid = omp_get_thread_num() + 1
-       boxI = sorted_boxes(i)
-
-       ovf = .false.
-       call RTreeQueryStart(tree_nodes, root_index, boxI, .true., Stack, StackPtr)
-       do
-             call RTreeQueryNextLeaf(tree_nodes, boxI, .true., Stack, StackPtr, lo, hi, got, ovf)
-             if (.not. got) exit
-                do k = lo, hi
-                   if (k <= i) cycle
-                   boxK = sorted_boxes(k)
-
-                   ! Inlined box_interact
-                   overlapx = max(boxI%x1, boxK%x1) <= min(boxI%x2, boxK%x2)
-                   overlapy = max(boxI%y1, boxK%y1) <= min(boxI%y2, boxK%y2)
-
-                   if (overlapx .and. overlapy) then
-                      call push_edge(buffers(tid), i, k)
-
-                      ! Calculate intersection box manually
-                      tempBox%x1 = max(boxI%x1, boxK%x1)
-                      tempBox%y1 = max(boxI%y1, boxK%y1)
-                      tempBox%x2 = min(boxI%x2, boxK%x2)
-                      tempBox%y2 = min(boxI%y2, boxK%y2)
-
-                      ! Inlined area/perimeter logic
-                      if (box_area(tempBox) > 0.0) then
-                         overlap_areas(tid) = overlap_areas(tid) + box_area(tempBox)
-
-                         ! --- NEW: Record sparse overlap IDs ---
-                         call push_int(area_buffers(tid), i)
-                         call push_int(area_buffers(tid), k)
-                      else
-                         overlap_perimeters(tid) = overlap_perimeters(tid) + box_perimeter(tempBox)
-                      end if
-                   end if
-                end do
-       end do
-       if (ovf) any_ovf = .true.
-    end do
+    !$omp parallel
+    call overlap_edges_worker(sorted_boxes, num_boxes, tree_nodes, root_index, buffers, area_buffers, &
+         overlap_areas, overlap_perimeters, any_ovf)
+    !$omp end parallel
 
     if (any_ovf) call RTreeDfsOverflow('PerformMergeWithOverlapDetection')
     ! Sequential reduction
@@ -367,45 +476,10 @@ contains
     end do
 
     any_ovf = .false.
-    !$omp parallel do private(i, k, Stack, StackPtr, lo, hi, got, ovf, &
-    !$omp   overlapx, overlapy, boxI, boxK, tempBox, tid) schedule(dynamic, 1024) reduction(.or.:any_ovf)
-    do i = 1, num_boxes
-       tid = omp_get_thread_num() + 1
-       boxI = sorted_boxes(i)
-
-       ovf = .false.
-       call RTreeQueryStart(tree_nodes, root_index, boxI, .true., Stack, StackPtr)
-       do
-             call RTreeQueryNextLeaf(tree_nodes, boxI, .true., Stack, StackPtr, lo, hi, got, ovf)
-             if (.not. got) exit
-                do k = lo, hi
-                   if (k <= i) cycle
-                   boxK = sorted_boxes(k)
-
-                   ! Inlined box_interact
-                   overlapx = max(boxI%x1, boxK%x1) <= min(boxI%x2, boxK%x2)
-                   overlapy = max(boxI%y1, boxK%y1) <= min(boxI%y2, boxK%y2)
-
-                   if (overlapx .and. overlapy) then
-                      call push_edge(buffers(tid), i, k)
-
-                      ! Calculate intersection box manually
-                      tempBox%x1 = max(boxI%x1, boxK%x1)
-                      tempBox%y1 = max(boxI%y1, boxK%y1)
-                      tempBox%x2 = min(boxI%x2, boxK%x2)
-                      tempBox%y2 = min(boxI%y2, boxK%y2)
-
-                      ! Inlined area/perimeter logic
-                      if (box_area(tempBox) > 0.0) then
-                         overlap_areas(tid) = overlap_areas(tid) + box_area(tempBox)
-                      else
-                         overlap_perimeters(tid) = overlap_perimeters(tid) + box_perimeter(tempBox)
-                      end if
-                   end if
-                end do
-       end do
-       if (ovf) any_ovf = .true.
-    end do
+    !$omp parallel
+    call merge_edges_worker(sorted_boxes, num_boxes, tree_nodes, root_index, buffers, &
+         overlap_areas, overlap_perimeters, any_ovf)
+    !$omp end parallel
 
     if (any_ovf) call RTreeDfsOverflow('PerformMerge')
     ! Sequential reduction

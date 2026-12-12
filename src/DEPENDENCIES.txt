@@ -1,4 +1,4 @@
-LIB_OBJS = commonmodule.o wide_int.o exact_predicates.o trapezoid.o trap_compact.o trap_arena.o trap_merge.o rict.o trap_band_stream.o trap_out_capi.o trap_pnum.o trap_topo.o trap_morph.o trap_pred.o nurbs_curve.o nurbs_bool.o nurbs_gpu.o device_registry.o geom_backend.o compact_layer.o compact_entropy.o measure.o systeminfo.o systeminfo_macos.o hashtable.o geometry.o design.o band_exec.o anyangle_ops.o array_stmt.o \
+LIB_OBJS = commonmodule.o wide_int.o exact_predicates.o trapezoid.o trap_compact.o trap_arena.o trap_merge.o rict.o trap_band_stream.o trap_out_capi.o trap_pnum.o trap_topo.o trap_morph.o trap_pred.o nurbs_curve.o nurbs_bool.o nurbs_gpu.o device_registry.o geom_backend.o compact_layer.o compact_trap.o compact_entropy.o measure.o systeminfo.o systeminfo_macos.o hashtable.o geometry.o design.o band_exec.o anyangle_ops.o array_stmt.o \
            controlparser.o hdfdata.o datastructures.o \
            rtree.o pnum_cc.o pnum_cc_gpu.o box_not_native.o box_not_gpu.o kernel_dump.o pnummerge.o magparser.o contour.o version_mod.o morton.o \
 	   polygon_fracture.o boxmerge.o kldata.o design_impl.o design_boolean_impl.o design_topo_impl.o design_device_impl.o gpu_morton_sort.o\
@@ -32,7 +32,7 @@ datastructures.o: commonmodule.o
 pnummerge.o: kernel_dump.o pnum_cc.o datastructures.o rtree.o geometry.o gpu_pnummerge.o interaction.o utilities.o profiler.o
 gpu_pnummerge.o: interaction.o device_registry.o
 polygon_fracture.o: commonmodule.o hdfdata.o
-design.o: trapezoid.o trap_compact.o property_table.o compact_layer.o device_registry.o datastructures.o rtree.o pnummerge.o polygon_fracture.o morton.o gpu_morton_sort.o boost_polygon_apif.o profiler.o
+design.o: trapezoid.o trap_compact.o compact_trap.o property_table.o compact_layer.o device_registry.o datastructures.o rtree.o pnummerge.o polygon_fracture.o morton.o gpu_morton_sort.o boost_polygon_apif.o profiler.o
 design_impl.o: commonmodule.o design.o geometry.o boost_polygon_apif.o diskdesign_impl.o
 design_boolean_impl.o: kernel_dump.o box_not_native.o pnum_cc.o commonmodule.o design.o geometry.o rtree.o interaction.o polygon_fracture.o profiler.o
 design_topo_impl.o: commonmodule.o design.o geometry.o rtree.o interaction.o
@@ -44,7 +44,7 @@ mainmagparser.o: magparser.o controlparser.o rpc_server.o
 controlparser.o: compact_layer.o compact_entropy.o magparser.o anyangle_ops.o array_stmt.o fascl.o prop_oasis.o design.o band_exec.o layoutdb_loader.o trs_optimizer.o fascl_connect.o tech_stacks.o measure.o
 compressed_spatial_index.o: commonmodule.o geometry.o morton.o box_codec.o snappy_apif.o compact_layer.o
 layout_files.o: geometry.o layoutdb_f_api.o
-layoutdb_loader.o: layoutdb_f_api.o design.o geometry.o commonmodule.o hashtable.o compressed_spatial_index.o
+layoutdb_loader.o: layoutdb_f_api.o design.o geometry.o commonmodule.o hashtable.o compressed_spatial_index.o profiler.o
 systeminfo_gpu.o: systeminfo.o
 interaction.o: gpu_morton_sort.o utilities.o device_registry.o profiler.o not_kernel_pass.inc
 RLEMerge.o: gpu_morton_sort.o interaction.o
@@ -90,7 +90,7 @@ test_predicates.o: wide_int.o exact_predicates.o
 # Rotation-invariant layer measurements (exec measure)
 measure.o: geometry.o compact_layer.o
 test_measure.o: measure.o geometry.o
-anyangle_ops.o: design.o hashtable.o measure.o trap_merge.o trap_pnum.o trap_topo.o trap_morph.o trap_pred.o trapezoid.o wide_int.o trap_out_capi.o
+anyangle_ops.o: design.o compact_trap.o compact_layer.o trap_compact.o hashtable.o measure.o trap_merge.o trap_pnum.o trap_topo.o trap_morph.o trap_pred.o trapezoid.o wide_int.o trap_out_capi.o
 test_trapoverlap.o: trapezoid.o
 trap_arena.o: trapezoid.o
 trap_merge.o: wide_int.o exact_predicates.o trapezoid.o trap_arena.o compact_layer.o
@@ -132,3 +132,6 @@ interaction.o: datastructures.o rtree.o
 layout_statistics.o: commonmodule.o geometry.o
 serialization.o: design.o geometry.o
 snappy_apif.o: commonmodule.o geometry.o
+test_trapsr_gpu.o: trap_merge.o
+compact_trap.o: trapezoid.o compact_layer.o
+test_compact_trap.o: compact_trap.o trapezoid.o trap_compact.o trap_merge.o

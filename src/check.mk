@@ -4,6 +4,9 @@
 #   check-unit    builds and RUNS the self-checking unit tests (CHECK_UNIT); any nonzero exit fails
 #   check-db      src/db/regressions/fuzz/run_fuzz.sh (hostile inputs, ASan/UBSan, CHECK_FUZZ_ITERS)
 #   check-review  every src/regress/review/*/run.sh with ./MAGPARSER.exe
+#   check-hotpath tools/hotpath_audit.py: ifx polymorphism / allocatable-copy / per-iteration
+#                 allocation / false-sharing hazards in OpenMP regions (warning only, never fails;
+#                 HOTPATH_MIN_SCORE, default 8, selects how hot a finding must be to be listed)
 #   check         all of the above; check-nodata = everything that needs no external design data
 #                 and no GPU (the CI subset: check-deps check-unit check-db)
 #
@@ -15,12 +18,13 @@ CHECK_UNIT ?= test_size.exe test_hash_table.exe test_datastructures.exe test_box
               test_bitonic.exe test_qsortgpu.exe test_qsortgpu2.exe test_viewer_index.exe \
               test_compact_layer.exe test_geom_backend.exe test_wide_int.exe \
               test_predicates.exe test_measure.exe test_trapmerge.exe test_trapbool.exe test_trapoverlap.exe \
-              $(CHECK_UNIT_EXTRA)
+              test_compact_trap.exe $(CHECK_UNIT_EXTRA)
 # CHECK_UNIT_SKIP: tests a compiler cannot build (set by the including makefile)
 CHECK_RUN = $(filter-out $(CHECK_UNIT_SKIP),$(CHECK_UNIT))
 # (test_contour.exe is not listed: it needs a .bin layer dump as input)
 CHECK_FUZZ_ITERS ?= 300
-CHECK_TMP ?= $(or $(TMPDIR),/tmp)/magparser_check_$(USER)
+# per checkout, so concurrent `make check` runs in different worktrees do not share files
+CHECK_TMP ?= $(or $(TMPDIR),/tmp)/magparser_check_$(USER)_$(shell printf '%s' '$(CURDIR)' | cksum | cut -d' ' -f1)
 
 # Arguments for tests that are benchmarks by default (small sizes for the check run).
 CHECK_ARGS_test_bitonic.exe = 1000 1024
@@ -29,10 +33,14 @@ CHECK_ARGS_test_qsortgpu2.exe = 200000
 CHECK_ARGS_test_viewer_index.exe = $(CHECK_TMP)/seeds/wr_strict.oas 40 8 0.2
 CHECK_ENV_test_viewer_index.exe = TVI_VERIFY=1
 
-.PHONY: check check-nodata check-deps check-unit check-db check-review check-seeds
+.PHONY: check check-nodata check-deps check-unit check-db check-review check-seeds check-hotpath
 
-check: check-deps check-unit check-db check-review
-check-nodata: check-deps check-unit check-db
+check: check-deps check-hotpath check-unit check-db check-review
+check-nodata: check-deps check-hotpath check-unit check-db
+
+HOTPATH_MIN_SCORE ?= 8
+check-hotpath:
+	-@python3 tools/hotpath_audit.py . --min-score=$(HOTPATH_MIN_SCORE) || true
 
 check-deps:
 	python3 tools/check_deps.py .
@@ -70,6 +78,8 @@ check-review: MAGPARSER.exe
 	echo "== check-review: $$fail failure(s)"; test $$fail -eq 0
 
 # --- unit tests without a rule of their own in the including makefile -------------------
+test_compact_trap.exe: test_compact_trap.o $(LIBRARY)
+	$(FORTRAN_COMPILER) $(FCFLAGS) $^ -o $@ $(LDFLAGS) $(LDLIBS)
 test_size.exe: test_size.f90
 	$(FORTRAN_COMPILER) $(FCFLAGS) $< -o $@
 test_omp1.exe: test_omp1.f90

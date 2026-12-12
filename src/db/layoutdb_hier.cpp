@@ -218,6 +218,7 @@ static void report_approx(const char* who, int64_t approx){
 
 extern "C" int ldb_iterate_boxes_hier(ldb_file_t* fh, const char* top_cell, int max_depth, ldb_box_cb cb, void* ud){ LDB_API_TRY
     auto* f=(LdbFile*)fh; if(!f||!cb) return -1;
+    if(f->cells_consumed){ ldb_set_last_error("ldb_iterate_boxes_hier: model consumed by ldb_flat_plan_create"); return -1; }
     std::string top = (top_cell && top_cell[0]) ? std::string(top_cell) : std::string();
     ldbflat::Affine idtr; int64_t approx = 0;
     std::vector<const LdbCell*> visiting;

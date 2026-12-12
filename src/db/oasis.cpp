@@ -43,6 +43,11 @@ static int parse_oasis_impl(LdbFile* f, ldb_box_cb stream_cb, void* stream_ud) {
     // re-encoding, ldb_iterate_polygons); not in low-memory mode.
     ps.keep_polys = (f->open_flags & LDB_OPEN_SHAPES) != 0 && (f->open_flags & LDB_OPEN_LOW_MEMORY) == 0;
     ps.keep_texts = (f->open_flags & LDB_OPEN_LOW_MEMORY) == 0;
+    ps.low_memory = (f->open_flags & LDB_OPEN_LOW_MEMORY) != 0;
+    ps.low_memory_threshold = f->large_cell_box_threshold;
+    if (f->open_flags & LDB_OPEN_GEOMETRY_ONLY) {
+        ps.geometry_only = true; ps.want_props = false; ps.keep_polys = false; ps.keep_texts = false;
+    }
     const db::CblockBackend backend = db::cblock_backend_from_env();
     std::unique_ptr<CblockSource> source;
     double scan_ms = 0.0;
@@ -83,8 +88,7 @@ static int parse_oasis_impl(LdbFile* f, ldb_box_cb stream_cb, void* stream_ud) {
     // The lossless write-back path reads the original bytes from the file mapping, which
     // stays open until ldb_close (no heap copy of the whole file).
     f->oasis_raw_from_map = true;
-    size_t nboxes = 0;
-    for (auto& c : f->cells) nboxes += c.boxes.size();
+    const size_t nboxes = ps.boxes_added;
     char buf[400];
     const db::CblockStats& cs = ps.cstats;          // this file only (the global one is process-wide)
     snprintf(buf, sizeof(buf),
