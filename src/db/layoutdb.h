@@ -171,6 +171,15 @@ int64_t    ldb_mvi_unit_boxes(const ldb_mvi_t* m, int64_t u, int i, int64_t* bbo
 int64_t    ldb_mvi_decode(const ldb_mvi_t* m, const int64_t* units, int64_t n, int i, int32_t* xyxy, int64_t cap,
                           int64_t* unit_off, char* errbuf, size_t errbuf_sz);
 
+/* Hierarchical boolean (rectilinear, correctness-first; conservative I0 hierarchy preservation).
+   op: "AND"|"OR"|"NOT"|"XOR". Returns 0 on success. */
+int ldb_hierbool_file(const char* in_path, const char* out_path, const char* op,
+                      int a_layer, int a_dt, int b_layer, int b_dt,
+                      int out_layer, int out_dt, char* errbuf, size_t errbuf_sz);
+int ldb_hierop_file(const char* in_path, const char* out_path, const char* op,
+                      int a_layer, int a_dt, int b_layer, int b_dt,
+                      int out_layer, int out_dt, int64_t dist, char* errbuf, size_t errbuf_sz);
+
 #ifdef __cplusplus
 }
 #endif

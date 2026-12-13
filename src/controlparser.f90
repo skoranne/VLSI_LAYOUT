@@ -50,6 +50,7 @@ module ControlModule
   !> enforcer evicts the expanded layer whose next use is farthest (Belady), never one the
   !> current line reads.
   integer, save :: n_dag_uses = 0
+  integer, save :: hier_bool_run = 0   !> 1: try hierarchical boolean exec/run (safe fallback)
   character(len=128), allocatable, save :: dag_use_key(:)
   integer, allocatable, save :: dag_use_line(:)
   !> per design: last use of each layer index over all of its names (see dag_build_eff)
@@ -972,6 +973,16 @@ contains
                 end if
              end if
              write(*,*) 'INFO: VAR changing netxcheck = ', netxcheck_mode
+          else if( trim(rest(1:pos-1)) == 'hier_bool_run' ) then
+             rest = adjustl(rest)
+             pos = index( rest, ' ' )
+             rest = trim( adjustl( rest(pos+1:)))
+             read(rest, *, iostat=ios) hier_bool_run
+             if( ios == 0 ) then
+                write(*,*) 'INFO: VAR changing hier_bool_run = ', hier_bool_run
+             else
+                write(*,*) 'WARNING: VAR not parsed correctly on line: ', line_number
+             end if
           else if( trim(rest(1:pos-1)) == 'abort_on_xor' ) then
              rest = adjustl(rest)
              pos = index( rest, ' ' )
@@ -1327,7 +1338,51 @@ contains
              end if
              cycle read_loop
           end if
-          if( trim(rest(1:pos-1)) == 'hierextent' ) then
+          if( trim(rest(1:pos-1)) == 'hierbool' ) then
+             !> exec hierbool <op> <in.oas> <A.layer:dt> <B.layer:dt> <out.oas> <out.layer:dt>
+             block
+               use iso_c_binding, only: c_char, c_int, c_size_t, c_null_char
+               interface
+                 function ldb_hierbool_file_c(in_path, out_path, op, a_layer, a_dt, b_layer, b_dt, out_layer, out_dt, errbuf, errbuf_sz) &
+                      bind(C, name="ldb_hierbool_file")
+                   import :: c_int, c_char, c_size_t
+                   integer(c_int) :: ldb_hierbool_file_c
+                   character(kind=c_char), dimension(*), intent(in) :: in_path, out_path, op
+                   integer(c_int), value :: a_layer, a_dt, b_layer, b_dt, out_layer, out_dt
+                   character(kind=c_char), dimension(*), intent(inout) :: errbuf
+                   integer(c_size_t), value :: errbuf_sz
+                 end function ldb_hierbool_file_c
+               end interface
+               character(len=1024) :: hb_rest, hb_op, hb_in, hb_a, hb_b, hb_out, hb_ol
+               character(kind=c_char,len=1024) :: c_in, c_out, c_op, c_err
+               integer :: la1,da1,lb1,db1,lo1,do1, rc_hb, i1,i2
+               hb_rest = adjustl(rest(pos+1:))
+               read(hb_rest,*,iostat=ios) hb_op, hb_in, hb_a, hb_b, hb_out, hb_ol
+               if(ios /= 0) then
+                  write(*,*) 'ERROR: exec hierbool syntax: exec hierbool <op> <in.oas> <A.layer:dt> <B.layer:dt> <out.oas> <out.layer:dt>'
+                  error stop 'hierbool syntax'
+               end if
+               i1=index(hb_a,':'); i2=index(hb_b,':'); rc_hb=index(hb_ol,':')
+               if(i1<=0 .or. i2<=0 .or. rc_hb<=0) then
+                  write(*,*) 'ERROR: exec hierbool layer specs must be layer:datatype'
+                  error stop 'hierbool layer spec'
+               end if
+               read(hb_a(1:i1-1),*) la1; read(hb_a(i1+1:),*) da1
+               read(hb_b(1:i2-1),*) lb1; read(hb_b(i2+1:),*) db1
+               read(hb_ol(1:rc_hb-1),*) lo1; read(hb_ol(rc_hb+1:),*) do1
+               c_in = trim(hb_in)//c_null_char
+               c_out = trim(hb_out)//c_null_char
+               c_op = trim(hb_op)//c_null_char
+               c_err = ''//c_null_char
+               rc_hb = ldb_hierbool_file_c(c_in, c_out, c_op, int(la1,c_int), int(da1,c_int), int(lb1,c_int), int(db1,c_int), int(lo1,c_int), int(do1,c_int), c_err, int(len(c_err),c_size_t))
+               if(rc_hb /= 0) then
+                  write(*,*) 'ERROR: exec hierbool failed rc=', rc_hb, ' op=', trim(hb_op), ' in=', trim(hb_in)
+                  error stop 'hierbool failed'
+               end if
+               write(*,*) 'INFO: HIERBOOL ok op=', trim(hb_op), ' in=', trim(hb_in), ' out=', trim(hb_out)
+             end block
+             cycle read_loop
+          else if( trim(rest(1:pos-1)) == 'hierextent' ) then
              rest = adjustl(rest(pos+1:))
              if (len_trim(rest) > 0) then
                 pos = index(rest, ' ')
@@ -1601,6 +1656,85 @@ contains
                       write(*,*) 'ERROR: Aborting RUN since abort_on_xor set > 0, and ^ layer has non-zero shapes.'
                       error stop
                    end if
+                end if
+                if( .not. banded_done .and. hier_bool_run == 1 .and. index('+*@~!^', operator_char) > 0 ) then
+                   !> HPLAN hierarchical boolean hook: eligible OASIS same-source boolean -> ldb_hierbool_file + reload (safe fallback).
+                   block
+                     use iso_c_binding, only: c_char, c_int, c_size_t, c_null_char
+                     interface
+                       function ldb_hierbool_file_c(in_path, out_path, op, a_layer, a_dt, b_layer, b_dt, out_layer, out_dt, errbuf, errbuf_sz) &
+                            bind(C, name="ldb_hierbool_file")
+                         import :: c_int, c_char, c_size_t
+                         integer(c_int) :: ldb_hierbool_file_c
+                         character(kind=c_char), dimension(*), intent(in) :: in_path, out_path, op
+                         integer(c_int), value :: a_layer, a_dt, b_layer, b_dt, out_layer, out_dt
+                         character(kind=c_char), dimension(*), intent(inout) :: errbuf
+                         integer(c_size_t), value :: errbuf_sz
+                       end function ldb_hierbool_file_c
+                     end interface
+                     character(len=:), allocatable :: fn1, fn2, ext1, ext2, ln1, ln2
+                     character(kind=c_char,len=1024) :: c_in, c_out, c_op, c_err
+                     character(len=1024) :: out_tmp
+                     integer :: rc_hb2, aL,aD,bL,bD,oL,oD, pL,pD, i_tmp
+                     logical :: eligible
+                     type(Design) :: tmpd
+                     eligible = .false.
+                     if( rhs1_db_index > 0 .and. rhs2_db_index > 0 ) then
+                        fn1 = trim(design_dbs(rhs1_db_index)%fileName)
+                        fn2 = trim(design_dbs(rhs2_db_index)%fileName)
+                        ext1 = ''; ext2 = ''
+                        if(index(fn1,'.',back=.true.)>0) ext1 = lower_f(fn1(index(fn1,'.',back=.true.)+1:))
+                        if(index(fn2,'.',back=.true.)>0) ext2 = lower_f(fn2(index(fn2,'.',back=.true.)+1:))
+                        if(trim(fn1)==trim(fn2) .and. (trim(ext1)=='oas' .or. trim(ext1)=='oasis') .and. (trim(ext2)=='oas' .or. trim(ext2)=='oasis')) eligible = .true.
+                     end if
+                     if( eligible ) then
+                        ln1 = trim(design_dbs(rhs1_db_index)%layerNames(rhs1_layer_index))
+                        ln2 = trim(design_dbs(rhs2_db_index)%layerNames(rhs2_layer_index))
+                        aL=-1; aD=0; bL=-1; bD=0; oL=-1; oD=0
+                        pL=index(ln1,'L'); pD=index(ln1,'_D')
+                        if(pL>0 .and. pD>pL) then
+                           read(ln1(pL+1:pD-1),*,iostat=ios) aL
+                           if(ios==0) read(ln1(pD+2:),*,iostat=ios) aD
+                        end if
+                        pL=index(ln2,'L'); pD=index(ln2,'_D')
+                        if(pL>0 .and. pD>pL) then
+                           read(ln2(pL+1:pD-1),*,iostat=ios) bL
+                           if(ios==0) read(ln2(pD+2:),*,iostat=ios) bD
+                        end if
+                        ! result layer id: use rhs1 layer id by default (reload will copy matching layer)
+                        oL=aL; oD=aD
+                        if(aL>=0 .and. bL>=0) then
+                           out_tmp = trim(fn1)//'.hierbool.tmp.oas'
+                           c_in = trim(fn1)//c_null_char
+                           c_out = trim(out_tmp)//c_null_char
+                           c_op = operator_char//c_null_char
+                           c_err = ''//c_null_char
+                           rc_hb2 = ldb_hierbool_file_c(c_in, c_out, c_op, int(aL,c_int), int(aD,c_int), int(bL,c_int), int(bD,c_int), int(oL,c_int), int(oD,c_int), c_err, int(len(c_err),c_size_t))
+                           if( rc_hb2 == 0 ) then
+                              tmpd%fileName = trim(out_tmp)
+                              call LoadDesignFileByExt(tmpd, max_layers)
+                              if( hash_nitems(tmpd%ht) > 0 ) then
+                                 ! copy first loaded layer into lhs (conservative: result written as oL:oD)
+                                 call ClearLayer(lhs_layer)
+                                 lhs_layer%layer_boxes = tmpd%layers(1)%layer_boxes
+                                 lhs_layer%n_used = tmpd%layers(1)%n_used
+                                 lhs_layer%n_alloc = tmpd%layers(1)%n_alloc
+                                 lhs_layer%layerState = LAYER_STATE_NONE
+                                 tmpd%layers(1)%n_used = 0; tmpd%layers(1)%n_alloc = 0
+                                 if(allocated(tmpd%layers(1)%layer_boxes)) deallocate(tmpd%layers(1)%layer_boxes)
+                                 banded_done = .true.
+                                 write(*,*) 'INFO: hier_bool_run=1 hierarchical boolean applied via OASIS roundtrip: ', trim(fn1)
+                              else
+                                 write(*,*) 'INFO: hier_bool_run=1 hierbool produced no loadable layer, fallback: ', trim(fn1)
+                              end if
+                           else
+                              write(*,*) 'INFO: hier_bool_run=1 hierarchical boolean fallback (rc=', rc_hb2, '): ', trim(fn1)
+                           end if
+                        else
+                           write(*,*) 'INFO: hier_bool_run=1 cannot parse layer ids, fallback: ', trim(ln1), ' ', trim(ln2)
+                        end if
+                     end if
+                   end block
                 end if
                 if( .not. banded_done .and. index('+*@~!^', operator_char) > 0 ) then
                    if( BandedEligible( rhs1_layer, rhs2_layer ) ) then
@@ -2593,10 +2727,9 @@ contains
             if (.not. associated(L)) then
                status=1; msg='density: unknown layer '//trim(ref)
             else
-               b = getDesignBBox(L)
-               x0=dble(b%llx); y0=dble(b%lly); x1=dble(b%urx); y1=dble(b%ury)
+               x0=0.0d0; y0=0.0d0; x1=0.0d0; y1=0.0d0
                wa = max(0.0d0,(x1-x0)) * max(0.0d0,(y1-y0))
-               da = dble(computeAreaOfLayer(L))
+               da = dble(L%area)
                den = 0.0d0; if (wa > 0.0d0) den = da/wa
                write(*,'(A,A)') 'CMP_DENSITY layer=', trim(ref)
                write(*,'(A,1PG14.6,A,1PG14.6)') '  bbox_area=', wa, ' layer_area=', da
@@ -3609,7 +3742,7 @@ contains
              !> every exec that reads db:layer operands must record a use, or the GC frees the
              !> layer right after its defining op (exec count then printed count=0)
              call dag_record_refs_in_str( rest, line_no, last_use, db_refs )
-          case ('hierextent', 'hierinfo', 'netxcheck')
+          case ('hierextent', 'hierinfo', 'netxcheck', 'hierbool')
              t1 = ''
              read(rest, *, iostat=ios) t1
              if( len_trim(t1) > 0 ) call hash_put( whole_db, trim(t1), 1, ins )

@@ -215,6 +215,16 @@ module layoutdb_f_api
        type(c_funptr), value :: cb
        type(c_ptr), value :: ud
      end function ldb_iterate_placements_c
+
+     function ldb_hierbool_file_c(in_path, out_path, op, a_layer, a_dt, b_layer, b_dt, out_layer, out_dt, errbuf, errbuf_sz) &
+          bind(C, name="ldb_hierbool_file")
+       import :: c_int, c_char, c_size_t
+       integer(c_int) :: ldb_hierbool_file_c
+       character(kind=c_char), dimension(*), intent(in) :: in_path, out_path, op
+       integer(c_int), value :: a_layer, a_dt, b_layer, b_dt, out_layer, out_dt
+       character(kind=c_char), dimension(*), intent(inout) :: errbuf
+       integer(c_size_t), value :: errbuf_sz
+     end function ldb_hierbool_file_c
   end interface
 
 end module layoutdb_f_api

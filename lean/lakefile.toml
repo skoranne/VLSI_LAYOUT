@@ -3,3 +3,6 @@ defaultTargets = ["Trs"]
 
 [[lean_lib]]
 name = "Trs"
+
+[[lean_lib]]
+name = "HierBoolean"
