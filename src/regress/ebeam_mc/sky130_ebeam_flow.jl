@@ -109,25 +109,33 @@ end
 function mc_verify(mask,x0,y0,nx,ny,pixel_nm,nprimary,seed)
     rng=MersenneTwister(seed)
     dose=zeros(Float64,nx,ny); phonon=zeros(Float64,nx,ny); photon=zeros(Float64,nx,ny)
-    for _ in 1:nprimary
-        ix=rand(rng,1:nx); iy=rand(rng,1:ny); mask[ix,iy] || continue
-        x=x0+(ix-0.5)*pixel_nm; y=y0+(iy-0.5)*pixel_nm; z=0.0; ux=0.0; uy=0.0; uz=1.0; E=50.0
-        while E>0.5 && z>-50 && z<150
-            mfp=8.0+0.15*E; s=-mfp*log(max(1e-12,rand(rng))); x+=s*ux; y+=s*uy; z+=s*uz
-            theta=acos(clamp(1.0-(0.002*rand(rng))/(E/50+0.05),-1,1)); phi=2pi*rand(rng)
-            ct=cos(theta); st=sin(theta); cp=cos(phi); sp=sin(phi)
-            if abs(uz)<0.999
-                nxv=-uy; nyv=ux; nzv=0.0; nl=sqrt(nxv*nxv+nyv*nyv+nzv*nzv); nxv/=nl; nyv/=nl; nzv/=nl
-                vx=nyv*uz-nzv*uy; vy=nzv*ux-nxv*uz; vz=nxv*uy-nyv*ux
-                ux,uy,uz = ux*ct+(nxv*cp+vx*sp)*st, uy*ct+(nyv*cp+vy*sp)*st, uz*ct+(nzv*cp+vz*sp)*st
-            else
-                ux,uy,uz = st*cp, st*sp, sign(uz)*ct
+    # precompute written pixel indices (avoids rejection sampling on sparse masks)
+    written_idx = Tuple{Int,Int}[]
+    @inbounds for j in 1:ny, i in 1:nx
+        mask[i,j] && push!(written_idx,(i,j))
+    end
+    nw = length(written_idx)
+    if nw > 0
+        @inbounds for _ in 1:nprimary
+            ix,iy = written_idx[rand(rng,1:nw)]
+            x=x0+(ix-0.5)*pixel_nm; y=y0+(iy-0.5)*pixel_nm; z=0.0; ux=0.0; uy=0.0; uz=1.0; E=50.0
+            while E>0.5 && z>-50.0 && z<150.0
+                mfp=8.0+0.15*E; s=-mfp*log(max(1e-12,rand(rng))); x+=s*ux; y+=s*uy; z+=s*uz
+                theta=acos(clamp(1.0-(0.002*rand(rng))/(E/50.0+0.05),-1.0,1.0)); phi=2pi*rand(rng)
+                ct=cos(theta); st=sin(theta); cp=cos(phi); sp=sin(phi)
+                if abs(uz)<0.999
+                    nxv=-uy; nyv=ux; nzv=0.0; nl=sqrt(nxv*nxv+nyv*nyv+nzv*nzv); nxv/=nl; nyv/=nl; nzv/=nl
+                    vx=nyv*uz-nzv*uy; vy=nzv*ux-nxv*uz; vz=nxv*uy-nyv*ux
+                    ux,uy,uz = ux*ct+(nxv*cp+vx*sp)*st, uy*ct+(nyv*cp+vy*sp)*st, uz*ct+(nzv*cp+vz*sp)*st
+                else
+                    ux,uy,uz = st*cp, st*sp, sign(uz)*ct
+                end
+                dE=min(E,0.02+0.0015*E+0.02*rand(rng)); E-=dE
+                phn=0.65*dE; pho = rand(rng)<0.02 ? 0.10*dE : 0.0
+                ixp=Int(floor((x-x0)/pixel_nm))+1; iyp=Int(floor((y-y0)/pixel_nm))+1
+                if 1<=ixp<=nx && 1<=iyp<=ny; dose[ixp,iyp]+=dE; phonon[ixp,iyp]+=phn; photon[ixp,iyp]+=pho; end
+                (z<0.0||z>100.0) && break
             end
-            dE=min(E,0.02+0.0015*E+0.02*rand(rng)); E-=dE
-            phn=0.65*dE; pho = rand(rng)<0.02 ? 0.10*dE : 0.0
-            ixp=Int(floor((x-x0)/pixel_nm))+1; iyp=Int(floor((y-y0)/pixel_nm))+1
-            if 1<=ixp<=nx && 1<=iyp<=ny; dose[ixp,iyp]+=dE; phonon[ixp,iyp]+=phn; photon[ixp,iyp]+=pho; end
-            (z<0||z>100) && break
         end
     end
     written=dose[mask]; unwritten=dose[.!mask]

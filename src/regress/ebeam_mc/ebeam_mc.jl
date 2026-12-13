@@ -162,16 +162,16 @@ function simulate_cpu(mask,x0,y0,nx,ny,pixel_nm,thickness_nm,nprimary,energy_keV
     dose=zeros(Float64,nx,ny)
     phonon_map=zeros(Float64,nx,ny)
     photon_map=zeros(Float64,nx,ny)
+    # precompute written pixel indices (avoids rejection sampling)
+    written = Tuple{Int,Int}[]
+    @inbounds for j in 1:ny, i in 1:nx
+        mask[i,j] && push!(written,(i,j))
+    end
+    isempty(written) && return dose, phonon_map, photon_map, (nphonon=0,nphoton=0,nback=0)
+    nw = length(written)
     nphonon=0; nphoton=0; nback=0
-    for p in 1:nprimary
-        # sample primary on written mask pixels
-        # pick random written cell
-        local ix,iy
-        for _ in 1:1000
-            ix=rand(rng,1:nx); iy=rand(rng,1:ny)
-            if mask[ix,iy]; break; end
-        end
-        mask[ix,iy] || continue
+    @inbounds for _ in 1:nprimary
+        ix,iy = written[rand(rng,1:nw)]
         x=x0 + (ix-0.5)*pixel_nm
         y=y0 + (iy-0.5)*pixel_nm
         z=0.0

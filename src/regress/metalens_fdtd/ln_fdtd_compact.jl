@@ -6,29 +6,41 @@ using Printf, Statistics, DelimitedFiles, Random
 # --- 4th-order compact first-derivative operator (Lele-style tridiagonal) ---
 # alpha*f'_{i-1}+f'_i+alpha*f'_{i+1} = a/(2h)(f_{i+1}-f_{i-1}) + b/(4h)(f_{i+2}-f_{i-2})
 # 4th-order: alpha=1/4, a=3/2, b=0
-function compact_d1!(df, f, h)
+struct CompactWork
+    rhs::Vector{Float64}
+    cp::Vector{Float64}
+    dpv::Vector{Float64}
+end
+CompactWork(n::Int) = CompactWork(zeros(Float64,n), zeros(Float64,n), zeros(Float64,n))
+
+function compact_d1!(df::Vector{Float64}, f::Vector{Float64}, h::Float64, w::CompactWork)
     n = length(f)
-    alpha = 1.0/4.0; a = 3.0/2.0
-    rhs = zeros(Float64,n)
-    for i in 2:n-1
-        rhs[i] = a/(2h)*(f[i+1]-f[i-1])
+    alpha = 0.25; a = 1.5; inv2h = a/(2h); invh = 1.0/h
+    rhs = w.rhs; cp = w.cp; dpv = w.dpv
+    @inbounds for i in 2:n-1
+        rhs[i] = inv2h*(f[i+1]-f[i-1])
     end
-    rhs[1] = (f[2]-f[1])/h
-    rhs[n] = (f[n]-f[n-1])/h
-    # tridiagonal solve (Thomas)
-    A = fill(alpha,n); Bv = ones(n); C = fill(alpha,n)
-    A[1]=0.0; C[1]=0.0; Bv[1]=1.0
-    A[n]=0.0; C[n]=0.0; Bv[n]=1.0
-    cp = zeros(Float64,n); dpv=zeros(Float64,n)
-    cp[1]=C[1]/Bv[1]; dpv[1]=rhs[1]/Bv[1]
-    for i in 2:n
-        denom = Bv[i]-A[i]*cp[i-1]
-        cp[i]= (i<n ? C[i]/denom : 0.0)
-        dpv[i]= (rhs[i]-A[i]*dpv[i-1])/denom
-    end
-    df[n]=dpv[n]
-    for i in n-1:-1:1
-        df[i]=dpv[i]-cp[i]*df[i+1]
+    @inbounds rhs[1] = (f[2]-f[1])*invh
+    @inbounds rhs[n] = (f[n]-f[n-1])*invh
+    # tridiagonal solve (Thomas), constant coefficients except endpoints
+    # endpoints: B=1,C=0 / A=0,B=1
+    @inbounds begin
+        cp[1]=0.0; dpv[1]=rhs[1]
+        denom2 = 1.0 - alpha*cp[1]
+        cp[2] = alpha/denom2
+        dpv[2] = (rhs[2]-alpha*dpv[1])/denom2
+        for i in 3:n-1
+            denom = 1.0 - alpha*cp[i-1]
+            cp[i] = alpha/denom
+            dpv[i] = (rhs[i]-alpha*dpv[i-1])/denom
+        end
+        denomn = 1.0 - alpha*cp[n-1]
+        cp[n] = 0.0
+        dpv[n] = (rhs[n]-alpha*dpv[n-1])/denomn
+        df[n]=dpv[n]
+        for i in n-1:-1:1
+            df[i]=dpv[i]-cp[i]*df[i+1]
+        end
     end
     return df
 end
@@ -110,27 +122,32 @@ function run_fdtd(; nx=800, nt=4000, dx=20e-9, cfl=0.5, use_mask=false, mask_fil
     end
     lambda_nm = 1550.0
     fsrc = c0/lambda_nm
-    for nstep in 1:nt
+    cw = CompactWork(nx)
+    invdx = 1.0/dxu
+    dtmu = dt/mu0
+    dteps = dt/eps0
+    invdt = 1.0/dt
+    @inbounds for nstep in 1:nt
         t = nstep*dt
-        @inbounds for i in 1:nx
+        for i in 1:nx
             Pnl_prev[i]=Pnl[i]
             E = Ez[i]
             Pnl[i] = 0.001*E*E + 0.0001*E*E*E
         end
-        compact_d1!(dEz, Ez, dxu) # 4th-order compact operator (Lele) for nonlinear gradient correction
-        @inbounds for i in 1:nx-1
-            Hy[i] = Hy[i] - (dt/mu0)*((Ez[i+1]-Ez[i])/dxu)
+        compact_d1!(dEz, Ez, dxu, cw) # 4th-order compact operator (Lele) for nonlinear gradient correction
+        for i in 1:nx-1
+            Hy[i] = Hy[i] - dtmu*((Ez[i+1]-Ez[i])*invdx)
         end
-        @inbounds for i in 2:nx-1
-            eps_eff = eps0*epsr[i]
-            dH = (Hy[i-1]-Hy[i])/dxu
-            dP = (Pnl[i]-Pnl_prev[i])/dt
-            nl_corr = 0.001 * 2*Ez[i] * dEz[i]
-            Ez[i] = Ez[i] + (dt/eps_eff)*(dH - dP - nl_corr)
+        for i in 2:nx-1
+            eps_eff = epsr[i] # eps0==1
+            dH = (Hy[i-1]-Hy[i])*invdx
+            dP = (Pnl[i]-Pnl_prev[i])*invdt
+            nl_corr = 0.002*Ez[i]*dEz[i]
+            Ez[i] = Ez[i] + (dteps/eps_eff)*(dH - dP - nl_corr)
         end
         Ez[src] += exp(-((t-200*dt)/(60*dt))^2) * sin(2pi*fsrc*t)
-        @inbounds for i in 1:nx
-            Ez[i] *= sponge[i]; Hy[i] *= sponge[i]
+        for i in 1:nx
+            s = sponge[i]; Ez[i] *= s; Hy[i] *= s
         end
         record[nstep]=Ez[probe]
         v=abs(Ez[probe]); if isfinite(v) && v>maxE; maxE=v; end
