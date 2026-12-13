@@ -1,0 +1,33 @@
+{
+  "schema_version": "1.0.0",
+  "design_name": "XCut_LNOI_Nonlinear_Focusing_Metalens_1550nm",
+  "units": {"length":"um","wavelength":"um","nonlinear_d":"pm/V","electro_optic_r":"pm/V","irradiance":"W/m^2","phase":"rad"},
+  "coordinate_mapping": {"lab_x":"crystal_Y (ordinary)","lab_y":"crystal_Z (extraordinary / optic c-axis)","lab_z":"crystal_X (propagation axis)"},
+  "materials": {
+    "superstrate": {"name":"Air","n_omega":1.0,"n_2omega":1.0},
+    "substrate": {"name":"SiO2","thickness":2.0,"n_omega":1.444,"n_2omega":1.4538},
+    "active_metamaterial": {
+      "name":"Congruent_LiNbO3_XCut","point_group":"3m",
+      "refractive_index": {"omega_1550nm":{"nx":2.211,"ny":2.138,"nz":2.211},"2omega_775nm":{"nx":2.259,"ny":2.179,"nz":2.259}},
+      "chi2_voigt_crystal_frame_pm_per_V": [[0.0,0.0,0.0,0.0,4.4,-2.1],[-2.1,2.1,0.0,4.4,0.0,0.0],[4.4,4.4,25.2,0.0,0.0,0.0]],
+      "pockels_tensor_crystal_frame_pm_per_V": {"r13":8.6,"r22":3.4,"r33":30.9,"r51":28.0}
+    }
+  },
+  "excitation_and_domain": {"fundamental_wavelength":1.55,"second_harmonic_wavelength":0.775,"incident_polarization":"linear_y","wave_direction":"+z","peak_irradiance":1.0e11,"domain_size":{"Lx":44.0,"Ly":44.0,"Lz":60.0},"pml_thickness":{"x":2.0,"y":2.0,"z":2.5},"recommended_grid_step":0.025},
+  "metalens_parameters": {
+    "aperture_shape":"circular","aperture_diameter":40.0,"focal_length":50.0,"numerical_aperture":0.3714,"lattice_pitch":0.8,"pillar_height":0.75,"pillar_cross_section":"cylinder",
+    "phase_equation":"phi(x,y) = mod(-(2*pi/lambda_0)*(sqrt(x^2 + y^2 + f^2) - f), 2*pi)",
+    "phase_quantization_levels":8,
+    "unit_cell_codebook": [
+      {"level":0,"target_phase":0.0000,"radius":0.135,"simulated_phase":0.021,"transmission_amp":0.964,"local_field_enhancement":4.2},
+      {"level":1,"target_phase":0.7854,"radius":0.172,"simulated_phase":0.791,"transmission_amp":0.951,"local_field_enhancement":5.8},
+      {"level":2,"target_phase":1.5708,"radius":0.204,"simulated_phase":1.563,"transmission_amp":0.938,"local_field_enhancement":7.4},
+      {"level":3,"target_phase":2.3562,"radius":0.232,"simulated_phase":2.369,"transmission_amp":0.919,"local_field_enhancement":9.1},
+      {"level":4,"target_phase":3.1416,"radius":0.258,"simulated_phase":3.132,"transmission_amp":0.905,"local_field_enhancement":8.6},
+      {"level":5,"target_phase":3.9270,"radius":0.283,"simulated_phase":3.941,"transmission_amp":0.924,"local_field_enhancement":6.9},
+      {"level":6,"target_phase":4.7124,"radius":0.308,"simulated_phase":4.705,"transmission_amp":0.942,"local_field_enhancement":5.5},
+      {"level":7,"target_phase":5.4978,"radius":0.334,"simulated_phase":5.509,"transmission_amp":0.953,"local_field_enhancement":4.8}
+    ]
+  },
+  "validation_benchmarks": {"linear_focal_z":50.0,"linear_airy_fwhm":2.145,"linear_focusing_efficiency_min":0.68,"shg_focal_z":50.0,"shg_airy_fwhm":1.073,"unpatterned_slab_shg_efficiency_at_10MW_cm2":4.42e-8,"expected_metalens_shg_enhancement_factor_range":[25.0,100.0]}
+}
