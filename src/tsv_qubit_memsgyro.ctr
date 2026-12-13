@@ -1,0 +1,13 @@
+# TSV photon/phonon simulation for QUBIT manufacturing and MEMS GYROSCOPE flows.
+# Refs: arXiv:1403.4984v1 (Brandt et al., 2014), https://github.com/G4CMP/G4CMP.git
+var trs_rules none
+
+# QUBIT (cryogenic Si, phonon-mediated quasiparticle / TLS coupling risk)
+# phonon injection near TSV at 60 mK
+exec tsvsim phonon 0.001 5000 2.5 40 300 0.06 3 3
+# gamma/photon background
+exec tsvsim photon 10000 2000 2.5 40 300 0.06 3 3
+
+# MEMS GYROSCOPE (RT Si, optical/IR photon absorption + thermal phonon)
+exec tsvsim photon 2.0 5000 5.0 80 400 300 5 5
+exec tsvsim phonon 0.05 5000 5.0 80 400 300 5 5

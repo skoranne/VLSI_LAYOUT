@@ -68,7 +68,7 @@ contains
     g%tsv_radius_um = radius_um; g%tsv_pitch_um = pitch_um; g%tsv_depth_um = depth_um
     g%liner_oxide_nm = 50.0d0; g%barrier_nm = 20.0d0; g%wafer_thickness_um = max(depth_um + 50.0d0, 300.0d0)
     g%temperature_K = temp_K; g%n_tsv_x = nx; g%n_tsv_y = ny
-    b%primary = 1; b%energy_eV = energy_eV; b%x_um = 0.0d0; b%y_um = 0.0d0; b%z_um = 0.0d0  ! wafer center (inside Si, has lattice)
+    b%primary = 1; b%energy_eV = energy_eV; b%x_um = g%tsv_radius_um + 1.0d0; b%y_um = 0.0d0; b%z_um = 0.0d0  ! in Si near TSV (has lattice)
     b%dx = 0.0d0; b%dy = 0.0d0; b%dz = -1.0d0; b%n_events = n_events
     select case (trim(primary))
     case ('phonon','PHONON'); b%primary = 0
