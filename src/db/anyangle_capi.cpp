@@ -33,9 +33,19 @@ struct PolySet {
 // ldb_polys_load2: like ldb_polys_load, but resolves cells through library files (the CTR
 // `decl hierdesign d = LIB... TOP` form; without the libraries a wrapper top file flattens
 // to nothing) and optionally keeps only polygons whose bbox meets win = {x0,y0,x1,y1}.
+// ldb_polys_load3: ldb_polys_load2 flattened from `cell` only (NULL/"": all top cells).
+extern "C" void* ldb_polys_load3(const char* path, int nlibs, const char* const* libs,
+                                 int nsel, const int* layers, const int* dts,
+                                 const int64_t* win, const char* cell, char* err, size_t errsz);
 extern "C" void* ldb_polys_load2(const char* path, int nlibs, const char* const* libs,
                                  int nsel, const int* layers, const int* dts,
                                  const int64_t* win, char* err, size_t errsz) {
+    return ldb_polys_load3(path, nlibs, libs, nsel, layers, dts, win, nullptr, err, errsz);
+}
+
+extern "C" void* ldb_polys_load3(const char* path, int nlibs, const char* const* libs,
+                                 int nsel, const int* layers, const int* dts,
+                                 const int64_t* win, const char* cell, char* err, size_t errsz) {
     ldb_open_opts_t o{};
     o.flags = LDB_OPEN_SHAPES;
     ldb_file_t* f = ldb_open_opts(path, &o, err, errsz);
@@ -58,7 +68,7 @@ extern "C" void* ldb_polys_load2(const char* path, int nlibs, const char* const*
     P->unit = ldb_dbu_per_micron(f);
     struct Ctx { PolySet* P; const int64_t* win; };
     Ctx ctx{P, win};
-    ldb_iterate_polygons_flat(f, [](void* ud, const char*, int layer, int dt, int, int n,
+    const int rc = ldb_iterate_polygons_flat_cell(f, cell, [](void* ud, const char*, int layer, int dt, int, int n,
                                     const int64_t* xs, const int64_t* ys) {
         auto* c = (Ctx*)ud;
         auto it = c->P->sel.find({layer, dt});
@@ -78,6 +88,11 @@ extern "C" void* ldb_polys_load2(const char* path, int nlibs, const char* const*
     }, &ctx);
     ldb_close(f);                       // libraries are closed after the primary file
     for (auto* x : lf) ldb_close(x);
+    if (rc == -2) {
+        if (err && errsz) std::snprintf(err, errsz, "ldb_polys_load3: no cell %s", cell);
+        delete P;
+        return nullptr;
+    }
     return P;
 }
 

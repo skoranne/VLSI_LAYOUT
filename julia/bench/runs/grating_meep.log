@@ -1,0 +1,2 @@
+grating: period 0.6341 um, ff 0.50, 25 teeth, length 17.35 um
+meep  best x0=4.63; at x0=4.63: peak η=0.2788 (-5.55 dB) at λ=1.5548 um; 1dB BW=38.4 nm; up-flux fraction at peak=0.669; steps=25004 t_run=31.1s 345 Mcell/s

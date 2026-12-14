@@ -1,0 +1,7 @@
+grating: period 0.6341 um, ff 0.50, 25 teeth, length 17.35 um
+gpu   interpolated peak η=0.5535 (-2.57 dB) at λ=1551.80 nm
+gpu   best x0=4.63; at x0=4.63: peak η=0.5528 (-2.57 dB) at λ=1.5500 um; 1dB BW=38.4 nm; up-flux fraction at peak=0.664; steps=26000 t_run=5.5s 2025 Mcell/s
+meep  interpolated peak η=0.5588 (-2.53 dB) at λ=1552.56 nm
+meep  best x0=4.63; at x0=4.63: peak η=0.5576 (-2.54 dB) at λ=1.5548 um; 1dB BW=38.4 nm; up-flux fraction at peak=0.669; steps=25004 t_run=31.1s 345 Mcell/s
+η(λ) gpu vs meep: max |Δη| = 0.0104, peak λ shift = -0.75 nm, peak ratio = 0.9905
+speed-up gpu vs meep(8 thr): 5.6x (run 5.5s vs 31.1s)

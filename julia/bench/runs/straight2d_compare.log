@@ -1,0 +1,2 @@
+gpu   propagated n_eff(fcen)=2.51513  gpu   neff=2.49432  T[min,max]=[0.99999, 1.00000]  R_max=1.58e-04  steps=10000  run=0.43s  1400.4 Mcell/s
+meep  propagated n_eff(fcen)=2.51917  meep  neff=2.49047  T[min,max]=[0.99978, 1.00008]  R_max=1.11e-04  steps=10000  run=1.35s  445.0 Mcell/s

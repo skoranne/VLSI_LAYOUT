@@ -1,0 +1,9 @@
+analytic (straight-wg n_g=3.1419, L=2πR): FSR = 0.010131 1/um = 24.340 nm @1550
+gpu   resonances λ(nm) [Q]: 1591.203 [8037], 1566.235 [9361], 1541.952 [10774], 1518.424 [12613]
+gpu   FSR=0.010041 1/um (24.123 nm) err vs analytic -0.89%; steps=200000 t_run=25.6s 2814 Mcell/s
+meep  resonances λ(nm) [Q]: 1594.250 [7429], 1569.183 [8686], 1544.772 [9927], 1521.049 [11811]
+meep  FSR=0.010062 1/um (24.174 nm) err vs analytic -0.68%; steps=200000 t_run=235.3s 305 Mcell/s
+resonance λ gpu - meep: mean -2.860 nm, max |.| 3.046 nm; FSR ratio gpu/meep = 0.99787
+through spectrum (inner half band): RMS |T_gpu - T_meep| = 0.2008; off-resonance (both T > 0.9) RMS = 0.0708
+through spectrum after aligning resonances (Δf=1.18e-03): RMS = 0.0266
+speed: gpu 25.6s vs meep(8 thr) 235.3s -> 9.2x

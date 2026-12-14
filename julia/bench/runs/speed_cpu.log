@@ -1,0 +1,3 @@
+2D 2000x2000     cpu     633.8 Mcell/s  (8 threads)
+3D 200x200x200   cpu     987.3 Mcell/s  (8 threads)
+3D 400x300x150   cpu    1038.0 Mcell/s  (8 threads)
