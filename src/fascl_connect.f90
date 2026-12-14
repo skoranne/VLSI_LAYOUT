@@ -833,14 +833,14 @@ contains
     character(len=*), intent(in) :: dbname, path
     integer, intent(out) :: status
     character(len=:), allocatable, intent(out) :: msg
-    character(len=512) :: design, writer
+    character(len=512) :: design_name, writer
     integer :: schema, k, st2
     integer(int64) :: dstats(16), xstats(16)
     character(len=:), allocatable :: m2
     real(c_double) :: ldbu
     status = 0; msg = ''
     if( netxcheck_mode == 0 ) return
-    if( .not. Def2OasisInfo( path, design, schema, writer ) ) return
+    if( .not. Def2OasisInfo( path, design_name, schema, writer ) ) return
     do k = 1, n_netx_done
        if( netx_done(k)%s == trim(path) ) return
     end do
@@ -849,7 +849,7 @@ contains
     n_netx_done = n_netx_done + 1
     netx_done(n_netx_done)%s = trim(path)
     write(*,'(A,A,A,I0,A,A,A,A,A)') 'INFO: ', trim(path), ' is a DEF2OASIS data lake (schema ', schema, ', ', &
-         trim(writer), ', design ', trim(design), '): cross-checking CONNECT against its net properties'
+         trim(writer), ', design ', trim(design_name), '): cross-checking CONNECT against its net properties'
     dstats = 0
     ldbu = 0
     if( fnx_layout_dbu( trim(path)//c_null_char, ldbu ) /= 0 ) ldbu = 0

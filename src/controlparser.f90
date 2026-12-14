@@ -40,6 +40,7 @@ module ControlModule
   use PropOasisModule
   use AnyAngleOpsModule
   use ArrayStmtModule, only: ArrayDeclToHier
+  use HierTopoDE9IMModule
   use TrapCompactModule, only: TrapColdBytes
   use CompactLayerModule, only: CompactLayer, CompactDecodeBlocks, CompactBytes, K_CL_BLOCK
   use CompactEntropyModule, only: CompactFreeze, CompactThaw, CompactPayloadBytes
@@ -1413,6 +1414,91 @@ contains
                 end if
              end if
              cycle read_loop
+          else if( trim(rest(1:pos-1)) == 'hiertopo' ) then
+             !> exec hiertopo dA:layer OP dB:layer
+             !> Hierarchical DE-9IM / PNUM report (CELL x LAYER, base case = leaf/local).
+             !> Uses group-theory placement model (D4 ⋉ Z^2) and minimal-promotion decision.
+             block
+               character(len=256) :: a_ref, b_ref, op_name_s
+               integer :: p1, p2, dba, dbb
+               type(Layer) :: la, lb
+               type(UnionFind) :: ufa, ufb
+               type(DE9IMMatrix) :: dm
+               integer(int64) :: ia, ib, na, nb, n_interact, n_disjoint
+               integer(int64) :: topo_code
+               type(HierTopoDecision) :: dec, decs(1), outdec
+               type(Box) :: bbA, bbB
+               type(Box) :: parent_boxes(1), sib_boxes(1)
+               rest = adjustl(rest(pos+1:))
+               p1 = index(rest, ' ')
+               if (p1 <= 0) then
+                  write(*,*) 'ERROR: hiertopo usage: exec hiertopo dbA:layer OP dbB:layer'
+               else
+                  a_ref = trim(rest(1:p1-1))
+                  rest = adjustl(rest(p1+1:))
+                  p2 = index(rest, ' ')
+                  if (p2 <= 0) then
+                     write(*,*) 'ERROR: hiertopo usage: exec hiertopo dbA:layer OP dbB:layer'
+                  else
+                     op_name_s = to_upper_f(trim(rest(1:p2-1)))
+                     b_ref = trim(adjustl(rest(p2+1:)))
+                     call GetLayerFromDBName(trim(a_ref), ht, design_dbs, dba, la)
+                     call GetLayerFromDBName(trim(b_ref), ht, design_dbs, dbb, lb)
+                     na = la%n_used; nb = lb%n_used
+                     if (na > 0) call pnum_build_components(la%layer_boxes, na, ufa)
+                     if (nb > 0) call pnum_build_components(lb%layer_boxes, nb, ufb)
+                     ! topo code (minimal mapping; default INTERACT)
+                     select case (trim(op_name_s))
+                     case ('INTERACT'); topo_code = 1
+                     case ('INSIDE'); topo_code = 3
+                     case ('OUTSIDE','DISJOINT'); topo_code = 11
+                     case ('TOUCH'); topo_code = 7
+                     case ('COVERS'); topo_code = 19
+                     case ('COVEREDBY'); topo_code = 21
+                     case ('CONTAINS'); topo_code = 17
+                     case ('EQUAL'); topo_code = 15
+                     case ('OVERLAPS'); topo_code = 23
+                     case default; topo_code = 1
+                     end select
+                     n_interact = 0; n_disjoint = 0
+                     do ia = 1, min(na, 2000_int64)
+                        do ib = 1, min(nb, 2000_int64)
+                           dm = de9im_from_boxes(pnum_of_box(ufa,ia), pnum_of_box(ufb,ib), la%layer_boxes(ia), lb%layer_boxes(ib))
+                           if (dm%m(1,1) >= 0 .or. dm%m(2,2) >= 0) then
+                              n_interact = n_interact + 1
+                           else
+                              n_disjoint = n_disjoint + 1
+                           end if
+                        end do
+                     end do
+                     bbA%x1=0; bbA%y1=0; bbA%x2=0; bbA%y2=0
+                     bbB%x1=0; bbB%y1=0; bbB%x2=0; bbB%y2=0
+                     if (na > 0) then
+                        bbA = la%layer_boxes(1)
+                        do ia=2,na
+                           bbA%x1=min(bbA%x1,la%layer_boxes(ia)%x1); bbA%y1=min(bbA%y1,la%layer_boxes(ia)%y1)
+                           bbA%x2=max(bbA%x2,la%layer_boxes(ia)%x2); bbA%y2=max(bbA%y2,la%layer_boxes(ia)%y2)
+                        end do
+                     end if
+                     if (nb > 0) then
+                        bbB = lb%layer_boxes(1)
+                        do ib=2,nb
+                           bbB%x1=min(bbB%x1,lb%layer_boxes(ib)%x1); bbB%y1=min(bbB%y1,lb%layer_boxes(ib)%y1)
+                           bbB%x2=max(bbB%x2,lb%layer_boxes(ib)%x2); bbB%y2=max(bbB%y2,lb%layer_boxes(ib)%y2)
+                        end do
+                     end if
+                     parent_boxes(1)=bbB; sib_boxes(1)=bbB
+                     call classify_placement_interaction(bbA, parent_boxes, 1_int64, sib_boxes, 0_int64, dec)
+                     decs(1)=dec
+                     call minimal_promotion_decision(na>0, decs, 1_int64, outdec)
+                     write(*,'(A,A,A,A,A,A)') 'INFO: HIERTOPO_DE9IM op=', trim(op_name_s), ' A=', trim(a_ref), ' B=', trim(b_ref)
+                     write(*,'(A,I0,A,I0,A,I0,A,I0)') 'INFO: HIERTOPO_DE9IM nA=', na, ' nB=', nb, ' interact_pairs(sample)=', n_interact, ' disjoint_pairs(sample)=', n_disjoint
+                     write(*,'(A,I0,A,I0,A,L1)') 'INFO: HIERTOPO_DE9IM interaction_class=', dec%interaction, ' emission=', outdec%emission, ' preserve_hierarchy=', outdec%preserve_hierarchy
+                     write(*,'(A)') 'INFO: HIERTOPO_DE9IM model=CELLxLAYER PNUM=UnionFind D4xZ2 induction=leaf/base (flat layer)'
+                  end if
+               end if
+             end block
+             cycle read_loop
           else if( trim(rest(1:pos-1)) == 'measure' ) then
              !> exec measure d1:LAYER [d1:LAYER ...]: rotation-invariant measurements of the
              !> merged layer (measure.f90). The layer is healed in place if it is not already.
@@ -1660,17 +1746,18 @@ contains
                 if( .not. banded_done .and. hier_bool_run == 1 .and. index('+*@~!^', operator_char) > 0 ) then
                    !> HPLAN hierarchical boolean hook: eligible OASIS same-source boolean -> ldb_hierbool_file + reload (safe fallback).
                    block
-                     use iso_c_binding, only: c_char, c_int, c_size_t, c_null_char
+                     use iso_c_binding, only: c_char, c_int, c_int64_t, c_size_t, c_null_char
                      interface
-                       function ldb_hierbool_file_c(in_path, out_path, op, a_layer, a_dt, b_layer, b_dt, out_layer, out_dt, errbuf, errbuf_sz) &
-                            bind(C, name="ldb_hierbool_file")
-                         import :: c_int, c_char, c_size_t
-                         integer(c_int) :: ldb_hierbool_file_c
+                       function ldb_hierop_file_c(in_path, out_path, op, a_layer, a_dt, b_layer, b_dt, out_layer, out_dt, dist, errbuf, errbuf_sz) &
+                            bind(C, name="ldb_hierop_file")
+                         import :: c_int, c_int64_t, c_char, c_size_t
+                         integer(c_int) :: ldb_hierop_file_c
                          character(kind=c_char), dimension(*), intent(in) :: in_path, out_path, op
                          integer(c_int), value :: a_layer, a_dt, b_layer, b_dt, out_layer, out_dt
+                         integer(c_int64_t), value :: dist
                          character(kind=c_char), dimension(*), intent(inout) :: errbuf
                          integer(c_size_t), value :: errbuf_sz
-                       end function ldb_hierbool_file_c
+                       end function ldb_hierop_file_c
                      end interface
                      character(len=:), allocatable :: fn1, fn2, ext1, ext2, ln1, ln2
                      character(kind=c_char,len=1024) :: c_in, c_out, c_op, c_err
@@ -1709,7 +1796,7 @@ contains
                            c_out = trim(out_tmp)//c_null_char
                            c_op = operator_char//c_null_char
                            c_err = ''//c_null_char
-                           rc_hb2 = ldb_hierbool_file_c(c_in, c_out, c_op, int(aL,c_int), int(aD,c_int), int(bL,c_int), int(bD,c_int), int(oL,c_int), int(oD,c_int), c_err, int(len(c_err),c_size_t))
+                           rc_hb2 = ldb_hierop_file_c(c_in, c_out, c_op, int(aL,c_int), int(aD,c_int), int(bL,c_int), int(bD,c_int), int(oL,c_int), int(oD,c_int), 0_c_int64_t, c_err, int(len(c_err),c_size_t))
                            if( rc_hb2 == 0 ) then
                               tmpd%fileName = trim(out_tmp)
                               call LoadDesignFileByExt(tmpd, max_layers)
@@ -2123,8 +2210,94 @@ contains
 
                      !> a box (rectilinear) layer has no snap-rounding slivers: ASSERT_THIN is exact there
                      if( primary_operator == 'ASSERT_THIN' ) primary_operator = 'ASSERT_ZERO'
+                     !> HPLAN hierarchical hook (text ops): same-source OASIS boolean/topo -> ldb_hierop_file
+                     if( .not. banded_done .and. hier_bool_run == 1 .and. associated(rhs1_layer) .and. associated(rhs2_layer) ) then
+                        block
+                          use iso_c_binding, only: c_char, c_int, c_int64_t, c_size_t, c_null_char
+                          interface
+                            function ldb_hierop_file_c2(in_path, out_path, op, a_layer, a_dt, b_layer, b_dt, out_layer, out_dt, dist, errbuf, errbuf_sz) &
+                                 bind(C, name="ldb_hierop_file")
+                              import :: c_int, c_int64_t, c_char, c_size_t
+                              integer(c_int) :: ldb_hierop_file_c2
+                              character(kind=c_char), dimension(*), intent(in) :: in_path, out_path, op
+                              integer(c_int), value :: a_layer, a_dt, b_layer, b_dt, out_layer, out_dt
+                              integer(c_int64_t), value :: dist
+                              character(kind=c_char), dimension(*), intent(inout) :: errbuf
+                              integer(c_size_t), value :: errbuf_sz
+                            end function ldb_hierop_file_c2
+                          end interface
+                          character(len=:), allocatable :: fn1h, fn2h, ext1h, ext2h, ln1h, ln2h
+                          character(kind=c_char,len=1024) :: c_inh, c_outh, c_oph, c_errh
+                          character(len=1024) :: out_tmph
+                          integer :: rc_h, aLh,aDh,bLh,bDh,oLh,oDh, pLh,pDh
+                          logical :: eligible_h, is_hier_op
+                          type(Design) :: tmpdh
+                          is_hier_op = .false.
+                          select case (trim(primary_operator))
+                          case('OR2','OR','JOIN','PLUS','|','AND2','NOT','MINUS','SUBTRACT','ANDNOT','XOR','MERGE', &
+                               'INTERACT','NOT_INTERACT','INSIDE','NOT_INSIDE','OUTSIDE','NOT_OUTSIDE','TOUCH','NOT_TOUCH', &
+                               'CUT','NOT_CUT','DISJOINT','NOT_DISJOINT','MEET','NOT_MEET','EQUAL','NOT_EQUAL', &
+                               'CONTAINS','NOT_CONTAINS','COVERS','NOT_COVERS','COVEREDBY','NOT_COVEREDBY','OVERLAPS','NOT_OVERLAPS', &
+                               'INSIDE_EDGE','NOT_INSIDE_EDGE','OUTSIDE_EDGE','NOT_OUTSIDE_EDGE', &
+                               'COINCIDENT_INSIDE_EDGE','NOT_COINCIDENT_INSIDE_EDGE','COINCIDENT_OUTSIDE_EDGE','NOT_COINCIDENT_OUTSIDE_EDGE')
+                             is_hier_op = .true.
+                          case default
+                             is_hier_op = .false.
+                          end select
+                          eligible_h = .false.
+                          if( is_hier_op .and. rhs1_db_index > 0 .and. rhs2_db_index > 0 ) then
+                             fn1h = trim(design_dbs(rhs1_db_index)%fileName)
+                             fn2h = trim(design_dbs(rhs2_db_index)%fileName)
+                             ext1h=''; ext2h=''
+                             if(index(fn1h,'.',back=.true.)>0) ext1h = lower_f(fn1h(index(fn1h,'.',back=.true.)+1:))
+                             if(index(fn2h,'.',back=.true.)>0) ext2h = lower_f(fn2h(index(fn2h,'.',back=.true.)+1:))
+                             if(trim(fn1h)==trim(fn2h) .and. (trim(ext1h)=='oas' .or. trim(ext1h)=='oasis')) eligible_h=.true.
+                          end if
+                          if( eligible_h ) then
+                             ln1h = trim(design_dbs(rhs1_db_index)%layerNames(rhs1_layer_index))
+                             ln2h = trim(design_dbs(rhs2_db_index)%layerNames(rhs2_layer_index))
+                             aLh=-1; aDh=0; bLh=-1; bDh=0
+                             pLh=index(ln1h,'L'); pDh=index(ln1h,'_D')
+                             if(pLh>0 .and. pDh>pLh) then
+                                read(ln1h(pLh+1:pDh-1),*,iostat=ios) aLh
+                                if(ios==0) read(ln1h(pDh+2:),*,iostat=ios) aDh
+                             end if
+                             pLh=index(ln2h,'L'); pDh=index(ln2h,'_D')
+                             if(pLh>0 .and. pDh>pLh) then
+                                read(ln2h(pLh+1:pDh-1),*,iostat=ios) bLh
+                                if(ios==0) read(ln2h(pDh+2:),*,iostat=ios) bDh
+                             end if
+                             oLh=aLh; oDh=aDh
+                             if(aLh>=0 .and. bLh>=0) then
+                                out_tmph = trim(fn1h)//'.hierop.tmp.oas'
+                                c_inh = trim(fn1h)//c_null_char
+                                c_outh = trim(out_tmph)//c_null_char
+                                c_oph = trim(primary_operator)//c_null_char
+                                c_errh = ''//c_null_char
+                                rc_h = ldb_hierop_file_c2(c_inh,c_outh,c_oph,int(aLh,c_int),int(aDh,c_int),int(bLh,c_int),int(bDh,c_int),int(oLh,c_int),int(oDh,c_int),0_c_int64_t,c_errh,int(len(c_errh),c_size_t))
+                                if(rc_h==0) then
+                                   tmpdh%fileName = trim(out_tmph)
+                                   call LoadDesignFileByExt(tmpdh, MAX_LAYERS)
+                                   if(hash_nitems(tmpdh%ht) > 0) then
+                                      call ClearLayer(lhs_layer)
+                                      lhs_layer%layer_boxes = tmpdh%layers(1)%layer_boxes
+                                      lhs_layer%n_used = tmpdh%layers(1)%n_used
+                                      lhs_layer%n_alloc = tmpdh%layers(1)%n_alloc
+                                      lhs_layer%layerState = LAYER_STATE_NONE
+                                      tmpdh%layers(1)%n_used = 0; tmpdh%layers(1)%n_alloc = 0
+                                      if(allocated(tmpdh%layers(1)%layer_boxes)) deallocate(tmpdh%layers(1)%layer_boxes)
+                                      banded_done = .true.
+                                      write(*,*) 'INFO: hier_bool_run=1 hierarchical op applied (minimal hierarchy): ', trim(primary_operator)
+                                   end if
+                                else
+                                   write(*,*) 'INFO: hier_bool_run=1 hierarchical op fallback rc=', rc_h, ' op=', trim(primary_operator)
+                                end if
+                             end if
+                          end if
+                        end block
+                     end if
                      select case (primary_operator)
-                     case('OR2')
+                     case('OR2','OR','JOIN','PLUS','|')
                         call CalculateOR( rhs1_layer, rhs2_layer, lhs_layer )
                         !write(*,'(A,I12,A,I12,A,I12)') '|R1| = ', rhs1_layer%n_used, ' |R2| = ', rhs2_layer%n_used, ' |O1| = ', lhs_layer%n_used
                      case('ASSERT_ZERO')
@@ -2140,7 +2313,7 @@ contains
                      case('AND2')
                         call CalculateFrameAND( rhs1_layer, rhs2_layer, lhs_layer )
                         !write(*,'(A,I12,A,I12,A,I12)') '|R1| = ', rhs1_layer%n_used, ' |R2| = ', rhs2_layer%n_used, ' |O1| = ', lhs_layer%n_used
-                     case('NOT')
+                     case('NOT','MINUS','SUBTRACT')
                         call CalculateNOT( rhs1_layer, rhs2_layer, lhs_layer )
                         !write(*,'(A,I12,A,I12,A,I12)') '|R1| = ', rhs1_layer%n_used, ' |R2| = ', rhs2_layer%n_used, ' |O1| = ', lhs_layer%n_used
                      case('FRAMENOT')
@@ -2283,6 +2456,136 @@ contains
                                 K_BOOST_CONTROL_SIZE, int( ivar(1), kind=int64 ) )
                         end if
                         !write(*,'(A,I12,A,I12,A,I12)') '|R1| = ', rhs1_layer%n_used, ' |O1| = ', lhs_layer%n_used
+                     case ('MOVE', 'TRANSLATE', 'MOVED')
+                        !> d1:poly MOVE nothing dx dy  (translate all boxes; KLAYOUT move/moved)
+                        if( .not. is_nothing_ref( rhs2_source_name ) ) &
+                             error stop "MOVE must use nothing as second layer"
+                        block
+                          integer(kind=K_COORDINATE_KIND) :: dx, dy
+                          integer(kind=int64) :: bi
+                          dx = nint(rvar(1)*used_precision, kind=K_COORDINATE_KIND)
+                          dy = nint(rvar(2)*used_precision, kind=K_COORDINATE_KIND)
+                          call ClearLayer(lhs_layer)
+                          do bi=1, rhs1_layer%n_used
+                             call push_box(Box(rhs1_layer%layer_boxes(bi)%x1+dx, rhs1_layer%layer_boxes(bi)%y1+dy, &
+                                               rhs1_layer%layer_boxes(bi)%x2+dx, rhs1_layer%layer_boxes(bi)%y2+dy), lhs_layer)
+                          end do
+                          lhs_layer%layerState = rhs1_layer%layerState
+                        end block
+                     case ('SCALE', 'SCALED')
+                        !> d1:poly SCALE nothing fx [fy] (origin scale; default fy=fx)
+                        if( .not. is_nothing_ref( rhs2_source_name ) ) &
+                             error stop "SCALE must use nothing as second layer"
+                        block
+                          real(kind=real64) :: sx, sy
+                          integer(kind=int64) :: bi
+                          integer(kind=K_COORDINATE_KIND) :: x1,y1,x2,y2,nx1,ny1,nx2,ny2
+                          sx = rvar(1); sy = sx
+                          if (abs(rvar(2)) > 1.0d-30) sy = rvar(2)
+                          call ClearLayer(lhs_layer)
+                          do bi=1,rhs1_layer%n_used
+                             x1=rhs1_layer%layer_boxes(bi)%x1; y1=rhs1_layer%layer_boxes(bi)%y1
+                             x2=rhs1_layer%layer_boxes(bi)%x2; y2=rhs1_layer%layer_boxes(bi)%y2
+                             nx1=nint(real(x1,real64)*sx, kind=K_COORDINATE_KIND)
+                             ny1=nint(real(y1,real64)*sy, kind=K_COORDINATE_KIND)
+                             nx2=nint(real(x2,real64)*sx, kind=K_COORDINATE_KIND)
+                             ny2=nint(real(y2,real64)*sy, kind=K_COORDINATE_KIND)
+                             if (nx1>nx2) then; x1=nx1; nx1=nx2; nx2=x1; end if
+                             if (ny1>ny2) then; y1=ny1; ny1=ny2; ny2=y1; end if
+                             call push_box(Box(nx1,ny1,nx2,ny2), lhs_layer)
+                          end do
+                          lhs_layer%layerState = LAYER_STATE_NONE
+                        end block
+                     case ('ROTATE', 'ROTATED')
+                        !> d1:poly ROTATE nothing angle_deg (0/90/180/270 around origin)
+                        if( .not. is_nothing_ref( rhs2_source_name ) ) &
+                             error stop "ROTATE must use nothing as second layer"
+                        block
+                          integer :: ang, k
+                          integer(kind=int64) :: bi
+                          integer(kind=K_COORDINATE_KIND) :: x1,y1,x2,y2, rx1,ry1,rx2,ry2, t
+                          ang = modulo(nint(rvar(1)), 360)
+                          k = modulo(ang/90, 4)
+                          call ClearLayer(lhs_layer)
+                          do bi=1,rhs1_layer%n_used
+                             x1=rhs1_layer%layer_boxes(bi)%x1; y1=rhs1_layer%layer_boxes(bi)%y1
+                             x2=rhs1_layer%layer_boxes(bi)%x2; y2=rhs1_layer%layer_boxes(bi)%y2
+                             select case(k)
+                             case(0); rx1=x1; ry1=y1; rx2=x2; ry2=y2
+                             case(1); rx1=-y2; ry1=x1; rx2=-y1; ry2=x2  ! 90
+                             case(2); rx1=-x2; ry1=-y2; rx2=-x1; ry2=-y1 ! 180
+                             case default; rx1=y1; ry1=-x2; rx2=y2; ry2=-x1 ! 270
+                             end select
+                             if (rx1>rx2) then; t=rx1; rx1=rx2; rx2=t; end if
+                             if (ry1>ry2) then; t=ry1; ry1=ry2; ry2=t; end if
+                             call push_box(Box(rx1,ry1,rx2,ry2), lhs_layer)
+                          end do
+                          lhs_layer%layerState = LAYER_STATE_NONE
+                        end block
+                     case ('MIRROR', 'MIRRORED')
+                        !> d1:poly MIRROR nothing axis(0=X,1=Y)
+                        if( .not. is_nothing_ref( rhs2_source_name ) ) &
+                             error stop "MIRROR must use nothing as second layer"
+                        block
+                          integer :: axis
+                          integer(kind=int64) :: bi
+                          integer(kind=K_COORDINATE_KIND) :: x1,y1,x2,y2, rx1,ry1,rx2,ry2, t
+                          axis = nint(rvar(1))
+                          call ClearLayer(lhs_layer)
+                          do bi=1,rhs1_layer%n_used
+                             x1=rhs1_layer%layer_boxes(bi)%x1; y1=rhs1_layer%layer_boxes(bi)%y1
+                             x2=rhs1_layer%layer_boxes(bi)%x2; y2=rhs1_layer%layer_boxes(bi)%y2
+                             if (axis == 0) then; rx1=x1; rx2=x2; ry1=-y2; ry2=-y1
+                             else; rx1=-x2; rx2=-x1; ry1=y1; ry2=y2; end if
+                             if (rx1>rx2) then; t=rx1; rx1=rx2; rx2=t; end if
+                             if (ry1>ry2) then; t=ry1; ry1=ry2; ry2=t; end if
+                             call push_box(Box(rx1,ry1,rx2,ry2), lhs_layer)
+                          end do
+                          lhs_layer%layerState = LAYER_STATE_NONE
+                        end block
+                     case ('TRANSFORM', 'TRANSFORMED')
+                        !> d1:poly TRANSFORM nothing dx dy rot90 mirrorX  (D4 ⋉ Z^2 group element)
+                        if( .not. is_nothing_ref( rhs2_source_name ) ) &
+                             error stop "TRANSFORM must use nothing as second layer"
+                        block
+                          integer(kind=K_COORDINATE_KIND) :: dx,dy
+                          integer :: rot, mx, k
+                          integer(kind=int64) :: bi
+                          integer(kind=K_COORDINATE_KIND) :: x1,y1,x2,y2, rx1,ry1,rx2,ry2, t
+                          dx=nint(rvar(1)*used_precision, kind=K_COORDINATE_KIND)
+                          dy=nint(rvar(2)*used_precision, kind=K_COORDINATE_KIND)
+                          rot=modulo(nint(rvar(3))/90,4); mx=nint(rvar(4))
+                          call ClearLayer(lhs_layer)
+                          do bi=1,rhs1_layer%n_used
+                             x1=rhs1_layer%layer_boxes(bi)%x1; y1=rhs1_layer%layer_boxes(bi)%y1
+                             x2=rhs1_layer%layer_boxes(bi)%x2; y2=rhs1_layer%layer_boxes(bi)%y2
+                             if (mx /= 0) then; t=x1; x1=-x2; x2=-t; end if
+                             k=rot
+                             select case(k)
+                             case(0); rx1=x1; ry1=y1; rx2=x2; ry2=y2
+                             case(1); rx1=-y2; ry1=x1; rx2=-y1; ry2=x2
+                             case(2); rx1=-x2; ry1=-y2; rx2=-x1; ry2=-y1
+                             case default; rx1=y1; ry1=-x2; rx2=y2; ry2=-x1
+                             end select
+                             rx1=rx1+dx; rx2=rx2+dx; ry1=ry1+dy; ry2=ry2+dy
+                             if (rx1>rx2) then; t=rx1; rx1=rx2; rx2=t; end if
+                             if (ry1>ry2) then; t=ry1; ry1=ry2; ry2=t; end if
+                             call push_box(Box(rx1,ry1,rx2,ry2), lhs_layer)
+                          end do
+                          lhs_layer%layerState = LAYER_STATE_NONE
+                        end block
+                     case ('EXTENTS')
+                        !> d1:poly EXTENTS nothing  (per-object bbox; boxes are already AABBs => per-box extent)
+                        if( .not. is_nothing_ref( rhs2_source_name ) ) &
+                             error stop "EXTENTS must use nothing as second layer"
+                        block
+                          integer(kind=int64) :: bi
+                          call ClearLayer(lhs_layer)
+                          do bi=1, rhs1_layer%n_used
+                             call push_box(rhs1_layer%layer_boxes(bi), lhs_layer)
+                          end do
+                          lhs_layer%layerState = rhs1_layer%layerState
+                        end block
                      case ('WORMHOLE')
                         write(*,*) 'Found PRIMARY_OPERATOR = WORMHOLE'
                         !> d1:met1 WORMHOLE f1:met1_marker 5 100

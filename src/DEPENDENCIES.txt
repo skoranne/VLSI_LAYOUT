@@ -1,6 +1,6 @@
 LIB_OBJS = commonmodule.o wide_int.o exact_predicates.o trapezoid.o trap_compact.o trap_arena.o trap_merge.o rict.o trap_band_stream.o trap_out_capi.o trap_pnum.o trap_topo.o trap_morph.o trap_pred.o nurbs_curve.o nurbs_bool.o nurbs_gpu.o device_registry.o geom_backend.o compact_layer.o compact_trap.o compact_entropy.o measure.o systeminfo.o systeminfo_macos.o hashtable.o geometry.o design.o band_exec.o anyangle_ops.o array_stmt.o \
            controlparser.o tsv_sim.o hdfdata.o datastructures.o \
-           rtree.o pnum_cc.o pnum_cc_gpu.o box_not_native.o box_not_gpu.o kernel_dump.o pnummerge.o magparser.o contour.o version_mod.o morton.o \
+           rtree.o pnum_cc.o pnum_cc_gpu.o box_not_native.o box_not_gpu.o kernel_dump.o pnummerge.o hier_topo_de9im.o magparser.o contour.o version_mod.o morton.o \
 	   polygon_fracture.o boxmerge.o kldata.o design_impl.o design_boolean_impl.o design_topo_impl.o design_device_impl.o gpu_morton_sort.o\
 	   systeminfo_gpu.o interaction.o gpu_pnummerge.o RLEMerge.o ascii_plot.o\
 	   boost_polygon_apif.o boost_polygon_api.o boxbytestream.o box_compression.o\
@@ -30,6 +30,8 @@ hdfdata.o: geometry.o
 kldata.o: geometry.o
 datastructures.o: commonmodule.o
 pnummerge.o: kernel_dump.o pnum_cc.o datastructures.o rtree.o geometry.o gpu_pnummerge.o interaction.o utilities.o profiler.o
+
+hier_topo_de9im.o: datastructures.o geometry.o
 gpu_pnummerge.o: interaction.o device_registry.o
 polygon_fracture.o: commonmodule.o hdfdata.o
 design.o: trapezoid.o trap_compact.o compact_trap.o property_table.o compact_layer.o device_registry.o datastructures.o rtree.o pnummerge.o polygon_fracture.o morton.o gpu_morton_sort.o boost_polygon_apif.o profiler.o
