@@ -35,6 +35,8 @@ cat > "$TMP/stack.json" << 'J'
 {"connections":[{"die_a_port":"tsv_out","die_b_port":"tsv_in","bump":"TSV_0","type":"Cu_pillar"}]}
 J
 
+LEANCHECK="python3 $ROOT/src/db/db_vlog_lean_check.py"
+export PATH="$HOME/.elan/bin:$PATH"
 for die in dieA dieB; do
   echo "== $die loop =="
   $V2DEF "$TMP/$die.v" "$TMP/$die.def" --lef $LEF --design $die
@@ -43,6 +45,7 @@ for die in dieA dieB; do
   $OAS2DEF "$TMP/$die.oas" "$TMP/${die}.rt.def" --lef-dir "$TMP/lef_$die" 2>&1 | tail -1
   $DEF2V "$TMP/${die}.rt.def" "$TMP/lef_$die/sky130_fd_sc_hd.lef" "$TMP/${die}.rt.v" 2>&1 | tail -1
   $LVS --lvs "$TMP/$die.v" "$TMP/${die}.rt.v"
+  $LEANCHECK "$TMP/$die.v" "$TMP/${die}.rt.v" --out "$TMP/${die}_equiv.lean" --run 2>&1 | tail -3
 done
 
 echo "== 3DIC cross-die LVS =="
