@@ -32,6 +32,9 @@ module ControlModule
   use LayoutDBLoaderModule
   use TRSOptimizerModule
   use LayerMeasureModule, only: LayerMeasures, MeasureDisjointBoxes, MeasuresToString
+  use WaferWarpModule
+  use AntennaPIDModule
+  use DRCSky130Module
   use PropertyTableModule
   use FASCLModule
   use FASCLConnectModule
@@ -535,6 +538,351 @@ contains
     write(*,'(A,I0,A,A,A,A,A,F0.2)') 'MEASURE line=', line_no, ' layer=', ref, ' ', MeasuresToString(m), &
          ' time=', t1 - t0
   end subroutine MeasureLayerRef
+
+  !> `exec waferwarp <db:layer> [key=value ...]`: TSV density map of one die from the healed layer,
+  !> NASTRAN wafer model, WAFERWARP report lines. ERROR (and error stop under
+  !> abort_on_assert_zero-style use: assert_rtol) when the run or the check fails.
+  subroutine WaferWarpRef( args, line_no, design_dbs, ht )
+    use iso_c_binding, only: c_char, c_double, c_int32_t, c_null_char
+    character(len=*), intent(in) :: args
+    integer, intent(in) :: line_no
+    type(Design), intent(inout), target :: design_dbs(:)
+    type(hash_type), intent(inout) :: ht
+    interface
+       integer(c_int32_t) function fdef_layout_dbu( path, dbu ) bind(C, name='fdef_layout_dbu')
+         import :: c_char, c_double, c_int32_t
+         character(kind=c_char), intent(in) :: path(*)
+         real(c_double), intent(out) :: dbu
+       end function fdef_layout_dbu
+    end interface
+    character(len=:), allocatable :: ref, msg
+    integer :: c, dbi, li, sp, status, i
+    logical :: found
+    type(WaferParams) :: p
+    type(DieMap) :: dm
+    type(WaferResult) :: r
+    type(LayerMeasures) :: m
+    real(c_double) :: ldbu
+    real(real64) :: u, ox, oy, wdie, hdie
+    sp = index( args, ' ' )
+    if( sp == 0 ) sp = len(args) + 1
+    ref = args(1:sp-1)
+    c = index( ref, ':' )
+    if( c == 0 ) then
+       call WaferWarpUsage()
+       write(*,'(A,A)') 'ERROR: exec waferwarp: expected db:layer, got ', ref
+       return
+    end if
+    call WaferWarpParseArgs( args(min(sp, len(args)+1):), p, status, msg )
+    if( status /= 0 ) then
+       call WaferWarpUsage()
+       write(*,'(A,A)') 'ERROR: ', msg
+       error stop 'exec waferwarp: bad arguments'
+    end if
+    call hash_get( ht, ref(1:c-1), dbi, found )
+    if( .not. found ) then
+       write(*,'(A,A)') 'ERROR: exec waferwarp: unknown design ', ref(1:c-1)
+       return
+    end if
+    call hash_get( design_dbs(dbi)%ht, ref(c+1:), li, found )
+    if( .not. found ) then
+       write(*,'(A,I0,A,A,A)') 'WAFERWARP line=', line_no, ' layer=', ref, ' missing'
+       return
+    end if
+    !> layout unit: unit= or the file's database unit (GDSII/OASIS), else 1 nm
+    u = p%unit_um
+    if( u <= 0 ) then
+       u = 0.001_real64
+       if( allocated( design_dbs(dbi)%fileName ) ) then
+          if( fdef_layout_dbu( trim(design_dbs(dbi)%fileName)//c_null_char, ldbu ) == 0 ) then
+             if( ldbu > 0 ) u = 1.0_real64 / ldbu
+          end if
+       end if
+    end if
+    associate( E => design_dbs(dbi)%DESIGN_EXTENT, L => design_dbs(dbi)%layers(li) )
+      ox = real( E%x1, real64 ) * u; oy = real( E%y1, real64 ) * u
+      wdie = real( E%x2 - E%x1, real64 ) * u; hdie = real( E%y2 - E%y1, real64 ) * u
+      if( p%die_w_mm > 0 ) wdie = 1000.0_real64 * p%die_w_mm
+      if( p%die_h_mm > 0 ) hdie = 1000.0_real64 * p%die_h_mm
+      if( wdie <= 0 .or. hdie <= 0 ) then
+         write(*,'(A)') 'ERROR: exec waferwarp: empty design extent; give die=WxH'
+         return
+      end if
+      if( LayerIsAnyAngle( L ) ) then
+         write(*,'(A)') 'ERROR: exec waferwarp: any-angle TSV layers are not supported'
+         return
+      end if
+      if( L%is_compact ) call LayerExpand( L )
+      if( L%n_used > 0 .and. NeedsHealing( L ) ) call PreprocessLayer( L )
+      call MeasureDisjointBoxes( L%layer_boxes, L%n_used, m )
+      call DieMapInit( dm, p%tiles, wdie, hdie )
+      do i = 1, L%n_used
+         call DieMapAddBox( dm, real( L%layer_boxes(i)%x1, real64 )*u - ox, real( L%layer_boxes(i)%y1, real64 )*u - oy, &
+              real( L%layer_boxes(i)%x2, real64 )*u - ox, real( L%layer_boxes(i)%y2, real64 )*u - oy )
+      end do
+    end associate
+    call DieMapFinish( dm, real( m%perimeter, real64 )*u, p%liner_um )
+    write(*,'(A,I0,A,A,A,ES12.5,A,F0.3,A,F0.3,A,I0,A,ES12.5,A,F0.4)') 'WAFERWARP line=', line_no, ' layer=', ref, &
+         ' unit_um=', u, ' die_mm=', wdie/1000, 'x', hdie/1000, ' boxes=', dm%nbox, ' tsv_area_um2=', dm%area_um2, &
+         ' liner_share=', dm%liner_share
+    write(*,'(A,F0.6,A,F0.6,A,F0.6)') 'WAFERWARP density die_avg=', dm%f_avg, ' tile_min=', minval(dm%dens), &
+         ' tile_max=', maxval(dm%dens)
+    call WaferWarpRun( p, dm, r, status, msg )
+    if( status == 1 ) then
+       write(*,'(A,A)') 'ERROR: ', msg
+       error stop 'exec waferwarp failed'
+    end if
+    write(*,'(A,A,A,I0,A,I0,A,I0,A,F0.6,A,F0.6)') 'WAFERWARP model deck=', trim(p%out)//'.inp', ' grids=', r%ngrid, &
+         ' elements=', r%nelem, ' compositions=', r%nprop, ' f_die=', r%f_die, ' f_wafer=', r%f_wafer
+    write(*,'(A,ES17.9,A,ES17.9,A,ES17.9,A,ES17.9)') 'WAFERWARP closed_form kappa_laminate=', r%kappa_lam, &
+         ' bow_laminate_um=', r%bow_lam, ' kappa_stoney=', r%kappa_stoney, ' bow_stoney_um=', r%bow_stoney
+    write(*,'(A,2ES12.4,A,2ES12.4)') 'WAFERWARP closed_form stress_tsv_layer_MPa(bot,top)=', r%s_lam_tsv, &
+         ' stress_si_MPa(bot,top)=', r%s_lam_si
+    if( .not. p%run ) return
+    write(*,'(A,ES14.6,A,ES14.6,A,ES14.6,A,ES14.6,A,ES14.6,A,F0.2)') 'WAFERWARP nastran bow_um=', r%bow, &
+         ' warp_um=', r%warp, ' kappa_fit=', r%kappa_fit, ' w_center=', r%w_center, ' w_edge=', r%w_edge, &
+         ' time=', r%seconds
+    write(*,'(A,ES14.6,A,ES14.6)') 'WAFERWARP ratio bow/laminate=', r%bow / merge( r%bow_lam, 1.0_real64, r%bow_lam /= 0 ), &
+         ' bow/stoney=', r%bow / merge( r%bow_stoney, 1.0_real64, r%bow_stoney /= 0 )
+    write(*,'(A,2ES12.4,A,2ES12.4,A,2ES12.4,A,ES12.4)') 'WAFERWARP stress_MPa tsv_layer(min,max)=', r%s_tsv, &
+         ' si(min,max)=', r%s_si, ' centre_tsv(bot,top)=', r%s_tsv_c, ' cu_centre=', r%s_cu_c
+    if( abs( r%bow ) > 0.2_real64 * p%thick_um ) write(*,'(A,F0.2,A)') &
+         'WARNING: waferwarp: |bow| = ', abs( r%bow ) / p%thick_um, &
+         ' x thickness: the linear (small-deflection) answer overestimates a large-deflection wafer'
+    if( status == 2 ) then
+       write(*,'(A,A)') 'ERROR: ', msg
+       error stop 'exec waferwarp: assert_rtol failed'
+    end if
+  end subroutine WaferWarpRef
+
+  !> `exec antenna <db> [layer=gds ...] [key=value ...]`: sky130 antenna ratios, plasma charging
+  !> damage (PID) solver and repair (antenna_pid.f90). Layers default to the sky130 GDS numbers.
+  subroutine AntennaRef( args, line_no, design_dbs, ht )
+    use iso_c_binding, only: c_char, c_double, c_int32_t, c_null_char
+    character(len=*), intent(in) :: args
+    integer, intent(in) :: line_no
+    type(Design), intent(inout), target :: design_dbs(:)
+    type(hash_type), intent(inout) :: ht
+    interface
+       integer(c_int32_t) function fdef_layout_dbu( path, dbu ) bind(C, name='fdef_layout_dbu')
+         import :: c_char, c_double, c_int32_t
+         character(kind=c_char), intent(in) :: path(*)
+         real(c_double), intent(out) :: dbu
+       end function fdef_layout_dbu
+    end interface
+    character(len=:), allocatable :: db, msg
+    character(len=32) :: gds(NLAYER)
+    integer :: sp, status, dbi, li, l, i
+    logical :: found
+    type(AntParams) :: p
+    type(AntLayout) :: lay
+    real(c_double) :: ldbu
+    real(real64) :: u
+    sp = index( args, ' ' )
+    if( sp == 0 ) sp = len(args) + 1
+    db = args(1:sp-1)
+    gds = LAYER_GDS
+    call AntennaParseArgs( args(min(sp, len(args)+1):), p, gds, status, msg )
+    if( status /= 0 ) then
+       call AntennaUsage()
+       write(*,'(A,A)') 'ERROR: ', msg
+       error stop 'exec antenna: bad arguments'
+    end if
+    call hash_get( ht, db, dbi, found )
+    if( .not. found ) then
+       write(*,'(A,A)') 'ERROR: exec antenna: unknown design ', db
+       return
+    end if
+    u = p%unit_um
+    if( u <= 0 ) then
+       u = 0.001_real64
+       if( allocated( design_dbs(dbi)%fileName ) ) then
+          if( fdef_layout_dbu( trim(design_dbs(dbi)%fileName)//c_null_char, ldbu ) == 0 ) then
+             if( ldbu > 0 ) u = 1.0_real64 / ldbu
+          end if
+       end if
+    end if
+    do l = 1, NLAYER
+       call hash_get( design_dbs(dbi)%ht, trim(gds(l)), li, found )
+       if( .not. found ) cycle
+       associate( LY => design_dbs(dbi)%layers(li) )
+         if( LayerIsAnyAngle( LY ) ) then
+            write(*,'(A,A)') 'ERROR: exec antenna: any-angle layers are not supported: ', trim(gds(l))
+            return
+         end if
+         if( LY%is_compact ) call LayerExpand( LY )
+         if( LY%n_used > 0 .and. NeedsHealing( LY ) ) call PreprocessLayer( LY )
+         do i = 1, LY%n_used
+            call AntLayoutAdd( lay, l, real( LY%layer_boxes(i)%x1, real64 )*u, real( LY%layer_boxes(i)%y1, real64 )*u, &
+                 real( LY%layer_boxes(i)%x2, real64 )*u, real( LY%layer_boxes(i)%y2, real64 )*u )
+         end do
+       end associate
+    end do
+    write(*,'(A,I0,A,A,A,ES12.5)') 'ANTENNA line=', line_no, ' design=', db, ' unit_um=', u
+    call AntennaRun( lay, p, status, msg )
+    if( status /= 0 ) then
+       write(*,'(A,A)') 'ERROR: ', msg
+       error stop 'exec antenna: assert_violations failed'
+    end if
+  end subroutine AntennaRef
+
+  !> db:layer operands of an exec antenna line (for the liveness / demand-load scan)
+  function AntennaRefsString( args ) result( s )
+    character(len=*), intent(in) :: args
+    character(len=:), allocatable :: s
+    character(len=:), allocatable :: db, msg
+    character(len=32) :: gds(NLAYER)
+    type(AntParams) :: p
+    integer :: sp, status, l
+    sp = index( trim(adjustl(args)), ' ' )
+    if( sp == 0 ) sp = len_trim(adjustl(args)) + 1
+    db = adjustl(args)
+    db = db(1:sp-1)
+    gds = LAYER_GDS
+    call AntennaParseArgs( adjustl(args(min(sp+1, len(args)+1):)), p, gds, status, msg )
+    s = ''
+    do l = 1, NLAYER
+       s = s//' '//db//':'//trim(gds(l))
+    end do
+  end function AntennaRefsString
+
+  !> `exec drc <db> [key=value ...]`: sky130 periphery BEOL DRC with KLayout sky130A_mr.drc
+  !> semantics (drc_sky130.f90 -> db/drc_engine.cpp). source=file (default for a design read from
+  !> GDSII/OASIS) lets the engine read the raw polygons; source=layers checks the MAGPARSER boxes.
+  subroutine DrcRef( args, line_no, design_dbs, ht )
+    use iso_c_binding, only: c_int32_t, c_int64_t, c_double, c_null_char
+    character(len=*), intent(in) :: args
+    integer, intent(in) :: line_no
+    type(Design), intent(inout), target :: design_dbs(:)
+    type(hash_type), intent(inout) :: ht
+    interface
+       integer(c_int32_t) function fdef_layout_dbu( path, dbu ) bind(C, name='fdef_layout_dbu')
+         import :: c_double, c_int32_t
+         character(len=1), intent(in) :: path(*)
+         real(c_double), intent(out) :: dbu
+       end function fdef_layout_dbu
+    end interface
+    character(len=:), allocatable :: db, msg, src
+    character(len=32) :: gds(DRC_NLAYER)
+    integer :: sp, status, dbi, li, l
+    integer(int64) :: i, n, k, chunk
+    logical :: found
+    type(DrcParams) :: p
+    integer(c_int64_t) :: h, total
+    integer(c_int32_t), allocatable :: buf(:)
+    real(c_double) :: ldbu
+    real(real64) :: u
+    sp = index( args, ' ' )
+    if( sp == 0 ) sp = len(args) + 1
+    db = args(1:sp-1)
+    do l = 1, DRC_NLAYER
+       gds(l) = DRC_LAYER_GDS(l)
+    end do
+    call DrcParseArgs( args(min(sp, len(args)+1):), p, gds, status, msg )
+    if( status /= 0 ) then
+       call DrcUsage()
+       write(*,'(A,A)') 'ERROR: ', msg
+       error stop 'exec drc: bad arguments'
+    end if
+    call hash_get( ht, db, dbi, found )
+    if( .not. found ) then
+       write(*,'(A,A)') 'ERROR: exec drc: unknown design ', db
+       return
+    end if
+    src = p%source
+    if( len(src) == 0 ) then
+       src = 'layers'
+       if( allocated( design_dbs(dbi)%fileName ) ) then
+          n = len_trim( design_dbs(dbi)%fileName )
+          if( n > 4 ) then
+             if( design_dbs(dbi)%fileName(n-3:n) == '.oas' .or. design_dbs(dbi)%fileName(n-3:n) == '.gds' .or. &
+                  design_dbs(dbi)%fileName(n-3:n) == '.OAS' .or. design_dbs(dbi)%fileName(n-3:n) == '.GDS' ) src = 'file'
+          end if
+       end if
+    end if
+    write(*,'(A,I0,A,A,A,A)') 'DRC line=', line_no, ' design=', db, ' rules=sky130 source=', src
+    u = 0.001_real64
+    if( allocated( design_dbs(dbi)%fileName ) ) then
+       if( fdef_layout_dbu( trim(design_dbs(dbi)%fileName)//c_null_char, ldbu ) == 0 ) then
+          if( ldbu > 0 ) u = 1.0_real64 / ldbu
+       end if
+    end if
+    h = fdrc_create( real( u, c_double ) )
+    if( src == 'file' ) then
+       if( .not. allocated( design_dbs(dbi)%fileName ) ) then
+          write(*,'(A)') 'ERROR: exec drc: source=file needs a design read from GDSII/OASIS'
+          call fdrc_destroy( h )
+          return
+       end if
+       if( fdrc_load_file( h, trim(design_dbs(dbi)%fileName)//c_null_char ) < 0 ) then
+          call fdrc_destroy( h )
+          error stop 'exec drc: cannot read the layout file'
+       end if
+    else
+       chunk = 1048576_int64
+       allocate( buf(4*chunk) )
+       do l = 1, DRC_NLAYER
+          call hash_get( design_dbs(dbi)%ht, trim(gds(l)), li, found )
+          if( .not. found ) cycle
+          associate( LY => design_dbs(dbi)%layers(li) )
+            if( LayerIsAnyAngle( LY ) ) then
+               write(*,'(A,A)') 'ERROR: exec drc: any-angle layers are not supported: ', trim(gds(l))
+               call fdrc_destroy( h )
+               return
+            end if
+            if( LY%is_compact ) call LayerExpand( LY )
+            if( LY%n_used > 0 .and. NeedsHealing( LY ) ) call PreprocessLayer( LY )
+            k = 0
+            do i = 1, LY%n_used
+               buf(4*k+1) = int( LY%layer_boxes(i)%x1, c_int32_t )
+               buf(4*k+2) = int( LY%layer_boxes(i)%y1, c_int32_t )
+               buf(4*k+3) = int( LY%layer_boxes(i)%x2, c_int32_t )
+               buf(4*k+4) = int( LY%layer_boxes(i)%y2, c_int32_t )
+               k = k + 1
+               if( k == chunk ) then
+                  call fdrc_add_boxes( h, trim(DRC_LAYER_NAME(l))//c_null_char, buf, k )
+                  k = 0
+               end if
+            end do
+            if( k > 0 ) call fdrc_add_boxes( h, trim(DRC_LAYER_NAME(l))//c_null_char, buf, k )
+            write(*,'(A,A,A,A,A,I0)') 'DRC layer ', trim(DRC_LAYER_NAME(l)), ' <- ', db//':'//trim(gds(l)), &
+                 ' boxes=', LY%n_used
+          end associate
+       end do
+       deallocate( buf )
+    end if
+    total = fdrc_run( h, trim(p%opts)//c_null_char )
+    call fdrc_destroy( h )
+    if( p%assert_violations >= 0 ) then
+       if( total /= p%assert_violations ) then
+          write(*,'(A,I0,A,I0)') 'ERROR: exec drc: assert_violations=', p%assert_violations, ' but found ', total
+          error stop 'exec drc: assert_violations failed'
+       end if
+       write(*,'(A,I0)') 'DRC assert_violations ok: ', total
+    end if
+  end subroutine DrcRef
+
+  !> db:layer operands of an exec drc line (for the liveness / demand-load scan)
+  function DrcRefsString( args ) result( s )
+    character(len=*), intent(in) :: args
+    character(len=:), allocatable :: s
+    character(len=:), allocatable :: db, msg
+    character(len=32) :: gds(DRC_NLAYER)
+    type(DrcParams) :: p
+    integer :: sp, status, l
+    sp = index( trim(adjustl(args)), ' ' )
+    if( sp == 0 ) sp = len_trim(adjustl(args)) + 1
+    db = adjustl(args)
+    db = db(1:sp-1)
+    do l = 1, DRC_NLAYER
+       gds(l) = DRC_LAYER_GDS(l)
+    end do
+    call DrcParseArgs( adjustl(args(min(sp+1, len(args)+1):)), p, gds, status, msg )
+    s = ''
+    do l = 1, DRC_NLAYER
+       s = s//' '//db//':'//trim(gds(l))
+    end do
+  end function DrcRefsString
 
   subroutine MetricCountRef( ref, line_no, design_dbs, ht )
     character(len=*), intent(in) :: ref
@@ -1721,6 +2069,21 @@ contains
                      line_number-1, dag_last_use, dag_whole_db, dag_has_flush, compact_on )
                 rest = adjustl(rest(pos:))
              end do
+             cycle read_loop
+          else if( trim(rest(1:pos-1)) == 'antenna' ) then
+             !> exec antenna <db> [layer=gds ...] [key=value ...]: sky130 antenna check, plasma
+             !> charging damage solver and repair (antenna_pid.f90)
+             call AntennaRef( trim(adjustl(rest(pos+1:))), line_number, design_dbs, ht )
+             cycle read_loop
+          else if( trim(rest(1:pos-1)) == 'drc' ) then
+             !> exec drc <db> [key=value ...]: sky130 periphery BEOL DRC, KLayout sky130A_mr.drc
+             !> semantics (drc_sky130.f90, db/drc_engine.cpp)
+             call DrcRef( trim(adjustl(rest(pos+1:))), line_number, design_dbs, ht )
+             cycle read_loop
+          else if( trim(rest(1:pos-1)) == 'waferwarp' ) then
+             !> exec waferwarp <db:tsv_layer> [key=value ...]: wafer bow from the TSV density of
+             !> the layer through a NASTRAN MODERN subprocess (wafer_warp.f90)
+             call WaferWarpRef( trim(adjustl(rest(pos+1:))), line_number, design_dbs, ht )
              cycle read_loop
           else if( trim(rest(1:pos-1)) == 'count' ) then
              rest = adjustl(rest(pos+1:))
@@ -4404,7 +4767,7 @@ contains
                 call dag_record_refs_in_str( rest(eqp+1:), line_no, last_use, db_refs )
              end if
           case ('measure', 'count', 'area', 'bbox', 'oasout', 'propdump', 'propinfo', 'netinfo', 'defcheck', &
-                'widthcheck', 'spacecheck', 'sepcheck', 'xsect', 'shapes')
+                'widthcheck', 'spacecheck', 'sepcheck', 'xsect', 'shapes', 'waferwarp')
              !> every exec that reads db:layer operands must record a use, or the GC frees the
              !> layer right after its defining op (exec count then printed count=0)
              call dag_record_refs_in_str( rest, line_no, last_use, db_refs )
@@ -4414,6 +4777,11 @@ contains
                 read(rest, *, iostat=ios) t1
                 if( len_trim(t1) > 0 .and. index(t1, ':') == 0 ) call hash_put( whole_db, trim(t1), 1, ins )
              end if
+          case ('antenna')
+             !> the layers are named by GDS number in key=value form: record db:layer for each
+             call dag_record_refs_in_str( AntennaRefsString( rest ), line_no, last_use, db_refs )
+          case ('drc')
+             call dag_record_refs_in_str( DrcRefsString( rest ), line_no, last_use, db_refs )
           case ('hierextent', 'hierinfo', 'netxcheck', 'hierbool')
              t1 = ''
              read(rest, *, iostat=ios) t1

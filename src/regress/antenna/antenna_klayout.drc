@@ -1,0 +1,31 @@
+# Independent sky130 antenna check (KLayout DRC engine antenna_check), same partial rules as
+# the sky130A magic tech file. Diode credit: KLayout raises the limit by k * A_diode; magic uses
+# max(ratio, slope * A_diode + offset). For met1-5 (slope 2200, offset = ratio 400) they agree;
+# for li1/mcon/vias (slope 0, flat offset) k = (offset - ratio) / 0.4347 (one diode_2) is used.
+source($input)
+report("sky130 antenna (klayout)", $output)
+deep
+diff  = input(65, 20); poly = input(66, 20); licon = input(66, 44); li = input(67, 20)
+mcon  = input(67, 44); m1   = input(68, 20); via   = input(68, 44); m2 = input(69, 20)
+via2  = input(69, 44); m3   = input(70, 20)
+gate  = diff & poly
+sd    = diff - poly
+d1 = 0.4347
+connect(gate, poly)
+antenna_check(gate, perimeter_only(poly, 0.18), 50.0).output("poly", "poly sidewall 50")
+connect(poly, licon); connect(sd, licon)
+antenna_check(gate, licon, 3.0).output("licon", "licon surface 3")
+connect(licon, li)
+antenna_check(gate, perimeter_only(li, 0.10), 75.0, [ sd, (450.0 - 75.0) / d1 ]).output("li1", "li1 sidewall 75")
+connect(li, mcon)
+antenna_check(gate, mcon, 3.0, [ sd, (18.0 - 3.0) / d1 ]).output("mcon", "mcon surface 3")
+connect(mcon, m1)
+antenna_check(gate, perimeter_only(m1, 0.36), 400.0, [ sd, 2200.0 ]).output("met1", "met1 sidewall 400")
+connect(m1, via)
+antenna_check(gate, via, 3.0, [ sd, (18.0 - 3.0) / d1 ]).output("via", "via surface 3")
+connect(via, m2)
+antenna_check(gate, perimeter_only(m2, 0.36), 400.0, [ sd, 2200.0 ]).output("met2", "met2 sidewall 400")
+connect(m2, via2)
+antenna_check(gate, via2, 6.0, [ sd, (36.0 - 6.0) / d1 ]).output("via2", "via2 surface 6")
+connect(via2, m3)
+antenna_check(gate, perimeter_only(m3, 0.845), 400.0, [ sd, 2200.0 ]).output("met3", "met3 sidewall 400")

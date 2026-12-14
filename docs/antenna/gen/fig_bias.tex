@@ -1,0 +1,41 @@
+\begin{tikzpicture}[font=\scriptsize]
+\draw[black!12] (0.000,0) -- (0.000,5.000); \draw (0.000,0) -- ++(0,-0.08) node[below] {0};
+\draw[black!12] (1.833,0) -- (1.833,5.000); \draw (1.833,0) -- ++(0,-0.08) node[below] {10};
+\draw[black!12] (2.750,0) -- (2.750,5.000); \draw (2.750,0) -- ++(0,-0.08) node[below] {15};
+\draw[black!12] (6.417,0) -- (6.417,5.000); \draw (6.417,0) -- ++(0,-0.08) node[below] {35};
+\draw[black!12] (0,0.000) -- (6.600,0.000); \draw (0,0.000) -- ++(-0.08,0) node[left] {0.1};
+\draw[black!12] (0,1.193) -- (6.600,1.193); \draw (0,1.193) -- ++(-0.08,0) node[left] {0.3};
+\draw[black!12] (0,2.500) -- (6.600,2.500); \draw (0,2.500) -- ++(-0.08,0) node[left] {1};
+\draw[black!12] (0,3.693) -- (6.600,3.693); \draw (0,3.693) -- ++(-0.08,0) node[left] {3};
+\draw[black!12] (0,5.000) -- (6.600,5.000); \draw (0,5.000) -- ++(-0.08,0) node[left] {10};
+\draw (0,0) rectangle (6.600,5.000);
+\node[below=0.45cm] at (3.300,0) {rf bias power (W) at ICP 800 W};
+\node[rotate=90] at (-1.25,2.500) {damage index $D$ (wafer edge)};
+\begin{scope}\clip (0,0) rectangle (6.600,5.000);
+\draw[red!60!black,densely dashed] (0,2.500) -- (20,2.500) node[pos=0.02,above right,red!60!black] {$D=1$ (damage)};
+\draw[thick,red!70!black] (0.0000,4.3761) -- (1.8333,3.6249) -- (2.7500,3.0826) -- (6.4167,2.4608);
+\node[circle,fill=red!70!black,inner sep=1.4pt] at (0.0000,4.3761) {};
+\node[circle,fill=red!70!black,inner sep=1.4pt] at (1.8333,3.6249) {};
+\node[circle,fill=red!70!black,inner sep=1.4pt] at (2.7500,3.0826) {};
+\node[circle,fill=red!70!black,inner sep=1.4pt] at (6.4167,2.4608) {};
+\draw[thick,blue!70!black] (0.0000,2.9230) -- (1.8333,2.1694) -- (2.7500,1.6254) -- (6.4167,1.0019);
+\node[rectangle,fill=blue!70!black,inner sep=1.4pt] at (0.0000,2.9230) {};
+\node[rectangle,fill=blue!70!black,inner sep=1.4pt] at (1.8333,2.1694) {};
+\node[rectangle,fill=blue!70!black,inner sep=1.4pt] at (2.7500,1.6254) {};
+\node[rectangle,fill=blue!70!black,inner sep=1.4pt] at (6.4167,1.0019) {};
+\draw[thick,black!60] (0.0000,2.2184) -- (1.8333,1.4637) -- (2.7500,0.9191) -- (6.4167,0.2949);
+\node[diamond,fill=black!60,inner sep=1.4pt] at (0.0000,2.2184) {};
+\node[diamond,fill=black!60,inner sep=1.4pt] at (1.8333,1.4637) {};
+\node[diamond,fill=black!60,inner sep=1.4pt] at (2.7500,0.9191) {};
+\node[diamond,fill=black!60,inner sep=1.4pt] at (6.4167,0.2949) {};
+\end{scope}
+\draw[thick,red!70!black] (6.900,4.800) -- ++(0.6,0);
+\node[circle,fill=red!70!black,inner sep=1.4pt] at (7.200,4.800) {};
+\node[anchor=west,fill=white,inner sep=1pt] at (7.600,4.800) {case C (met2, ratio 2295)};
+\draw[thick,blue!70!black] (6.900,4.420) -- ++(0.6,0);
+\node[rectangle,fill=blue!70!black,inner sep=1.4pt] at (7.200,4.420) {};
+\node[anchor=west,fill=white,inner sep=1pt] at (7.600,4.420) {case A (met1, ratio 580)};
+\draw[thick,black!60] (6.900,4.040) -- ++(0.6,0);
+\node[diamond,fill=black!60,inner sep=1.4pt] at (7.200,4.040) {};
+\node[anchor=west,fill=white,inner sep=1pt] at (7.600,4.040) {case G (two gates, ratio 294)};
+\end{tikzpicture}
