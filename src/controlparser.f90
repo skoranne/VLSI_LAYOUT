@@ -88,6 +88,130 @@ contains
                       int(x2,kind=K_COORDINATE_KIND), int(y2,kind=K_COORDINATE_KIND)), hook_collect_layer)
   end subroutine hier_hook_box_cb
 
+  !> HPLAN hierarchical Boolean hook (var hier_bool_run 1), shared by the single-character and
+  !> the text-operator paths.  Runs `op` through ldb_hierop_file on the operands' source OASIS and
+  !> loads the flattened result into lhs.  Eligible only when both operands are layers of the same
+  !> OASIS design, are still exactly as loaded (not written by an earlier exec run, no any-angle
+  !> trapezoid geometry), and are named L<layer>_D<datatype>.  On any failure lhs is untouched and
+  !> applied = .false., so the caller runs the flat operation.
+  subroutine HierHookTry( design_dbs, d1, l1, d2, l2, op_str, lhs_layer, line_no, tmp_dir, tmp_tag, dirty, applied )
+    use iso_c_binding, only: c_char, c_int, c_int64_t, c_size_t, c_null_char, c_ptr, c_funptr, &
+                             c_null_ptr, c_funloc, c_associated
+    use layoutdb_f_api, only: ldb_open_c, ldb_close_c
+    type(Design), intent(inout), target :: design_dbs(:)
+    integer, intent(in) :: d1, l1, d2, l2, line_no
+    character(len=*), intent(in) :: op_str, tmp_dir, tmp_tag
+    type(Layer), pointer :: lhs_layer
+    type(hash_type), intent(inout) :: dirty
+    logical, intent(out) :: applied
+    interface
+       function ldb_hierop_file_c(in_path, out_path, op, a_layer, a_dt, b_layer, b_dt, out_layer, out_dt, &
+                                  dist, errbuf, errbuf_sz) bind(C, name="ldb_hierop_file")
+         import :: c_int, c_int64_t, c_char, c_size_t
+         integer(c_int) :: ldb_hierop_file_c
+         character(kind=c_char), dimension(*), intent(in) :: in_path, out_path, op
+         integer(c_int), value :: a_layer, a_dt, b_layer, b_dt, out_layer, out_dt
+         integer(c_int64_t), value :: dist
+         character(kind=c_char), dimension(*), intent(inout) :: errbuf
+         integer(c_size_t), value :: errbuf_sz
+       end function ldb_hierop_file_c
+       function ldb_iterate_boxes_flat_c(f, cb, ud) bind(C, name="ldb_iterate_boxes_flat")
+         import :: c_ptr, c_funptr, c_int
+         integer(c_int) :: ldb_iterate_boxes_flat_c
+         type(c_ptr), value :: f
+         type(c_funptr), value :: cb
+         type(c_ptr), value :: ud
+       end function ldb_iterate_boxes_flat_c
+    end interface
+    character(len=:), allocatable :: fn1, fn2, ext
+    character(len=1024) :: out_tmp
+    character(kind=c_char, len=1024) :: c_err
+    character(len=32) :: k1, k2
+    integer :: aL, aD, bL, bD, rc, dv, dpos
+    logical :: f1, f2
+    type(c_ptr) :: fh
+    applied = .false.
+    if( .not. associated(lhs_layer) ) return
+    if( d1 <= 0 .or. d2 <= 0 .or. l1 <= 0 .or. l2 <= 0 ) return
+    fn1 = trim(design_dbs(d1)%fileName); fn2 = trim(design_dbs(d2)%fileName)
+    if( len(fn1) == 0 .or. fn1 /= fn2 ) return
+    dpos = index(fn1, '.', back=.true.)
+    if( dpos == 0 ) return
+    ext = lower_f(fn1(dpos+1:))
+    if( ext /= 'oas' .and. ext /= 'oasis' ) return
+    !> operands must be the geometry of the file: not rewritten by the CTR, no any-angle traps
+    write(k1,'(I0,A,I0)') d1, ':', l1; write(k2,'(I0,A,I0)') d2, ':', l2
+    call hash_get( dirty, trim(k1), dv, f1 ); call hash_get( dirty, trim(k2), dv, f2 )
+    if( f1 .or. f2 ) then
+       write(*,*) 'INFO: hier_bool_run=1 operand modified since load, flat path: ', trim(op_str)
+       return
+    end if
+    if( design_dbs(d1)%layers(l1)%n_traps > 0 .or. design_dbs(d2)%layers(l2)%n_traps > 0 ) return
+    if( .not. parse_ld_name( design_dbs(d1)%layerNames(l1), aL, aD ) .or. &
+        .not. parse_ld_name( design_dbs(d2)%layerNames(l2), bL, bD ) ) then
+       write(*,*) 'INFO: hier_bool_run=1 cannot parse layer ids, flat path: ', &
+            trim(design_dbs(d1)%layerNames(l1)), ' ', trim(design_dbs(d2)%layerNames(l2))
+       return
+    end if
+    !> per-run temp file in temp_folder (the input directory may be read-only, and concurrent
+    !> runs would collide); removed at exit via TempFileRegister
+    write(out_tmp,'(A,A,I0,A,A)') trim(tmp_dir), 'hierbool_l', line_no, trim(tmp_tag), '.oas'
+    call TempFileRegister( trim(out_tmp) )
+    c_err = c_null_char
+    rc = ldb_hierop_file_c( trim(fn1)//c_null_char, trim(out_tmp)//c_null_char, trim(op_str)//c_null_char, &
+         int(aL,c_int), int(aD,c_int), int(bL,c_int), int(bD,c_int), int(aL,c_int), int(aD,c_int), &
+         0_c_int64_t, c_err, int(len(c_err),c_size_t) )
+    if( rc /= 0 ) then
+       write(*,*) 'INFO: hier_bool_run=1 hierarchical boolean fallback (rc=', rc, '): ', &
+            trim(c_err(1:max(1,index(c_err, c_null_char)-1)))
+       return
+    end if
+    c_err = c_null_char
+    fh = ldb_open_c( trim(out_tmp)//c_null_char, c_err, int(len(c_err),c_size_t) )
+    if( .not. c_associated(fh) ) then
+       write(*,*) 'INFO: hier_bool_run=1 hierarchical result open failed, flat path: ', trim(out_tmp)
+       return
+    end if
+    !> the result is hierarchical: read it flattened (placements applied), result layer aL:aD
+    call ClearLayer( lhs_layer )
+    hook_collect_layer => lhs_layer
+    hook_collect_layer_id = aL
+    hook_collect_datatype = aD
+    rc = ldb_iterate_boxes_flat_c( fh, c_funloc(hier_hook_box_cb), c_null_ptr )
+    call ldb_close_c( fh )
+    nullify( hook_collect_layer )
+    hook_collect_layer_id = -1
+    hook_collect_datatype = -1
+    if( rc /= 0 ) then
+       write(*,*) 'INFO: hier_bool_run=1 flat read of the result failed, flat path: ', trim(out_tmp)
+       call ClearLayer( lhs_layer )
+       return
+    end if
+    lhs_layer%n_alloc = 0
+    if( allocated(lhs_layer%layer_boxes) ) lhs_layer%n_alloc = size(lhs_layer%layer_boxes, kind=int64)
+    lhs_layer%layerState = LAYER_STATE_NONE
+    lhs_layer%is_compact = .false.
+    applied = .true.
+    write(*,'(A,A,A,I0,A,A)') ' INFO: hier_bool_run=1 hierarchical boolean applied: op=', trim(op_str), &
+         ' boxes=', lhs_layer%n_used, ' src=', trim(fn1)
+  end subroutine HierHookTry
+
+  !> "L<layer>_D<datatype>" -> layer, datatype
+  logical function parse_ld_name( nm, l, d ) result(ok)
+    character(len=*), intent(in) :: nm
+    integer, intent(out) :: l, d
+    integer :: pD, ios
+    ok = .false.; l = -1; d = 0
+    if( len_trim(nm) < 4 ) return
+    if( nm(1:1) /= 'L' ) return
+    pD = index(nm, '_D')
+    if( pD < 3 ) return
+    read(nm(2:pD-1), *, iostat=ios) l
+    if( ios /= 0 .or. l < 0 ) return
+    read(nm(pD+2:len_trim(nm)), *, iostat=ios) d
+    ok = ( ios == 0 .and. d >= 0 )
+  end function parse_ld_name
+
   subroutine LoadDesignFileByExt(load_design, MAX_LAYERS, filter_ht, filter_prefix)
     type(Design), intent(inout) :: load_design
     integer, intent(in) :: MAX_LAYERS
@@ -895,6 +1019,8 @@ contains
     type(Design), allocatable, target :: design_dbs(:)
     type(Layer), pointer :: lhs_layer, rhs1_layer, rhs2_layer !> either dont use
     type(hash_type) :: ht, dag_last_use, dag_db_refs, dag_whole_db
+    type(hash_type) :: hier_dirty           !> 'db:layer' indices written by exec run (hier hook guard)
+    logical :: hier_applied
     logical :: ins
     character :: operator_char !> single letter only
     character(len=256) :: TEMPORARY_FOLDER
@@ -1016,6 +1142,7 @@ contains
     !> Always build the liveness tables: `var dag_gc 1` can switch GC on later in the file
     !> even when MAGPARSER_DAG_GC=0, and GC with empty tables would clear every layer.
     call dag_liveness_scan( trim(expanded_file), dag_last_use, dag_db_refs, dag_whole_db, dag_has_flush, dag_has_tech )
+    call hash_create( hier_dirty, 257 )
 
     ! Open the expanded file for parsing
     open(newunit=unit, file=trim(expanded_file), status='old', action='read', iostat=ios)
@@ -2066,87 +2193,10 @@ contains
                    end if
                 end if
                 if( .not. banded_done .and. hier_bool_run == 1 .and. index('+*@~!^', operator_char) > 0 ) then
-                   !> HPLAN hierarchical boolean hook: eligible OASIS same-source boolean -> ldb_hierbool_file + reload (safe fallback).
-                   block
-                     use iso_c_binding, only: c_char, c_int, c_int64_t, c_size_t, c_null_char
-                     interface
-                       function ldb_hierop_file_c(in_path, out_path, op, a_layer, a_dt, b_layer, b_dt, out_layer, out_dt, dist, errbuf, errbuf_sz) &
-                            bind(C, name="ldb_hierop_file")
-                         import :: c_int, c_int64_t, c_char, c_size_t
-                         integer(c_int) :: ldb_hierop_file_c
-                         character(kind=c_char), dimension(*), intent(in) :: in_path, out_path, op
-                         integer(c_int), value :: a_layer, a_dt, b_layer, b_dt, out_layer, out_dt
-                         integer(c_int64_t), value :: dist
-                         character(kind=c_char), dimension(*), intent(inout) :: errbuf
-                         integer(c_size_t), value :: errbuf_sz
-                       end function ldb_hierop_file_c
-                     end interface
-                     character(len=:), allocatable :: fn1, fn2, ext1, ext2, ln1, ln2
-                     character(kind=c_char,len=1024) :: c_in, c_out, c_op, c_err
-                     character(len=1024) :: out_tmp
-                     integer :: rc_hb2, aL,aD,bL,bD,oL,oD, pL,pD, i_tmp
-                     logical :: eligible
-                     type(Design) :: tmpd
-                     eligible = .false.
-                     if( rhs1_db_index > 0 .and. rhs2_db_index > 0 ) then
-                        fn1 = trim(design_dbs(rhs1_db_index)%fileName)
-                        fn2 = trim(design_dbs(rhs2_db_index)%fileName)
-                        ext1 = ''; ext2 = ''
-                        if(index(fn1,'.',back=.true.)>0) ext1 = lower_f(fn1(index(fn1,'.',back=.true.)+1:))
-                        if(index(fn2,'.',back=.true.)>0) ext2 = lower_f(fn2(index(fn2,'.',back=.true.)+1:))
-                        if(trim(fn1)==trim(fn2) .and. (trim(ext1)=='oas' .or. trim(ext1)=='oasis') .and. (trim(ext2)=='oas' .or. trim(ext2)=='oasis')) eligible = .true.
-                     end if
-                     if( eligible ) then
-                        ln1 = trim(design_dbs(rhs1_db_index)%layerNames(rhs1_layer_index))
-                        ln2 = trim(design_dbs(rhs2_db_index)%layerNames(rhs2_layer_index))
-                        aL=-1; aD=0; bL=-1; bD=0; oL=-1; oD=0
-                        pL=index(ln1,'L'); pD=index(ln1,'_D')
-                        if(pL>0 .and. pD>pL) then
-                           read(ln1(pL+1:pD-1),*,iostat=ios) aL
-                           if(ios==0) read(ln1(pD+2:),*,iostat=ios) aD
-                        end if
-                        pL=index(ln2,'L'); pD=index(ln2,'_D')
-                        if(pL>0 .and. pD>pL) then
-                           read(ln2(pL+1:pD-1),*,iostat=ios) bL
-                           if(ios==0) read(ln2(pD+2:),*,iostat=ios) bD
-                        end if
-                        ! result layer id: use rhs1 layer id by default (reload will copy matching layer)
-                        oL=aL; oD=aD
-                        if(aL>=0 .and. bL>=0) then
-                           !> per-run temp file in temp_folder (never next to the input: it may be read-only
-                           !> and concurrent runs would collide); removed at exit via TempFileRegister
-                           write(out_tmp,'(A,A,I0,A,A)') trim(TEMPORARY_FOLDER), 'hierbool_l', line_number, trim(spill_suffix), '.oas'
-                           call TempFileRegister( trim(out_tmp) )
-                           c_in = trim(fn1)//c_null_char
-                           c_out = trim(out_tmp)//c_null_char
-                           c_op = operator_char//c_null_char
-                           c_err = ''//c_null_char
-                           rc_hb2 = ldb_hierop_file_c(c_in, c_out, c_op, int(aL,c_int), int(aD,c_int), int(bL,c_int), int(bD,c_int), int(oL,c_int), int(oD,c_int), 0_c_int64_t, c_err, int(len(c_err),c_size_t))
-                           if( rc_hb2 == 0 ) then
-                              tmpd%fileName = trim(out_tmp)
-                              call LoadDesignFileByExt(tmpd, max_layers)
-                              if( hash_nitems(tmpd%ht) > 0 ) then
-                                 ! copy first loaded layer into lhs (conservative: result written as oL:oD)
-                                 call ClearLayer(lhs_layer)
-                                 lhs_layer%layer_boxes = tmpd%layers(1)%layer_boxes
-                                 lhs_layer%n_used = tmpd%layers(1)%n_used
-                                 lhs_layer%n_alloc = tmpd%layers(1)%n_alloc
-                                 lhs_layer%layerState = LAYER_STATE_NONE
-                                 tmpd%layers(1)%n_used = 0; tmpd%layers(1)%n_alloc = 0
-                                 if(allocated(tmpd%layers(1)%layer_boxes)) deallocate(tmpd%layers(1)%layer_boxes)
-                                 banded_done = .true.
-                                 write(*,*) 'INFO: hier_bool_run=1 hierarchical boolean applied via OASIS roundtrip: ', trim(fn1)
-                              else
-                                 write(*,*) 'INFO: hier_bool_run=1 hierbool produced no loadable layer, fallback: ', trim(fn1)
-                              end if
-                           else
-                              write(*,*) 'INFO: hier_bool_run=1 hierarchical boolean fallback (rc=', rc_hb2, '): ', trim(fn1)
-                           end if
-                        else
-                           write(*,*) 'INFO: hier_bool_run=1 cannot parse layer ids, fallback: ', trim(ln1), ' ', trim(ln2)
-                        end if
-                     end if
-                   end block
+                   !> HPLAN hierarchical boolean hook (safe fallback to the flat path)
+                   call HierHookTry( design_dbs, rhs1_db_index, rhs1_layer_index, rhs2_db_index, rhs2_layer_index, &
+                        operator_char, lhs_layer, line_number, TEMPORARY_FOLDER, spill_suffix, hier_dirty, hier_applied )
+                   if( hier_applied ) banded_done = .true.
                 end if
                 if( .not. banded_done .and. index('+*@~!^', operator_char) > 0 ) then
                    if( BandedEligible( rhs1_layer, rhs2_layer ) ) then
@@ -2535,109 +2585,17 @@ contains
 
                      !> a box (rectilinear) layer has no snap-rounding slivers: ASSERT_THIN is exact there
                      if( primary_operator == 'ASSERT_THIN' ) primary_operator = 'ASSERT_ZERO'
-                     !> HPLAN hierarchical hook (text ops): same-source OASIS boolean/topo -> ldb_hierop_file
+                     !> HPLAN hierarchical hook (text ops): region Booleans only (the topological selectors
+                     !> are box-level in MAGPARSER, so the hierarchical engine's results would differ)
                      if( .not. banded_done .and. hier_bool_run == 1 .and. associated(rhs1_layer) .and. associated(rhs2_layer) ) then
-                        block
-                          use iso_c_binding, only: c_char, c_int, c_int64_t, c_size_t, c_null_char
-                          interface
-                            function ldb_hierop_file_c2(in_path, out_path, op, a_layer, a_dt, b_layer, b_dt, out_layer, out_dt, dist, errbuf, errbuf_sz) &
-                                 bind(C, name="ldb_hierop_file")
-                              import :: c_int, c_int64_t, c_char, c_size_t
-                              integer(c_int) :: ldb_hierop_file_c2
-                              character(kind=c_char), dimension(*), intent(in) :: in_path, out_path, op
-                              integer(c_int), value :: a_layer, a_dt, b_layer, b_dt, out_layer, out_dt
-                              integer(c_int64_t), value :: dist
-                              character(kind=c_char), dimension(*), intent(inout) :: errbuf
-                              integer(c_size_t), value :: errbuf_sz
-                            end function ldb_hierop_file_c2
-                          end interface
-                          character(len=:), allocatable :: fn1h, fn2h, ext1h, ext2h, ln1h, ln2h
-                          character(kind=c_char,len=1024) :: c_inh, c_outh, c_oph, c_errh
-                          character(len=1024) :: out_tmph
-                          integer :: rc_h, aLh,aDh,bLh,bDh,oLh,oDh, pLh,pDh
-                          logical :: eligible_h, is_hier_op
-                          type(Design) :: tmpdh
-                          is_hier_op = .false.
-                          select case (trim(primary_operator))
-                          case('OR2','OR','JOIN','PLUS','|','AND2','NOT','MINUS','SUBTRACT','ANDNOT','XOR','MERGE', &
-                               'INTERACT','NOT_INTERACT','INSIDE','NOT_INSIDE','OUTSIDE','NOT_OUTSIDE','TOUCH','NOT_TOUCH', &
-                               'CUT','NOT_CUT','DISJOINT','NOT_DISJOINT','MEET','NOT_MEET','EQUAL','NOT_EQUAL', &
-                               'CONTAINS','NOT_CONTAINS','COVERS','NOT_COVERS','COVEREDBY','NOT_COVEREDBY','OVERLAPS','NOT_OVERLAPS', &
-                               'INSIDE_EDGE','NOT_INSIDE_EDGE','OUTSIDE_EDGE','NOT_OUTSIDE_EDGE', &
-                               'COINCIDENT_INSIDE_EDGE','NOT_COINCIDENT_INSIDE_EDGE','COINCIDENT_OUTSIDE_EDGE','NOT_COINCIDENT_OUTSIDE_EDGE')
-                             is_hier_op = .true.
-                          case default
-                             is_hier_op = .false.
-                          end select
-                          eligible_h = .false.
-                          if( is_hier_op .and. rhs1_db_index > 0 .and. rhs2_db_index > 0 ) then
-                             fn1h = trim(design_dbs(rhs1_db_index)%fileName)
-                             fn2h = trim(design_dbs(rhs2_db_index)%fileName)
-                             ext1h=''; ext2h=''
-                             if(index(fn1h,'.',back=.true.)>0) ext1h = lower_f(fn1h(index(fn1h,'.',back=.true.)+1:))
-                             if(index(fn2h,'.',back=.true.)>0) ext2h = lower_f(fn2h(index(fn2h,'.',back=.true.)+1:))
-                             if(trim(fn1h)==trim(fn2h) .and. (trim(ext1h)=='oas' .or. trim(ext1h)=='oasis')) eligible_h=.true.
-                          end if
-                          if( eligible_h ) then
-                             ln1h = trim(design_dbs(rhs1_db_index)%layerNames(rhs1_layer_index))
-                             ln2h = trim(design_dbs(rhs2_db_index)%layerNames(rhs2_layer_index))
-                             aLh=-1; aDh=0; bLh=-1; bDh=0
-                             pLh=index(ln1h,'L'); pDh=index(ln1h,'_D')
-                             if(pLh>0 .and. pDh>pLh) then
-                                read(ln1h(pLh+1:pDh-1),*,iostat=ios) aLh
-                                if(ios==0) read(ln1h(pDh+2:),*,iostat=ios) aDh
-                             end if
-                             pLh=index(ln2h,'L'); pDh=index(ln2h,'_D')
-                             if(pLh>0 .and. pDh>pLh) then
-                                read(ln2h(pLh+1:pDh-1),*,iostat=ios) bLh
-                                if(ios==0) read(ln2h(pDh+2:),*,iostat=ios) bDh
-                             end if
-                             oLh=aLh; oDh=aDh
-                             if(aLh>=0 .and. bLh>=0) then
-                                write(out_tmph,'(A,A,I0,A,A)') trim(TEMPORARY_FOLDER), 'hierop_l', line_number, trim(spill_suffix), '.oas'
-                                call TempFileRegister( trim(out_tmph) )
-                                c_inh = trim(fn1h)//c_null_char
-                                c_outh = trim(out_tmph)//c_null_char
-                                c_oph = trim(primary_operator)//c_null_char
-                                c_errh = ''//c_null_char
-                                rc_h = ldb_hierop_file_c2(c_inh,c_outh,c_oph,int(aLh,c_int),int(aDh,c_int),int(bLh,c_int),int(bDh,c_int),int(oLh,c_int),int(oDh,c_int),0_c_int64_t,c_errh,int(len(c_errh),c_size_t))
-                                if(rc_h==0) then
-                                   block
-                                     use iso_c_binding, only: c_ptr, c_funptr, c_null_ptr, c_funloc, c_associated
-                                     use layoutdb_f_api, only: ldb_open_c, ldb_close_c, ldb_iterate_boxes_c
-                                     type(c_ptr) :: fh_h
-                                     type(c_funptr) :: cb_h
-                                     integer(c_int) :: rc_h2
-                                     character(kind=c_char,len=1024) :: cerr_h
-                                     cerr_h = ''//c_null_char
-                                     fh_h = ldb_open_c(trim(out_tmph)//c_null_char, cerr_h, int(len(cerr_h),c_size_t))
-                                     if(c_associated(fh_h)) then
-                                        call ClearLayer(lhs_layer)
-                                        hook_collect_layer => lhs_layer
-                                        hook_collect_layer_id = oLh
-                                        hook_collect_datatype = oDh
-                                        cb_h = c_funloc(hier_hook_box_cb)
-                                        rc_h2 = ldb_iterate_boxes_c(fh_h, cb_h, c_null_ptr)
-                                        call ldb_close_c(fh_h)
-                                        nullify(hook_collect_layer)
-                                        hook_collect_layer_id = -1
-                                        hook_collect_datatype = -1
-                                        lhs_layer%n_alloc = size(lhs_layer%layer_boxes)
-                                        lhs_layer%layerState = LAYER_STATE_NONE
-                                        lhs_layer%is_compact = .false.
-                                        banded_done = .true.
-                                        write(*,*) 'INFO: hier_bool_run=1 hierarchical op applied (minimal hierarchy): ', trim(primary_operator), ' rc=', rc_h2, ' boxes=', lhs_layer%n_used
-                                     else
-                                        write(*,*) 'INFO: hier_bool_run=1 hierarchical op result open failed: ', trim(primary_operator)
-                                     end if
-                                   end block
-                                else
-                                   write(*,*) 'INFO: hier_bool_run=1 hierarchical op fallback rc=', rc_h, ' op=', trim(primary_operator)
-                                end if
-                             end if
-                          end if
-                        end block
+                        select case (trim(primary_operator))
+                        case('OR2','OR','JOIN','PLUS','|','AND2','NOT','MINUS','SUBTRACT','XOR')
+                           call HierHookTry( design_dbs, rhs1_db_index, rhs1_layer_index, rhs2_db_index, rhs2_layer_index, &
+                                trim(primary_operator), lhs_layer, line_number, TEMPORARY_FOLDER, spill_suffix, hier_dirty, hier_applied )
+                           if( hier_applied ) banded_done = .true.
+                        end select
                      end if
+                     if( .not. banded_done ) then
                      select case (primary_operator)
                      case('OR2','OR','JOIN','PLUS','|')
                         call CalculateOR( rhs1_layer, rhs2_layer, lhs_layer )
@@ -2935,6 +2893,7 @@ contains
                         write(*,*) 'UNKNOWN primary_operator: ', primary_operator, ' on line: ', line_number-1
                         error stop "SYNTAX ERROR on TEXT based operator"
                      end select
+                     end if   !> hierarchical hook applied
                      end if   !> .not. banded_done
                      call StopMarkTime(primary_operator)
                   else
@@ -2952,6 +2911,15 @@ contains
                 end if
                 lhs_layer => alias_real
                 lhs_aliased = .false.
+             end if
+             if( lhs_db_index > 0 .and. lhs_layer_index > 0 ) then
+                !> this layer no longer equals its source file (hierarchical hook guard)
+                block
+                  character(len=32) :: dkey
+                  logical :: dins
+                  write(dkey,'(I0,A,I0)') lhs_db_index, ':', lhs_layer_index
+                  call hash_put( hier_dirty, trim(dkey), 1, dins )
+                end block
              end if
              if( associated( lhs_layer ) ) call PrintLayerDigest( lhs_layer, &
                   trim(design_dbs(lhs_db_index)%designName)//':'// &

@@ -102,6 +102,9 @@ struct LdbFile {
     uint64_t large_cell_box_threshold = 0;
     std::vector<LdbCell> cells;
     std::unordered_map<std::string, size_t> cell_index;
+    // (layer, datatype) pairs whose box view approximates a shape: any-angle polygons (fractured),
+    // any-angle paths (bounding box), round-ended paths, circles.  Exact consumers refuse these.
+    std::set<std::pair<int, int>> approx_layers;
     std::map<int, std::string> propnames;
     std::map<int, std::string> propstrings;
     std::vector<LdbRawRecord> gds_records; // lossless GDSII stream (no longer filled: see gds_raw_len)

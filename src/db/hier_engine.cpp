@@ -14,6 +14,7 @@
 #include <mutex>
 #include <thread>
 #include <cstdlib>
+#include <cstdint>
 
 namespace hb {
 
@@ -143,12 +144,14 @@ bool bbox_of(const std::vector<Box>& v, Box& o) {
     bool any = false; for (auto& b : v) { if (!okb(b)) continue; o = any ? hull(o, b) : b; any = true; } return any;
 }
 
-void Dag::compute_roots() {
-    roots.clear();
-    std::vector<char> ref(cells.size(), 0);
-    for (auto& c : cells) for (auto& p : c.pl) if (p.child >= 0 && (size_t)p.child < cells.size()) ref[p.child] = 1;
-    for (size_t i = 0; i < cells.size(); ++i) if (!ref[i]) roots.push_back((int)i);
+static std::vector<int> roots_of(const Dag& g) {
+    std::vector<int> roots;
+    std::vector<char> ref(g.cells.size(), 0);
+    for (auto& c : g.cells) for (auto& p : c.pl) if (p.child >= 0 && (size_t)p.child < g.cells.size()) ref[p.child] = 1;
+    for (size_t i = 0; i < g.cells.size(); ++i) if (!ref[i]) roots.push_back((int)i);
+    return roots;
 }
+void Dag::compute_roots() { roots = roots_of(*this); }
 
 // ============================================================================ spatial index
 // Uniform grid over a fixed set of boxes; large boxes (> 16 grid cells) go to a scan list.
@@ -159,7 +162,8 @@ struct GridIndex {
     void build(const std::vector<Box>& bs) {
         boxes = &bs; cells.clear(); big.clear(); any = false;
         if (bs.empty()) return;
-        for (auto& b : bs) { hb = any ? hull(hb, b) : b; any = true; }
+        for (auto& b : bs) { if (!okb(b)) continue; hb = any ? hull(hb, b) : b; any = true; }   // skip placeholders
+        if (!any) return;
         if (bs.size() < 32) { for (uint32_t i = 0; i < bs.size(); ++i) big.push_back(i); nx = ny = 0; return; }
         std::vector<int64_t> sz; sz.reserve(bs.size());
         for (auto& b : bs) sz.push_back(std::max(b.x2 - b.x1, b.y2 - b.y1));
@@ -172,6 +176,7 @@ struct GridIndex {
         cells.assign((size_t)(nx * ny), {});
         for (uint32_t i = 0; i < bs.size(); ++i) {
             const Box& b = bs[i];
+            if (!okb(b)) continue;
             int64_t gx1 = (b.x1 - hb.x1) / cs, gx2 = (b.x2 - 1 - hb.x1) / cs, gy1 = (b.y1 - hb.y1) / cs, gy2 = (b.y2 - 1 - hb.y1) / cs;
             gx2 = std::max(gx1, gx2); gy2 = std::max(gy1, gy2);
             if ((gx2 - gx1 + 1) * (gy2 - gy1 + 1) > 16) { big.push_back(i); continue; }
@@ -369,23 +374,27 @@ struct Engine {
     }
 
     // all layer-X geometry of cell c's flattened subtree inside w (cell coords), appended clipped
-    void gather(int c, bool A, const Box& w, std::vector<Box>& out) {
+    // cap: stop collecting once out holds more than cap boxes (the caller discards the result)
+    void gather(int c, bool A, const Box& w, std::vector<Box>& out, size_t cap = SIZE_MAX) {
         const CInfo& I = ci[c];
+        if (out.size() > cap) return;
         if (!(A ? I.hasA : I.hasB) || !ovl(A ? I.bbA : I.bbB, w)) return;
         tls.gathers++;
         const auto& L = A ? I.A : I.B;
         (A ? I.ixA : I.ixB).query(w, [&](uint32_t i) { out.push_back(isect(L[i], w)); });
-        gather_children(c, A, w, out, -1, -1, -1);
+        gather_children(c, A, w, out, -1, -1, -1, cap);
     }
-    void gather_children(int c, bool A, const Box& w, std::vector<Box>& out, int skipq, int64_t skipk, int64_t skipr) {
+    void gather_children(int c, bool A, const Box& w, std::vector<Box>& out, int skipq, int64_t skipk, int64_t skipr,
+                         size_t cap = SIZE_MAX) {
         const CInfo& I = ci[c];
         (A ? I.ipA : I.ipB).query(w, [&](uint32_t qi) {
             const PInfo& q = I.pl[qi];
             elems(q, A, w, [&](int64_t k, int64_t r) {
+                if (out.size() > cap) return;
                 Xf t = q.te(k, r);
                 Box wc = t.inverse().apply(w);
                 size_t s = out.size();
-                gather(q.child, A, wc, out);
+                gather(q.child, A, wc, out, cap);
                 for (size_t j = s; j < out.size(); ++j) out[j] = t.apply(out[j]);
             }, (int)qi == skipq ? skipk : -1, (int)qi == skipq ? skipr : -1);
         });
@@ -427,7 +436,9 @@ struct Engine {
         if (st[c] == 0) {
             std::vector<Box> tmp; const CInfo& I = ci[c];
             if (A ? I.hasA : I.hasB) {
-                gather(c, A, A ? I.bbA : I.bbB, tmp);
+                // bounded: a subtree over the limit is abandoned as soon as the limit is passed,
+                // instead of being flattened completely first
+                gather(c, A, A ? I.bbA : I.bbB, tmp, (size_t)o.own_flat_limit);
                 if (tmp.size() > (size_t)o.own_flat_limit) { st[c] = 2; return nullptr; }
             }
             v[c] = region_merge(tmp); st[c] = 1;
@@ -771,9 +782,10 @@ struct Engine {
 
 }  // namespace
 
-Result hier_bool(const Dag& g0, const Options& o) {
+Result hier_bool(const Dag& g, const Options& o) {
     Result R;
-    Dag g = g0; if (g.roots.empty()) g.compute_roots();
+    // no copy of the DAG (it holds every local box): only the root list may need computing
+    const std::vector<int> roots = g.roots.empty() ? roots_of(g) : g.roots;
     auto t0 = std::chrono::steady_clock::now();
     Engine E(g, o, R);
     tls = LStats();
@@ -782,13 +794,13 @@ Result hier_bool(const Dag& g0, const Options& o) {
     // flat instance count (saturating in long double)
     {
         std::vector<long double> cnt(g.cells.size(), 0);
-        for (int r : g.roots) cnt[r] += 1;
+        for (int r : roots) cnt[r] += 1;
         for (auto it = E.topo.rbegin(); it != E.topo.rend(); ++it)
             for (auto& p : g.cells[*it].pl) if (p.child >= 0) cnt[p.child] += cnt[*it] * (long double)std::max<int64_t>(1, p.cols) * (long double)std::max<int64_t>(1, p.rows);
         for (auto x : cnt) R.st.flat_instances += x;
     }
     auto t1 = std::chrono::steady_clock::now();
-    for (int r : g.roots) {
+    for (int r : roots) {
         int v = E.variant(r, {}, {});
         if (!R.error.empty()) return R;
         R.root_vars.push_back(v);
@@ -978,8 +990,8 @@ std::string shard_plan(const Dag& g, const Result& R, int nshards) {
     return j.str();
 }
 
-std::string dag_report(const Dag& g0) {
-    Dag g = g0; if (g.roots.empty()) g.compute_roots();
+std::string dag_report(const Dag& g) {
+    const std::vector<int> roots = g.roots.empty() ? roots_of(g) : g.roots;
     std::ostringstream r;
     size_t pl = 0, arr = 0, mag = 0; std::map<int, size_t> orient;
     long double arr_elems = 0;
@@ -992,12 +1004,12 @@ std::string dag_report(const Dag& g0) {
     std::function<int(int)> dep = [&](int c) -> int { if (depth[c] >= 0) return depth[c]; depth[c] = 0; int d = 0;
         for (auto& p : g.cells[c].pl) { if (p.child >= 0) d = std::max(d, 1 + dep(p.child)); }
         return depth[c] = d; };
-    int maxd = 0; for (int rt : g.roots) maxd = std::max(maxd, dep(rt));
-    r << "HIERDAG cells=" << g.cells.size() << " roots=" << g.roots.size() << " placements=" << pl << " arrays=" << arr
+    int maxd = 0; for (int rt : roots) maxd = std::max(maxd, dep(rt));
+    r << "HIERDAG cells=" << g.cells.size() << " roots=" << roots.size() << " placements=" << pl << " arrays=" << arr
       << " array_elements=" << fmtld(arr_elems) << " magnified=" << mag << " depth=" << maxd << "\n";
     static const char* on[] = { "R0", "R90", "R180", "R270", "MX", "MXR90", "MXR180", "MXR270" };
     r << "HIERDAG transform_classes:"; for (auto& kv : orient) r << " " << on[kv.first & 7] << "=" << kv.second; r << "\n";
-    for (int rt : g.roots) r << "HIERDAG root " << g.cells[rt].name << "\n";
+    for (int rt : roots) r << "HIERDAG root " << g.cells[rt].name << "\n";
     // per-cell top 20 by local A+B boxes
     std::vector<size_t> idx(g.cells.size()); for (size_t i = 0; i < idx.size(); ++i) idx[i] = i;
     std::sort(idx.begin(), idx.end(), [&](size_t a, size_t b) { return g.cells[a].a.size() + g.cells[a].b.size() > g.cells[b].a.size() + g.cells[b].b.size(); });

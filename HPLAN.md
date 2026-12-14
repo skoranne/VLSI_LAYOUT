@@ -65,7 +65,10 @@ Proofs: `lean/HierBoolean/Context.lean` (no `sorry`). Tests: `src/db/test_hier_e
       | OR  met1, li1 | 266 | - | 12.8 s | - | - |
       | XOR met1, li1 | 473K | - | 88 s | - | - |
       FFT16Complex16.oas: 12/12 op x layer-pair cases KLayout XOR-clean.
-- [ ] Benchmark harness entry recording rev/compiler/host (numbers above are manual; `--json` plan has timers).
+- [x] Benchmark harness: `src/db/regressions/hierbool/bench_hierbool.py` appends one JSON line per case
+      (rev, branch, compiler, host, threads, wall time, per-case peak RSS, variants/patches/output/J);
+      per-case time/RSS budgets, exit status = failed cases. 2026-12-14 (GB10, hierbool-review-fixes):
+      poly AND 5-14 s / 1.57 GB, met1-li1 AND 35 s / 3.30 GB, OR 17 s / 2.63 GB, poly NOT 5.5 s / 1.56 GB.
 
 ### Stage H1 - Lifted DAG representation (`M*N` single-layer cells)
 - [x] Lifted model `hb::Dag` (cell -> A/B boxes + placements with exact transforms in
@@ -73,7 +76,15 @@ Proofs: `lean/HierBoolean/Context.lean` (no `sorry`). Tests: `src/db/test_hier_e
 - [x] Built from the OASIS/GDS reader without flattening (`build_dag` in `hierbool_lib.cpp`);
       magnified placements inlined; non-orthogonal placements carrying operand geometry rejected (rc 3).
 - [~] MAGPARSER keeps the flat path; the hierarchical path is an OASIS round trip
-      (`var hier_bool_run 1`: input file -> engine -> temp OASIS in `temp_folder` -> load). No `decl hierdb`.
+      (`var hier_bool_run 1`: input file -> engine -> temp OASIS in `temp_folder` -> flattened read).
+      No `decl hierdb`. One helper `HierHookTry` (controlparser) serves `+ * @ ~ ! ^` and the text
+      Booleans OR2/OR/JOIN/PLUS/|/AND2/NOT/MINUS/SUBTRACT/XOR (topological selectors stay flat: they are
+      box-level in MAGPARSER). Eligible only when both operands come from the same `.oas`, are named
+      `L<n>_D<m>`, hold no any-angle traps and were not written by an earlier `exec run` (dirty set);
+      otherwise, or on any engine error, the flat operation runs.
+- [x] Accuracy guards in `build_dag` (rc 3 -> flat fallback): operand layers whose box view is an
+      approximation (any-angle polygons/paths, round ends; `LdbFile::approx_layers` recorded by the
+      OASIS and GDSII readers), placements of cells not in the file (unloaded libraries).
 - [x] Lift/flatten equivalence is covered by the per-root verify (flatten_dag vs flatten_result).
 
 ### Stage H2 - Hierarchical booleans (AND/OR/NOT/XOR)
@@ -113,11 +124,13 @@ Proofs: `lean/HierBoolean/Context.lean` (no `sorry`). Tests: `src/db/test_hier_e
 
 ### Stage H6 - Performance hardening
 - [x] Never flattens the design: contexts gathered per element from a thread-safe grid index;
-      own-footprint clip bounded by `own_flat_limit`.
+      own-footprint clip bounded by `own_flat_limit` (the gather stops as soon as the limit is passed);
+      `hier_bool`/`dag_report` no longer copy the DAG to find roots (MW4x4 poly AND peak RSS 1.80 -> 1.61 GB).
 - [x] Parallel: plan -> parallel contexts -> deterministic resolve -> parallel leaf evaluation;
       large cells evaluated in parallel tiles (`tile_boxes`). Output identical across thread counts.
 - [ ] Reuse MAGPARSER banded/GPU kernels inside cell-local evaluation (CPU scanline only today).
-- [ ] Large OASIS tier with RSS/time budgets; flat vs hier vs cluster comparison matrix.
+- [~] Large OASIS tier with RSS/time budgets: `bench_hierbool.py` (default MW4x4_HIER set or `--cases`).
+      Flat vs hier vs cluster comparison matrix: not done.
       Remaining hot spots: OASIS read/write and local evaluation of the largest cells.
 
 ## 4. Testing matrix (implementation gate per stage)

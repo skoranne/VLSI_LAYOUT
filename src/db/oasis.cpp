@@ -88,6 +88,7 @@ static int parse_oasis_impl(LdbFile* f, ldb_box_cb stream_cb, void* stream_ud) {
     // The lossless write-back path reads the original bytes from the file mapping, which
     // stays open until ldb_close (no heap copy of the whole file).
     f->oasis_raw_from_map = true;
+    f->approx_layers.insert(ps.approx_layers.begin(), ps.approx_layers.end());
     const size_t nboxes = ps.boxes_added;
     char buf[400];
     const db::CblockStats& cs = ps.cstats;          // this file only (the global one is process-wide)

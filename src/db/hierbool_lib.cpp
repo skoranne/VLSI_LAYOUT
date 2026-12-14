@@ -595,6 +595,10 @@ static std::string build_dag(LdbFile* f,int la,int da,int lb,int db, hb::Dag& g)
     g.cells.clear(); g.roots.clear();
     std::map<std::string,int> id;
     for(size_t i=0;i<f->cells.size();++i) id[f->cells[i].name]=(int)i;
+    for(auto& ld: { std::make_pair(la,da), std::make_pair(lb,db) })
+        if(f->approx_layers.count(ld))
+            return "operand layer "+std::to_string(ld.first)+":"+std::to_string(ld.second)+
+                   " has any-angle or round shapes that the box view approximates (accuracy guard)";
     g.cells.resize(f->cells.size());
     std::vector<std::vector<std::pair<int,bool>>> bad(f->cells.size());   // non-orthogonal placements
     for(size_t i=0;i<f->cells.size();++i){
@@ -605,8 +609,24 @@ static std::string build_dag(LdbFile* f,int la,int da,int lb,int db, hb::Dag& g)
             if(b.layer==la && b.datatype==da) h.a.push_back(hb::Box{b.x1,b.y1,b.x2,b.y2});
             if(b.layer==lb && b.datatype==db) h.b.push_back(hb::Box{b.x1,b.y1,b.x2,b.y2});
         }
+        // accuracy guard: the box view of a cell is exact only for Manhattan polygons and
+        // axis-parallel paths with flush/square ends; any-angle shapes are stored as fractured or
+        // bounding-box approximations, so refuse them (the caller falls back to the flat path)
+        for(auto& p:c.polys){
+            const bool onA = p.layer==la && p.datatype==da, onB = p.layer==lb && p.datatype==db;
+            if(!onA && !onB) continue;
+            bool exact = p.pts.size()>=2;
+            for(size_t k=0; exact && k<p.pts.size(); ++k){
+                size_t k1 = k+1;
+                if(k1==p.pts.size()){ if(p.kind==1) break; k1 = 0; }   // polygons close, paths do not
+                exact = p.pts[k].x==p.pts[k1].x || p.pts[k].y==p.pts[k1].y;
+            }
+            if(p.kind==1 && p.pathtype==1) exact=false;                  // round ends
+            if(!exact) return "any-angle polygon/path on an operand layer in cell '"+c.name+"' (accuracy guard)";
+        }
         for(auto& in:c.instances){
-            auto it=id.find(in.ref_name); if(it==id.end()) continue;
+            auto it=id.find(in.ref_name);
+            if(it==id.end()) return "placement of undefined cell '"+in.ref_name+"' in '"+c.name+"' (library not loaded)";
             bool ok=false; hb::Place p; p.child=it->second;
             p.t=hb::Xf::from_ldb(in.tr.angle_deg,in.tr.mirror_x,in.tr.mag,in.tr.ox,in.tr.oy,ok);
             p.cols=std::max<int64_t>(1,in.tr.cols); p.rows=std::max<int64_t>(1,in.tr.rows);
@@ -701,6 +721,7 @@ extern "C" int ldb_hierop_file(const char* in, const char* outp, const char* op_
     auto* f=(LdbFile*)fh;
     Engine E; E.f=f; E.la=la; E.da=da; E.lb=lb; E.db=db; E.op=op; E.outl=outl; E.outd=outd; E.dist=dist; E.build();
     fprintf(stderr,"[hierbool] build done cells=%zu\n", f->cells.size());
+    if(f->approx_layers.count({la,da}) || f->approx_layers.count({lb,db})) E.hasPoly.insert("(approximated shapes)");
     if(!E.hasPoly.empty()){
         if(errbuf) snprintf(errbuf,errbuf_sz,"non-rectilinear/all-angle polygon/path geometry present on target layers in %zu cells; refusing to approximate (accuracy guard)", E.hasPoly.size());
         ldb_close(fh); return 3;

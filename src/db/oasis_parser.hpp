@@ -204,6 +204,8 @@ struct Parser {
     Modal m;
     db::NvcompStatus nvst;
     size_t cblocks = 0, approximated = 0;
+    std::set<std::pair<int, int>> approx_layers;   // (layer, datatype) with approximated shapes
+    void note_approx() { ++approximated; approx_layers.insert({ (int)m.layer, (int)m.datatype }); }
     bool saw_end = false, want_props = false;
     bool keep_polys = false;                 // also store exact non-rectangle shapes (LdbCell::polys)
     bool keep_texts = false;                 // store TEXT elements (LdbCell::texts)
@@ -313,7 +315,7 @@ struct Parser {
         if (v.empty()) return;
         int64_t x1 = v[0].x, x2 = v[0].x, y1 = v[0].y, y2 = v[0].y;
         for (auto& q : v) { x1 = std::min(x1, q.x); x2 = std::max(x2, q.x); y1 = std::min(y1, q.y); y2 = std::max(y2, q.y); }
-        ++approximated;
+        note_approx();
         emit(s, rep, kind, x1 - grow, y1 - grow, x2 + grow, y2 + grow);
     }
 
@@ -343,7 +345,7 @@ struct Parser {
         keep_poly(s, rep, 0);
         rects.clear();
         if (is_manhattan(verts)) fracture_manhattan(verts, rects);
-        else { fracture_general(verts, rects); ++approximated; }
+        else { fracture_general(verts, rects); note_approx(); }
         emit_rects(s, rep, 0);
     }
 
@@ -511,7 +513,7 @@ struct Parser {
         rects.clear();
         if (!path_to_rects(verts, hw, m.ext_start, m.ext_end, rects)) {             // any-angle: outline box
             int64_t x1, y1, x2, y2;
-            if (ldbgeom::path_bbox(verts, hw, m.ext_start, m.ext_end, x1, y1, x2, y2)) { ++approximated; emit(s, rep, 1, x1, y1, x2, y2); }
+            if (ldbgeom::path_bbox(verts, hw, m.ext_start, m.ext_end, x1, y1, x2, y2)) { note_approx(); emit(s, rep, 1, x1, y1, x2, y2); }
             return;
         }
         emit_rects(s, rep, 1);
