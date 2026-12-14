@@ -1,0 +1,615 @@
+#include "layoutdb.h"
+#include "layoutdb_internal.hpp"
+#include "ldb_guard.hpp"
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
+#include <cinttypes>
+#include <cstdlib>
+#include <cstring>
+#include <map>
+#include <set>
+#include <string>
+#include <tuple>
+#include <vector>
+
+std::vector<LdbBoxElem> ldb_load_boxes_on_demand(LdbCell& c);
+
+struct RBox { int64_t x1,y1,x2,y2; };
+static inline bool okb(const RBox& b){ return b.x1<b.x2 && b.y1<b.y2; }
+static std::vector<RBox> norm(std::vector<RBox> v){ std::vector<RBox> o; o.reserve(v.size()); for(auto &b:v) if(okb(b)) o.push_back(b); return o; }
+
+static std::vector<int64_t> uniqv(std::vector<int64_t> v){ std::sort(v.begin(),v.end()); v.erase(std::unique(v.begin(),v.end()),v.end()); return v; }
+static bool covered(const std::vector<RBox>& r, int64_t x, int64_t y){
+    for(auto &b:r) if(b.x1<=x && x<b.x2 && b.y1<=y && y<b.y2) return true; return false;
+}
+static std::vector<RBox> extent_of(const std::vector<RBox>& a){
+    bool any=false; RBox o{};
+    for(auto &b:a){ if(!okb(b)) continue; if(!any){o=b;any=true;} else {o.x1=std::min(o.x1,b.x1); o.y1=std::min(o.y1,b.y1); o.x2=std::max(o.x2,b.x2); o.y2=std::max(o.y2,b.y2);} }
+    std::vector<RBox> r; if(any) r.push_back(o); return r;
+}
+static std::vector<RBox> grow_boxes(const std::vector<RBox>& a,int64_t d){
+    std::vector<RBox> out; out.reserve(a.size());
+    for(auto &b:a){ RBox r{b.x1-d,b.y1-d,b.x2+d,b.y2+d}; if(okb(r)) out.push_back(r); }
+    return norm(out);
+}
+static bool boxes_touch_or_overlap(const RBox& a,const RBox& b){
+    return !(a.x2 < b.x1 || b.x2 < a.x1 || a.y2 < b.y1 || b.y2 < a.y1);
+}
+static bool boxes_overlap_area(const RBox& a,const RBox& b){
+    return (a.x1 < b.x2 && b.x1 < a.x2 && a.y1 < b.y2 && b.y1 < a.y2);
+}
+static bool box_inside_box(const RBox& a,const RBox& b){ // a inside b
+    return (a.x1>=b.x1 && a.y1>=b.y1 && a.x2<=b.x2 && a.y2<=b.y2);
+}
+static bool box_touch_only(const RBox& a,const RBox& b){
+    if(boxes_overlap_area(a,b)) return false;
+    // edge or point touch: intervals meet but no area
+    int64_t ix1=std::max(a.x1,b.x1), ix2=std::min(a.x2,b.x2);
+    int64_t iy1=std::max(a.y1,b.y1), iy2=std::min(a.y2,b.y2);
+    return (ix1 < ix2 && iy1 == iy2) || (ix1 == ix2 && iy1 < iy2) || (ix1==ix2 && iy1==iy2 && boxes_touch_or_overlap(a,b));
+}
+static bool point_inside_any(int64_t x,int64_t y,const std::vector<RBox>& b){
+    for(auto &r:b) if(r.x1 <= x && x < r.x2 && r.y1 <= y && y < r.y2) return true;
+    return false;
+}
+static bool point_on_boundary_any(int64_t x,int64_t y,const std::vector<RBox>& b){
+    for(auto &r:b){
+        bool onv = (x==r.x1 || x==r.x2) && (y>=r.y1 && y<=r.y2);
+        bool onh = (y==r.y1 || y==r.y2) && (x>=r.x1 && x<=r.x2);
+        if(onv || onh) return true;
+    }
+    return false;
+}
+static std::vector<RBox> edgeop(const std::vector<RBox>& a,const std::vector<RBox>& b,int op){
+    std::vector<RBox> out; out.reserve(a.size()*4);
+    for(const auto& ab: a){
+        // 4 edge segments as thin boxes (1 unit thick) for hierarchical edge-topological output
+        RBox edges[4] = {
+            {ab.x1, ab.y1, ab.x2, ab.y1+1}, // bottom
+            {ab.x1, ab.y2-1, ab.x2, ab.y2}, // top
+            {ab.x1, ab.y1, ab.x1+1, ab.y2}, // left
+            {ab.x2-1, ab.y1, ab.x2, ab.y2}  // right
+        };
+        for(int ei=0; ei<4; ++ei){
+            RBox e = edges[ei]; if(!okb(e)) continue;
+            int64_t mx = (e.x1+e.x2)/2; int64_t my=(e.y1+e.y2)/2;
+            bool inside = point_inside_any(mx,my,b);
+            bool onb = point_on_boundary_any(e.x1,e.y1,b) || point_on_boundary_any(e.x2,e.y2,b);
+            bool sel=false;
+            switch(op){
+                case 60: sel = inside; break; // INSIDE_EDGE (approx: edge midpoint inside B)
+                case 61: sel = !inside; break;
+                case 62: sel = !inside && !onb; break; // OUTSIDE_EDGE
+                case 63: sel = !(!inside && !onb); break;
+                case 64: sel = onb && inside; break; // COINCIDENT_INSIDE_EDGE approx
+                case 65: sel = !(onb && inside); break;
+                case 66: sel = onb && !inside; break; // COINCIDENT_OUTSIDE_EDGE approx
+                case 67: sel = !(onb && !inside); break;
+                default: sel=false; break;
+            }
+            if(sel) out.push_back(e);
+        }
+    }
+    return norm(out);
+}
+static std::vector<RBox> topoop(const std::vector<RBox>& a,const std::vector<RBox>& b,int op){
+    std::vector<RBox> out; out.reserve(a.size());
+    for(const auto& ab: a){
+        bool overlap_any=false,touch_any=false,inside_any=false,outside_all=true;
+        bool contains_any=false,covers_any=false,coveredby_any=false,equal_any=false,proper_overlap_any=false;
+        for(const auto& bb: b){
+            if(!boxes_touch_or_overlap(ab,bb)) continue;
+            bool b_contains_a = box_inside_box(ab,bb);
+            bool a_contains_b = box_inside_box(bb,ab);
+            if(b_contains_a) inside_any=true;
+            if(a_contains_b) contains_any=true;
+            if(ab.x1==bb.x1&&ab.x2==bb.x2&&ab.y1==bb.y1&&ab.y2==bb.y2) equal_any=true;
+            int64_t ix1=std::max(ab.x1,bb.x1), iy1=std::max(ab.y1,bb.y1);
+            int64_t ix2=std::min(ab.x2,bb.x2), iy2=std::min(ab.y2,bb.y2);
+            bool has_1d = (ix1 < ix2 && iy1 == iy2) || (ix1 == ix2 && iy1 < iy2);
+            if(ix1 < ix2 && iy1 < iy2){
+                overlap_any=true; outside_all=false;
+                if(!b_contains_a && !a_contains_b) proper_overlap_any=true;
+            } else if(has_1d){
+                touch_any=true; outside_all=false;
+                if(b_contains_a) coveredby_any=true;
+                if(a_contains_b) covers_any=true;
+            } else if(ix1==ix2 && iy1==iy2){
+                touch_any=true; outside_all=false; /* point-touch counts as contact */
+            }
+            if(b_contains_a && (ab.x1==bb.x1||ab.x2==bb.x2||ab.y1==bb.y1||ab.y2==bb.y2)) coveredby_any=true;
+            if(a_contains_b && (ab.x1==bb.x1||ab.x2==bb.x2||ab.y1==bb.y1||ab.y2==bb.y2)) covers_any=true;
+        }
+        bool sel=false;
+        switch(op){
+            case 30: sel=overlap_any; break; // INTERACT
+            case 31: sel=!overlap_any; break;
+            case 32: sel=inside_any; break;
+            case 33: sel=!inside_any; break;
+            case 34: sel=outside_all; break; // OUTSIDE
+            case 35: sel=!outside_all; break;
+            case 36: sel=touch_any && !overlap_any; break; // TOUCH
+            case 37: sel=!(touch_any && !overlap_any); break;
+            case 38: sel=overlap_any && !inside_any; break; // CUT
+            case 39: sel=!(overlap_any && !inside_any); break;
+            case 40: sel=outside_all; break; // DISJOINT
+            case 41: sel=!outside_all; break;
+            case 42: sel=equal_any; break;
+            case 43: sel=!equal_any; break;
+            case 44: sel=contains_any; break;
+            case 45: sel=!contains_any; break;
+            case 46: sel=covers_any; break;
+            case 47: sel=!covers_any; break;
+            case 48: sel=coveredby_any; break;
+            case 49: sel=!coveredby_any; break;
+            case 50: sel=proper_overlap_any; break;
+            case 51: sel=!proper_overlap_any; break;
+            default: sel=false; break;
+        }
+        if(sel) out.push_back(ab);
+    }
+    return norm(out);
+}
+static std::vector<RBox> boolop(const std::vector<RBox>& a,const std::vector<RBox>& b,int op/*0 AND 1 OR 2 NOT 3 XOR 10 COPY 11 EXTENT 20 GROW 21 SHRINK 22 SIZE 30.. topo 60.. edge*/, int64_t dist=0){
+    if(op>=60 && op<=67) return edgeop(a,b,op);
+    if(op>=30 && op<=51) return topoop(a,b,op);
+    if(op==10) return norm(a);
+    if(op==11) return extent_of(a);
+    if(op==23) { // MERGE/self-union
+        std::vector<int64_t> xv,yv; xv.reserve(a.size()*2); yv.reserve(a.size()*2);
+        for(auto &r:a){xv.push_back(r.x1);xv.push_back(r.x2);yv.push_back(r.y1);yv.push_back(r.y2);} 
+        xv=uniqv(std::move(xv)); yv=uniqv(std::move(yv)); std::vector<RBox> out;
+        if(xv.size()<2||yv.size()<2) return out;
+        for(size_t i=0;i+1<xv.size();++i) for(size_t j=0;j+1<yv.size();++j){
+            if(covered(a,xv[i],yv[j])){ int64_t x1=xv[i],x2=xv[i+1],y1=yv[j],y2=yv[j+1];
+                if(!out.empty()){ auto &l=out.back(); if(l.x1==x1&&l.x2==x2&&l.y2==y1){ l.y2=y2; continue; } }
+                out.push_back({x1,y1,x2,y2}); }
+        }
+        return norm(out);
+    }
+    if(op==20 || op==22){ // GROW / SIZE(positive)
+        auto g=grow_boxes(a,dist);
+        // canonicalize via OR with empty
+        op=1; /* fallthrough to OR */ 
+        std::vector<int64_t> xv, yv; xv.reserve(g.size()*2); yv.reserve(g.size()*2);
+        for(auto &r:g){xv.push_back(r.x1);xv.push_back(r.x2);yv.push_back(r.y1);yv.push_back(r.y2);} 
+        xv=uniqv(std::move(xv)); yv=uniqv(std::move(yv)); std::vector<RBox> out;
+        if(xv.size()<2||yv.size()<2) return out;
+        for(size_t i=0;i+1<xv.size();++i) for(size_t j=0;j+1<yv.size();++j){
+            if(covered(g,xv[i],yv[j])){ int64_t x1=xv[i],x2=xv[i+1],y1=yv[j],y2=yv[j+1];
+                if(!out.empty()){ auto &l=out.back(); if(l.x1==x1&&l.x2==x2&&l.y2==y1){ l.y2=y2; continue; } }
+                out.push_back({x1,y1,x2,y2}); }
+        }
+        return norm(out);
+    }
+    if(op==21){ // SHRINK
+        auto g=grow_boxes(a,-dist);
+        std::vector<int64_t> xv, yv; xv.reserve(g.size()*2); yv.reserve(g.size()*2);
+        for(auto &r:g){xv.push_back(r.x1);xv.push_back(r.x2);yv.push_back(r.y1);yv.push_back(r.y2);} 
+        xv=uniqv(std::move(xv)); yv=uniqv(std::move(yv)); std::vector<RBox> out;
+        if(xv.size()<2||yv.size()<2) return out;
+        for(size_t i=0;i+1<xv.size();++i) for(size_t j=0;j+1<yv.size();++j){
+            if(covered(g,xv[i],yv[j])){ int64_t x1=xv[i],x2=xv[i+1],y1=yv[j],y2=yv[j+1];
+                if(!out.empty()){ auto &l=out.back(); if(l.x1==x1&&l.x2==x2&&l.y2==y1){ l.y2=y2; continue; } }
+                out.push_back({x1,y1,x2,y2}); }
+        }
+        return norm(out);
+    }
+    std::vector<int64_t> xv, yv; xv.reserve((a.size()+b.size())*2); yv.reserve((a.size()+b.size())*2);
+    for(auto &r:a){xv.push_back(r.x1);xv.push_back(r.x2);yv.push_back(r.y1);yv.push_back(r.y2);} 
+    for(auto &r:b){xv.push_back(r.x1);xv.push_back(r.x2);yv.push_back(r.y1);yv.push_back(r.y2);} 
+    xv=uniqv(std::move(xv)); yv=uniqv(std::move(yv)); std::vector<RBox> out;
+    if(xv.size()<2||yv.size()<2) return out;
+    for(size_t i=0;i+1<xv.size();++i){
+        for(size_t j=0;j+1<yv.size();++j){
+            bool pa=covered(a,xv[i],yv[j]), pb=covered(b,xv[i],yv[j]), keep=false;
+            switch(op){case 0: keep=pa&&pb; break; case 1: keep=pa||pb; break; case 2: keep=pa&&!pb; break; default: keep=(pa!=pb); break;}
+            if(!keep) continue;
+            int64_t x1=xv[i],x2=xv[i+1],y1=yv[j],y2=yv[j+1];
+            if(!out.empty()){ auto &l=out.back(); if(l.x1==x1&&l.x2==x2&&l.y2==y1){ l.y2=y2; continue; } }
+            out.push_back({x1,y1,x2,y2});
+        }
+    }
+    return norm(out);
+}
+static int64_t area_sum(const std::vector<RBox>& r){ int64_t s=0; for(auto &b:r) if(okb(b)) s+=(b.x2-b.x1)*(b.y2-b.y1); return s; }
+static int op_code(const char* s){
+    if(!s) return -1;
+    if(!strcmp(s,"AND")||!strcmp(s,"and")||!strcmp(s,"*")||!strcmp(s,"AND2")||!strcmp(s,"and2")) return 0;
+    if(!strcmp(s,"OR")||!strcmp(s,"or")||!strcmp(s,"+")||!strcmp(s,"PLUS")||!strcmp(s,"plus")||!strcmp(s,"JOIN")||!strcmp(s,"join")||!strcmp(s,"|")||!strcmp(s,"OR2")||!strcmp(s,"or2")) return 1;
+    if(!strcmp(s,"NOT")||!strcmp(s,"not")||!strcmp(s,"-")||!strcmp(s,"MINUS")||!strcmp(s,"minus")||!strcmp(s,"ANDNOT")||!strcmp(s,"andnot")) return 2;
+    if(!strcmp(s,"XOR")||!strcmp(s,"xor")||!strcmp(s,"^")) return 3;
+    if(!strcmp(s,"COPY")||!strcmp(s,"copy")) return 10;
+    if(!strcmp(s,"EXTENT")||!strcmp(s,"extent")) return 11;
+    if(!strcmp(s,"GROW")||!strcmp(s,"grow")) return 20;
+    if(!strcmp(s,"SHRINK")||!strcmp(s,"shrink")) return 21;
+    if(!strcmp(s,"SIZE")||!strcmp(s,"size")) return 22;
+    if(!strcmp(s,"MERGE")||!strcmp(s,"merge")||!strcmp(s,"SELFOR")||!strcmp(s,"selfor")) return 23;
+    if(!strcmp(s,"INTERACT")||!strcmp(s,"interact")) return 30;
+    if(!strcmp(s,"NOT_INTERACT")||!strcmp(s,"not_interact")) return 31;
+    if(!strcmp(s,"INSIDE")||!strcmp(s,"inside")) return 32;
+    if(!strcmp(s,"NOT_INSIDE")||!strcmp(s,"not_inside")) return 33;
+    if(!strcmp(s,"OUTSIDE")||!strcmp(s,"outside")) return 34;
+    if(!strcmp(s,"NOT_OUTSIDE")||!strcmp(s,"not_outside")) return 35;
+    if(!strcmp(s,"TOUCH")||!strcmp(s,"touch")) return 36;
+    if(!strcmp(s,"NOT_TOUCH")||!strcmp(s,"not_touch")) return 37;
+    if(!strcmp(s,"CUT")||!strcmp(s,"cut")) return 38;
+    if(!strcmp(s,"NOT_CUT")||!strcmp(s,"not_cut")) return 39;
+    if(!strcmp(s,"DISJOINT")||!strcmp(s,"disjoint")) return 40;
+    if(!strcmp(s,"NOT_DISJOINT")||!strcmp(s,"not_disjoint")) return 41;
+    if(!strcmp(s,"EQUAL")||!strcmp(s,"equal")) return 42;
+    if(!strcmp(s,"NOT_EQUAL")||!strcmp(s,"not_equal")) return 43;
+    if(!strcmp(s,"CONTAINS")||!strcmp(s,"contains")) return 44;
+    if(!strcmp(s,"NOT_CONTAINS")||!strcmp(s,"not_contains")) return 45;
+    if(!strcmp(s,"COVERS")||!strcmp(s,"covers")) return 46;
+    if(!strcmp(s,"NOT_COVERS")||!strcmp(s,"not_covers")) return 47;
+    if(!strcmp(s,"COVEREDBY")||!strcmp(s,"coveredby")) return 48;
+    if(!strcmp(s,"NOT_COVEREDBY")||!strcmp(s,"not_coveredby")) return 49;
+    if(!strcmp(s,"OVERLAPS")||!strcmp(s,"overlaps")) return 50;
+    if(!strcmp(s,"NOT_OVERLAPS")||!strcmp(s,"not_overlaps")) return 51;
+    if(!strcmp(s,"INSIDE_EDGE")||!strcmp(s,"inside_edge")) return 60;
+    if(!strcmp(s,"NOT_INSIDE_EDGE")||!strcmp(s,"not_inside_edge")) return 61;
+    if(!strcmp(s,"OUTSIDE_EDGE")||!strcmp(s,"outside_edge")) return 62;
+    if(!strcmp(s,"NOT_OUTSIDE_EDGE")||!strcmp(s,"not_outside_edge")) return 63;
+    if(!strcmp(s,"COINCIDENT_INSIDE_EDGE")||!strcmp(s,"coincident_inside_edge")) return 64;
+    if(!strcmp(s,"NOT_COINCIDENT_INSIDE_EDGE")||!strcmp(s,"not_coincident_inside_edge")) return 65;
+    if(!strcmp(s,"COINCIDENT_OUTSIDE_EDGE")||!strcmp(s,"coincident_outside_edge")) return 66;
+    if(!strcmp(s,"NOT_COINCIDENT_OUTSIDE_EDGE")||!strcmp(s,"not_coincident_outside_edge")) return 67;
+    return -1;
+}
+static const char* op_name(int op){ return op==0?"AND":op==1?"OR":op==2?"NOT":"XOR"; }
+
+struct Engine {
+    LdbFile* f=nullptr; int la=0,da=0,lb=0,db=0,op=0,outl=0,outd=0;
+    int64_t dist=0;
+    std::map<std::string,std::vector<RBox>> locA, locB;
+    std::map<std::string,std::vector<LdbInstance>> inst;
+    std::set<std::string> hasPoly; // cells with non-rectilinear/unsupported polys on target layers
+
+    static std::vector<RBox> collect_local(LdbCell& c,int layer,int dt){
+        std::vector<RBox> out;
+        const std::vector<LdbBoxElem>* boxes = &c.boxes;
+        std::vector<LdbBoxElem> decoded;
+        if(boxes->empty() && (!c.boxes_compact.empty() || c.boxes_on_disk)){ decoded = ldb_load_boxes_on_demand(c); boxes = &decoded; }
+        for(auto &b: *boxes) if(b.kind<=2 && b.layer==layer && b.datatype==dt) out.push_back(RBox{b.x1,b.y1,b.x2,b.y2});
+        for(auto &p: c.polys) if(p.layer==layer && p.datatype==dt && p.kind==0 && (p.pts.size()==4||p.pts.size()==5)){
+            // axis-aligned rectangle polygon
+            int64_t mnx=p.pts[0].x,mxx=p.pts[0].x,mny=p.pts[0].y,mxy=p.pts[0].y;
+            for(auto &pt:p.pts){mnx=std::min(mnx,pt.x);mxx=std::max(mxx,pt.x);mny=std::min(mny,pt.y);mxy=std::max(mxy,pt.y);} 
+            bool axis=true; for(auto &pt:p.pts){ if(!(pt.x==mnx||pt.x==mxx) || !(pt.y==mny||pt.y==mxy)) {axis=false; break;} }
+            if(axis) out.push_back(RBox{mnx,mny,mxx,mxy});
+        }
+        return norm(out);
+    }
+    static bool cell_has_nonrect_poly(LdbCell& c,int layer,int dt){
+        for(auto &p: c.polys) if(p.layer==layer && p.datatype==dt){
+            if(p.kind==1) return true; // path
+            if(p.pts.size()<4) return true;
+            int64_t mnx=p.pts[0].x,mxx=p.pts[0].x,mny=p.pts[0].y,mxy=p.pts[0].y;
+            for(auto &pt:p.pts){mnx=std::min(mnx,pt.x);mxx=std::max(mxx,pt.x);mny=std::min(mny,pt.y);mxy=std::max(mxy,pt.y);} 
+            bool axis=true; for(auto &pt:p.pts){ if(!(pt.x==mnx||pt.x==mxx) || !(pt.y==mny||pt.y==mxy)) {axis=false; break;} }
+            if(!axis) return true;
+        }
+        return false;
+    }
+    void build(){
+        for(auto &c: f->cells){
+            locA[c.name]=collect_local(c,la,da); locB[c.name]=collect_local(c,lb,db); inst[c.name]=c.instances;
+            if(cell_has_nonrect_poly(c,la,da) || cell_has_nonrect_poly(c,lb,db)) hasPoly.insert(c.name);
+        }
+    }
+    std::vector<RBox> xform(const std::vector<RBox>& in, const LdbTransform& tr, int64_t ox,int64_t oy){
+        std::vector<RBox> out; out.reserve(in.size());
+        for(auto &b:in){
+            double ptsx[4]={(double)b.x1,(double)b.x2,(double)b.x2,(double)b.x1};
+            double ptsy[4]={(double)b.y1,(double)b.y1,(double)b.y2,(double)b.y2};
+            for(int i=0;i<4;i++){
+                double px=ptsx[i]*tr.mag, py=ptsy[i]*tr.mag;
+                if(tr.mirror_x) py = -py;
+                double a = tr.angle_deg*M_PI/180.0;
+                double rx = px*std::cos(a) - py*std::sin(a);
+                double ry = px*std::sin(a) + py*std::cos(a);
+                ptsx[i]=rx+ox; ptsy[i]=ry+oy;
+            }
+            double mnx=ptsx[0],mxx=ptsx[0],mny=ptsy[0],mxy=ptsy[0];
+            for(int i=1;i<4;i++){mnx=std::min(mnx,ptsx[i]);mxx=std::max(mxx,ptsx[i]);mny=std::min(mny,ptsy[i]);mxy=std::max(mxy,ptsy[i]);}
+            out.push_back(RBox{(int64_t)std::llround(mnx),(int64_t)std::llround(mny),(int64_t)std::llround(mxx),(int64_t)std::llround(mxy)});
+        }
+        return norm(out);
+    }
+    std::map<std::string,std::vector<RBox>> flatMemoA, flatMemoB;
+    size_t flatBoxBudget = 2000000; // safety: avoid runaway flatten on huge hierarchies
+    bool flattenOverflow=false;
+    std::vector<RBox> flatten(const std::string& cname,bool A,std::set<std::string>& visiting){
+        auto &memo = A?flatMemoA:flatMemoB;
+        auto im=memo.find(cname); if(im!=memo.end()) return im->second;
+        std::vector<RBox> out; auto itc=f->cell_index.find(cname); if(itc==f->cell_index.end()) return out;
+        if(visiting.count(cname)) return out; visiting.insert(cname);
+        auto &loc = A?locA[cname]:locB[cname]; out.insert(out.end(),loc.begin(),loc.end());
+        auto iti=inst.find(cname);
+        if(iti!=inst.end()) for(auto &in: iti->second){
+            std::set<std::string> v2=visiting; auto child=flatten(in.ref_name,A,v2);
+            int64_t cols=std::max<int64_t>(1,in.tr.cols), rows=std::max<int64_t>(1,in.tr.rows);
+            for(int64_t r=0;r<rows;++r) for(int64_t k=0;k<cols;++k){
+                int64_t ox=in.tr.ox + k*in.tr.dx + r*in.tr.row_dx;
+                int64_t oy=in.tr.oy + k*in.tr.dy + r*in.tr.row_dy;
+                auto tb=xform(child,in.tr,ox,oy); out.insert(out.end(),tb.begin(),tb.end());
+                if(out.size() > flatBoxBudget) { flattenOverflow=true; visiting.erase(cname); out.clear(); memo[cname]=out; return out; }
+            }
+        }
+        visiting.erase(cname);
+        if(out.size() <= flatBoxBudget) out = norm(out);
+        memo[cname]=out;
+        return out;
+    }
+
+    std::map<std::string,std::pair<RBox,bool>> bboxMemoA, bboxMemoB;
+    // Cheap bbox-only flatten (no box materialization) for I0/I1/I2 placement decision.
+    bool bbox_flat(const std::string& cname,bool A,std::set<std::string>& visiting, RBox &out, bool &has){
+        has=false;
+        auto &memo = A?bboxMemoA:bboxMemoB;
+        auto im=memo.find(cname);
+        if(im!=memo.end()){ out=im->second.first; has=im->second.second; return has; }
+        auto itc=f->cell_index.find(cname); if(itc==f->cell_index.end()) { memo[cname]={out,false}; return false; }
+        if(visiting.count(cname)) return false; visiting.insert(cname);
+        auto &loc = A?locA[cname]:locB[cname];
+        RBox b; if(bbox_of(loc,b)){ if(!has){out=b;has=true;} else {out.x1=std::min(out.x1,b.x1); out.y1=std::min(out.y1,b.y1); out.x2=std::max(out.x2,b.x2); out.y2=std::max(out.y2,b.y2);} }
+        auto iti=inst.find(cname);
+        if(iti!=inst.end()) for(auto &in: iti->second){
+            std::set<std::string> v2=visiting; RBox cb; bool ch=false; bbox_flat(in.ref_name,A,v2,cb,ch);
+            if(!ch) continue;
+            int64_t cols=std::max<int64_t>(1,in.tr.cols), rows=std::max<int64_t>(1,in.tr.rows);
+            auto add_corner=[&](int64_t k,int64_t r){
+                int64_t ox=in.tr.ox + k*in.tr.dx + r*in.tr.row_dx;
+                int64_t oy=in.tr.oy + k*in.tr.dy + r*in.tr.row_dy;
+                auto tb=xform(std::vector<RBox>{cb}, in.tr, ox, oy);
+                if(!tb.empty()){ auto &bb=tb[0]; if(!has){out=bb;has=true;} else {out.x1=std::min(out.x1,bb.x1); out.y1=std::min(out.y1,bb.y1); out.x2=std::max(out.x2,bb.x2); out.y2=std::max(out.y2,bb.y2);} }
+            };
+            add_corner(0,0); if(cols>1) add_corner(cols-1,0); if(rows>1) add_corner(0,rows-1); if(cols>1&&rows>1) add_corner(cols-1,rows-1);
+        }
+        visiting.erase(cname);
+        memo[cname]={out,has};
+        return has;
+    }
+
+    static bool bbox_of(const std::vector<RBox>& r, RBox &o){
+        bool any=false; for(auto &b:r){ if(!okb(b)) continue; if(!any){o=b;any=true;} else {o.x1=std::min(o.x1,b.x1); o.y1=std::min(o.y1,b.y1); o.x2=std::max(o.x2,b.x2); o.y2=std::max(o.y2,b.y2);} } return any;
+    }
+    static bool overlap(const RBox& a,const RBox& b){ return a.x1<b.x2 && b.x1<a.x2 && a.y1<b.y2 && b.y1<a.y2; }
+
+
+
+    // Conservative I0 test: can we compose R(c)=Rloc(c) union/compose placed R(child)?
+    // Safe when no transformed child contribution bbox overlaps any other child contribution bbox
+    // and none overlaps the local contribution bbox (for the given op).
+    bool can_compose(const std::string& cname, std::map<std::string,bool>& memo){
+        auto im=memo.find(cname); if(im!=memo.end()) return im->second;
+        if(op==11){ memo[cname]=false; return false; } // EXTENT is global
+        if(op==20||op==21||op==22){ memo[cname]=false; return false; } // GROW/SHRINK/SIZE need clearance proof
+        auto iti=inst.find(cname);
+        if(iti==inst.end() || iti->second.empty()){ memo[cname]=true; return true; }
+        if(op==10){ memo[cname]=true; return true; } // COPY distributes over union/placement
+        if(op==1){ memo[cname]=true; return true; } // OR/UNION distributes in cell coord (NxM), I0/I1/I2 not needed
+        std::vector<RBox> bbs;
+        RBox ba,bb,bl;
+        bool hasL=false;
+        bool ha=bbox_of(locA[cname],ba), hb=bbox_of(locB[cname],bb);
+        if(ha&&hb){ bl=RBox{std::min(ba.x1,bb.x1),std::min(ba.y1,bb.y1),std::max(ba.x2,bb.x2),std::max(ba.y2,bb.y2)}; hasL=true; }
+        else if(ha){ bl=ba; hasL=true; } else if(hb){ bl=bb; hasL=true; }
+        if(hasL) bbs.push_back(bl);
+        for(auto &in: iti->second){
+            RBox bba,bbb,bbj; bool ha2=false,hb2=false;
+            { std::set<std::string> v1,v2; bbox_flat(in.ref_name,true,v1,bba,ha2); bbox_flat(in.ref_name,false,v2,bbb,hb2); }
+            bool hasJ=false;
+            if(ha2&&hb2){ bbj=RBox{std::min(bba.x1,bbb.x1),std::min(bba.y1,bbb.y1),std::max(bba.x2,bbb.x2),std::max(bba.y2,bbb.y2)}; hasJ=true; }
+            else if(ha2){ bbj=bba; hasJ=true; } else if(hb2){ bbj=bbb; hasJ=true; }
+            if(hasJ){
+                int64_t cols=std::max<int64_t>(1,in.tr.cols), rows=std::max<int64_t>(1,in.tr.rows);
+                for(int64_t r=0;r<rows;++r) for(int64_t k=0;k<cols;++k){
+                    int64_t ox=in.tr.ox + k*in.tr.dx + r*in.tr.row_dx;
+                    int64_t oy=in.tr.oy + k*in.tr.dy + r*in.tr.row_dy;
+                    auto tb=xform(std::vector<RBox>{bbj}, in.tr, ox, oy);
+                    if(!tb.empty()) bbs.push_back(tb[0]);
+                }
+            }
+            if(!can_compose(in.ref_name,memo)) { memo[cname]=false; return false; }
+        }
+        {
+            std::vector<size_t> ord(bbs.size()); for(size_t i=0;i<bbs.size();++i) ord[i]=i;
+            std::sort(ord.begin(), ord.end(), [&](size_t a,size_t b){ return bbs[a].x1 < bbs[b].x1; });
+            bool anyOv=false;
+            for(size_t ii=0; ii<ord.size() && !anyOv; ++ii){
+                size_t i=ord[ii];
+                for(size_t jj=ii+1; jj<ord.size(); ++jj){
+                    size_t j=ord[jj];
+                    if(bbs[j].x1 >= bbs[i].x2) break;
+                    if(overlap(bbs[i], bbs[j])){ anyOv=true; break; }
+                }
+            }
+            if(anyOv){ memo[cname]=false; return false; }
+        }
+        memo[cname]=true; return true;
+    }
+
+    // Build hierarchical result: returns cell name in output model.
+    // Minimal promotion (HPLAN §3.4 / objective): keep I0 child placements as
+    // references; materialize only I1/I2 interacting placements into local geometry.
+    std::string emit_cell(const std::string& cname, LdbFile& out, std::map<std::string,std::string>& nameMap,
+                          std::map<std::string,bool>& compMemo, uint64_t &cellsOut, uint64_t &cellsFlat){
+        auto itn=nameMap.find(cname); if(itn!=nameMap.end()) return itn->second;
+        std::string outName = "R_" + cname;
+        nameMap[cname]=outName;
+        bool compose = can_compose(cname, compMemo);
+        LdbCell oc; oc.name = outName;
+
+        auto push_boxe = [&](const RBox& b){
+            LdbBoxElem e; e.layer=outl; e.datatype=outd; e.kind=2; e.x1=b.x1; e.y1=b.y1; e.x2=b.x2; e.y2=b.y2; oc.boxes.push_back(e);
+        };
+
+        if(compose){
+            auto rloc = boolop(locA[cname], locB[cname], op, dist);
+            for(auto &b:rloc) push_boxe(b);
+            auto iti=inst.find(cname);
+            if(iti!=inst.end()) for(auto &in: iti->second){
+                std::string childOut = emit_cell(in.ref_name, out, nameMap, compMemo, cellsOut, cellsFlat);
+                LdbInstance oi = in; oi.ref_name = childOut; oi.name.clear(); oi.props.clear(); oi.propv.clear();
+                oc.instances.push_back(std::move(oi));
+            }
+            cellsOut++;
+            out.cell_index[oc.name]=out.cells.size();
+            out.cells.push_back(std::move(oc));
+            return outName;
+        }
+
+        // Not fully composable: minimal promotion (layerwise MxN).
+        // Pass 1: bbox-only I0/I1/I2 classification (no box flatten).
+        auto rloc = boolop(locA[cname], locB[cname], op, dist);
+        RBox lbb; bool hasL=bbox_of(rloc,lbb);
+        auto iti=inst.find(cname);
+        if(iti!=inst.end() && !iti->second.empty()){
+            struct P2 { RBox bb; bool hasBB=false; bool disjointAll=true; std::vector<RBox> r; };
+            std::vector<P2> ps; ps.resize(iti->second.size());
+            for(size_t i=0;i<iti->second.size();++i){
+                auto &in = iti->second[i];
+                RBox bba,bbb,bbj; bool ha2=false,hb2=false,hasJ=false;
+                { std::set<std::string> v1,v2; bbox_flat(in.ref_name,true,v1,bba,ha2); bbox_flat(in.ref_name,false,v2,bbb,hb2); }
+                if(ha2&&hb2){ bbj=RBox{std::min(bba.x1,bbb.x1),std::min(bba.y1,bbb.y1),std::max(bba.x2,bbb.x2),std::max(bba.y2,bbb.y2)}; hasJ=true; }
+                else if(ha2){ bbj=bba; hasJ=true; } else if(hb2){ bbj=bbb; hasJ=true; }
+                if(hasJ){
+                    int64_t cols=std::max<int64_t>(1,in.tr.cols), rows=std::max<int64_t>(1,in.tr.rows);
+                    RBox ubb; bool uhas=false;
+                    auto add_corner=[&](int64_t kk,int64_t rr){
+                        int64_t ox=in.tr.ox + kk*in.tr.dx + rr*in.tr.row_dx;
+                        int64_t oy=in.tr.oy + kk*in.tr.dy + rr*in.tr.row_dy;
+                        auto tb=xform(std::vector<RBox>{bbj}, in.tr, ox, oy);
+                        if(!tb.empty()){ auto &bbt=tb[0]; if(!uhas){ubb=bbt;uhas=true;} else {ubb.x1=std::min(ubb.x1,bbt.x1); ubb.y1=std::min(ubb.y1,bbt.y1); ubb.x2=std::max(ubb.x2,bbt.x2); ubb.y2=std::max(ubb.y2,bbt.y2);} }
+                    };
+                    add_corner(0,0); if(cols>1) add_corner(cols-1,0); if(rows>1) add_corner(0,rows-1); if(cols>1&&rows>1) add_corner(cols-1,rows-1);
+                    if(uhas){ ps[i].bb=ubb; ps[i].hasBB=true; }
+                }
+                if(hasL && ps[i].hasBB && overlap(lbb,ps[i].bb)) ps[i].disjointAll=false;
+            }
+            {
+            std::vector<size_t> ord(ps.size()); for(size_t i=0;i<ps.size();++i) ord[i]=i;
+            std::sort(ord.begin(), ord.end(), [&](size_t a,size_t b){ return ps[a].hasBB && (!ps[b].hasBB || ps[a].bb.x1 < ps[b].bb.x1); });
+            for(size_t ii=0; ii<ord.size(); ++ii){
+                size_t i=ord[ii]; if(!ps[i].hasBB) continue;
+                for(size_t jj=ii+1; jj<ord.size(); ++jj){
+                    size_t j=ord[jj]; if(!ps[j].hasBB) continue;
+                    if(ps[j].bb.x1 >= ps[i].bb.x2) break;
+                    if(overlap(ps[i].bb, ps[j].bb)){ ps[i].disjointAll=false; ps[j].disjointAll=false; }
+                }
+            }
+        }
+            bool anyI0=false, anyPromoted=false;
+            for(size_t i=0;i<ps.size();++i){ if(ps[i].disjointAll) anyI0=true; else anyPromoted=true; }
+
+            auto compute_pi = [&](size_t i){
+                auto &in = iti->second[i];
+                std::set<std::string> v1,v2; auto cA=flatten(in.ref_name,true,v1); auto cB=flatten(in.ref_name,false,v2);
+                int64_t cols=std::max<int64_t>(1,in.tr.cols), rows=std::max<int64_t>(1,in.tr.rows);
+                std::vector<RBox> aT,bT;
+                for(int64_t rr=0;rr<rows;++rr) for(int64_t kk=0;kk<cols;++kk){
+                    int64_t ox=in.tr.ox + kk*in.tr.dx + rr*in.tr.row_dx;
+                    int64_t oy=in.tr.oy + kk*in.tr.dy + rr*in.tr.row_dy;
+                    auto aa=xform(cA,in.tr,ox,oy); auto bb2=xform(cB,in.tr,ox,oy);
+                    aT.insert(aT.end(),aa.begin(),aa.end()); bT.insert(bT.end(),bb2.begin(),bb2.end());
+                }
+                ps[i].r = boolop(aT,bT,op,dist);
+            };
+
+            if(anyI0){
+                // Keep I0 refs (disjoint, layerwise). Promote only I1/I2.
+                for(auto &b:rloc) push_boxe(b);
+                for(size_t i=0;i<iti->second.size();++i){
+                    auto &in = iti->second[i];
+                    if(ps[i].disjointAll){
+                        std::string childOut = emit_cell(in.ref_name, out, nameMap, compMemo, cellsOut, cellsFlat);
+                        LdbInstance oi = in; oi.ref_name = childOut; oi.name.clear(); oi.props.clear(); oi.propv.clear();
+                        oc.instances.push_back(std::move(oi));
+                    } else {
+                        compute_pi(i);
+                        for(auto &b:ps[i].r) push_boxe(b);
+                        cellsFlat++;
+                    }
+                }
+                cellsOut++;
+                out.cell_index[oc.name]=out.cells.size();
+                out.cells.push_back(std::move(oc));
+                return outName;
+            }
+            // no I0 refs possible (all promoted) - fall through to full flatten for correctness
+        }
+
+        // Fallback: full flatten of this subtree (correctness)
+        std::set<std::string> v1,v2; auto A=flatten(cname,true,v1); auto B=flatten(cname,false,v2);
+        auto Rfull=boolop(A,B,op,dist);
+        for(auto &b:Rfull) push_boxe(b);
+        cellsOut++; cellsFlat++;
+        out.cell_index[oc.name]=out.cells.size();
+        out.cells.push_back(std::move(oc));
+        return outName;
+    }
+};
+
+static void usage(){
+    fprintf(stderr,"usage: db_hierbool <in.oas> <out.oas> <op:AND|OR|NOT|XOR> <A.layer:A.dt> <B.layer:B.dt> <OUT.layer:OUT.dt>\n");
+    fprintf(stderr,"  Correctness-first hierarchical boolean. Emits flat-correct result OASIS; reports hierarchy stats.\n");
+    fprintf(stderr,"  ALL-ANGLE non-rectilinear polygons/paths on target layers are rejected (accuracy guard).\n");
+}
+
+static bool parse_ld(const char* s,int &l,int &d){ return std::sscanf(s,"%d:%d",&l,&d)==2; }
+
+
+
+extern "C" int ldb_hierop_file(const char* in, const char* outp, const char* op_s,
+                                 int la,int da,int lb,int db,int outl,int outd, int64_t dist,
+                                 char* errbuf, size_t errbuf_sz){ LDB_API_TRY
+    if(errbuf && errbuf_sz) errbuf[0]='\0';
+    int op=op_code(op_s); if(op<0){ if(errbuf) snprintf(errbuf,errbuf_sz,"bad op"); return -2; }
+    ldb_file_t* fh=ldb_open(in,errbuf,errbuf_sz); if(!fh) return -1;
+    auto* f=(LdbFile*)fh;
+    Engine E; E.f=f; E.la=la; E.da=da; E.lb=lb; E.db=db; E.op=op; E.outl=outl; E.outd=outd; E.dist=dist; E.build();
+    fprintf(stderr,"[hierbool] build done cells=%zu\n", f->cells.size());
+    if(!E.hasPoly.empty()){
+        if(errbuf) snprintf(errbuf,errbuf_sz,"non-rectilinear/all-angle polygon/path geometry present on target layers in %zu cells; refusing to approximate (accuracy guard)", E.hasPoly.size());
+        ldb_close(fh); return 3;
+    }
+    std::string top = f->cells.empty()?"TOP":f->cells.back().name;
+    LdbFile out; out.format=2; out.dbu_per_micron = f->dbu_per_micron>0?f->dbu_per_micron:1000.0;
+    std::map<std::string,std::string> nameMap; std::map<std::string,bool> compMemo;
+    uint64_t cellsOut=0,cellsFlat=0;
+    fprintf(stderr,"[hierbool] emit start top=%s\n", top.c_str());
+    std::string outTop = E.emit_cell(top, out, nameMap, compMemo, cellsOut, cellsFlat);
+    fprintf(stderr,"[hierbool] emit done cellsOut=%llu cellsFlat=%llu overflow=%d\n", (unsigned long long)cellsOut,(unsigned long long)cellsFlat,(int)E.flattenOverflow);
+    fprintf(stderr,"[hierbool] write %s\n", outp);
+    if(!out.cells.empty() && out.cells.back().name != outTop){
+        for(size_t i=0;i<out.cells.size();++i) if(out.cells[i].name==outTop){ auto tmp=out.cells[i]; out.cells.erase(out.cells.begin()+i); out.cells.push_back(tmp); break; }
+        out.cell_index.clear(); for(size_t i=0;i<out.cells.size();++i) out.cell_index[out.cells[i].name]=i;
+    }
+    ldb_oasis_write_opts_t wo; ldb_oasis_write_opts_default(&wo);
+    int rc = ldb_write_oasis_opts((ldb_file_t*)&out, outp, &wo, errbuf, errbuf_sz);
+    if(rc!=0){ ldb_close(fh); return -1; }
+    // XOR verification: skip full flatten when hierarchical emission was fully composed
+    // (I0 keep-ref / disjoint-union construction is exact by bbox-disjointness proof).
+    // When fallback flattening was used (cellsFlat>0), verify by flattening both sides.
+    if(E.flattenOverflow){ if(errbuf) snprintf(errbuf,errbuf_sz,"hierbool flatten overflow (design too large for fallback flatten); hierarchical compose required"); ldb_close(fh); return 5; }
+    if(cellsFlat>0){
+        std::set<std::string> v1,v2; auto A=E.flatten(top,true,v1); auto B=E.flatten(top,false,v2);
+        if(E.flattenOverflow){ if(errbuf) snprintf(errbuf,errbuf_sz,"hierbool flatten overflow during XOR check"); ldb_close(fh); return 5; }
+        auto Rflat=boolop(A,B,op,E.dist);
+        std::set<std::string> v3; Engine Eo; Eo.f=&out; Eo.la=outl; Eo.da=outd; Eo.lb=outl; Eo.db=outd; Eo.op=1; Eo.outl=outl; Eo.outd=outd; Eo.dist=0; Eo.build();
+        auto Rout = Eo.flatten(outTop,true,v3);
+        if(Eo.flattenOverflow){ if(errbuf) snprintf(errbuf,errbuf_sz,"hierbool flatten overflow during XOR check (out)"); ldb_close(fh); return 5; }
+        auto xorv = boolop(Rflat,Rout,3,0);
+        if(area_sum(xorv)!=0){ if(errbuf) snprintf(errbuf,errbuf_sz,"hierbool xor_vs_flat nonzero"); ldb_close(fh); return 4; }
+    }
+    ldb_close(fh); return 0;
+ LDB_API_CATCH_EB(-1, errbuf, errbuf_sz) }
+
+extern "C" int ldb_hierbool_file(const char* in, const char* outp, const char* op_s,
+                                 int la,int da,int lb,int db,int outl,int outd,
+                                 char* errbuf, size_t errbuf_sz){
+    return ldb_hierop_file(in,outp,op_s,la,da,lb,db,outl,outd,0,errbuf,errbuf_sz);
+}

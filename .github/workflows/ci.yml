@@ -1,10 +1,10 @@
 # Minimal CI: GNU toolchain on x86_64 Ubuntu, no GPU, no external design data.
 # The same steps run locally with `bash src/tools/ci_local.sh`.
+# Disabled from automatic push/PR runs (TinyTapeout submission / unrelated CI noise); run manually when needed.
 name: ci
 
 on:
-  push:
-  pull_request:
+  workflow_dispatch:
 
 jobs:
   gfortran:

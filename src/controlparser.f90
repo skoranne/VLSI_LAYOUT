@@ -60,6 +60,9 @@ module ControlModule
   end type DagEffLast
   type(DagEffLast), allocatable, save :: dag_eff(:)
   integer, save :: ctr_run_serial = 0     !> ParseControlFile calls in this process (spill names)
+  type(Layer), pointer, save :: hook_collect_layer => null()
+  integer, save :: hook_collect_layer_id = -1
+  integer, save :: hook_collect_datatype = -1
   public :: ParseControlFile, GetLayerFromDBName
   integer, parameter :: PARSE_OK = 0
   integer, parameter :: PARSE_ERR_SYNTAX = 1
@@ -67,6 +70,23 @@ module ControlModule
   !> default at-rest entropy budget (GB of FOR payload kept computable); < 0 = tier off
   real(kind=8), parameter :: K_ENTROPY_BUDGET_GB_DEFAULT = 2.0d0
 contains
+
+  subroutine hier_hook_box_cb(ud, cell, layer_num, datatype, element_kind, x1, y1, x2, y2) bind(C)
+    use iso_c_binding, only: c_ptr, c_int, c_int64_t
+    type(c_ptr), value        :: ud
+    type(c_ptr), value        :: cell
+    integer(c_int), value     :: layer_num, datatype, element_kind
+    integer(c_int64_t), value :: x1, y1, x2, y2
+    associate(unused_ud => ud); end associate
+    associate(unused_cell => cell); end associate
+    associate(unused_ek => element_kind); end associate
+    if (.not. associated(hook_collect_layer)) return
+    if (hook_collect_layer_id >= 0 .and. int(layer_num) /= hook_collect_layer_id) return
+    if (hook_collect_datatype >= 0 .and. int(datatype) /= hook_collect_datatype) return
+    if (x1 == x2 .or. y1 == y2) return
+    call push_box(Box(int(x1,kind=K_COORDINATE_KIND), int(y1,kind=K_COORDINATE_KIND), &
+                      int(x2,kind=K_COORDINATE_KIND), int(y2,kind=K_COORDINATE_KIND)), hook_collect_layer)
+  end subroutine hier_hook_box_cb
 
   subroutine LoadDesignFileByExt(load_design, MAX_LAYERS, filter_ht, filter_prefix)
     type(Design), intent(inout) :: load_design
@@ -1499,6 +1519,114 @@ contains
                end if
              end block
              cycle read_loop
+          else if( trim(rest(1:pos-1)) == 'hierplan' ) then
+             !> exec hierplan dA:layer dB:layer  (Fortran PNUM/DE-9IM placement-induction plan)
+             block
+               character(len=256) :: a_ref, b_ref
+               integer :: p1, dba, dbb
+               type(Layer) :: la, lb
+               type(UnionFind) :: ufa
+               integer(int64) :: ia, ib, na, nb, nr, r
+               integer(int64), allocatable :: rootIdx(:)
+               type(Box), allocatable :: compBb(:), plc(:)
+               logical, allocatable :: compHas(:)
+               integer :: nI0,nI1,nI2,nKeep,nProm
+               rest = adjustl(rest(pos+1:))
+               p1 = index(rest, ' ')
+               if (p1 <= 0) then
+                  write(*,*) 'ERROR: hierplan usage: exec hierplan dbA:layer dbB:layer'
+               else
+                  a_ref = trim(rest(1:p1-1))
+                  b_ref = trim(adjustl(rest(p1+1:)))
+                  call GetLayerFromDBName(trim(a_ref), ht, design_dbs, dba, la)
+                  call GetLayerFromDBName(trim(b_ref), ht, design_dbs, dbb, lb)
+                  na = la%n_used; nb = lb%n_used
+                  nr = 0
+                  if (na > 0) then
+                     call pnum_build_components(la%layer_boxes, na, ufa)
+                     allocate(rootIdx(na)); rootIdx=0_int64
+                     do ia=1,na
+                        r = pnum_of_box(ufa, ia)
+                        if (rootIdx(r)==0_int64) then; nr=nr+1_int64; rootIdx(r)=nr; end if
+                     end do
+                     allocate(compBb(nr), compHas(nr), plc(nr)); compHas=.false.
+                     do ia=1,na
+                        r = rootIdx(pnum_of_box(ufa, ia))
+                        if (.not. compHas(r)) then
+                           compBb(r)=la%layer_boxes(ia); compHas(r)=.true.
+                        else
+                           compBb(r)%x1=min(compBb(r)%x1,la%layer_boxes(ia)%x1)
+                           compBb(r)%y1=min(compBb(r)%y1,la%layer_boxes(ia)%y1)
+                           compBb(r)%x2=max(compBb(r)%x2,la%layer_boxes(ia)%x2)
+                           compBb(r)%y2=max(compBb(r)%y2,la%layer_boxes(ia)%y2)
+                        end if
+                     end do
+                     do ia=1,nr; plc(ia)=compBb(ia); end do
+                  else
+                     allocate(plc(0))
+                  end if
+                  block
+                    type(HierTopoDecision) :: dec, decs(1), outdec
+                    type(Box) :: lbb, bbB2
+                    type(Box), allocatable :: pboxes(:), sboxes(:)
+                    integer(int64) :: pi2, pj2, nP2, nS2
+                    logical :: hasA2, hasB2
+                    nI0=0; nI1=0; nI2=0; nKeep=0; nProm=0
+                    nP2 = nr
+                    hasA2 = na > 0; hasB2 = nb > 0
+                    if (hasA2 .and. hasB2) then
+                       lbb = la%layer_boxes(1)
+                       do pi2=2,na
+                          lbb%x1=min(lbb%x1,la%layer_boxes(pi2)%x1); lbb%y1=min(lbb%y1,la%layer_boxes(pi2)%y1)
+                          lbb%x2=max(lbb%x2,la%layer_boxes(pi2)%x2); lbb%y2=max(lbb%y2,la%layer_boxes(pi2)%y2)
+                       end do
+                       bbB2 = lb%layer_boxes(1)
+                       do pi2=2,nb
+                          bbB2%x1=min(bbB2%x1,lb%layer_boxes(pi2)%x1); bbB2%y1=min(bbB2%y1,lb%layer_boxes(pi2)%y1)
+                          bbB2%x2=max(bbB2%x2,lb%layer_boxes(pi2)%x2); bbB2%y2=max(bbB2%y2,lb%layer_boxes(pi2)%y2)
+                       end do
+                       pboxes = [Box(min(lbb%x1,bbB2%x1),min(lbb%y1,bbB2%y1),max(lbb%x2,bbB2%x2),max(lbb%y2,bbB2%y2))]
+                    else if (hasA2) then
+                       lbb = la%layer_boxes(1)
+                       do pi2=2,na
+                          lbb%x1=min(lbb%x1,la%layer_boxes(pi2)%x1); lbb%y1=min(lbb%y1,la%layer_boxes(pi2)%y1)
+                          lbb%x2=max(lbb%x2,la%layer_boxes(pi2)%x2); lbb%y2=max(lbb%y2,la%layer_boxes(pi2)%y2)
+                       end do
+                       pboxes = [lbb]
+                    else if (hasB2) then
+                       bbB2 = lb%layer_boxes(1)
+                       do pi2=2,nb
+                          bbB2%x1=min(bbB2%x1,lb%layer_boxes(pi2)%x1); bbB2%y1=min(bbB2%y1,lb%layer_boxes(pi2)%y1)
+                          bbB2%x2=max(bbB2%x2,lb%layer_boxes(pi2)%x2); bbB2%y2=max(bbB2%y2,lb%layer_boxes(pi2)%y2)
+                       end do
+                       pboxes = [bbB2]
+                    else
+                       allocate(pboxes(0))
+                    end if
+                    allocate(sboxes(max(0,nP2-1)))
+                    do pi2=1,nP2
+                       nS2=0
+                       do pj2=1,nP2
+                          if (pj2==pi2) cycle
+                          nS2=nS2+1; sboxes(nS2)=plc(pj2)
+                       end do
+                       call classify_placement_interaction(plc(pi2), pboxes, int(size(pboxes),int64), sboxes, nS2, dec)
+                       select case(dec%interaction)
+                       case(K_INTERACT_I0); nI0=nI0+1
+                       case(K_INTERACT_I1); nI1=nI1+1
+                       case(K_INTERACT_I2); nI2=nI2+1
+                       case default; nI0=nI0+1
+                       end select
+                       decs(1)=dec
+                       call minimal_promotion_decision(nP2>0, decs, 1_int64, outdec)
+                       if (outdec%preserve_hierarchy) then; nKeep=nKeep+1; else; nProm=nProm+1; end if
+                    end do
+                  end block
+                  write(*,'(A,I0,A,I0,A,I0,A,I0,A,I0)') 'INFO: hierplan PNUM_components=', nr, ' I0=', nI0, ' I1=', nI1, ' I2=', nI2, ' keep=', nKeep
+                  write(*,'(A,I0)') 'INFO: hierplan promote=', nProm
+               end if
+             end block
+             cycle read_loop
           else if( trim(rest(1:pos-1)) == 'measure' ) then
              !> exec measure d1:LAYER [d1:LAYER ...]: rotation-invariant measurements of the
              !> merged layer (measure.f90). The layer is healed in place if it is not already.
@@ -2269,26 +2397,42 @@ contains
                              end if
                              oLh=aLh; oDh=aDh
                              if(aLh>=0 .and. bLh>=0) then
-                                out_tmph = trim(fn1h)//'.hierop.tmp.oas'
+                                write(out_tmph,'(A,A,A,A,I0,A)') trim(fn1h), '.hierop.', trim(primary_operator), '.', line_number, '.tmp.oas'
                                 c_inh = trim(fn1h)//c_null_char
                                 c_outh = trim(out_tmph)//c_null_char
                                 c_oph = trim(primary_operator)//c_null_char
                                 c_errh = ''//c_null_char
                                 rc_h = ldb_hierop_file_c2(c_inh,c_outh,c_oph,int(aLh,c_int),int(aDh,c_int),int(bLh,c_int),int(bDh,c_int),int(oLh,c_int),int(oDh,c_int),0_c_int64_t,c_errh,int(len(c_errh),c_size_t))
                                 if(rc_h==0) then
-                                   tmpdh%fileName = trim(out_tmph)
-                                   call LoadDesignFileByExt(tmpdh, MAX_LAYERS)
-                                   if(hash_nitems(tmpdh%ht) > 0) then
-                                      call ClearLayer(lhs_layer)
-                                      lhs_layer%layer_boxes = tmpdh%layers(1)%layer_boxes
-                                      lhs_layer%n_used = tmpdh%layers(1)%n_used
-                                      lhs_layer%n_alloc = tmpdh%layers(1)%n_alloc
-                                      lhs_layer%layerState = LAYER_STATE_NONE
-                                      tmpdh%layers(1)%n_used = 0; tmpdh%layers(1)%n_alloc = 0
-                                      if(allocated(tmpdh%layers(1)%layer_boxes)) deallocate(tmpdh%layers(1)%layer_boxes)
-                                      banded_done = .true.
-                                      write(*,*) 'INFO: hier_bool_run=1 hierarchical op applied (minimal hierarchy): ', trim(primary_operator)
-                                   end if
+                                   block
+                                     use iso_c_binding, only: c_ptr, c_funptr, c_null_ptr, c_funloc, c_associated
+                                     use layoutdb_f_api, only: ldb_open_c, ldb_close_c, ldb_iterate_boxes_c
+                                     type(c_ptr) :: fh_h
+                                     type(c_funptr) :: cb_h
+                                     integer(c_int) :: rc_h2
+                                     character(kind=c_char,len=1024) :: cerr_h
+                                     cerr_h = ''//c_null_char
+                                     fh_h = ldb_open_c(trim(out_tmph)//c_null_char, cerr_h, int(len(cerr_h),c_size_t))
+                                     if(c_associated(fh_h)) then
+                                        call ClearLayer(lhs_layer)
+                                        hook_collect_layer => lhs_layer
+                                        hook_collect_layer_id = oLh
+                                        hook_collect_datatype = oDh
+                                        cb_h = c_funloc(hier_hook_box_cb)
+                                        rc_h2 = ldb_iterate_boxes_c(fh_h, cb_h, c_null_ptr)
+                                        call ldb_close_c(fh_h)
+                                        nullify(hook_collect_layer)
+                                        hook_collect_layer_id = -1
+                                        hook_collect_datatype = -1
+                                        lhs_layer%n_alloc = size(lhs_layer%layer_boxes)
+                                        lhs_layer%layerState = LAYER_STATE_NONE
+                                        lhs_layer%is_compact = .false.
+                                        banded_done = .true.
+                                        write(*,*) 'INFO: hier_bool_run=1 hierarchical op applied (minimal hierarchy): ', trim(primary_operator), ' rc=', rc_h2, ' boxes=', lhs_layer%n_used
+                                     else
+                                        write(*,*) 'INFO: hier_bool_run=1 hierarchical op result open failed: ', trim(primary_operator)
+                                     end if
+                                   end block
                                 else
                                    write(*,*) 'INFO: hier_bool_run=1 hierarchical op fallback rc=', rc_h, ' op=', trim(primary_operator)
                                 end if
@@ -2322,7 +2466,7 @@ contains
                      case('ANDNOT')
                         !> A ANDNOT B == A \ B (BOOSTNOT semantics, same as A ! B)
                         call CalculateBoostOperation( rhs1_layer, rhs2_layer, lhs_layer, K_BOOST_CONTROL_NOT, 0_int64 )
-                     case ('EXTENT')
+                     case ('EXTENT','BBOX')
                         !> d1:poly EXTENT nothing
                         if( .not. is_nothing_ref( rhs2_source_name ) ) &
                              error stop "EXTENT must use nothing as second layer"
@@ -2574,7 +2718,7 @@ contains
                           end do
                           lhs_layer%layerState = LAYER_STATE_NONE
                         end block
-                     case ('EXTENTS')
+                     case ('EXTENTS','EXTENT_PER_OBJECT')
                         !> d1:poly EXTENTS nothing  (per-object bbox; boxes are already AABBs => per-box extent)
                         if( .not. is_nothing_ref( rhs2_source_name ) ) &
                              error stop "EXTENTS must use nothing as second layer"
