@@ -166,7 +166,7 @@ clean:
 # --- Library Creation ---
 # Bundles all the core objects into a single static library.
 # $^ = all dependencies (all files in LIB_OBJS)
-$(LIBRARY): $(LIB_OBJS)
+$(LIBRARY): $(LIB_OBJS) $(TSV_OBJS)
 	ar rcs $@ $^
 
 # --- Executable Builds ---
@@ -185,8 +185,8 @@ test_contour.exe: test_contour.o $(LIBRARY)
 test_morton.exe: test_morton.o $(LIBRARY)
 	$(FORTRAN_COMPILER) $(FCFLAGS) $^ -o $@ $(LDFLAGS) $(LDLIBS)
 
-test_hier_topo_de9im.exe: test_hier_topo_de9im.o $(LIBRARY)
-	$(FC) $(FFLAGS) -o $@ $^ $(LDFLAGS)
+test_hier_topo_de9im.exe: test_hier_topo_de9im.o $(LIBRARY) db/liblayoutdb.a
+	$(FORTRAN_COMPILER) $(FCFLAGS) $^ -o $@ $(LDFLAGS) $(LDLIBS)
 TRS_OPT.exe: trs_main.o trs_optimizer.o
 	$(FORTRAN_COMPILER) $(FCFLAGS) $^ -o $@
 trs_main.o: trs_optimizer.o

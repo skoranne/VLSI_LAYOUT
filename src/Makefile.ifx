@@ -133,7 +133,7 @@ clean:
 # --- Library Creation ---
 # Bundles all the core objects into a single static library.
 # $^ = all dependencies (all files in LIB_OBJS)
-$(LIBRARY): $(LIB_OBJS)
+$(LIBRARY): $(LIB_OBJS) $(TSV_OBJS)
 	ar rcs $@ $^
 
 # --- Executable Builds ---
