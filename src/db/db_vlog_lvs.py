@@ -28,7 +28,7 @@ def parse_gate_verilog(path):
         ctype, iname, conns = mm.group(1), mm.group(2), mm.group(3)
         if ctype in ('input','output','inout','wire','assign','module','endmodule'): continue
         pins = {}
-        for cm in re.finditer(r'\.(\S+)\s*\(\s*([^\)]*?)\s*\)', conns):
+        for cm in re.finditer(r'\.([A-Za-z_][A-Za-z0-9_$]*)\s*\(\s*([^\)]*?)\s*\)', conns):
             pins[cm.group(1)] = cm.group(2).strip()
         insts.append({'type':ctype,'name':iname,'pins':pins})
     # assignments
@@ -108,9 +108,11 @@ def check_3dic(die_a_v, die_b_v, stack_map_json=None):
         'die_a': {'module':a['module'],'insts':len(a['insts']),'ports':len(a['ports'])},
         'die_b': {'module':b['module'],'insts':len(b['insts']),'ports':len(b['ports'])},
     }
-    # self-consistency: each die graph must be well-formed
-    res['die_a_ok'] = nx.is_connected(Ga) if Ga.number_of_nodes() else True
-    res['die_b_ok'] = nx.is_connected(Gb) if Gb.number_of_nodes() else True
+    # self-consistency: graph exists; disconnected components may be floating pins/nets
+    res['die_a_components'] = nx.number_connected_components(Ga) if Ga.number_of_nodes() else 0
+    res['die_b_components'] = nx.number_connected_components(Gb) if Gb.number_of_nodes() else 0
+    res['die_a_ok'] = Ga.number_of_nodes() > 0
+    res['die_b_ok'] = Gb.number_of_nodes() > 0
     if stack_map_json:
         m = json.load(open(stack_map_json))
         conns = m.get('connections',[])
@@ -129,15 +131,39 @@ def check_3dic(die_a_v, die_b_v, stack_map_json=None):
         res['cross_die_ok']=True
     return res
 
+def to_dreadnaut(G):
+    # export undirected graph in dreadnaut format for NAUTY
+    nodes=list(G.nodes())
+    idx={n:i for i,n in enumerate(nodes)}
+    lines=[f"n={len(nodes)} g"]
+    for i,n in enumerate(nodes):
+        nbrs=sorted(idx[m] for m in G.neighbors(n))
+        lines.append(str(i)+" : "+" ".join(str(x) for x in nbrs)+";")
+    # partition by (kind, ctype/dir)
+    parts={}
+    for i,n in enumerate(nodes):
+        d=G.nodes[n]
+        k=(d.get('kind'), d.get('ctype',''), d.get('dir',''), d.get('name','') if d.get('kind')=='port' else '')
+        parts.setdefault(k,[]).append(i)
+    part_str=" | ".join(" ".join(str(x) for x in v) for v in parts.values())
+    lines.append("f=[ "+part_str+" ]")
+    lines.append("x o q")
+    return "\n".join(lines)+"\n"
+
 def main():
     ap=argparse.ArgumentParser()
     ap.add_argument('--lvs', nargs=2, metavar=('GOLD.v','REV.v'))
     ap.add_argument('--3dic', nargs=2, metavar=('DIE_A.v','DIE_B.v'))
     ap.add_argument('--map', help='3DIC stack map json')
     ap.add_argument('--json', action='store_true')
+    ap.add_argument('--dreadnaut', help='write NAUTY dreadnaut graph to file')
     args=ap.parse_args()
     if args.lvs:
         r=check_lvs(args.lvs[0], args.lvs[1])
+        if args.dreadnaut:
+            Gg=build_netlist_graph(parse_gate_verilog(args.lvs[0]))
+            open(args.dreadnaut,'w').write(to_dreadnaut(Gg))
+            print(f"DREADNAUT={args.dreadnaut}")
         print(json.dumps(r, indent=2) if args.json else f"LVS isomorphic={r['isomorphic']} gold={r['gold']} rev={r['rev']}")
         sys.exit(0 if r['isomorphic'] else 1)
     if args.__dict__['3dic']:

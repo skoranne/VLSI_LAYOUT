@@ -21,7 +21,7 @@ def parse_gate_verilog(path):
         ctype,iname,conns=mm.group(1),mm.group(2),mm.group(3)
         if ctype in ('input','output','inout','wire','assign','module','endmodule'): continue
         pins={}
-        for cm in re.finditer(r'\.(\S+)\s*\(\s*([^\)]*?)\s*\)', conns):
+        for cm in re.finditer(r'\.([A-Za-z_][A-Za-z0-9_$]*)\s*\(\s*([^\)]*?)\s*\)', conns):
             pins[cm.group(1)]=cm.group(2).strip()
         insts.append({'type':ctype,'name':iname,'pins':pins})
     assigns=[(mm.group(1),mm.group(2)) for mm in re.finditer(r'\bassign\s+(\S+)\s*=\s*(\S+)\s*;', body)]
