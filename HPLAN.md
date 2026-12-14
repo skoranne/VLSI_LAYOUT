@@ -1,0 +1,160 @@
+# HPLAN: Hierarchical Boolean Execution + Feature/Perf Gap Closure
+
+## 0. Scope / anchors (verified)
+- Feature gap baseline: `KLAYOUT_OPERATIONS.md` (KLayout DRC Reference inventory vs CTR dispatch in `src/controlparser.f90`). Main gaps: alias/merge exposure, transforms (`MOVE/SCALE/ROTATE/MIRROR/TRANSFORM`), per-object `EXTENTS`, area/perimeter filters, DRC edge-pair checks (`WIDTH/SPACE/ENCLOSING/OVERLAP/NOTCH`), typed edge/text/property/net model.
+- Existing MAGPARSER boolean/topo surface: CTR single-char `+ * @ ~ ! ^` and text ops `OR2/AND2/XOR/NOT/FRAMENOT/INTERACT/.../SIZE/GROW/SHRINK/OVERUNDER/UNDEROVER/EXTENT/COPY/GRID` (`src/controlparser.f90`). `BandedRun`/`TilePlan` exists (`src/band_exec.f90`).
+- Hierarchy today: `decl hierdesign` + `LoadLayoutDBFileHier` flattens GDSII/OASIS into layers (`src/layoutdb_loader.f90` uses C++ layer-major flatten plan `ldb_flat_plan_*`); `exec hierextent/hierinfo` exist; viewer has cell view / `--flatten`. No hierarchical boolean execution.
+- Cluster today: `cluster/mp` (`mpcoord.jl`, `CtrFront.jl`, `CompactWire.jl`, MAGPARSER `--rpc-serve`) runs CTR DAG ops over Distributed.jl + loopback RPC; supports tile splitting (`cluster_tile_boxes`/`cluster_tiles`, `TILE_*`) and CLW1 transport. Needs thorough correctness/perf testing on real multi-host + large OASIS.
+- Large local data (examples): `/scratch1/skoranne/LARGE_DESIGNS/MW_8x8/MW_8x8_{1L,5L,10L}.oas` (~2.2G/3.0G/3.8G), `/scratch1/skoranne/LARGE_DESIGNS/NV_NVDLA_top_out/NV_NVDLA_top.oas` (~5.9M), PNR OASIS under `/scratch1/skoranne/PNR_EXPERIMENT/`.
+
+## 1. Problem statement (concrete)
+Given a hierarchical layout with layer set `L = {l1..lN}` and cell DAG `C = (V,E,r)` (`|V|=M`, root `r`, edges = placements with transform `t in T`), define:
+
+- `Flat(r, l) in P(Z^2)` : flattened polygon/box set of layer `l` at root.
+- `Hier(r)` : original DAG.
+- `Lift(Hier(r)) = H'` : DAG over cells `V x L` where each lifted cell `(c,l)` contains only geometry of layer `l` of `c`, and placements carry `(t, l)`; `Lift` is semantics-preserving: `Flat(H',l) = Flat(Hier(r),l)`.
+
+For boolean op `op in {AND, OR, NOT, XOR}` and layers `a,b -> out`:
+- **Correctness goal**: `Flat(ExecHier(op, H', a,b,out)) == Flat(op, Flat(r,a), Flat(r,b))` (region equality; XOR-empty / digest-equal under canonicalization).
+- **Minimal computation goal**: evaluate `op` once per *equivalence class* of placement-induced local configurations, not once per placed instance.
+- **Minimal output goal**: emit result as hierarchical DAG/cell instances wherever region-equivalent to flat output (`XOR == empty`); allow cell sharing/repetition; do not materialize flat where hierarchical emission is equivalent.
+
+Non-goal (initially): edge-pair DRC rules; only region booleans.
+
+## 2. Mathematical model (proof obligations)
+
+### 2.1 Objects
+- Region algebra `R`: closed under union/intersection/difference/symmetric difference; equivalence `A ~ B <-> area(A XOR B)=0`.
+- Transform group/action: `T` is the placement transform set (at minimum translations; extend to orthogonal/magnified OASIS transforms as represented). Action `t . A` distributes over booleans: `t.(A op B) = (t.A) op (t.B)`.
+- Layout semantics: `S(c,l) = G(c,l) ∪ ⋃_{(c -> d, t_i) in E(c)} t_i . S(d,l)` (least fixed point over DAG).
+
+### 2.2 Core lemmas (Lean targets)
+1. **Flatten distributivity**: `Flat` commutes with lift/projection by layer.
+2. **Boolean naturality**: for `op in {∧,∨,\\,⊕}`, `S(c,a op b) ~ G(c,a) op G(c,b) ∪ ⋃ t_i . S(d,a op b)` when local/interaction terms handled (see 2.3).
+3. **Local sufficiency (cell-local case)**: if placement interactions do not cross cell boundary effects for operand pair, `ExecHier` on cell template + placement replication equals flat op.
+4. **Interaction completeness**: any flat boolean result difference arises only from (a) same-cell local geometry, (b) cross-placement overlap/abutment within a parent context, or (c) parent-over-child interactions; partition covers all cases.
+5. **Induction**: structural induction over DAG (leaves first) proves whole-root equivalence given 1-4.
+
+Lean workspace: `lean/` (Lake). Add `lean/HierBoolean/` modules; keep proofs aligned with executable model in Julia reference (`trs/`-style: reference spec first, then Fortran implementation).
+
+### 2.3 Interaction model (why "easy" booleans still need care)
+- AND/XOR can create geometry only where operands overlap; OR/NOT can propagate through parent context.
+- Placement interaction classes per parent:
+  - `I0`: disjoint placements, no parent geometry interaction => reusable cell result.
+  - `I1`: placement interacts with parent geometry only => evaluate template vs parent once per unique (template, transform, parent-overlap).
+  - `I2`: placements interact with each other => evaluate pair/group in parent context; use symmetry equivalence classes.
+- A cell result is reusable only for identical `(shape, transform-class, context-halo)` signatures.
+
+## 3. Hierarchical boolean execution plan
+
+Status 2026-12-14 (branch `review/hier-boolean-dec14`). Engine: `src/db/hier_engine.{hpp,cpp}`;
+entry points `ldb_hierbool_ex` (C API), `db_hierbool` (CLI), MAGPARSER `var hier_bool_run 1`.
+Proofs: `lean/HierBoolean/Context.lean` (no `sorry`). Tests: `src/db/test_hier_engine`,
+`src/db/regressions/hierbool/run_hierbool_regression.sh` (KLayout ground truth).
+
+### Stage H0 - Spec + instrumentation (no behavior change)
+- [x] Executable spec: `test_hier_engine` checks `area(flat_op XOR flatten(hier)) == 0` for every op;
+      `db_hierbool --verify` does the same per root on real files (rc 4 on mismatch).
+- [x] DAG report: `db_hierbool --report` / `dag_report()` prints `HIERDAG` lines (cells, roots, placements,
+      arrays, array elements, magnified, depth, transform classes, per-cell local box counts).
+- [x] Baseline metrics (MW4x4_HIER.oas: 970,599 placements, 16.4M flat instances; GB10, 20 threads):
+      | op (A, B) | variants | eval | total | peak RSS | output |
+      |---|---|---|---|---|---|
+      | AND poly 66/20, diff 65/20 | 263 | ~1 s | 3.8-5.6 s | 1.6-1.8 GB | 4,273 boxes + 699K inst (67M flat-equivalent) |
+      | AND met1 68/20, li1 67/20 | 3,515 | 13.6 s | ~47 s | 3.5 GB | 13.0M boxes, J 15.19M |
+      | OR  met1, li1 | 266 | - | 12.8 s | - | - |
+      | XOR met1, li1 | 473K | - | 88 s | - | - |
+      FFT16Complex16.oas: 12/12 op x layer-pair cases KLayout XOR-clean.
+- [ ] Benchmark harness entry recording rev/compiler/host (numbers above are manual; `--json` plan has timers).
+
+### Stage H1 - Lifted DAG representation (`M*N` single-layer cells)
+- [x] Lifted model `hb::Dag` (cell -> A/B boxes + placements with exact transforms in
+      G = (D4 x Z>0) |x Z^2 and array lattices); (cell, layer) nodes with an empty flat subtree are pruned.
+- [x] Built from the OASIS/GDS reader without flattening (`build_dag` in `hierbool_lib.cpp`);
+      magnified placements inlined; non-orthogonal placements carrying operand geometry rejected (rc 3).
+- [~] MAGPARSER keeps the flat path; the hierarchical path is an OASIS round trip
+      (`var hier_bool_run 1`: input file -> engine -> temp OASIS in `temp_folder` -> load). No `decl hierdb`.
+- [x] Lift/flatten equivalence is covered by the per-root verify (flatten_dag vs flatten_result).
+
+### Stage H2 - Hierarchical booleans (AND/OR/NOT/XOR)
+- [x] Post-order evaluation with *contexts*: foreign geometry pulled back into child coordinates,
+      clipped to the child's own flat footprint, hashed; one variant per (cell, context).
+      Responsibility (Lean `cover_decomp`, `resp_A`, `owners_A_correct`): NOT -> A-owners,
+      AND -> A or B owners (auto: layer with more non-leaf geometry), XOR -> both, OR -> no context.
+- [x] Exact for overlaps of any kind (parent/child, siblings, overlapping array pitch); no flatten fallback.
+- [x] Output hierarchy emitted (cells `name` / `name$H<n>`); `flatten_result` for comparison.
+- [x] Correctness: random DAGs (8 orientations, mag 2, separable/transposed/skewed/negative lattices),
+      >60K op-cases; KLayout XOR-clean on synthetic (2 roots, 8 cases) and FFT16 (12 cases).
+
+### Stage H3 - Symmetry-group search
+- [x] Signature = (cell, canonical context hash); placement transforms act exactly (integer D4 matrices).
+- [x] Array lattice orbits: elements not hit by external geometry are classed by the neighbour
+      presence mask (Lean `orbit_ctx`): a W x H array costs O(#classes) evaluations.
+- [x] Cost J = w_cpu*box_ops + w_cells*cells + w_inst*instances + w_boxes*boxes (`Options`, reported).
+- [x] Decision with a cost term: AND patch vs specialise per once-used context (Lean `and_patch`);
+      met1/li1 AND variants 514K -> 3,515, eval 106 s -> 13.6 s, J 15.34M -> 15.19M.
+- [ ] Beam search over {flatten-subtree, dilate-halo, merge-siblings}: not implemented (greedy only).
+- [x] Plan recorded: `--json plan.json` (input/eval/output/cost/timers + specialised cells).
+
+### Stage H4 - Minimal-output emission
+- [x] Emit candidates: unchanged child ref (empty-context variant), specialised cell, parent-local
+      patch boxes, inlined once-used variant (unless PRESERVE), whole array or row-runs merged across rows.
+- [~] Lowest-cost choice is local (patch vs specialise, inline singletons); no global optimum claimed.
+- [x] Verifier: `--verify` / `verify=1` (flat-vs-hier XOR per root, budgeted).
+- [x] Metrics: out cells/instances/boxes, flat-equivalent boxes, reuse factor, inlined count.
+
+### Stage H5 - Cluster integration (scale-out)
+- [ ] Executing the plan on `cluster/mp` (tasks per shard): not done.
+- [x] Deterministic partitioning by cell/signature: `shard_plan()` / `db_hierbool --shards N
+      --shard-json f` (LPT with child-locality affinity, 10% capacity slack, tie-break on cell name and
+      context key; reports imbalance and cross-shard dependency edges). FFT16 AND, 4 shards:
+      447 tasks, imbalance 1.0004, 116/218 cross-shard edges. Tested for determinism in `test_hier_engine`.
+- [ ] Fault tolerance / multi-node throughput tests.
+
+### Stage H6 - Performance hardening
+- [x] Never flattens the design: contexts gathered per element from a thread-safe grid index;
+      own-footprint clip bounded by `own_flat_limit`.
+- [x] Parallel: plan -> parallel contexts -> deterministic resolve -> parallel leaf evaluation;
+      large cells evaluated in parallel tiles (`tile_boxes`). Output identical across thread counts.
+- [ ] Reuse MAGPARSER banded/GPU kernels inside cell-local evaluation (CPU scanline only today).
+- [ ] Large OASIS tier with RSS/time budgets; flat vs hier vs cluster comparison matrix.
+      Remaining hot spots: OASIS read/write and local evaluation of the largest cells.
+
+## 4. Testing matrix (implementation gate per stage)
+
+| Stage | Correctness | Performance/scale | Command/style |
+|---|---|---|---|
+| H0 | baseline digests captured | RSS/time baseline | `MAGPARSER_LAYER_DIGEST=1`, existing CTR regressions |
+| H1 | lift flatten XOR-empty vs legacy flatten | load RSS/time | new `hier_lift_xor` regression under `src/db/regressions/` |
+| H2 | AND/OR/NOT/XOR flat-vs-hier XOR-empty on random DAGs + real OASIS | op count, reused evaluations | `src/regress/` case + `db/regressions/klayout_flat_xor.py` |
+| H3 | equivalence preserved for every plan choice | cost function decreases/plateaus; no blow-up | plan JSON golden + deterministic replay |
+| H4 | emitted hierarchy flattens XOR-empty | output size/reuse metrics | count/area/digest report |
+| H5 | single-node == cluster == flat | speedup, network bytes, retries | `cluster/mp/mpcoord.jl --ctr ... --verify cross` |
+| H6 | no regressions in quick/full | large OASIS budget | opt-in large tier only |
+
+KLayout use for ground truth: 0.30.3 Python API only (`klayout -b -r`, LD_LIBRARY_PATH as in AGENTS.md). Ruby only via system KLayout 0.27.8 `RBA::`.
+
+## 5. Risks / controls
+- **Semantic trap**: "same cell" is insufficient when neighbor/parent context differs; default to conservative flatten-on-interaction.
+- **Transform coverage**: OASIS placements include rotations/mirrors/magnification/arrays; start with orthogonal + translation lattice, gate others.
+- **Memory**: flat expansion of 800MB OASIS can exceed RAM/GPU; hierarchical path must be streaming and bounded.
+- **Performance fairness**: report flat MAGPARSER, hier MAGPARSER, cluster MAGPARSER, KLayout flat/deep separately.
+- **Proof/code drift**: Lean model must match executable reference spec; CI-style local check script (`trs/verify.sh` pattern).
+
+## 6. First implementation slice (recommended)
+1. H0/H1: lift+flatten-equivalence harness for one large OASIS (`MW_8x8_1L.oas`) and one hierarchical correctness case.
+2. H2: hierarchical AND/XOR only, conservative I0/I2 handling, XOR-empty proof against flat.
+3. H5 test hardening: run existing `cluster/mp` CTR boolean suite on 2+ real hosts; fix failures before adding hierarchical tasks.
+4. Extend to OR/NOT after AND/XOR equivalence is stable.
+
+## 7. User constraints (added)
+- Original hierarchy need NOT be retained in general. CTR may request selective preservation:
+  - `PRESERVE_HIERARCHY "BlockA"` => BlockA (and its LVS-relevant identity) must be preserved through hierarchical ops.
+- LVS goal: combine MAGPARSER with NETGEN for LVS; combine with NAUTY graph isomorphism for GPU-based LVS.
+- Regression targets: SKYWATER130 and 3DIC designs with TSVs.
+
+## 8. LVS / graph-isomorphism plan (next stages)
+- H-LVS1: extract device/net graph from hierarchical layout (MAGPARSER CONNECT/DEF/LVS graph hooks) with stable cell IDs for preserved blocks.
+- H-LVS2: emit Netgen-compatible netlist/graph; run Netgen LVS baseline for Sky130 regressions.
+- H-LVS3: canonicalize graphs (NAUTY) for isomorphism; map NAUTY partition/refinement to GPU-friendly batching (cell-level parallelism) while keeping Netgen as golden reference.
+- H-LVS4: regression suite: Sky130 stdcell/analog blocks + 3DIC TSV stack (GDS/OASIS + CDL/DEF). Pass = netlist isomorphic (NAUTY) and Netgen LVS clean.

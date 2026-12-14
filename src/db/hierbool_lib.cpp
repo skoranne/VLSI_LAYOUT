@@ -1,6 +1,9 @@
 #include "layoutdb.h"
 #include "layoutdb_internal.hpp"
 #include "ldb_guard.hpp"
+#include "hier_engine.hpp"
+#include <functional>
+#include <sstream>
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
@@ -218,7 +221,7 @@ static int op_code(const char* s){
     if(!s) return -1;
     if(!strcmp(s,"AND")||!strcmp(s,"and")||!strcmp(s,"*")||!strcmp(s,"AND2")||!strcmp(s,"and2")) return 0;
     if(!strcmp(s,"OR")||!strcmp(s,"or")||!strcmp(s,"+")||!strcmp(s,"PLUS")||!strcmp(s,"plus")||!strcmp(s,"JOIN")||!strcmp(s,"join")||!strcmp(s,"|")||!strcmp(s,"OR2")||!strcmp(s,"or2")) return 1;
-    if(!strcmp(s,"NOT")||!strcmp(s,"not")||!strcmp(s,"-")||!strcmp(s,"MINUS")||!strcmp(s,"minus")||!strcmp(s,"ANDNOT")||!strcmp(s,"andnot")) return 2;
+    if(!strcmp(s,"NOT")||!strcmp(s,"not")||!strcmp(s,"@")||!strcmp(s,"!")||!strcmp(s,"~")||!strcmp(s,"BOOSTNOT")||!strcmp(s,"FRAMENOT")||!strcmp(s,"SUBTRACT")||!strcmp(s,"-")||!strcmp(s,"MINUS")||!strcmp(s,"minus")||!strcmp(s,"ANDNOT")||!strcmp(s,"andnot")) return 2;
     if(!strcmp(s,"XOR")||!strcmp(s,"xor")||!strcmp(s,"^")) return 3;
     if(!strcmp(s,"COPY")||!strcmp(s,"copy")) return 10;
     if(!strcmp(s,"EXTENT")||!strcmp(s,"extent")) return 11;
@@ -563,11 +566,137 @@ static bool parse_ld(const char* s,int &l,int &d){ return std::sscanf(s,"%d:%d",
 
 
 
+// ============================================================================
+// HPLAN H1-H4: AND/OR/NOT/XOR through the context-variant engine (hier_engine.hpp).
+// ============================================================================
+namespace {
+struct HierOpts { int and_owner=-1; bool and_patch=true; bool verify=false, inline_=true, report=false; std::string json, shard_json; int shards=0; std::set<std::string> preserve; size_t verify_budget=50000000; };
+static HierOpts parse_hier_opts(const char* kv){
+    HierOpts o; std::string s = kv? kv : "";
+    if(const char* e=getenv("HIERBOOL_OPTS")){ if(!s.empty()) s+=";"; s+=e; }
+    std::stringstream ss(s); std::string item;
+    while(std::getline(ss,item,';')){
+        auto eq=item.find('='); std::string k=item.substr(0,eq), v= eq==std::string::npos? "1" : item.substr(eq+1);
+        if(k=="verify") o.verify = (v!="0");
+        else if(k=="inline") o.inline_ = (v!="0");
+        else if(k=="report") o.report = (v!="0");
+        else if(k=="json") o.json = v;
+        else if(k=="shards") o.shards = atoi(v.c_str());
+        else if(k=="shard_json") o.shard_json = v;
+        else if(k=="and_patch") o.and_patch = (v!="0");
+        else if(k=="and_owner") o.and_owner = atoi(v.c_str());
+        else if(k=="verify_budget") o.verify_budget = (size_t)strtoull(v.c_str(),nullptr,10);
+        else if(k=="preserve"){ std::stringstream p(v); std::string c; while(std::getline(p,c,',')) if(!c.empty()) o.preserve.insert(c); }
+    }
+    return o;
+}
+// LdbFile (layers A=la:da, B=lb:db) -> hb::Dag.  Returns "" or an error message.
+static std::string build_dag(LdbFile* f,int la,int da,int lb,int db, hb::Dag& g){
+    g.cells.clear(); g.roots.clear();
+    std::map<std::string,int> id;
+    for(size_t i=0;i<f->cells.size();++i) id[f->cells[i].name]=(int)i;
+    g.cells.resize(f->cells.size());
+    std::vector<std::vector<std::pair<int,bool>>> bad(f->cells.size());   // non-orthogonal placements
+    for(size_t i=0;i<f->cells.size();++i){
+        LdbCell& c=f->cells[i]; hb::Cell& h=g.cells[i]; h.name=c.name;
+        const std::vector<LdbBoxElem>* boxes=&c.boxes; std::vector<LdbBoxElem> dec;
+        if(boxes->empty() && (!c.boxes_compact.empty() || c.boxes_on_disk)){ dec=ldb_load_boxes_on_demand(c); boxes=&dec; }
+        for(auto& b:*boxes){
+            if(b.layer==la && b.datatype==da) h.a.push_back(hb::Box{b.x1,b.y1,b.x2,b.y2});
+            if(b.layer==lb && b.datatype==db) h.b.push_back(hb::Box{b.x1,b.y1,b.x2,b.y2});
+        }
+        for(auto& in:c.instances){
+            auto it=id.find(in.ref_name); if(it==id.end()) continue;
+            bool ok=false; hb::Place p; p.child=it->second;
+            p.t=hb::Xf::from_ldb(in.tr.angle_deg,in.tr.mirror_x,in.tr.mag,in.tr.ox,in.tr.oy,ok);
+            p.cols=std::max<int64_t>(1,in.tr.cols); p.rows=std::max<int64_t>(1,in.tr.rows);
+            p.ux=in.tr.dx; p.uy=in.tr.dy; p.vx=in.tr.row_dx; p.vy=in.tr.row_dy;
+            if(!ok){ bad[i].push_back({p.child,true}); continue; }
+            h.pl.push_back(p);
+        }
+    }
+    // a non-orthogonal / non-integer-mag placement is only an error if its subtree has operand geometry
+    std::vector<int> has(g.cells.size(),-1);
+    std::function<bool(int)> geo=[&](int c)->bool{ if(has[c]>=0) return has[c]; has[c]=0; bool r=!g.cells[c].a.empty()||!g.cells[c].b.empty();
+        for(auto& p:g.cells[c].pl) r = geo(p.child) || r; for(auto& b:bad[c]) r = geo(b.first) || r; return has[c]=r; };
+    for(size_t i=0;i<bad.size();++i) for(auto& b:bad[i]) if(geo(b.first))
+        return "non-orthogonal or non-integer-magnification placement of '"+g.cells[b.first].name+"' in '"+g.cells[i].name+"' carries operand geometry (accuracy guard)";
+    g.compute_roots();
+    return "";
+}
+static void xf_to_ldb(const hb::Xf& t, LdbTransform& tr){
+    int det=t.a*t.d-t.b*t.c; tr.mirror_x = det<0;
+    int r = (t.a==1)?0:(t.c==1)?1:(t.a==-1)?2:3; tr.angle_deg = 90.0*r; tr.mag=(double)t.m; tr.ox=t.tx; tr.oy=t.ty;
+}
+}  // namespace
+
+extern "C" int ldb_hierbool_ex(const char* in, const char* outp, const char* op_s,
+                               int la,int da,int lb,int db,int outl,int outd, const char* opts_kv,
+                               char* errbuf, size_t errbuf_sz){ LDB_API_TRY
+    if(errbuf && errbuf_sz) errbuf[0]='\0';
+    int op=op_code(op_s); if(op<0 || op>3){ if(errbuf) snprintf(errbuf,errbuf_sz,"ldb_hierbool_ex: op must be AND/OR/NOT/XOR"); return -2; }
+    HierOpts ho=parse_hier_opts(opts_kv);
+    ldb_file_t* fh=ldb_open(in,errbuf,errbuf_sz); if(!fh) return -1;
+    auto* f=(LdbFile*)fh;
+    hb::Dag g; std::string e=build_dag(f,la,da,lb,db,g);
+    if(!e.empty()){ if(errbuf) snprintf(errbuf,errbuf_sz,"%s",e.c_str()); ldb_close(fh); return 3; }
+    if(ho.report) fputs(hb::dag_report(g).c_str(), stderr);
+    hb::Options o; o.op=op; o.preserve=ho.preserve; o.inline_singletons=ho.inline_; o.and_owner=ho.and_owner; o.and_patch=ho.and_patch;
+    hb::Result R=hb::hier_bool(g,o);
+    if(!R.error.empty()){ if(errbuf) snprintf(errbuf,errbuf_sz,"hier engine: %s",R.error.c_str()); ldb_close(fh); return 5; }
+    hb::finalize_output(g,R,o);
+    // emit: post-order from roots so children precede parents
+    LdbFile out; out.format=2; out.dbu_per_micron = f->dbu_per_micron>0? f->dbu_per_micron : 1000.0;
+    std::vector<char> done(R.vars.size(),0);
+    std::function<void(int)> emit=[&](int v){
+        if(done[v]) return; done[v]=1;
+        for(auto& in:R.vars[v].inst) emit(in.var);
+        LdbCell oc; oc.name=R.vars[v].name;
+        for(auto& b:R.vars[v].out){ LdbBoxElem be; be.layer=outl; be.datatype=outd; be.kind=2; be.x1=b.x1; be.y1=b.y1; be.x2=b.x2; be.y2=b.y2; oc.boxes.push_back(be); }
+        for(auto& in:R.vars[v].inst){
+            LdbInstance li; li.ref_name=R.vars[in.var].name; xf_to_ldb(in.t,li.tr);
+            li.tr.cols=in.cols; li.tr.rows=in.rows; li.tr.dx=in.ux; li.tr.dy=in.uy; li.tr.row_dx=in.vx; li.tr.row_dy=in.vy;
+            oc.refs.insert(li.ref_name); oc.instances.push_back(std::move(li));
+        }
+        out.cell_index[oc.name]=out.cells.size(); out.cells.push_back(std::move(oc));
+    };
+    for(int v:R.root_vars) if(R.vars[v].nonempty) emit(v);
+    if(out.cells.empty()){ LdbCell oc; oc.name = g.roots.empty()? "TOP" : g.cells[g.roots.back()].name; out.cell_index[oc.name]=0; out.cells.push_back(oc); }
+    fprintf(stderr,"[hierbool] op=%s cells=%llu placements=%llu flat_inst=%.0Lf variants=%llu (ctx %llu) patches=%llu orbit_elems=%llu indiv_elems=%llu out_cells=%llu out_inst=%llu out_boxes=%llu flat_equiv_boxes=%.0Lf J=%.1f t=%.3f/%.3f/%.3fs [plan %.2f ctx %.2f resolve %.2f leaf %.2f]\n",
+        op_name(op),(unsigned long long)R.st.cells,(unsigned long long)R.st.placements,R.st.flat_instances,(unsigned long long)R.st.variants,(unsigned long long)R.st.variants_ctx,(unsigned long long)R.st.patches,
+        (unsigned long long)R.st.elements_by_orbit,(unsigned long long)R.st.elements_individual,(unsigned long long)R.st.out_cells,(unsigned long long)R.st.out_instances,
+        (unsigned long long)R.st.out_boxes,R.st.out_flat_boxes,R.st.cost_J,R.st.t_build,R.st.t_eval,R.st.t_emit,R.st.t_plan,R.st.t_ctx,R.st.t_resolve,R.st.t_leaf);
+    ldb_oasis_write_opts_t wo; ldb_oasis_write_opts_default(&wo);
+    int rc=ldb_write_oasis_opts((ldb_file_t*)&out,outp,&wo,errbuf,errbuf_sz);
+    if(rc!=0){ ldb_close(fh); return -1; }
+    if(!ho.json.empty()){ FILE* jf=fopen(ho.json.c_str(),"w"); if(jf){ fputs(hb::stats_json(g,R,o).c_str(),jf); fclose(jf); } }
+    if(ho.shards>0 && !ho.shard_json.empty()){ FILE* jf=fopen(ho.shard_json.c_str(),"w"); if(jf){ fputs(hb::shard_plan(g,R,ho.shards).c_str(),jf); fclose(jf); } }
+    if(ho.verify){
+        size_t vchecked=0; long double varea=0;
+        for(size_t i=0;i<g.roots.size();++i){
+            bool ov1=false,ov2=false,ov3=false;
+            auto A=hb::flatten_dag(g,g.roots[i],true,ho.verify_budget,ov1);
+            auto B=hb::flatten_dag(g,g.roots[i],false,ho.verify_budget,ov2);
+            int rv=R.root_vars[i];
+            auto H= R.vars[rv].nonempty? hb::flatten_result(R,rv,ho.verify_budget,ov3) : std::vector<hb::Box>{};
+            if(ov1||ov2||ov3){ fprintf(stderr,"[hierbool] verify skipped for root %s: flat budget %zu exceeded\n",g.cells[g.roots[i]].name.c_str(),ho.verify_budget); continue; }
+            auto ref=hb::region_op(A,B,op); auto x=hb::region_op(ref,H,hb::OP_XOR);
+            long double xa=hb::region_area(x);
+            vchecked++; varea+=hb::region_area(ref);
+            if(xa!=0) fprintf(stderr,"[hierbool] verify root=%s flat_area=%.0Lf xor_area=%.0Lf MISMATCH\n",g.cells[g.roots[i]].name.c_str(),hb::region_area(ref),xa);
+            if(xa!=0){ if(errbuf) snprintf(errbuf,errbuf_sz,"hierbool xor_vs_flat nonzero (area %.0Lf)",xa); ldb_close(fh); return 4; }
+        }
+        fprintf(stderr,"[hierbool] verify OK: %zu/%zu roots flat-vs-hier XOR area 0 (total flat area %.0Lf)\n",vchecked,g.roots.size(),varea);
+    }
+    ldb_close(fh); return 0;
+ LDB_API_CATCH_EB(-1, errbuf, errbuf_sz) }
+
 extern "C" int ldb_hierop_file(const char* in, const char* outp, const char* op_s,
                                  int la,int da,int lb,int db,int outl,int outd, int64_t dist,
                                  char* errbuf, size_t errbuf_sz){ LDB_API_TRY
     if(errbuf && errbuf_sz) errbuf[0]='\0';
     int op=op_code(op_s); if(op<0){ if(errbuf) snprintf(errbuf,errbuf_sz,"bad op"); return -2; }
+    if(op<=3 && !getenv("HIERBOOL_LEGACY")) return ldb_hierbool_ex(in,outp,op_s,la,da,lb,db,outl,outd,nullptr,errbuf,errbuf_sz);
     ldb_file_t* fh=ldb_open(in,errbuf,errbuf_sz); if(!fh) return -1;
     auto* f=(LdbFile*)fh;
     Engine E; E.f=f; E.la=la; E.da=da; E.lb=lb; E.db=db; E.op=op; E.outl=outl; E.outd=outd; E.dist=dist; E.build();
@@ -577,6 +706,10 @@ extern "C" int ldb_hierop_file(const char* in, const char* outp, const char* op_
         ldb_close(fh); return 3;
     }
     std::string top = f->cells.empty()?"TOP":f->cells.back().name;
+    {   // the top is an unreferenced cell (OASIS writers often emit it first, not last)
+        std::set<std::string> refd; for(auto& c: f->cells) for(auto& in: c.instances) refd.insert(in.ref_name);
+        for(auto it=f->cells.rbegin(); it!=f->cells.rend(); ++it) if(!refd.count(it->name)){ top=it->name; break; }
+    }
     LdbFile out; out.format=2; out.dbu_per_micron = f->dbu_per_micron>0?f->dbu_per_micron:1000.0;
     std::map<std::string,std::string> nameMap; std::map<std::string,bool> compMemo;
     uint64_t cellsOut=0,cellsFlat=0;

@@ -176,6 +176,13 @@ int64_t    ldb_mvi_decode(const ldb_mvi_t* m, const int64_t* units, int64_t n, i
 int ldb_hierbool_file(const char* in_path, const char* out_path, const char* op,
                       int a_layer, int a_dt, int b_layer, int b_dt,
                       int out_layer, int out_dt, char* errbuf, size_t errbuf_sz);
+/* HPLAN context-variant hierarchical AND/OR/NOT/XOR (hier_engine.hpp): exact for orthogonal
+   placements (8 orientations, integer magnification, arrays); emits a hierarchical result whose
+   flattening equals the flat Boolean.  opts: "verify=1;json=plan.json;preserve=CellA,CellB;inline=0;report=1"
+   (also read from env HIERBOOL_OPTS).  rc: 0 ok, 3 accuracy guard, 4 verify mismatch, 5 engine limit. */
+int ldb_hierbool_ex(const char* in_path, const char* out_path, const char* op,
+                    int a_layer, int a_dt, int b_layer, int b_dt, int out_layer, int out_dt,
+                    const char* opts, char* errbuf, size_t errbuf_sz);
 int ldb_hierop_file(const char* in_path, const char* out_path, const char* op,
                       int a_layer, int a_dt, int b_layer, int b_dt,
                       int out_layer, int out_dt, int64_t dist, char* errbuf, size_t errbuf_sz);
