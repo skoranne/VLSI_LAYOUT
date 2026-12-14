@@ -56,7 +56,12 @@ clean:
 %.o: %.F90
 	$(FC) $(FCFLAGS) -c $< -o $@
 
-$(LIBRARY): $(LIB_OBJS)
+# TSV GEANT4/G4CMP bridge (tsv_sim.o needs it; stub build without USE_GEANT4)
+TSV_OBJS = tsv/tsv_geant4_bridge.o
+tsv/tsv_geant4_bridge.o: tsv/tsv_geant4_bridge.cpp tsv/tsv_geant4_bridge.hpp
+	$(CXX) -O2 -std=c++17 -fPIC -c $< -o $@
+
+$(LIBRARY): $(LIB_OBJS) $(TSV_OBJS)
 	ar rcs $@ $^
 
 db/liblayoutdb.a: FORCE

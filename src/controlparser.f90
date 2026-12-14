@@ -93,6 +93,130 @@ contains
                       int(x2,kind=K_COORDINATE_KIND), int(y2,kind=K_COORDINATE_KIND)), hook_collect_layer)
   end subroutine hier_hook_box_cb
 
+  !> HPLAN hierarchical Boolean hook (var hier_bool_run 1), shared by the single-character and
+  !> the text-operator paths.  Runs `op` through ldb_hierop_file on the operands' source OASIS and
+  !> loads the flattened result into lhs.  Eligible only when both operands are layers of the same
+  !> OASIS design, are still exactly as loaded (not written by an earlier exec run, no any-angle
+  !> trapezoid geometry), and are named L<layer>_D<datatype>.  On any failure lhs is untouched and
+  !> applied = .false., so the caller runs the flat operation.
+  subroutine HierHookTry( design_dbs, d1, l1, d2, l2, op_str, lhs_layer, line_no, tmp_dir, tmp_tag, dirty, applied )
+    use iso_c_binding, only: c_char, c_int, c_int64_t, c_size_t, c_null_char, c_ptr, c_funptr, &
+                             c_null_ptr, c_funloc, c_associated
+    use layoutdb_f_api, only: ldb_open_c, ldb_close_c
+    type(Design), intent(inout), target :: design_dbs(:)
+    integer, intent(in) :: d1, l1, d2, l2, line_no
+    character(len=*), intent(in) :: op_str, tmp_dir, tmp_tag
+    type(Layer), pointer :: lhs_layer
+    type(hash_type), intent(inout) :: dirty
+    logical, intent(out) :: applied
+    interface
+       function ldb_hierop_file_c(in_path, out_path, op, a_layer, a_dt, b_layer, b_dt, out_layer, out_dt, &
+                                  dist, errbuf, errbuf_sz) bind(C, name="ldb_hierop_file")
+         import :: c_int, c_int64_t, c_char, c_size_t
+         integer(c_int) :: ldb_hierop_file_c
+         character(kind=c_char), dimension(*), intent(in) :: in_path, out_path, op
+         integer(c_int), value :: a_layer, a_dt, b_layer, b_dt, out_layer, out_dt
+         integer(c_int64_t), value :: dist
+         character(kind=c_char), dimension(*), intent(inout) :: errbuf
+         integer(c_size_t), value :: errbuf_sz
+       end function ldb_hierop_file_c
+       function ldb_iterate_boxes_flat_c(f, cb, ud) bind(C, name="ldb_iterate_boxes_flat")
+         import :: c_ptr, c_funptr, c_int
+         integer(c_int) :: ldb_iterate_boxes_flat_c
+         type(c_ptr), value :: f
+         type(c_funptr), value :: cb
+         type(c_ptr), value :: ud
+       end function ldb_iterate_boxes_flat_c
+    end interface
+    character(len=:), allocatable :: fn1, fn2, ext
+    character(len=1024) :: out_tmp
+    character(kind=c_char, len=1024) :: c_err
+    character(len=32) :: k1, k2
+    integer :: aL, aD, bL, bD, rc, dv, dpos
+    logical :: f1, f2
+    type(c_ptr) :: fh
+    applied = .false.
+    if( .not. associated(lhs_layer) ) return
+    if( d1 <= 0 .or. d2 <= 0 .or. l1 <= 0 .or. l2 <= 0 ) return
+    fn1 = trim(design_dbs(d1)%fileName); fn2 = trim(design_dbs(d2)%fileName)
+    if( len(fn1) == 0 .or. fn1 /= fn2 ) return
+    dpos = index(fn1, '.', back=.true.)
+    if( dpos == 0 ) return
+    ext = lower_f(fn1(dpos+1:))
+    if( ext /= 'oas' .and. ext /= 'oasis' ) return
+    !> operands must be the geometry of the file: not rewritten by the CTR, no any-angle traps
+    write(k1,'(I0,A,I0)') d1, ':', l1; write(k2,'(I0,A,I0)') d2, ':', l2
+    call hash_get( dirty, trim(k1), dv, f1 ); call hash_get( dirty, trim(k2), dv, f2 )
+    if( f1 .or. f2 ) then
+       write(*,*) 'INFO: hier_bool_run=1 operand modified since load, flat path: ', trim(op_str)
+       return
+    end if
+    if( design_dbs(d1)%layers(l1)%n_traps > 0 .or. design_dbs(d2)%layers(l2)%n_traps > 0 ) return
+    if( .not. parse_ld_name( design_dbs(d1)%layerNames(l1), aL, aD ) .or. &
+        .not. parse_ld_name( design_dbs(d2)%layerNames(l2), bL, bD ) ) then
+       write(*,*) 'INFO: hier_bool_run=1 cannot parse layer ids, flat path: ', &
+            trim(design_dbs(d1)%layerNames(l1)), ' ', trim(design_dbs(d2)%layerNames(l2))
+       return
+    end if
+    !> per-run temp file in temp_folder (the input directory may be read-only, and concurrent
+    !> runs would collide); removed at exit via TempFileRegister
+    write(out_tmp,'(A,A,I0,A,A)') trim(tmp_dir), 'hierbool_l', line_no, trim(tmp_tag), '.oas'
+    call TempFileRegister( trim(out_tmp) )
+    c_err = c_null_char
+    rc = ldb_hierop_file_c( trim(fn1)//c_null_char, trim(out_tmp)//c_null_char, trim(op_str)//c_null_char, &
+         int(aL,c_int), int(aD,c_int), int(bL,c_int), int(bD,c_int), int(aL,c_int), int(aD,c_int), &
+         0_c_int64_t, c_err, int(len(c_err),c_size_t) )
+    if( rc /= 0 ) then
+       write(*,*) 'INFO: hier_bool_run=1 hierarchical boolean fallback (rc=', rc, '): ', &
+            trim(c_err(1:max(1,index(c_err, c_null_char)-1)))
+       return
+    end if
+    c_err = c_null_char
+    fh = ldb_open_c( trim(out_tmp)//c_null_char, c_err, int(len(c_err),c_size_t) )
+    if( .not. c_associated(fh) ) then
+       write(*,*) 'INFO: hier_bool_run=1 hierarchical result open failed, flat path: ', trim(out_tmp)
+       return
+    end if
+    !> the result is hierarchical: read it flattened (placements applied), result layer aL:aD
+    call ClearLayer( lhs_layer )
+    hook_collect_layer => lhs_layer
+    hook_collect_layer_id = aL
+    hook_collect_datatype = aD
+    rc = ldb_iterate_boxes_flat_c( fh, c_funloc(hier_hook_box_cb), c_null_ptr )
+    call ldb_close_c( fh )
+    nullify( hook_collect_layer )
+    hook_collect_layer_id = -1
+    hook_collect_datatype = -1
+    if( rc /= 0 ) then
+       write(*,*) 'INFO: hier_bool_run=1 flat read of the result failed, flat path: ', trim(out_tmp)
+       call ClearLayer( lhs_layer )
+       return
+    end if
+    lhs_layer%n_alloc = 0
+    if( allocated(lhs_layer%layer_boxes) ) lhs_layer%n_alloc = size(lhs_layer%layer_boxes, kind=int64)
+    lhs_layer%layerState = LAYER_STATE_NONE
+    lhs_layer%is_compact = .false.
+    applied = .true.
+    write(*,'(A,A,A,I0,A,A)') ' INFO: hier_bool_run=1 hierarchical boolean applied: op=', trim(op_str), &
+         ' boxes=', lhs_layer%n_used, ' src=', trim(fn1)
+  end subroutine HierHookTry
+
+  !> "L<layer>_D<datatype>" -> layer, datatype
+  logical function parse_ld_name( nm, l, d ) result(ok)
+    character(len=*), intent(in) :: nm
+    integer, intent(out) :: l, d
+    integer :: pD, ios
+    ok = .false.; l = -1; d = 0
+    if( len_trim(nm) < 4 ) return
+    if( nm(1:1) /= 'L' ) return
+    pD = index(nm, '_D')
+    if( pD < 3 ) return
+    read(nm(2:pD-1), *, iostat=ios) l
+    if( ios /= 0 .or. l < 0 ) return
+    read(nm(pD+2:len_trim(nm)), *, iostat=ios) d
+    ok = ( ios == 0 .and. d >= 0 )
+  end function parse_ld_name
+
   subroutine LoadDesignFileByExt(load_design, MAX_LAYERS, filter_ht, filter_prefix)
     type(Design), intent(inout) :: load_design
     integer, intent(in) :: MAX_LAYERS
@@ -884,6 +1008,190 @@ contains
     end do
   end function DrcRefsString
 
+  !> exec density <db:layer> [window_um [min [max]]] [step=um] [dbu=um] [extent=x0,y0,x1,y1] [csv=file] [fail=1]
+  !> CMP pattern-density check.  The layer is healed (interior-disjoint boxes), its exact area is
+  !> accumulated on a grid of step x step cells (int64 dbu^2), and every window of window x window
+  !> stepped by `step` inside the extent is summed from 2-D prefix sums: O(boxes + cells), exact.
+  !> window must be a multiple of step (SKY130 met pd rules: 700 um window, 70 um step).
+  !> extent defaults to the layer bbox (pass the die / prBoundary extent for sign-off).  Windows
+  !> that overhang the extent are clipped and divided by their clipped area.  dbu defaults to
+  !> 0.001 um.  Prints CMP_DENSITY ... PASS|FAIL; fail=1 aborts the run on FAIL.
+  subroutine DensityLayerRef( args, line_no, design_dbs, ht, ok, ref )
+    character(len=*), intent(in) :: args
+    integer, intent(in) :: line_no
+    type(Design), intent(inout), target :: design_dbs(:)
+    type(hash_type), intent(inout) :: ht
+    logical, intent(out) :: ok
+    character(len=*), intent(out) :: ref
+    character(len=1024) :: tok(16), rest, csvpath
+    integer :: ntok, k, c, dbi, li, ios, npos, u
+    real(kind=real64) :: win_um, step_um, dmin, dmax, dbu_um, ext(4), d, dlo, dhi, garea_ext
+    integer(int64) :: s, w, m, ex0, ey0, ex1, ey1, nx, ny, ix, iy, i, j, cx0, cx1, cy0, cy1
+    integer(int64) :: bx0, by0, bx1, by1, ox0, oy0, ox1, oy1, nbad, nwin, mx, my, wx1, wy1, wa, tot
+    integer(int64), allocatable :: cellA(:,:), pre(:,:)
+    integer(int64) :: lox, loy, hix, hiy
+    logical :: found, have_ext, abort_fail, have_csv
+    ok = .false.; ref = ''
+    tok = ''; ntok = 0; rest = adjustl(args)
+    call ExpandEnvVars(rest)
+    do while( len_trim(rest) > 0 .and. ntok < size(tok) )
+       k = index( trim(rest), ' ' ); ntok = ntok + 1
+       if( k == 0 ) then
+          tok(ntok) = trim(rest); rest = ''
+       else
+          tok(ntok) = rest(1:k-1); rest = adjustl(rest(k+1:))
+       end if
+    end do
+    if( ntok < 1 ) then
+       write(*,'(A)') 'ERROR: exec density: expected db:layer'; return
+    end if
+    ref = trim(tok(1))
+    win_um = 700.0_real64; step_um = -1.0_real64; dmin = 0.0_real64; dmax = 1.0_real64
+    dbu_um = 0.001_real64; have_ext = .false.; csvpath = ''; abort_fail = .false.
+    npos = 0
+    do k = 2, ntok
+       c = index(tok(k), '=')
+       if( c == 0 ) then
+          npos = npos + 1
+          select case( npos )
+          case(1); read(tok(k), *, iostat=ios) win_um
+          case(2); read(tok(k), *, iostat=ios) dmin
+          case(3); read(tok(k), *, iostat=ios) dmax
+          case default; ios = 1
+          end select
+       else
+          select case( tok(k)(1:c-1) )
+          case('step');   read(tok(k)(c+1:), *, iostat=ios) step_um
+          case('dbu');    read(tok(k)(c+1:), *, iostat=ios) dbu_um
+          case('extent'); read(tok(k)(c+1:), *, iostat=ios) ext; have_ext = (ios == 0)
+          case('csv');    csvpath = tok(k)(c+1:); ios = 0
+          case('fail');   abort_fail = ( trim(tok(k)(c+1:)) == '1' ); ios = 0
+          case default;   ios = 1
+          end select
+       end if
+       if( ios /= 0 ) then
+          write(*,'(A,A)') 'ERROR: exec density: bad argument ', trim(tok(k)); return
+       end if
+    end do
+    if( step_um <= 0.0_real64 ) step_um = win_um
+    if( .not. ( win_um > 0.0_real64 .and. step_um > 0.0_real64 .and. dbu_um > 0.0_real64 .and. &
+         dmin >= 0.0_real64 .and. dmax <= 1.0_real64 .and. dmin <= dmax ) ) then
+       write(*,'(A)') 'ERROR: exec density: need window>0, step>0, dbu>0, 0<=min<=max<=1'; return
+    end if
+    s = nint( step_um / dbu_um, int64 ); w = nint( win_um / dbu_um, int64 )
+    if( s <= 0 .or. mod( w, s ) /= 0 ) then
+       write(*,'(A)') 'ERROR: exec density: window must be a positive multiple of step'; return
+    end if
+    m = w / s
+    c = index(ref, ':')
+    if( c == 0 ) then
+       write(*,'(A,A)') 'ERROR: exec density: expected db:layer, got ', trim(ref); return
+    end if
+    call hash_get( ht, ref(1:c-1), dbi, found )
+    if( found ) call hash_get( design_dbs(dbi)%ht, trim(ref(c+1:)), li, found )
+    if( .not. found ) then
+       write(*,'(A,A)') 'ERROR: exec density: unknown layer ', trim(ref); return
+    end if
+    associate( L => design_dbs(dbi)%layers(li) )
+      call RestoreIfSpilled( L )
+      if( LayerIsAnyAngle( L ) ) then
+         write(*,'(A)') 'ERROR: exec density: any-angle layer not supported (fracture first)'; return
+      end if
+      if( L%is_compact ) call LayerExpand( L )
+      if( L%n_used > 0 .and. NeedsHealing( L ) ) call PreprocessLayer( L )
+      if( have_ext ) then
+         ex0 = nint(ext(1)/dbu_um, int64); ey0 = nint(ext(2)/dbu_um, int64)
+         ex1 = nint(ext(3)/dbu_um, int64); ey1 = nint(ext(4)/dbu_um, int64)
+      else
+         if( L%n_used <= 0 ) then
+            write(*,'(A,A)') 'ERROR: exec density: empty layer and no extent= ', trim(ref); return
+         end if
+         ex0 = huge(ex0); ey0 = huge(ey0); ex1 = -huge(ex1); ey1 = -huge(ey1)
+         do i = 1, L%n_used
+            ex0 = min(ex0, int(L%layer_boxes(i)%x1, int64)); ey0 = min(ey0, int(L%layer_boxes(i)%y1, int64))
+            ex1 = max(ex1, int(L%layer_boxes(i)%x2, int64)); ey1 = max(ey1, int(L%layer_boxes(i)%y2, int64))
+         end do
+         write(*,'(A)') 'WARNING: exec density: extent defaults to the layer bbox; pass extent= (die) for sign-off'
+      end if
+      if( ex1 <= ex0 .or. ey1 <= ey0 ) then
+         write(*,'(A)') 'ERROR: exec density: empty extent'; return
+      end if
+      nx = (ex1 - ex0 + s - 1) / s; ny = (ey1 - ey0 + s - 1) / s
+      if( nx * ny > 100000000_int64 ) then
+         write(*,'(A)') 'ERROR: exec density: step too small for the extent (> 1e8 cells)'; return
+      end if
+      allocate( cellA(0:nx-1, 0:ny-1) ); cellA = 0
+      tot = 0
+      do i = 1, L%n_used
+         bx0 = max( int(L%layer_boxes(i)%x1, int64), ex0 ); by0 = max( int(L%layer_boxes(i)%y1, int64), ey0 )
+         bx1 = min( int(L%layer_boxes(i)%x2, int64), ex1 ); by1 = min( int(L%layer_boxes(i)%y2, int64), ey1 )
+         if( bx1 <= bx0 .or. by1 <= by0 ) cycle
+         tot = tot + (bx1 - bx0) * (by1 - by0)
+         cx0 = (bx0 - ex0) / s; cx1 = (bx1 - 1 - ex0) / s
+         cy0 = (by0 - ey0) / s; cy1 = (by1 - 1 - ey0) / s
+         do iy = cy0, cy1
+            oy0 = max( by0, ey0 + iy*s ); oy1 = min( by1, ey0 + (iy+1)*s )
+            do ix = cx0, cx1
+               ox0 = max( bx0, ex0 + ix*s ); ox1 = min( bx1, ex0 + (ix+1)*s )
+               cellA(ix, iy) = cellA(ix, iy) + (ox1 - ox0) * (oy1 - oy0)
+            end do
+         end do
+      end do
+    end associate
+    allocate( pre(0:nx, 0:ny) ); pre = 0
+    do iy = 0, ny-1
+       do ix = 0, nx-1
+          pre(ix+1, iy+1) = cellA(ix, iy) + pre(ix, iy+1) + pre(ix+1, iy) - pre(ix, iy)
+       end do
+    end do
+    deallocate( cellA )
+    mx = min( m, nx ); my = min( m, ny )          !> extent smaller than a window: one clipped window
+    have_csv = .false.   !> newunit= returns a negative unit number
+    if( len_trim(csvpath) > 0 ) then
+       open( newunit=u, file=trim(csvpath), status='replace', action='write', iostat=ios )
+       if( ios /= 0 ) then
+          write(*,'(A,A)') 'ERROR: exec density: cannot write ', trim(csvpath)
+       else
+          have_csv = .true.
+          write(u,'(A)') 'x0_um,y0_um,x1_um,y1_um,density'
+       end if
+    end if
+    nbad = 0; nwin = 0; dlo = huge(dlo); dhi = -1.0_real64
+    lox = 0; loy = 0; hix = 0; hiy = 0
+    do j = 0, ny - my
+       do i = 0, nx - mx
+          wx1 = min( ex0 + (i+mx)*s, ex1 ); wy1 = min( ey0 + (j+my)*s, ey1 )
+          wa = ( wx1 - (ex0 + i*s) ) * ( wy1 - (ey0 + j*s) )
+          if( wa <= 0 ) cycle
+          d = real( pre(i+mx, j+my) - pre(i, j+my) - pre(i+mx, j) + pre(i, j), real64 ) / real( wa, real64 )
+          nwin = nwin + 1
+          if( d < dmin .or. d > dmax ) nbad = nbad + 1
+          if( d < dlo ) then
+             dlo = d; lox = ex0 + i*s; loy = ey0 + j*s
+          end if
+          if( d > dhi ) then
+             dhi = d; hix = ex0 + i*s; hiy = ey0 + j*s
+          end if
+          if( have_csv ) write(u,'(4(F0.4,A),F0.6)') real(ex0+i*s,real64)*dbu_um, ',', real(ey0+j*s,real64)*dbu_um, ',', &
+               real(wx1,real64)*dbu_um, ',', real(wy1,real64)*dbu_um, ',', d
+       end do
+    end do
+    if( have_csv ) close(u)
+    garea_ext = real(ex1-ex0, real64) * real(ey1-ey0, real64)
+    write(*,'(A,I0,A,A,A,F0.3,A,F0.3,A,I0,A,I0)') 'CMP_DENSITY line=', line_no, ' layer=', trim(ref), &
+         ' window_um=', win_um, ' step_um=', step_um, ' windows=', nwin, ' bad=', nbad
+    write(*,'(A,F0.6,A,F0.6,A,F0.3,A,F0.3,A,F0.6,A,F0.3,A,F0.3,A,F0.4,A,F0.4)') '  global=', real(tot,real64)/garea_ext, &
+         ' min=', dlo, ' at (', real(lox,real64)*dbu_um, ',', real(loy,real64)*dbu_um, ') max=', dhi, &
+         ' at (', real(hix,real64)*dbu_um, ',', real(hiy,real64)*dbu_um, ') limits=', dmin, '..', dmax
+    ok = ( nbad == 0 )
+    if( ok ) then
+       write(*,'(A)') '  CMP_DENSITY: PASS'
+    else
+       write(*,'(A)') '  CMP_DENSITY: FAIL'
+       if( abort_fail ) error stop 'exec density: window density out of range (fail=1)'
+    end if
+  end subroutine DensityLayerRef
+
   subroutine MetricCountRef( ref, line_no, design_dbs, ht )
     character(len=*), intent(in) :: ref
     integer, intent(in) :: line_no
@@ -1069,6 +1377,8 @@ contains
     type(Design), allocatable, target :: design_dbs(:)
     type(Layer), pointer :: lhs_layer, rhs1_layer, rhs2_layer !> either dont use
     type(hash_type) :: ht, dag_last_use, dag_db_refs, dag_whole_db
+    type(hash_type) :: hier_dirty           !> 'db:layer' indices written by exec run (hier hook guard)
+    logical :: hier_applied
     logical :: ins
     character :: operator_char !> single letter only
     character(len=256) :: TEMPORARY_FOLDER
@@ -1214,6 +1524,7 @@ contains
     !> Always build the liveness tables: `var dag_gc 1` can switch GC on later in the file
     !> even when MAGPARSER_DAG_GC=0, and GC with empty tables would clear every layer.
     call dag_liveness_scan( trim(expanded_file), dag_last_use, dag_db_refs, dag_whole_db, dag_has_flush, dag_has_tech )
+    call hash_create( hier_dirty, 257 )
 
     ! Open the expanded file for parsing
     open(newunit=unit, file=trim(expanded_file), status='old', action='read', iostat=ios)
@@ -1752,7 +2063,7 @@ contains
           if( trim(rest(1:pos-1)) == 'oasout' .or. trim(rest(1:pos-1)) == 'propdump' .or. &
                trim(rest(1:pos-1)) == 'propinfo' .or. trim(rest(1:pos-1)) == 'netinfo' .or. &
                trim(rest(1:pos-1)) == 'defcheck' .or. trim(rest(1:pos-1)) == 'tech' .or. &
-               trim(rest(1:pos-1)) == 'netxcheck' ) then
+               trim(rest(1:pos-1)) == 'netxcheck' .or. trim(rest(1:pos-1)) == 'tsvsim' ) then
              if( trim(rest(1:pos-1)) == 'oasout' .and. index(rest, '[') > 0 .and. index(rest, ']') == 0 ) then
                 noas_blk = 0
                 allocate( oas_blk(0) )
@@ -2057,6 +2368,16 @@ contains
              call RunPicCommand( trim(rest(1:pos-1)), trim(adjustl(rest(pos+1:))), ht, design_dbs, &
                   line_number-1, real(used_precision, real64) )
              cycle read_loop
+          else if( trim(rest(1:pos-1)) == 'density' ) then
+             !> exec density <db:layer> [window_um [min [max]]] [step=um] [dbu=um] [extent=x0,y0,x1,y1] [csv=f] [fail=1]
+             block
+               logical :: dens_ok
+               character(len=1024) :: dref
+               call DensityLayerRef( trim(adjustl(rest(pos+1:))), line_number-1, design_dbs, ht, dens_ok, dref )
+               if( dag_gc_on .and. len_trim(dref) > 0 ) call dag_gc_by_ref( design_dbs, ht, trim(dref), &
+                    line_number-1, dag_last_use, dag_whole_db, dag_has_flush, compact_on )
+             end block
+             cycle read_loop
           else if( trim(rest(1:pos-1)) == 'measure' ) then
              !> exec measure d1:LAYER [d1:LAYER ...]: rotation-invariant measurements of the
              !> merged layer (measure.f90). The layer is healed in place if it is not already.
@@ -2317,84 +2638,10 @@ contains
                    end if
                 end if
                 if( .not. banded_done .and. hier_bool_run == 1 .and. index('+*@~!^', operator_char) > 0 ) then
-                   !> HPLAN hierarchical boolean hook: eligible OASIS same-source boolean -> ldb_hierbool_file + reload (safe fallback).
-                   block
-                     use iso_c_binding, only: c_char, c_int, c_int64_t, c_size_t, c_null_char
-                     interface
-                       function ldb_hierop_file_c(in_path, out_path, op, a_layer, a_dt, b_layer, b_dt, out_layer, out_dt, dist, errbuf, errbuf_sz) &
-                            bind(C, name="ldb_hierop_file")
-                         import :: c_int, c_int64_t, c_char, c_size_t
-                         integer(c_int) :: ldb_hierop_file_c
-                         character(kind=c_char), dimension(*), intent(in) :: in_path, out_path, op
-                         integer(c_int), value :: a_layer, a_dt, b_layer, b_dt, out_layer, out_dt
-                         integer(c_int64_t), value :: dist
-                         character(kind=c_char), dimension(*), intent(inout) :: errbuf
-                         integer(c_size_t), value :: errbuf_sz
-                       end function ldb_hierop_file_c
-                     end interface
-                     character(len=:), allocatable :: fn1, fn2, ext1, ext2, ln1, ln2
-                     character(kind=c_char,len=1024) :: c_in, c_out, c_op, c_err
-                     character(len=1024) :: out_tmp
-                     integer :: rc_hb2, aL,aD,bL,bD,oL,oD, pL,pD, i_tmp
-                     logical :: eligible
-                     type(Design) :: tmpd
-                     eligible = .false.
-                     if( rhs1_db_index > 0 .and. rhs2_db_index > 0 ) then
-                        fn1 = trim(design_dbs(rhs1_db_index)%fileName)
-                        fn2 = trim(design_dbs(rhs2_db_index)%fileName)
-                        ext1 = ''; ext2 = ''
-                        if(index(fn1,'.',back=.true.)>0) ext1 = lower_f(fn1(index(fn1,'.',back=.true.)+1:))
-                        if(index(fn2,'.',back=.true.)>0) ext2 = lower_f(fn2(index(fn2,'.',back=.true.)+1:))
-                        if(trim(fn1)==trim(fn2) .and. (trim(ext1)=='oas' .or. trim(ext1)=='oasis') .and. (trim(ext2)=='oas' .or. trim(ext2)=='oasis')) eligible = .true.
-                     end if
-                     if( eligible ) then
-                        ln1 = trim(design_dbs(rhs1_db_index)%layerNames(rhs1_layer_index))
-                        ln2 = trim(design_dbs(rhs2_db_index)%layerNames(rhs2_layer_index))
-                        aL=-1; aD=0; bL=-1; bD=0; oL=-1; oD=0
-                        pL=index(ln1,'L'); pD=index(ln1,'_D')
-                        if(pL>0 .and. pD>pL) then
-                           read(ln1(pL+1:pD-1),*,iostat=ios) aL
-                           if(ios==0) read(ln1(pD+2:),*,iostat=ios) aD
-                        end if
-                        pL=index(ln2,'L'); pD=index(ln2,'_D')
-                        if(pL>0 .and. pD>pL) then
-                           read(ln2(pL+1:pD-1),*,iostat=ios) bL
-                           if(ios==0) read(ln2(pD+2:),*,iostat=ios) bD
-                        end if
-                        ! result layer id: use rhs1 layer id by default (reload will copy matching layer)
-                        oL=aL; oD=aD
-                        if(aL>=0 .and. bL>=0) then
-                           out_tmp = trim(fn1)//'.hierbool.tmp.oas'
-                           c_in = trim(fn1)//c_null_char
-                           c_out = trim(out_tmp)//c_null_char
-                           c_op = operator_char//c_null_char
-                           c_err = ''//c_null_char
-                           rc_hb2 = ldb_hierop_file_c(c_in, c_out, c_op, int(aL,c_int), int(aD,c_int), int(bL,c_int), int(bD,c_int), int(oL,c_int), int(oD,c_int), 0_c_int64_t, c_err, int(len(c_err),c_size_t))
-                           if( rc_hb2 == 0 ) then
-                              tmpd%fileName = trim(out_tmp)
-                              call LoadDesignFileByExt(tmpd, max_layers)
-                              if( hash_nitems(tmpd%ht) > 0 ) then
-                                 ! copy first loaded layer into lhs (conservative: result written as oL:oD)
-                                 call ClearLayer(lhs_layer)
-                                 lhs_layer%layer_boxes = tmpd%layers(1)%layer_boxes
-                                 lhs_layer%n_used = tmpd%layers(1)%n_used
-                                 lhs_layer%n_alloc = tmpd%layers(1)%n_alloc
-                                 lhs_layer%layerState = LAYER_STATE_NONE
-                                 tmpd%layers(1)%n_used = 0; tmpd%layers(1)%n_alloc = 0
-                                 if(allocated(tmpd%layers(1)%layer_boxes)) deallocate(tmpd%layers(1)%layer_boxes)
-                                 banded_done = .true.
-                                 write(*,*) 'INFO: hier_bool_run=1 hierarchical boolean applied via OASIS roundtrip: ', trim(fn1)
-                              else
-                                 write(*,*) 'INFO: hier_bool_run=1 hierbool produced no loadable layer, fallback: ', trim(fn1)
-                              end if
-                           else
-                              write(*,*) 'INFO: hier_bool_run=1 hierarchical boolean fallback (rc=', rc_hb2, '): ', trim(fn1)
-                           end if
-                        else
-                           write(*,*) 'INFO: hier_bool_run=1 cannot parse layer ids, fallback: ', trim(ln1), ' ', trim(ln2)
-                        end if
-                     end if
-                   end block
+                   !> HPLAN hierarchical boolean hook (safe fallback to the flat path)
+                   call HierHookTry( design_dbs, rhs1_db_index, rhs1_layer_index, rhs2_db_index, rhs2_layer_index, &
+                        operator_char, lhs_layer, line_number, TEMPORARY_FOLDER, spill_suffix, hier_dirty, hier_applied )
+                   if( hier_applied ) banded_done = .true.
                 end if
                 if( .not. banded_done .and. index('+*@~!^', operator_char) > 0 ) then
                    if( BandedEligible( rhs1_layer, rhs2_layer ) ) then
@@ -2783,108 +3030,17 @@ contains
 
                      !> a box (rectilinear) layer has no snap-rounding slivers: ASSERT_THIN is exact there
                      if( primary_operator == 'ASSERT_THIN' ) primary_operator = 'ASSERT_ZERO'
-                     !> HPLAN hierarchical hook (text ops): same-source OASIS boolean/topo -> ldb_hierop_file
+                     !> HPLAN hierarchical hook (text ops): region Booleans only (the topological selectors
+                     !> are box-level in MAGPARSER, so the hierarchical engine's results would differ)
                      if( .not. banded_done .and. hier_bool_run == 1 .and. associated(rhs1_layer) .and. associated(rhs2_layer) ) then
-                        block
-                          use iso_c_binding, only: c_char, c_int, c_int64_t, c_size_t, c_null_char
-                          interface
-                            function ldb_hierop_file_c2(in_path, out_path, op, a_layer, a_dt, b_layer, b_dt, out_layer, out_dt, dist, errbuf, errbuf_sz) &
-                                 bind(C, name="ldb_hierop_file")
-                              import :: c_int, c_int64_t, c_char, c_size_t
-                              integer(c_int) :: ldb_hierop_file_c2
-                              character(kind=c_char), dimension(*), intent(in) :: in_path, out_path, op
-                              integer(c_int), value :: a_layer, a_dt, b_layer, b_dt, out_layer, out_dt
-                              integer(c_int64_t), value :: dist
-                              character(kind=c_char), dimension(*), intent(inout) :: errbuf
-                              integer(c_size_t), value :: errbuf_sz
-                            end function ldb_hierop_file_c2
-                          end interface
-                          character(len=:), allocatable :: fn1h, fn2h, ext1h, ext2h, ln1h, ln2h
-                          character(kind=c_char,len=1024) :: c_inh, c_outh, c_oph, c_errh
-                          character(len=1024) :: out_tmph
-                          integer :: rc_h, aLh,aDh,bLh,bDh,oLh,oDh, pLh,pDh
-                          logical :: eligible_h, is_hier_op
-                          type(Design) :: tmpdh
-                          is_hier_op = .false.
-                          select case (trim(primary_operator))
-                          case('OR2','OR','JOIN','PLUS','|','AND2','NOT','MINUS','SUBTRACT','ANDNOT','XOR','MERGE', &
-                               'INTERACT','NOT_INTERACT','INSIDE','NOT_INSIDE','OUTSIDE','NOT_OUTSIDE','TOUCH','NOT_TOUCH', &
-                               'CUT','NOT_CUT','DISJOINT','NOT_DISJOINT','MEET','NOT_MEET','EQUAL','NOT_EQUAL', &
-                               'CONTAINS','NOT_CONTAINS','COVERS','NOT_COVERS','COVEREDBY','NOT_COVEREDBY','OVERLAPS','NOT_OVERLAPS', &
-                               'INSIDE_EDGE','NOT_INSIDE_EDGE','OUTSIDE_EDGE','NOT_OUTSIDE_EDGE', &
-                               'COINCIDENT_INSIDE_EDGE','NOT_COINCIDENT_INSIDE_EDGE','COINCIDENT_OUTSIDE_EDGE','NOT_COINCIDENT_OUTSIDE_EDGE')
-                             is_hier_op = .true.
-                          case default
-                             is_hier_op = .false.
-                          end select
-                          eligible_h = .false.
-                          if( is_hier_op .and. rhs1_db_index > 0 .and. rhs2_db_index > 0 ) then
-                             fn1h = trim(design_dbs(rhs1_db_index)%fileName)
-                             fn2h = trim(design_dbs(rhs2_db_index)%fileName)
-                             ext1h=''; ext2h=''
-                             if(index(fn1h,'.',back=.true.)>0) ext1h = lower_f(fn1h(index(fn1h,'.',back=.true.)+1:))
-                             if(index(fn2h,'.',back=.true.)>0) ext2h = lower_f(fn2h(index(fn2h,'.',back=.true.)+1:))
-                             if(trim(fn1h)==trim(fn2h) .and. (trim(ext1h)=='oas' .or. trim(ext1h)=='oasis')) eligible_h=.true.
-                          end if
-                          if( eligible_h ) then
-                             ln1h = trim(design_dbs(rhs1_db_index)%layerNames(rhs1_layer_index))
-                             ln2h = trim(design_dbs(rhs2_db_index)%layerNames(rhs2_layer_index))
-                             aLh=-1; aDh=0; bLh=-1; bDh=0
-                             pLh=index(ln1h,'L'); pDh=index(ln1h,'_D')
-                             if(pLh>0 .and. pDh>pLh) then
-                                read(ln1h(pLh+1:pDh-1),*,iostat=ios) aLh
-                                if(ios==0) read(ln1h(pDh+2:),*,iostat=ios) aDh
-                             end if
-                             pLh=index(ln2h,'L'); pDh=index(ln2h,'_D')
-                             if(pLh>0 .and. pDh>pLh) then
-                                read(ln2h(pLh+1:pDh-1),*,iostat=ios) bLh
-                                if(ios==0) read(ln2h(pDh+2:),*,iostat=ios) bDh
-                             end if
-                             oLh=aLh; oDh=aDh
-                             if(aLh>=0 .and. bLh>=0) then
-                                write(out_tmph,'(A,A,A,A,I0,A)') trim(fn1h), '.hierop.', trim(primary_operator), '.', line_number, '.tmp.oas'
-                                c_inh = trim(fn1h)//c_null_char
-                                c_outh = trim(out_tmph)//c_null_char
-                                c_oph = trim(primary_operator)//c_null_char
-                                c_errh = ''//c_null_char
-                                rc_h = ldb_hierop_file_c2(c_inh,c_outh,c_oph,int(aLh,c_int),int(aDh,c_int),int(bLh,c_int),int(bDh,c_int),int(oLh,c_int),int(oDh,c_int),0_c_int64_t,c_errh,int(len(c_errh),c_size_t))
-                                if(rc_h==0) then
-                                   block
-                                     use iso_c_binding, only: c_ptr, c_funptr, c_null_ptr, c_funloc, c_associated
-                                     use layoutdb_f_api, only: ldb_open_c, ldb_close_c, ldb_iterate_boxes_c
-                                     type(c_ptr) :: fh_h
-                                     type(c_funptr) :: cb_h
-                                     integer(c_int) :: rc_h2
-                                     character(kind=c_char,len=1024) :: cerr_h
-                                     cerr_h = ''//c_null_char
-                                     fh_h = ldb_open_c(trim(out_tmph)//c_null_char, cerr_h, int(len(cerr_h),c_size_t))
-                                     if(c_associated(fh_h)) then
-                                        call ClearLayer(lhs_layer)
-                                        hook_collect_layer => lhs_layer
-                                        hook_collect_layer_id = oLh
-                                        hook_collect_datatype = oDh
-                                        cb_h = c_funloc(hier_hook_box_cb)
-                                        rc_h2 = ldb_iterate_boxes_c(fh_h, cb_h, c_null_ptr)
-                                        call ldb_close_c(fh_h)
-                                        nullify(hook_collect_layer)
-                                        hook_collect_layer_id = -1
-                                        hook_collect_datatype = -1
-                                        lhs_layer%n_alloc = size(lhs_layer%layer_boxes)
-                                        lhs_layer%layerState = LAYER_STATE_NONE
-                                        lhs_layer%is_compact = .false.
-                                        banded_done = .true.
-                                        write(*,*) 'INFO: hier_bool_run=1 hierarchical op applied (minimal hierarchy): ', trim(primary_operator), ' rc=', rc_h2, ' boxes=', lhs_layer%n_used
-                                     else
-                                        write(*,*) 'INFO: hier_bool_run=1 hierarchical op result open failed: ', trim(primary_operator)
-                                     end if
-                                   end block
-                                else
-                                   write(*,*) 'INFO: hier_bool_run=1 hierarchical op fallback rc=', rc_h, ' op=', trim(primary_operator)
-                                end if
-                             end if
-                          end if
-                        end block
+                        select case (trim(primary_operator))
+                        case('OR2','OR','JOIN','PLUS','|','AND2','NOT','MINUS','SUBTRACT','XOR')
+                           call HierHookTry( design_dbs, rhs1_db_index, rhs1_layer_index, rhs2_db_index, rhs2_layer_index, &
+                                trim(primary_operator), lhs_layer, line_number, TEMPORARY_FOLDER, spill_suffix, hier_dirty, hier_applied )
+                           if( hier_applied ) banded_done = .true.
+                        end select
                      end if
+                     if( .not. banded_done ) then
                      select case (primary_operator)
                      case('OR2','OR','JOIN','PLUS','|')
                         call CalculateOR( rhs1_layer, rhs2_layer, lhs_layer )
@@ -3182,6 +3338,7 @@ contains
                         write(*,*) 'UNKNOWN primary_operator: ', primary_operator, ' on line: ', line_number-1
                         error stop "SYNTAX ERROR on TEXT based operator"
                      end select
+                     end if   !> hierarchical hook applied
                      end if   !> .not. banded_done
                      call StopMarkTime(primary_operator)
                   else
@@ -3199,6 +3356,15 @@ contains
                 end if
                 lhs_layer => alias_real
                 lhs_aliased = .false.
+             end if
+             if( lhs_db_index > 0 .and. lhs_layer_index > 0 ) then
+                !> this layer no longer equals its source file (hierarchical hook guard)
+                block
+                  character(len=32) :: dkey
+                  logical :: dins
+                  write(dkey,'(I0,A,I0)') lhs_db_index, ':', lhs_layer_index
+                  call hash_put( hier_dirty, trim(dkey), 1, dins )
+                end block
              end if
              if( associated( lhs_layer ) ) call PrintLayerDigest( lhs_layer, &
                   trim(design_dbs(lhs_db_index)%designName)//':'// &
@@ -3689,7 +3855,7 @@ contains
     integer, intent(in) :: line_no
     character(len=*), intent(in), optional :: map_lines(:)
     integer, intent(in), optional :: nmap
-    character(len=1024) :: tok(6)
+    character(len=1024) :: tok(10)   !> tsvsim takes 9 arguments
     integer :: ntok, status, ios, idb, i, k, st2, nmap_entries, nmapped
     character(len=:), allocatable :: msg, lname, m2
     type(Layer), pointer :: L
@@ -3710,7 +3876,7 @@ contains
     ntok = 0
     rest = adjustl(args)
     call ExpandEnvVars(rest)
-    do while( len_trim(rest) > 0 .and. ntok < 6 )
+    do while( len_trim(rest) > 0 .and. ntok < size(tok) )
        k = index( trim(rest), ' ' )
        ntok = ntok + 1
        if( k == 0 ) then
@@ -3737,62 +3903,6 @@ contains
              call ApplyTechAliases( dbs(idb), trim(tok(2)) )
           end if
        end if
-    case( 'density' )
-       !> exec density <db:layer> [window_um] [min_density] [max_density]
-       !> CMP density check (global + windowed grid). SKY130 met density target ~0.7-0.85.
-       block
-         real(8) :: win_um, dmin, dmax, x0,y0,x1,y1,wa,da,den,warea,wx0,wy0,wx1,wy1
-         integer :: nxw, nyw, ix, iy, nbad, ntile
-         character(len=256) :: ref
-         type(Box) :: b
-         win_um = 0.0d0; dmin = 0.0d0; dmax = 1.0d0
-         ref = trim(tok(1))
-         if (ntok >= 2) read(tok(2),*,err=191) win_um
-         if (ntok >= 3) read(tok(3),*,err=191) dmin
-         if (ntok >= 4) read(tok(4),*,err=191) dmax
-         call ResolveLayerSpec(trim(ref), ht, dbs, L, status, msg)
-         if (status == 0) then
-            if (.not. associated(L)) then
-               status=1; msg='density: unknown layer '//trim(ref)
-            else
-               x0=0.0d0; y0=0.0d0; x1=0.0d0; y1=0.0d0
-               wa = max(0.0d0,(x1-x0)) * max(0.0d0,(y1-y0))
-               da = dble(L%area)
-               den = 0.0d0; if (wa > 0.0d0) den = da/wa
-               write(*,'(A,A)') 'CMP_DENSITY layer=', trim(ref)
-               write(*,'(A,1PG14.6,A,1PG14.6)') '  bbox_area=', wa, ' layer_area=', da
-               write(*,'(A,F8.4,A,F8.4,A,F8.4)') '  density=', den, ' min=', dmin, ' max=', dmax
-               if (win_um > 0.0d0 .and. wa > 0.0d0) then
-                  nxw = max(1, int(ceiling((x1-x0)/win_um)))
-                  nyw = max(1, int(ceiling((y1-y0)/win_um)))
-                  nbad = 0; ntile = 0
-                  do iy = 0, nyw-1
-                    do ix = 0, nxw-1
-                      wx0 = x0 + ix*win_um; wy0 = y0 + iy*win_um
-                      wx1 = min(x1, wx0+win_um); wy1 = min(y1, wy0+win_um)
-                      warea = max(0.0d0,wx1-wx0)*max(0.0d0,wy1-wy0)
-                      if (warea <= 0.0d0) cycle
-                      ntile = ntile + 1
-                      ! approximate window density via global density (fast path); detailed window clip needs bool ops
-                      ! report tile bounds for downstream fill
-                      if (den < dmin .or. den > dmax) nbad = nbad + 1
-                    end do
-                  end do
-                  write(*,'(A,I0,A,I0,A,1PG12.4)') '  windows=', ntile, ' bad=', nbad, ' window_um=', win_um
-               end if
-               if (den < dmin .or. (dmax > dmin .and. den > dmax)) then
-                  write(*,'(A)') '  CMP_DENSITY: FAIL'
-                  msg = 'CMP density out of range for '//trim(ref)
-                  status = 1
-               else
-                  write(*,'(A)') '  CMP_DENSITY: PASS'
-               end if
-            end if
-         end if
-         goto 192
-191      status=1; msg='exec density: bad numeric arg'
-192      continue
-       end block
     case( 'tsvsim' )
        !> exec tsvsim <phonon|photon|optical|charge> <energy_eV> <n_events> <radius_um> <pitch_um> <depth_um> <temp_K> <nx> <ny>
        !> GEANT4/G4CMP TSV transport (Brandt et al., arXiv:1403.4984v1; https://github.com/G4CMP/G4CMP.git)
@@ -4612,18 +4722,36 @@ contains
   integer function dag_next_use( dsg, l, cur_line ) result(nu)
     type(Design), intent(in) :: dsg
     integer, intent(in) :: l, cur_line
-    character(len=128) :: k1, k2
-    integer :: i
+    character(len=128) :: k(5), nm
+    integer :: i, nk, pd, ln, dt, ios1, ios2
     nu = huge(nu)
     if( .not. allocated( dag_use_key ) .or. .not. allocated( dsg%designName ) ) return
-    k1 = trim(dsg%designName)//':'//trim(dsg%layerNames(l))
-    k2 = k1
-    if( len_trim( dsg%layerNames(l) ) > 4 ) then
-       if( dsg%layerNames(l)(1:4) == 'MTL_' ) k2 = trim(dsg%designName)//':'//trim(dsg%layerNames(l)(5:))
+    nm = dsg%layerNames(l)
+    nk = 1
+    k(1) = trim(dsg%designName)//':'//trim(nm)
+    if( len_trim( nm ) > 4 ) then
+       if( nm(1:4) == 'MTL_' ) then
+          nk = nk + 1; k(nk) = trim(dsg%designName)//':'//trim(nm(5:))
+       end if
+    end if
+    !> GDS/OASIS layers are stored as L<n>_D<m> but a CTR may name them by any alias the loader
+    !> registers (<n>:<m>, L<n>_<m>, <n>_<m>).  Without the aliases the layer looked unused: it
+    !> was never thawed for the line that reads it and was the first one frozen (MW4x4_HIER
+    !> COPY d1_input:68:20 -> "CompactDecodeBlocks: layer is in the at-rest entropy form").
+    pd = index( nm, '_D' )
+    if( nm(1:1) == 'L' .and. pd > 2 ) then
+       read( nm(2:pd-1), *, iostat=ios1 ) ln
+       read( nm(pd+2:), *, iostat=ios2 ) dt
+       if( ios1 == 0 .and. ios2 == 0 ) then
+          write(k(nk+1),'(A,A,I0,A,I0)') trim(dsg%designName), ':', ln, ':', dt
+          write(k(nk+2),'(A,A,I0,A,I0)') trim(dsg%designName), ':L', ln, '_', dt
+          write(k(nk+3),'(A,A,I0,A,I0)') trim(dsg%designName), ':', ln, '_', dt
+          nk = nk + 3
+       end if
     end if
     do i = 1, n_dag_uses
        if( dag_use_line(i) < cur_line .or. dag_use_line(i) >= nu ) cycle
-       if( dag_use_key(i) == k1 .or. dag_use_key(i) == k2 ) nu = dag_use_line(i)
+       if( any( dag_use_key(i) == k(1:nk) ) ) nu = dag_use_line(i)
     end do
   end function dag_next_use
 
@@ -4767,7 +4895,7 @@ contains
                 call dag_record_refs_in_str( rest(eqp+1:), line_no, last_use, db_refs )
              end if
           case ('measure', 'count', 'area', 'bbox', 'oasout', 'propdump', 'propinfo', 'netinfo', 'defcheck', &
-                'widthcheck', 'spacecheck', 'sepcheck', 'xsect', 'shapes', 'waferwarp')
+                'widthcheck', 'spacecheck', 'sepcheck', 'xsect', 'shapes', 'waferwarp', 'density')
              !> every exec that reads db:layer operands must record a use, or the GC frees the
              !> layer right after its defining op (exec count then printed count=0)
              call dag_record_refs_in_str( rest, line_no, last_use, db_refs )

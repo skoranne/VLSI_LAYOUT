@@ -190,19 +190,20 @@ bool parse_gdsii(LdbFile* f) {
                     for(auto& q: xypts) verts.push_back({q.first, q.second});
                     if(elem_type==PATH){
                         const int64_t hw = width/2;
-                        if(pathtype==1) ++n_round_paths;
+                        if(pathtype==1){ ++n_round_paths; f->approx_layers.insert({cur_layer,cur_dtype}); }
                         // 0: flush ends, 1: round (taken as square), 2: square, 4: explicit extensions
                         const int64_t e0 = (pathtype==4) ? bgn_extn : (pathtype==0 ? 0 : hw);
                         const int64_t e1 = (pathtype==4) ? end_extn : (pathtype==0 ? 0 : hw);
                         if(hw>0 && verts.size()>=2 && !ldbgeom::path_to_rects(verts, hw, e0, e1, rects)){
                             int64_t x1,y1,x2,y2;                   // any-angle: box of the mitred outline
                             if(ldbgeom::path_bbox(verts, hw, e0, e1, x1, y1, x2, y2)) rects.push_back({x1,y1,x2,y2});
+                            f->approx_layers.insert({cur_layer,cur_dtype});
                         }
                     } else {
                         if(verts.size()>1 && verts.front().x==verts.back().x && verts.front().y==verts.back().y) verts.pop_back();
                         if(verts.size()>=3){
                             if(ldbgeom::is_manhattan(verts)) ldbgeom::fracture_manhattan(verts, rects);
-                            else ldbgeom::fracture_general(verts, rects);
+                            else { ldbgeom::fracture_general(verts, rects); f->approx_layers.insert({cur_layer,cur_dtype}); }
                         }
                     }
                     auto& lext = cur->layer_ext[std::make_pair(cur_layer,cur_dtype)];
