@@ -11,8 +11,8 @@ function __init__()
     global LIB_PATH
     # Look for liblayoutdb.dylib relative to this package or in known locations
     candidates = [
-        joinpath(@__DIR__, "..", "..", "db", "liblayoutdb.dylib"),
         joinpath(@__DIR__, "..", "..", "db", "liblayoutdb.so"),
+        joinpath(@__DIR__, "..", "..", "db", "liblayoutdb.dylib"),
         joinpath(@__DIR__, "..", "..", "..", "db", "liblayoutdb.dylib"),
         "/Users/skoranne/GITHUB/VLSI_LAYOUT/src/db/liblayoutdb.dylib",
         "/Users/skoranne/GITHUB/VLSI_LAYOUT/src/db/liblayoutdb.so",
