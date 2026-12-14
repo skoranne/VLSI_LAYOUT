@@ -526,6 +526,190 @@ contains
          ' time=', t1 - t0
   end subroutine MeasureLayerRef
 
+  !> exec density <db:layer> [window_um [min [max]]] [step=um] [dbu=um] [extent=x0,y0,x1,y1] [csv=file] [fail=1]
+  !> CMP pattern-density check.  The layer is healed (interior-disjoint boxes), its exact area is
+  !> accumulated on a grid of step x step cells (int64 dbu^2), and every window of window x window
+  !> stepped by `step` inside the extent is summed from 2-D prefix sums: O(boxes + cells), exact.
+  !> window must be a multiple of step (SKY130 met pd rules: 700 um window, 70 um step).
+  !> extent defaults to the layer bbox (pass the die / prBoundary extent for sign-off).  Windows
+  !> that overhang the extent are clipped and divided by their clipped area.  dbu defaults to
+  !> 0.001 um.  Prints CMP_DENSITY ... PASS|FAIL; fail=1 aborts the run on FAIL.
+  subroutine DensityLayerRef( args, line_no, design_dbs, ht, ok, ref )
+    character(len=*), intent(in) :: args
+    integer, intent(in) :: line_no
+    type(Design), intent(inout), target :: design_dbs(:)
+    type(hash_type), intent(inout) :: ht
+    logical, intent(out) :: ok
+    character(len=*), intent(out) :: ref
+    character(len=1024) :: tok(16), rest, csvpath
+    integer :: ntok, k, c, dbi, li, ios, npos, u
+    real(kind=real64) :: win_um, step_um, dmin, dmax, dbu_um, ext(4), d, dlo, dhi, garea_ext
+    integer(int64) :: s, w, m, ex0, ey0, ex1, ey1, nx, ny, ix, iy, i, j, cx0, cx1, cy0, cy1
+    integer(int64) :: bx0, by0, bx1, by1, ox0, oy0, ox1, oy1, nbad, nwin, mx, my, wx1, wy1, wa, tot
+    integer(int64), allocatable :: cellA(:,:), pre(:,:)
+    integer(int64) :: lox, loy, hix, hiy
+    logical :: found, have_ext, abort_fail, have_csv
+    ok = .false.; ref = ''
+    tok = ''; ntok = 0; rest = adjustl(args)
+    call ExpandEnvVars(rest)
+    do while( len_trim(rest) > 0 .and. ntok < size(tok) )
+       k = index( trim(rest), ' ' ); ntok = ntok + 1
+       if( k == 0 ) then
+          tok(ntok) = trim(rest); rest = ''
+       else
+          tok(ntok) = rest(1:k-1); rest = adjustl(rest(k+1:))
+       end if
+    end do
+    if( ntok < 1 ) then
+       write(*,'(A)') 'ERROR: exec density: expected db:layer'; return
+    end if
+    ref = trim(tok(1))
+    win_um = 700.0_real64; step_um = -1.0_real64; dmin = 0.0_real64; dmax = 1.0_real64
+    dbu_um = 0.001_real64; have_ext = .false.; csvpath = ''; abort_fail = .false.
+    npos = 0
+    do k = 2, ntok
+       c = index(tok(k), '=')
+       if( c == 0 ) then
+          npos = npos + 1
+          select case( npos )
+          case(1); read(tok(k), *, iostat=ios) win_um
+          case(2); read(tok(k), *, iostat=ios) dmin
+          case(3); read(tok(k), *, iostat=ios) dmax
+          case default; ios = 1
+          end select
+       else
+          select case( tok(k)(1:c-1) )
+          case('step');   read(tok(k)(c+1:), *, iostat=ios) step_um
+          case('dbu');    read(tok(k)(c+1:), *, iostat=ios) dbu_um
+          case('extent'); read(tok(k)(c+1:), *, iostat=ios) ext; have_ext = (ios == 0)
+          case('csv');    csvpath = tok(k)(c+1:); ios = 0
+          case('fail');   abort_fail = ( trim(tok(k)(c+1:)) == '1' ); ios = 0
+          case default;   ios = 1
+          end select
+       end if
+       if( ios /= 0 ) then
+          write(*,'(A,A)') 'ERROR: exec density: bad argument ', trim(tok(k)); return
+       end if
+    end do
+    if( step_um <= 0.0_real64 ) step_um = win_um
+    if( .not. ( win_um > 0.0_real64 .and. step_um > 0.0_real64 .and. dbu_um > 0.0_real64 .and. &
+         dmin >= 0.0_real64 .and. dmax <= 1.0_real64 .and. dmin <= dmax ) ) then
+       write(*,'(A)') 'ERROR: exec density: need window>0, step>0, dbu>0, 0<=min<=max<=1'; return
+    end if
+    s = nint( step_um / dbu_um, int64 ); w = nint( win_um / dbu_um, int64 )
+    if( s <= 0 .or. mod( w, s ) /= 0 ) then
+       write(*,'(A)') 'ERROR: exec density: window must be a positive multiple of step'; return
+    end if
+    m = w / s
+    c = index(ref, ':')
+    if( c == 0 ) then
+       write(*,'(A,A)') 'ERROR: exec density: expected db:layer, got ', trim(ref); return
+    end if
+    call hash_get( ht, ref(1:c-1), dbi, found )
+    if( found ) call hash_get( design_dbs(dbi)%ht, trim(ref(c+1:)), li, found )
+    if( .not. found ) then
+       write(*,'(A,A)') 'ERROR: exec density: unknown layer ', trim(ref); return
+    end if
+    associate( L => design_dbs(dbi)%layers(li) )
+      call RestoreIfSpilled( L )
+      if( LayerIsAnyAngle( L ) ) then
+         write(*,'(A)') 'ERROR: exec density: any-angle layer not supported (fracture first)'; return
+      end if
+      if( L%is_compact ) call LayerExpand( L )
+      if( L%n_used > 0 .and. NeedsHealing( L ) ) call PreprocessLayer( L )
+      if( have_ext ) then
+         ex0 = nint(ext(1)/dbu_um, int64); ey0 = nint(ext(2)/dbu_um, int64)
+         ex1 = nint(ext(3)/dbu_um, int64); ey1 = nint(ext(4)/dbu_um, int64)
+      else
+         if( L%n_used <= 0 ) then
+            write(*,'(A,A)') 'ERROR: exec density: empty layer and no extent= ', trim(ref); return
+         end if
+         ex0 = huge(ex0); ey0 = huge(ey0); ex1 = -huge(ex1); ey1 = -huge(ey1)
+         do i = 1, L%n_used
+            ex0 = min(ex0, int(L%layer_boxes(i)%x1, int64)); ey0 = min(ey0, int(L%layer_boxes(i)%y1, int64))
+            ex1 = max(ex1, int(L%layer_boxes(i)%x2, int64)); ey1 = max(ey1, int(L%layer_boxes(i)%y2, int64))
+         end do
+         write(*,'(A)') 'WARNING: exec density: extent defaults to the layer bbox; pass extent= (die) for sign-off'
+      end if
+      if( ex1 <= ex0 .or. ey1 <= ey0 ) then
+         write(*,'(A)') 'ERROR: exec density: empty extent'; return
+      end if
+      nx = (ex1 - ex0 + s - 1) / s; ny = (ey1 - ey0 + s - 1) / s
+      if( nx * ny > 100000000_int64 ) then
+         write(*,'(A)') 'ERROR: exec density: step too small for the extent (> 1e8 cells)'; return
+      end if
+      allocate( cellA(0:nx-1, 0:ny-1) ); cellA = 0
+      tot = 0
+      do i = 1, L%n_used
+         bx0 = max( int(L%layer_boxes(i)%x1, int64), ex0 ); by0 = max( int(L%layer_boxes(i)%y1, int64), ey0 )
+         bx1 = min( int(L%layer_boxes(i)%x2, int64), ex1 ); by1 = min( int(L%layer_boxes(i)%y2, int64), ey1 )
+         if( bx1 <= bx0 .or. by1 <= by0 ) cycle
+         tot = tot + (bx1 - bx0) * (by1 - by0)
+         cx0 = (bx0 - ex0) / s; cx1 = (bx1 - 1 - ex0) / s
+         cy0 = (by0 - ey0) / s; cy1 = (by1 - 1 - ey0) / s
+         do iy = cy0, cy1
+            oy0 = max( by0, ey0 + iy*s ); oy1 = min( by1, ey0 + (iy+1)*s )
+            do ix = cx0, cx1
+               ox0 = max( bx0, ex0 + ix*s ); ox1 = min( bx1, ex0 + (ix+1)*s )
+               cellA(ix, iy) = cellA(ix, iy) + (ox1 - ox0) * (oy1 - oy0)
+            end do
+         end do
+      end do
+    end associate
+    allocate( pre(0:nx, 0:ny) ); pre = 0
+    do iy = 0, ny-1
+       do ix = 0, nx-1
+          pre(ix+1, iy+1) = cellA(ix, iy) + pre(ix, iy+1) + pre(ix+1, iy) - pre(ix, iy)
+       end do
+    end do
+    deallocate( cellA )
+    mx = min( m, nx ); my = min( m, ny )          !> extent smaller than a window: one clipped window
+    have_csv = .false.   !> newunit= returns a negative unit number
+    if( len_trim(csvpath) > 0 ) then
+       open( newunit=u, file=trim(csvpath), status='replace', action='write', iostat=ios )
+       if( ios /= 0 ) then
+          write(*,'(A,A)') 'ERROR: exec density: cannot write ', trim(csvpath)
+       else
+          have_csv = .true.
+          write(u,'(A)') 'x0_um,y0_um,x1_um,y1_um,density'
+       end if
+    end if
+    nbad = 0; nwin = 0; dlo = huge(dlo); dhi = -1.0_real64
+    lox = 0; loy = 0; hix = 0; hiy = 0
+    do j = 0, ny - my
+       do i = 0, nx - mx
+          wx1 = min( ex0 + (i+mx)*s, ex1 ); wy1 = min( ey0 + (j+my)*s, ey1 )
+          wa = ( wx1 - (ex0 + i*s) ) * ( wy1 - (ey0 + j*s) )
+          if( wa <= 0 ) cycle
+          d = real( pre(i+mx, j+my) - pre(i, j+my) - pre(i+mx, j) + pre(i, j), real64 ) / real( wa, real64 )
+          nwin = nwin + 1
+          if( d < dmin .or. d > dmax ) nbad = nbad + 1
+          if( d < dlo ) then
+             dlo = d; lox = ex0 + i*s; loy = ey0 + j*s
+          end if
+          if( d > dhi ) then
+             dhi = d; hix = ex0 + i*s; hiy = ey0 + j*s
+          end if
+          if( have_csv ) write(u,'(4(F0.4,A),F0.6)') real(ex0+i*s,real64)*dbu_um, ',', real(ey0+j*s,real64)*dbu_um, ',', &
+               real(wx1,real64)*dbu_um, ',', real(wy1,real64)*dbu_um, ',', d
+       end do
+    end do
+    if( have_csv ) close(u)
+    garea_ext = real(ex1-ex0, real64) * real(ey1-ey0, real64)
+    write(*,'(A,I0,A,A,A,F0.3,A,F0.3,A,I0,A,I0)') 'CMP_DENSITY line=', line_no, ' layer=', trim(ref), &
+         ' window_um=', win_um, ' step_um=', step_um, ' windows=', nwin, ' bad=', nbad
+    write(*,'(A,F0.6,A,F0.6,A,F0.3,A,F0.3,A,F0.6,A,F0.3,A,F0.3,A,F0.4,A,F0.4)') '  global=', real(tot,real64)/garea_ext, &
+         ' min=', dlo, ' at (', real(lox,real64)*dbu_um, ',', real(loy,real64)*dbu_um, ') max=', dhi, &
+         ' at (', real(hix,real64)*dbu_um, ',', real(hiy,real64)*dbu_um, ') limits=', dmin, '..', dmax
+    ok = ( nbad == 0 )
+    if( ok ) then
+       write(*,'(A)') '  CMP_DENSITY: PASS'
+    else
+       write(*,'(A)') '  CMP_DENSITY: FAIL'
+       if( abort_fail ) error stop 'exec density: window density out of range (fail=1)'
+    end if
+  end subroutine DensityLayerRef
+
   subroutine MetricCountRef( ref, line_no, design_dbs, ht )
     character(len=*), intent(in) :: ref
     integer, intent(in) :: line_no
@@ -1328,7 +1512,7 @@ contains
           if( trim(rest(1:pos-1)) == 'oasout' .or. trim(rest(1:pos-1)) == 'propdump' .or. &
                trim(rest(1:pos-1)) == 'propinfo' .or. trim(rest(1:pos-1)) == 'netinfo' .or. &
                trim(rest(1:pos-1)) == 'defcheck' .or. trim(rest(1:pos-1)) == 'tech' .or. &
-               trim(rest(1:pos-1)) == 'netxcheck' ) then
+               trim(rest(1:pos-1)) == 'netxcheck' .or. trim(rest(1:pos-1)) == 'tsvsim' ) then
              if( trim(rest(1:pos-1)) == 'oasout' .and. index(rest, '[') > 0 .and. index(rest, ']') == 0 ) then
                 noas_blk = 0
                 allocate( oas_blk(0) )
@@ -1627,6 +1811,16 @@ contains
                end if
              end block
              cycle read_loop
+          else if( trim(rest(1:pos-1)) == 'density' ) then
+             !> exec density <db:layer> [window_um [min [max]]] [step=um] [dbu=um] [extent=x0,y0,x1,y1] [csv=f] [fail=1]
+             block
+               logical :: dens_ok
+               character(len=1024) :: dref
+               call DensityLayerRef( trim(adjustl(rest(pos+1:))), line_number-1, design_dbs, ht, dens_ok, dref )
+               if( dag_gc_on .and. len_trim(dref) > 0 ) call dag_gc_by_ref( design_dbs, ht, trim(dref), &
+                    line_number-1, dag_last_use, dag_whole_db, dag_has_flush, compact_on )
+             end block
+             cycle read_loop
           else if( trim(rest(1:pos-1)) == 'measure' ) then
              !> exec measure d1:LAYER [d1:LAYER ...]: rotation-invariant measurements of the
              !> merged layer (measure.f90). The layer is healed in place if it is not already.
@@ -1919,7 +2113,10 @@ contains
                         ! result layer id: use rhs1 layer id by default (reload will copy matching layer)
                         oL=aL; oD=aD
                         if(aL>=0 .and. bL>=0) then
-                           out_tmp = trim(fn1)//'.hierbool.tmp.oas'
+                           !> per-run temp file in temp_folder (never next to the input: it may be read-only
+                           !> and concurrent runs would collide); removed at exit via TempFileRegister
+                           write(out_tmp,'(A,A,I0,A,A)') trim(TEMPORARY_FOLDER), 'hierbool_l', line_number, trim(spill_suffix), '.oas'
+                           call TempFileRegister( trim(out_tmp) )
                            c_in = trim(fn1)//c_null_char
                            c_out = trim(out_tmp)//c_null_char
                            c_op = operator_char//c_null_char
@@ -2397,7 +2594,8 @@ contains
                              end if
                              oLh=aLh; oDh=aDh
                              if(aLh>=0 .and. bLh>=0) then
-                                write(out_tmph,'(A,A,A,A,I0,A)') trim(fn1h), '.hierop.', trim(primary_operator), '.', line_number, '.tmp.oas'
+                                write(out_tmph,'(A,A,I0,A,A)') trim(TEMPORARY_FOLDER), 'hierop_l', line_number, trim(spill_suffix), '.oas'
+                                call TempFileRegister( trim(out_tmph) )
                                 c_inh = trim(fn1h)//c_null_char
                                 c_outh = trim(out_tmph)//c_null_char
                                 c_oph = trim(primary_operator)//c_null_char
@@ -3108,7 +3306,7 @@ contains
     integer, intent(in) :: line_no
     character(len=*), intent(in), optional :: map_lines(:)
     integer, intent(in), optional :: nmap
-    character(len=1024) :: tok(6)
+    character(len=1024) :: tok(10)   !> tsvsim takes 9 arguments
     integer :: ntok, status, ios, idb, i, k, st2, nmap_entries, nmapped
     character(len=:), allocatable :: msg, lname, m2
     type(Layer), pointer :: L
@@ -3129,7 +3327,7 @@ contains
     ntok = 0
     rest = adjustl(args)
     call ExpandEnvVars(rest)
-    do while( len_trim(rest) > 0 .and. ntok < 6 )
+    do while( len_trim(rest) > 0 .and. ntok < size(tok) )
        k = index( trim(rest), ' ' )
        ntok = ntok + 1
        if( k == 0 ) then
@@ -3156,62 +3354,6 @@ contains
              call ApplyTechAliases( dbs(idb), trim(tok(2)) )
           end if
        end if
-    case( 'density' )
-       !> exec density <db:layer> [window_um] [min_density] [max_density]
-       !> CMP density check (global + windowed grid). SKY130 met density target ~0.7-0.85.
-       block
-         real(8) :: win_um, dmin, dmax, x0,y0,x1,y1,wa,da,den,warea,wx0,wy0,wx1,wy1
-         integer :: nxw, nyw, ix, iy, nbad, ntile
-         character(len=256) :: ref
-         type(Box) :: b
-         win_um = 0.0d0; dmin = 0.0d0; dmax = 1.0d0
-         ref = trim(tok(1))
-         if (ntok >= 2) read(tok(2),*,err=191) win_um
-         if (ntok >= 3) read(tok(3),*,err=191) dmin
-         if (ntok >= 4) read(tok(4),*,err=191) dmax
-         call ResolveLayerSpec(trim(ref), ht, dbs, L, status, msg)
-         if (status == 0) then
-            if (.not. associated(L)) then
-               status=1; msg='density: unknown layer '//trim(ref)
-            else
-               x0=0.0d0; y0=0.0d0; x1=0.0d0; y1=0.0d0
-               wa = max(0.0d0,(x1-x0)) * max(0.0d0,(y1-y0))
-               da = dble(L%area)
-               den = 0.0d0; if (wa > 0.0d0) den = da/wa
-               write(*,'(A,A)') 'CMP_DENSITY layer=', trim(ref)
-               write(*,'(A,1PG14.6,A,1PG14.6)') '  bbox_area=', wa, ' layer_area=', da
-               write(*,'(A,F8.4,A,F8.4,A,F8.4)') '  density=', den, ' min=', dmin, ' max=', dmax
-               if (win_um > 0.0d0 .and. wa > 0.0d0) then
-                  nxw = max(1, int(ceiling((x1-x0)/win_um)))
-                  nyw = max(1, int(ceiling((y1-y0)/win_um)))
-                  nbad = 0; ntile = 0
-                  do iy = 0, nyw-1
-                    do ix = 0, nxw-1
-                      wx0 = x0 + ix*win_um; wy0 = y0 + iy*win_um
-                      wx1 = min(x1, wx0+win_um); wy1 = min(y1, wy0+win_um)
-                      warea = max(0.0d0,wx1-wx0)*max(0.0d0,wy1-wy0)
-                      if (warea <= 0.0d0) cycle
-                      ntile = ntile + 1
-                      ! approximate window density via global density (fast path); detailed window clip needs bool ops
-                      ! report tile bounds for downstream fill
-                      if (den < dmin .or. den > dmax) nbad = nbad + 1
-                    end do
-                  end do
-                  write(*,'(A,I0,A,I0,A,1PG12.4)') '  windows=', ntile, ' bad=', nbad, ' window_um=', win_um
-               end if
-               if (den < dmin .or. (dmax > dmin .and. den > dmax)) then
-                  write(*,'(A)') '  CMP_DENSITY: FAIL'
-                  msg = 'CMP density out of range for '//trim(ref)
-                  status = 1
-               else
-                  write(*,'(A)') '  CMP_DENSITY: PASS'
-               end if
-            end if
-         end if
-         goto 192
-191      status=1; msg='exec density: bad numeric arg'
-192      continue
-       end block
     case( 'tsvsim' )
        !> exec tsvsim <phonon|photon|optical|charge> <energy_eV> <n_events> <radius_um> <pitch_um> <depth_um> <temp_K> <nx> <ny>
        !> GEANT4/G4CMP TSV transport (Brandt et al., arXiv:1403.4984v1; https://github.com/G4CMP/G4CMP.git)
@@ -4031,18 +4173,36 @@ contains
   integer function dag_next_use( dsg, l, cur_line ) result(nu)
     type(Design), intent(in) :: dsg
     integer, intent(in) :: l, cur_line
-    character(len=128) :: k1, k2
-    integer :: i
+    character(len=128) :: k(5), nm
+    integer :: i, nk, pd, ln, dt, ios1, ios2
     nu = huge(nu)
     if( .not. allocated( dag_use_key ) .or. .not. allocated( dsg%designName ) ) return
-    k1 = trim(dsg%designName)//':'//trim(dsg%layerNames(l))
-    k2 = k1
-    if( len_trim( dsg%layerNames(l) ) > 4 ) then
-       if( dsg%layerNames(l)(1:4) == 'MTL_' ) k2 = trim(dsg%designName)//':'//trim(dsg%layerNames(l)(5:))
+    nm = dsg%layerNames(l)
+    nk = 1
+    k(1) = trim(dsg%designName)//':'//trim(nm)
+    if( len_trim( nm ) > 4 ) then
+       if( nm(1:4) == 'MTL_' ) then
+          nk = nk + 1; k(nk) = trim(dsg%designName)//':'//trim(nm(5:))
+       end if
+    end if
+    !> GDS/OASIS layers are stored as L<n>_D<m> but a CTR may name them by any alias the loader
+    !> registers (<n>:<m>, L<n>_<m>, <n>_<m>).  Without the aliases the layer looked unused: it
+    !> was never thawed for the line that reads it and was the first one frozen (MW4x4_HIER
+    !> COPY d1_input:68:20 -> "CompactDecodeBlocks: layer is in the at-rest entropy form").
+    pd = index( nm, '_D' )
+    if( nm(1:1) == 'L' .and. pd > 2 ) then
+       read( nm(2:pd-1), *, iostat=ios1 ) ln
+       read( nm(pd+2:), *, iostat=ios2 ) dt
+       if( ios1 == 0 .and. ios2 == 0 ) then
+          write(k(nk+1),'(A,A,I0,A,I0)') trim(dsg%designName), ':', ln, ':', dt
+          write(k(nk+2),'(A,A,I0,A,I0)') trim(dsg%designName), ':L', ln, '_', dt
+          write(k(nk+3),'(A,A,I0,A,I0)') trim(dsg%designName), ':', ln, '_', dt
+          nk = nk + 3
+       end if
     end if
     do i = 1, n_dag_uses
        if( dag_use_line(i) < cur_line .or. dag_use_line(i) >= nu ) cycle
-       if( dag_use_key(i) == k1 .or. dag_use_key(i) == k2 ) nu = dag_use_line(i)
+       if( any( dag_use_key(i) == k(1:nk) ) ) nu = dag_use_line(i)
     end do
   end function dag_next_use
 
@@ -4185,7 +4345,7 @@ contains
              if( eqp > 0 ) then
                 call dag_record_refs_in_str( rest(eqp+1:), line_no, last_use, db_refs )
              end if
-          case ('measure', 'count', 'area', 'bbox', 'oasout', 'propdump', 'propinfo', 'netinfo', 'defcheck')
+          case ('measure', 'count', 'area', 'bbox', 'oasout', 'propdump', 'propinfo', 'netinfo', 'defcheck', 'density')
              !> every exec that reads db:layer operands must record a use, or the GC frees the
              !> layer right after its defining op (exec count then printed count=0)
              call dag_record_refs_in_str( rest, line_no, last_use, db_refs )
