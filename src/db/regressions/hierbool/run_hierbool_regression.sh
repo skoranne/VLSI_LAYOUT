@@ -75,7 +75,8 @@ exec run f:nothing = h:big ASSERT_ZERO f:nothing
 end
 CTR
   mkdir -p tmp
-  "$EXE" hb.ctr 64 > mp.log 2>&1 || { echo "FAIL MAGPARSER hier_bool_run CTR rc=$?"; tail -15 mp.log; fail=1; }
+  # stdout and stderr separately: the engine's stderr lines can split a stdout line mid-way
+  "$EXE" hb.ctr 64 > mp.log 2> mp.err || { echo "FAIL MAGPARSER hier_bool_run CTR rc=$?"; tail -15 mp.log mp.err; fail=1; }
   n=$(grep -c 'hierarchical boolean applied' mp.log)
   nf=$(grep -c 'ASSERT_ZERO fail' mp.log)
   echo "MAGPARSER hier path applied $n/7, ASSERT_ZERO failures $nf (expected 1: the h:big nonempty probe)"

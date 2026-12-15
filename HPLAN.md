@@ -133,6 +133,74 @@ Proofs: `lean/HierBoolean/Context.lean` (no `sorry`). Tests: `src/db/test_hier_e
       Flat vs hier vs cluster comparison matrix: not done.
       Remaining hot spots: OASIS read/write and local evaluation of the largest cells.
 
+### Stage H7 - Exact POLYGON / EDGE topological selectors, hierarchical (done)
+Polygon = 4-connected component of the point set (PNUM), never a box.  Edge = unit boundary edge
+of A, classified by B on its two sides.
+- [x] `src/db/hier_topo.{hpp,cpp}`:
+  - `topo_flat`: exact flat selectors. Polygon ops: INTERACT, INSIDE, OUTSIDE, TOUCH, CUT, MEET,
+    EQUAL, CONTAINS, OVERLAPS, COVERS, COVEREDBY, DISJOINT, each with NOT_*. Edge ops: INSIDE_EDGE,
+    OUTSIDE_EDGE, COINCIDENT_INSIDE_EDGE, COINCIDENT_OUTSIDE_EDGE, each with NOT_*.
+  - `hier_topo`: the NxM cells x layers DAG with induction over cells.
+    - An occurrence is I0 (clean) if all three hold: its A has no segment contact with foreign A
+      (c1), its A has no contact with foreign B (c2), and its B has no contact with foreign A (c3).
+      A clean occurrence becomes a reference to R(cell), placed by a D4 x Z^2 transform.
+    - I1 (touches the parent's local geometry) and I2 (touches a sibling) occurrences are
+      descended into with their context. Magnified placements are always descended into.
+  - Routed from `ldb_hierop_file`, `ldb_hiertopo_ex` and `db_hierbool` (`--verify`: flattened
+    hierarchical result == flat exact result). The old box-level legacy path is no longer used
+    for these ops. `ldb_poly_topo_flat` is the flat C entry point.
+- [x] Lean (`lean/HierBoolean/PolyTopo.lean`, no sorry; axioms propext / Quot.sound /
+  Classical.choice only):
+  - `sel_repr`: results are independent of the box decomposition.
+  - `pnum_part`, `facts_part`, `sel_decomp`/`esel_decomp`, `sel_list`/`esel_list`: locality of
+    separated parts.
+  - `pnum_image`, `facts_image`, `sel_image`/`esel_image`, `rotI`/`mirI`/`trI`/`d4z2`:
+    equivariance under D4 x Z^2.
+  - `hier_correct`/`hier_correct_edges`: induction over the DAG gives hierarchical = flat.
+  - `box_conn`, `box_eadj_iff`, `boxes_pnum`: box union-find = pixel 4-components.
+  - `clean_test_sound`: the clipped closed-bbox I0 test establishes the Sep conditions.
+  - `inside_one_comp`: COVEREDBY = INSIDE and COVERS = CONTAINS at polygon level.
+- [x] Tests:
+  - `test_hier_topo`: flat vs pixel oracle, redecomposition, D4 equivariance (38,400 checks); and
+    hierarchical vs flat on random deep/arrayed/abutting/magnified DAGs (2,266 cases, 47.7M I0
+    refs, 21.6M I1/I2).
+  - Mutation `HB_TOPO_MUTATE=1|2|4` (drops c1/c2/c3): every mutation is caught.
+  - `regressions/hiertopo/run_hiertopo_regression.sh`: 3 KLayout-generated nested/deep/arrayed
+    designs x 25 ops, flat-vs-hier verify plus an independent KLayout reference (XOR 0, equal
+    polygon counts).
+- [x] Engine link (`lean/HierBoolean/PolyEngine.lean`, no sorry):
+  - `Run` models C++ `expand` step by step: dirty items (I1/I2, magnified) push their
+    placements and add local boxes to the residual; clean items need a D4 x Z^2 `GIso`.
+    `run_cover` proves `cover`.
+  - `I0Test` is the C++ clipped closed-bbox test (c1/c2/c3), with `gather_complete` and
+    `bbox_image`. `test_sep` and `pairwise_of_tests` prove `sep`.
+  - `engine_correct` / `engine_correct_edges`: the engine result equals the flat selection for
+    every cell.
+  - Also: the D4 group laws (`d4_laws`), array elements as lattice orbits (`array_elem`), and the
+    PNUM independence of Booleans (`bool_repr`, `bool_image`).
+  - Still trusted, and covered by tests rather than the proof: `topo_flat` == `Sel` (pixel
+    oracle), the completeness of gather(), and the bbox() hulls.
+- [x] Pruning arithmetic (`lean/HierBoolean/Prune.lean`):
+  - `fdiv_spec` / `cdiv_spec`: floor and ceiling division are correct.
+  - `range1_correct`: an array index is in range iff its element's interval meets the window.
+  - `elems_complete`: no array element that meets the window is skipped.
+  - `array_corners`: bbox() hulls only the corner elements, and that hull contains every element.
+  - `covl_iso`: the inv_window test is invariant under D4 x Z^2.
+  - C++ transcription checks:
+    - `range1_selfcheck`: brute force over all small arguments, 0 violations.
+    - `bbox_selfcheck`: enumerates every array element. It runs on every test DAG and at run
+      time in `ldb_hiertopo_ex`, which refuses the result if any hull is wrong.
+- [x] Exhaustive placement-space test (`test_hier_topo` part 5):
+  - Space: 6x6 child-pattern pairs x all 8 orientations x every offset in [-6,6]^2 x 3 parent-local
+    variants, at 1 and 2 levels (arrayed parent, overlapping to separated pitch).
+  - Result: 5.86M op cases, hierarchical == flat.
+  - Each mutation `HB_TOPO_MUTATE=1|2|4` gives 220k-400k failures.
+- [x] MAGPARSER exact selectors: `POLY_<op>` / `POLY [NOT] <op> [EDGE]` (`PolyTopoFlat` through
+  `ldb_poly_topo_flat`). With `var hier_bool_run 1` they go through `HierHookTry` to the
+  hierarchical engine. The hiertopo regression runs a three-way CTR A/B per op and seed: flat vs
+  hierarchical vs the db_hierbool/KLayout-checked result, all 25/25 with 0 ASSERT_ZERO failures.
+  The old keyword selectors (`INTERACT`, ...) stay box-level for compatibility.
+
 ## 4. Testing matrix (implementation gate per stage)
 
 | Stage | Correctness | Performance/scale | Command/style |

@@ -201,6 +201,64 @@ contains
          ' boxes=', lhs_layer%n_used, ' src=', trim(fn1)
   end subroutine HierHookTry
 
+  !> Exact POLYGON / EDGE topological selector (POLY_INTERACT, POLY_INSIDE, ..., POLY_INSIDE_EDGE,
+  !> POLY_NOT_*): polygons are the 4-connected components of the layer (PNUM), independent of how
+  !> the layer is cut into boxes; edge ops return 1-unit strips on the interior side of the selected
+  !> boundary edges of A.  Runs db/hier_topo.cpp topo_flat through ldb_poly_topo_flat.
+  subroutine PolyTopoFlat( A, B, C, op, line_no )
+    use iso_c_binding, only: c_char, c_int, c_int64_t, c_funptr, c_ptr, c_null_char, c_null_ptr, c_funloc
+    type(Layer), pointer :: A, B, C
+    character(len=*), intent(in) :: op
+    integer, intent(in) :: line_no
+    interface
+       function ldb_poly_topo_flat_c(op, a, na, b, nb, cb, ud, npoly) bind(C, name="ldb_poly_topo_flat")
+         import :: c_char, c_int64_t, c_int, c_funptr, c_ptr
+         integer(c_int) :: ldb_poly_topo_flat_c
+         character(kind=c_char), dimension(*), intent(in) :: op
+         integer(c_int64_t), dimension(*), intent(in) :: a, b
+         integer(c_int64_t), value :: na, nb
+         type(c_funptr), value :: cb
+         type(c_ptr), value :: ud
+         integer(c_int64_t), intent(out) :: npoly
+       end function ldb_poly_topo_flat_c
+    end interface
+    integer(c_int64_t), allocatable :: ba(:), bb(:)
+    integer(c_int64_t) :: na, nb, npoly, i
+    integer(c_int) :: rc
+    if( .not. associated(A) .or. .not. associated(C) ) error stop "POLY_ selector: missing layer"
+    na = A%n_used; nb = 0
+    if( associated(B) ) nb = B%n_used
+    if( A%n_traps > 0 .or. ( associated(B) .and. nb > 0 .and. B%n_traps > 0 ) ) then
+       write(*,'(A,I0,A)') 'ERROR: line ', line_no, ': '//trim(op)//' needs rectilinear (box) layers'
+       error stop "POLY_ selector on any-angle layer"
+    end if
+    allocate( ba(4*max(na,1_c_int64_t)), bb(4*max(nb,1_c_int64_t)) )
+    do i = 1, na
+       ba(4*i-3) = A%layer_boxes(i)%x1; ba(4*i-2) = A%layer_boxes(i)%y1
+       ba(4*i-1) = A%layer_boxes(i)%x2; ba(4*i)   = A%layer_boxes(i)%y2
+    end do
+    do i = 1, nb
+       bb(4*i-3) = B%layer_boxes(i)%x1; bb(4*i-2) = B%layer_boxes(i)%y1
+       bb(4*i-1) = B%layer_boxes(i)%x2; bb(4*i)   = B%layer_boxes(i)%y2
+    end do
+    !> inputs are copied above, so C may alias A or B
+    call ClearLayer( C )
+    hook_collect_layer => C
+    hook_collect_layer_id = -1
+    hook_collect_datatype = -1
+    rc = ldb_poly_topo_flat_c( trim(op)//c_null_char, ba, na, bb, nb, c_funloc(hier_hook_box_cb), c_null_ptr, npoly )
+    nullify( hook_collect_layer )
+    if( rc /= 0 ) then
+       write(*,'(A,I0,A,I0)') 'ERROR: line ', line_no, ': '//trim(op)//' failed, rc=', rc
+       error stop "POLY_ selector failed"
+    end if
+    C%n_alloc = 0
+    if( allocated(C%layer_boxes) ) C%n_alloc = size(C%layer_boxes, kind=int64)
+    C%layerState = LAYER_STATE_NONE
+    C%is_compact = .false.
+    write(*,'(A,A,A,I0,A,I0,A,I0)') ' INFO: ', trim(op), ': A boxes=', na, ' A polygons=', npoly, ' result boxes=', C%n_used
+  end subroutine PolyTopoFlat
+
   !> "L<layer>_D<datatype>" -> layer, datatype
   logical function parse_ld_name( nm, l, d ) result(ok)
     character(len=*), intent(in) :: nm
@@ -3038,6 +3096,14 @@ contains
                            call HierHookTry( design_dbs, rhs1_db_index, rhs1_layer_index, rhs2_db_index, rhs2_layer_index, &
                                 trim(primary_operator), lhs_layer, line_number, TEMPORARY_FOLDER, spill_suffix, hier_dirty, hier_applied )
                            if( hier_applied ) banded_done = .true.
+                        case default
+                           !> exact POLY_* selectors: the hierarchical engine (hier_topo) is proven equal
+                           !> to the flat selection (lean/HierBoolean/PolyEngine.lean)
+                           if( index( primary_operator, 'POLY_' ) == 1 ) then
+                              call HierHookTry( design_dbs, rhs1_db_index, rhs1_layer_index, rhs2_db_index, rhs2_layer_index, &
+                                   trim(primary_operator), lhs_layer, line_number, TEMPORARY_FOLDER, spill_suffix, hier_dirty, hier_applied )
+                              if( hier_applied ) banded_done = .true.
+                           end if
                         end select
                      end if
                      if( .not. banded_done ) then
@@ -3335,8 +3401,12 @@ contains
                         write(*,*) 'Found PRIMARY_OPERATOR = WORMHOLE'
                         !> d1:met1 WORMHOLE f1:met1_marker 5 100
                      case default
+                        if( index( primary_operator, 'POLY_' ) == 1 ) then
+                           call PolyTopoFlat( rhs1_layer, rhs2_layer, lhs_layer, trim(primary_operator), line_number-1 )
+                        else
                         write(*,*) 'UNKNOWN primary_operator: ', primary_operator, ' on line: ', line_number-1
                         error stop "SYNTAX ERROR on TEXT based operator"
+                        end if
                      end select
                      end if   !> hierarchical hook applied
                      end if   !> .not. banded_done
@@ -5501,7 +5571,16 @@ contains
     end do
     k = 1
     op = u(1)
-    if( u(1) == 'NOT' .and. u(2) == 'COINCIDENT' .and. ( u(3) == 'INSIDE' .or. u(3) == 'OUTSIDE' ) &
+    if( u(1) == 'POLY' .and. len_trim(u(2)) > 0 .and. index( u(2), ':' ) == 0 ) then
+       !> POLY [NOT] <selector> [EDGE]  ->  POLY_[NOT_]<selector>[_EDGE]  (exact polygon selectors)
+       op = 'POLY'; k = 1
+       do i = 2, 5
+          if( len_trim(u(i)) == 0 .or. index( u(i), ':' ) > 0 .or. trim(u(i)) == 'NOTHING' ) exit
+          op = trim(op)//'_'//trim(u(i)); k = i
+       end do
+    else if( index( u(1), 'POLY_' ) == 1 ) then
+       op = u(1)
+    else if( u(1) == 'NOT' .and. u(2) == 'COINCIDENT' .and. ( u(3) == 'INSIDE' .or. u(3) == 'OUTSIDE' ) &
          .and. u(4) == 'EDGE' ) then
        op = 'NOT_COINCIDENT_'//trim(u(3))//'_EDGE'; k = 4
     else if( u(1) == 'COINCIDENT' .and. ( u(2) == 'INSIDE' .or. u(2) == 'OUTSIDE' ) .and. u(3) == 'EDGE' ) then
