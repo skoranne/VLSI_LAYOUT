@@ -166,6 +166,9 @@ int main(int argc, char** argv) {
     }
     printf("flat: %ld checks (pixel oracle, re-decomposition, D4xZ2 equivariance), %ld failures\n", checks, fails);
 
+    // 0: pruning arithmetic vs its specification (lean/HierBoolean/Prune.lean range1_correct)
+    { long b = range1_selfcheck(12, 7, 9); ++checks; if (b) { fprintf(stderr, "FAIL range1 self-check: %ld\n", b); fails += b; }
+      printf("range1: exhaustive lo,hi in [-12,12], step in [-7,7], n in [0,9]: %ld violations\n", b); }
     // 4: hierarchical vs flat
     long hchecks = 0, pixchecks = 0; uint64_t refs = 0, dirty = 0, i1 = 0, i2 = 0, maxdepth = 0;
     long double flat_inst = 0;
@@ -176,6 +179,7 @@ int main(int argc, char** argv) {
         std::vector<int> dep(g.cells.size(), 0);
         for (size_t i = 0; i < g.cells.size(); ++i) for (auto& p : g.cells[i].pl) dep[i] = std::max(dep[i], dep[p.child] + 1);
         for (int d : dep) maxdepth = std::max<uint64_t>(maxdepth, d);
+        { long b = bbox_selfcheck(g); if (b) { fprintf(stderr, "FAIL bbox self-check dag=%d: %ld\n", it, b); fails += b; } }
         for (int op : OPS) {
             if (R(0, 1)) continue;   // half the ops per DAG keeps the run short
             TopoResult HR = hier_topo(g, op);
@@ -240,6 +244,7 @@ int main(int argc, char** argv) {
                 g.roots = { 3 };
             } else g.roots = { 2 };
             const int root = g.roots[0];
+            if (o == 0 && lc == 0) { long b = bbox_selfcheck(g); if (b) { fprintf(stderr, "FAIL bbox self-check (exhaustive)\n"); fails += b; } }
             bool o1, o2, o3;
             auto A = flatten_dag(g, root, true, 100000, o1), B = flatten_dag(g, root, false, 100000, o2);
             for (int op : OPS) {

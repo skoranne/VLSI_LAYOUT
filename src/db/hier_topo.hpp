@@ -99,5 +99,12 @@ struct TopoResult {
 TopoResult hier_topo(const Dag& g, int op, size_t max_elements = 50000000);
 // Flatten R(root) (verification): region (canonical), edges (canonical), polygon count.
 TopoOut flatten_topo(const TopoResult& r, int cell, size_t budget, bool& overflow);
+// Self-checks of the pruning arithmetic against its specification (lean/HierBoolean/Prune.lean):
+//  range1_selfcheck: range1 over all lo, hi in [-R, R], step in [-S, S], n in [0, N] vs brute force
+//  bbox_selfcheck:   every cell's hull contains its local boxes and every element (all array
+//                    indices, not only the corners) of every placement, transformed
+// Return the number of violations.
+long range1_selfcheck(int R, int S, int N);
+long bbox_selfcheck(const Dag& g, size_t max_elements = 10000000);
 
 }  // namespace hb

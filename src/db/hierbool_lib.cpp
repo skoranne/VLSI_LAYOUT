@@ -729,6 +729,8 @@ extern "C" int ldb_hiertopo_ex(const char* in, const char* outp, const char* op_
     auto* f=(LdbFile*)fh;
     hb::Dag g; std::string e=build_dag(f,la,da,lb,db,g);
     if(!e.empty()){ if(errbuf) snprintf(errbuf,errbuf_sz,"%s",e.c_str()); ldb_close(fh); return 3; }
+    // runtime certificate of the bbox() hulls the pruning relies on (all array elements, up to 1e7)
+    if(long nb=hb::bbox_selfcheck(g,10000000)){ if(errbuf) snprintf(errbuf,errbuf_sz,"hier topo: bbox self-check failed (%ld)",nb); ldb_close(fh); return 5; }
     hb::TopoResult R=hb::hier_topo(g,op);
     if(!R.error.empty()){ if(errbuf) snprintf(errbuf,errbuf_sz,"hier topo: %s",R.error.c_str()); ldb_close(fh); return 5; }
     LdbFile out; out.format=2; out.dbu_per_micron = f->dbu_per_micron>0? f->dbu_per_micron : 1000.0;

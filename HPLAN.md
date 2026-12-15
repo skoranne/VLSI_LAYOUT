@@ -180,6 +180,16 @@ of A, classified by B on its two sides.
     PNUM independence of Booleans (`bool_repr`, `bool_image`).
   - Still trusted, and covered by tests rather than the proof: `topo_flat` == `Sel` (pixel
     oracle), the completeness of gather(), and the bbox() hulls.
+- [x] Pruning arithmetic (`lean/HierBoolean/Prune.lean`):
+  - `fdiv_spec` / `cdiv_spec`: floor and ceiling division are correct.
+  - `range1_correct`: an array index is in range iff its element's interval meets the window.
+  - `elems_complete`: no array element that meets the window is skipped.
+  - `array_corners`: bbox() hulls only the corner elements, and that hull contains every element.
+  - `covl_iso`: the inv_window test is invariant under D4 x Z^2.
+  - C++ transcription checks:
+    - `range1_selfcheck`: brute force over all small arguments, 0 violations.
+    - `bbox_selfcheck`: enumerates every array element. It runs on every test DAG and at run
+      time in `ldb_hiertopo_ex`, which refuses the result if any hull is wrong.
 - [x] Exhaustive placement-space test (`test_hier_topo` part 5):
   - Space: 6x6 child-pattern pairs x all 8 orientations x every offset in [-6,6]^2 x 3 parent-local
     variants, at 1 and 2 levels (arrayed parent, overlapping to separated pitch).

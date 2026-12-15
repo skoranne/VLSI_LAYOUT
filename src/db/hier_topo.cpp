@@ -596,6 +596,47 @@ TopoResult hier_topo(const Dag& g, int op, size_t max_elements) {
     return R;
 }
 
+long range1_selfcheck(int Rr, int S, int N) {
+    long bad = 0;
+    for (int64_t lo = -Rr; lo <= Rr; ++lo) for (int64_t hi = -Rr; hi <= Rr; ++hi)
+    for (int64_t st = -S; st <= S; ++st) for (int64_t n = 0; n <= N; ++n) {
+        int64_t k0 = 0, k1 = -1;
+        bool ok = range1(lo, hi, st, n, k0, k1);
+        for (int64_t k = 0; k < n; ++k) {
+            bool want = lo <= k * st && k * st <= hi;
+            bool got = ok && k0 <= k && k <= k1;
+            if (want != got) ++bad;
+        }
+    }
+    return bad;
+}
+
+long bbox_selfcheck(const Dag& g, size_t max_elements) {
+    TopoResult R; R.cells.resize(g.cells.size());
+    HT h(g, T_INTERACT, R, max_elements);
+    long bad = 0; size_t nel = 0;
+    auto inside = [](const Box& b, const Box& H) { return H.x1 <= b.x1 && b.x2 <= H.x2 && H.y1 <= b.y1 && b.y2 <= H.y2; };
+    for (size_t c = 0; c < g.cells.size(); ++c) h.bbox((int)c);
+    for (size_t c = 0; c < g.cells.size(); ++c) {
+        const Cell& C = g.cells[c];
+        for (int L = 0; L < 2; ++L) {
+            const auto& loc = L ? C.b : C.a;
+            const bool has = L ? h.hB[c] : h.hA[c];
+            const Box& H = L ? h.fbB[c] : h.fbA[c];
+            for (auto& b : loc) if (okb(b) && (!has || !inside(b, H))) ++bad;
+            for (auto& p : C.pl) {
+                if (!(L ? h.hB : h.hA)[p.child]) continue;
+                const Box& Hc = L ? h.fbB[p.child] : h.fbA[p.child];
+                for (int64_t r = 0; r < p.rows; ++r) for (int64_t k = 0; k < p.cols; ++k) {
+                    if (++nel > max_elements) return bad;
+                    if (!has || !inside(elem_xf(p, k, r).apply(Hc), H)) ++bad;
+                }
+            }
+        }
+    }
+    return bad;
+}
+
 TopoOut flatten_topo(const TopoResult& r, int cell, size_t budget, bool& overflow) {
     TopoOut o; overflow = false;
     std::function<void(int, const Xf&)> rec = [&](int c, const Xf& T) {
