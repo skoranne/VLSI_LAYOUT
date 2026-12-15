@@ -2,6 +2,7 @@
 #include "layoutdb_internal.hpp"
 #include "ldb_guard.hpp"
 #include "hier_engine.hpp"
+#include "hier_topo.hpp"
 #include <functional>
 #include <sstream>
 #include <algorithm>
@@ -711,10 +712,108 @@ extern "C" int ldb_hierbool_ex(const char* in, const char* outp, const char* op_
     ldb_close(fh); return 0;
  LDB_API_CATCH_EB(-1, errbuf, errbuf_sz) }
 
+// ============================================================================
+// Exact POLYGON / EDGE topological selectors through the hierarchical engine (hier_topo.hpp,
+// lean/HierBoolean/PolyTopo.lean).  Polygons are 4-connected components of the point set (PNUM),
+// so the result does not depend on how any cell cuts its geometry into boxes.  Edge ops emit
+// 1-unit strips on the interior side of each selected boundary edge.
+// ============================================================================
+extern "C" int ldb_hiertopo_ex(const char* in, const char* outp, const char* op_s,
+                               int la,int da,int lb,int db,int outl,int outd, const char* opts_kv,
+                               char* errbuf, size_t errbuf_sz){ LDB_API_TRY
+    if(errbuf && errbuf_sz) errbuf[0]='\0';
+    const int op=hb::topo_code(op_s);
+    if(op<0){ if(errbuf) snprintf(errbuf,errbuf_sz,"ldb_hiertopo_ex: '%s' is not a topological selector",op_s?op_s:""); return -2; }
+    HierOpts ho=parse_hier_opts(opts_kv);
+    ldb_file_t* fh=ldb_open(in,errbuf,errbuf_sz); if(!fh) return -1;
+    auto* f=(LdbFile*)fh;
+    hb::Dag g; std::string e=build_dag(f,la,da,lb,db,g);
+    if(!e.empty()){ if(errbuf) snprintf(errbuf,errbuf_sz,"%s",e.c_str()); ldb_close(fh); return 3; }
+    hb::TopoResult R=hb::hier_topo(g,op);
+    if(!R.error.empty()){ if(errbuf) snprintf(errbuf,errbuf_sz,"hier topo: %s",R.error.c_str()); ldb_close(fh); return 5; }
+    LdbFile out; out.format=2; out.dbu_per_micron = f->dbu_per_micron>0? f->dbu_per_micron : 1000.0;
+    std::vector<char> done(g.cells.size(),0), nonempty(g.cells.size(),0);
+    // a result cell is emitted only if its flattened result is nonempty
+    std::function<bool(int)> ne=[&](int c)->bool{
+        if(done[c]) return nonempty[c]; done[c]=1;
+        bool r=!R.cells[c].region.empty() || !R.cells[c].edges.empty();
+        for(auto& in:R.cells[c].inst) r = ne(in.cell) || r;
+        return nonempty[c]=r; };
+    std::vector<char> emitted(g.cells.size(),0);
+    uint64_t n_inst=0;
+    std::function<void(int)> emit=[&](int c){
+        if(emitted[c]) return; emitted[c]=1;
+        for(auto& in:R.cells[c].inst) if(ne(in.cell)) emit(in.cell);
+        LdbCell oc; oc.name=g.cells[c].name;
+        std::vector<hb::Box> bx = hb::topo_is_edge(op) ? hb::edges_to_boxes(R.cells[c].edges) : R.cells[c].region;
+        for(auto& b:bx){ LdbBoxElem be; be.layer=outl; be.datatype=outd; be.kind=2; be.x1=b.x1; be.y1=b.y1; be.x2=b.x2; be.y2=b.y2; oc.boxes.push_back(be); }
+        for(auto& in:R.cells[c].inst){
+            if(!ne(in.cell)) continue;
+            LdbInstance li; li.ref_name=g.cells[in.cell].name; xf_to_ldb(in.t,li.tr);
+            oc.refs.insert(li.ref_name); oc.instances.push_back(std::move(li)); ++n_inst;
+        }
+        out.cell_index[oc.name]=out.cells.size(); out.cells.push_back(std::move(oc));
+    };
+    for(int r:g.roots) emit(r);
+    fprintf(stderr,"[hiertopo] op=%s cells=%zu roots=%zu evaluated=%llu clean_I0_refs=%llu dirty=%llu (I1 %llu, I2 %llu, mag %llu) "
+            "residual A/B boxes=%llu/%llu out_cells=%zu out_inst=%llu out_boxes=%llu out_edges=%llu t=%.3fs\n",
+            hb::topo_name(op), g.cells.size(), g.roots.size(), (unsigned long long)R.st.cells_evaluated,
+            (unsigned long long)R.st.clean_refs, (unsigned long long)R.st.dirty_occurrences, (unsigned long long)R.st.i1,
+            (unsigned long long)R.st.i2, (unsigned long long)R.st.mag_dirty, (unsigned long long)R.st.residual_a,
+            (unsigned long long)R.st.residual_b, out.cells.size(), (unsigned long long)n_inst,
+            (unsigned long long)R.st.out_boxes, (unsigned long long)R.st.out_edges, R.st.t_eval);
+    ldb_oasis_write_opts_t wo; ldb_oasis_write_opts_default(&wo);
+    int rc=ldb_write_oasis_opts((ldb_file_t*)&out,outp,&wo,errbuf,errbuf_sz);
+    if(rc!=0){ ldb_close(fh); return -1; }
+    if(ho.verify){
+        size_t checked=0;
+        for(int r:g.roots){
+            bool o1=false,o2=false,o3=false;
+            auto A=hb::flatten_dag(g,r,true,ho.verify_budget,o1), B=hb::flatten_dag(g,r,false,ho.verify_budget,o2);
+            hb::TopoOut H=hb::flatten_topo(R,r,ho.verify_budget,o3);
+            if(o1||o2||o3){ fprintf(stderr,"[hiertopo] verify skipped for root %s: flat budget exceeded\n",g.cells[r].name.c_str()); continue; }
+            hb::TopoOut F=hb::topo_flat(A,B,op);
+            bool same = F.npoly==H.npoly && F.region.size()==H.region.size() && F.edges.size()==H.edges.size();
+            for(size_t i=0; same && i<F.region.size(); ++i){ auto&x=F.region[i]; auto&y=H.region[i]; same = x.x1==y.x1&&x.y1==y.y1&&x.x2==y.x2&&x.y2==y.y2; }
+            for(size_t i=0; same && i<F.edges.size(); ++i) same = F.edges[i]==H.edges[i];
+            if(!same){
+                fprintf(stderr,"[hiertopo] verify root=%s MISMATCH flat npoly=%llu boxes=%zu edges=%zu hier npoly=%llu boxes=%zu edges=%zu\n",
+                        g.cells[r].name.c_str(),(unsigned long long)F.npoly,F.region.size(),F.edges.size(),(unsigned long long)H.npoly,H.region.size(),H.edges.size());
+                if(errbuf) snprintf(errbuf,errbuf_sz,"hiertopo flat-vs-hier mismatch"); ldb_close(fh); return 4;
+            }
+            ++checked;
+            fprintf(stderr,"[hiertopo] verify root=%s OK: polygons=%llu boxes=%zu edges=%zu identical to flat\n",
+                    g.cells[r].name.c_str(),(unsigned long long)F.npoly,F.region.size(),F.edges.size());
+        }
+        fprintf(stderr,"[hiertopo] verify OK: %zu/%zu roots\n",checked,g.roots.size());
+    }
+    ldb_close(fh); return 0;
+ LDB_API_CATCH_EB(-1, errbuf, errbuf_sz) }
+
+extern "C" int ldb_is_topo_op(const char* op){ return hb::topo_code(op)>=0 ? 1 : 0; }
+
+// Flat exact selector on two box lists (MAGPARSER POLY_* operators).  a/b: 4*n int64 (x1,y1,x2,y2).
+// Output boxes go to cb (polygon ops: selected polygons; edge ops: interior-side edge strips).
+extern "C" int ldb_poly_topo_flat(const char* op_s, const int64_t* a, int64_t na, const int64_t* b, int64_t nb,
+                                  ldb_box_cb cb, void* ud, int64_t* npoly){ LDB_API_TRY
+    const int op=hb::topo_code(op_s); if(op<0||!cb) return -2;
+    std::vector<hb::Box> A((size_t)std::max<int64_t>(na,0)), B((size_t)std::max<int64_t>(nb,0));
+    for(int64_t i=0;i<na;++i) A[i]=hb::Box{a[4*i],a[4*i+1],a[4*i+2],a[4*i+3]};
+    for(int64_t i=0;i<nb;++i) B[i]=hb::Box{b[4*i],b[4*i+1],b[4*i+2],b[4*i+3]};
+    hb::TopoOut o=hb::topo_flat(A,B,op);
+    std::vector<hb::Box> bx = hb::topo_is_edge(op) ? hb::edges_to_boxes(o.edges) : o.region;
+    for(auto& x:bx) cb(ud,"",-1,-1,2,x.x1,x.y1,x.x2,x.y2);
+    if(npoly) *npoly=(int64_t)o.npoly;
+    return 0;
+ LDB_API_CATCH(-1) }
+
 extern "C" int ldb_hierop_file(const char* in, const char* outp, const char* op_s,
                                  int la,int da,int lb,int db,int outl,int outd, int64_t dist,
                                  char* errbuf, size_t errbuf_sz){ LDB_API_TRY
     if(errbuf && errbuf_sz) errbuf[0]='\0';
+    // topological selectors: exact polygon / edge semantics (the legacy engine below was box-level,
+    // i.e. dependent on how each cell cut its geometry into boxes)
+    if(hb::topo_code(op_s)>=0) return ldb_hiertopo_ex(in,outp,op_s,la,da,lb,db,outl,outd,nullptr,errbuf,errbuf_sz);
     int op=op_code(op_s); if(op<0){ if(errbuf) snprintf(errbuf,errbuf_sz,"bad op"); return -2; }
     if(op<=3 && !getenv("HIERBOOL_LEGACY")) return ldb_hierbool_ex(in,outp,op_s,la,da,lb,db,outl,outd,nullptr,errbuf,errbuf_sz);
     ldb_file_t* fh=ldb_open(in,errbuf,errbuf_sz); if(!fh) return -1;

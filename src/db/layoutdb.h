@@ -185,6 +185,17 @@ int ldb_hierbool_file(const char* in_path, const char* out_path, const char* op,
 int ldb_hierbool_ex(const char* in_path, const char* out_path, const char* op,
                     int a_layer, int a_dt, int b_layer, int b_dt, int out_layer, int out_dt,
                     const char* opts, char* errbuf, size_t errbuf_sz);
+/* Exact POLYGON / EDGE topological selector (INTERACT, INSIDE, ..., COINCIDENT_OUTSIDE_EDGE; POLY_
+   prefix accepted) evaluated hierarchically (src/db/hier_topo.hpp).  rc: 0 ok, 3 accuracy guard
+   (caller falls back), 4 verify mismatch, 5 engine error, -2 bad op. opts_kv as ldb_hierbool_ex. */
+int ldb_hiertopo_ex(const char* in_path, const char* out_path, const char* op,
+                    int a_layer, int a_dt, int b_layer, int b_dt, int out_layer, int out_dt,
+                    const char* opts_kv, char* errbuf, size_t errbuf_sz);
+/* 1 if op names a polygon / edge topological selector, else 0. */
+int ldb_is_topo_op(const char* op);
+/* Flat exact selector on box lists (4*n int64 x1,y1,x2,y2); output boxes through cb. */
+int ldb_poly_topo_flat(const char* op, const int64_t* a, int64_t na, const int64_t* b, int64_t nb,
+                       ldb_box_cb cb, void* ud, int64_t* npoly);
 int ldb_hierop_file(const char* in_path, const char* out_path, const char* op,
                       int a_layer, int a_dt, int b_layer, int b_dt,
                       int out_layer, int out_dt, int64_t dist, char* errbuf, size_t errbuf_sz);

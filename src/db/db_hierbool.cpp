@@ -10,7 +10,10 @@ static bool parse_ld(const char* s,int &l,int &d){ return std::sscanf(s,"%d:%d",
 static int usage(){
     fprintf(stderr,"usage: db_hierbool [--verify] [--json plan.json] [--shards N --shard-json shards.json] [--preserve C1,C2] [--no-inline] [--report]\n"
                    "                   <in.oas> <out.oas> <op> <A.layer:dt> <B.layer:dt> <OUT.layer:dt> [dist_db]\n"
-                   "  op: AND|OR|NOT|XOR (hierarchical, exact) or COPY|EXTENT|GROW|SHRINK|SIZE|MERGE|INTERACT|... (legacy)\n");
+                   "  op: AND|OR|NOT|XOR (hierarchical, exact); INTERACT|INSIDE|OUTSIDE|TOUCH|CUT|MEET|EQUAL|CONTAINS|\n"
+                   "      OVERLAPS|COVERS|COVEREDBY|DISJOINT (+NOT_*) polygon selectors and INSIDE_EDGE|OUTSIDE_EDGE|\n"
+                   "      COINCIDENT_INSIDE_EDGE|COINCIDENT_OUTSIDE_EDGE (+NOT_*) edge selectors (hierarchical, exact);\n"
+                   "      COPY|EXTENT|GROW|SHRINK|SIZE|MERGE (legacy engine)\n");
     return 2;
 }
 int main(int argc,char** argv){
@@ -33,7 +36,8 @@ int main(int argc,char** argv){
     char err[512]={0};
     std::string op=v[2]; int rc;
     bool boolean = op=="AND"||op=="and"||op=="*"||op=="OR"||op=="or"||op=="+"||op=="NOT"||op=="not"||op=="@"||op=="XOR"||op=="xor"||op=="^";
-    if(boolean) rc=ldb_hierbool_ex(v[0],v[1],v[2],la,da,lb,db,outl,outd,opts.c_str(),err,sizeof(err));
+    if(!boolean && ldb_is_topo_op(v[2])) rc=ldb_hiertopo_ex(v[0],v[1],v[2],la,da,lb,db,outl,outd,opts.c_str(),err,sizeof(err));
+    else if(boolean) rc=ldb_hierbool_ex(v[0],v[1],v[2],la,da,lb,db,outl,outd,opts.c_str(),err,sizeof(err));
     else rc=ldb_hierop_file(v[0],v[1],v[2],la,da,lb,db,outl,outd,dist,err,sizeof(err));
     if(rc!=0){ fprintf(stderr,"db_hierbool failed rc=%d: %s\n",rc,err); return rc; }
     fprintf(stdout,"HIERBOOL ok op=%s in=%s out=%s dist=%lld\n", v[2], v[0], v[1], (long long)dist);

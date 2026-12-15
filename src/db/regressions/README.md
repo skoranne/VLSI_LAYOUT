@@ -188,3 +188,17 @@ Sweep performance:
 - **Stitch:** stitching only considers raw trapezoids that touch an interior sweep band row. `MAGPARSER_STITCH_ALL=1` gives the reference path, with identical output.
 - **Memo digest:** the memo digest (m pieces × 256 copies) runs as an OpenMP target kernel. `MAGPARSER_DIGEST_GPU=0` keeps it on the host.
 - **Measured** on 13 heavy MW4x4 16x16 bands, 7 operations, memo mode: 315 s before, 129 s after. The sweep went from 9 s to 2–3 s per band.
+
+## hiertopo/ — hierarchical exact POLYGON / EDGE topological selectors
+
+`hiertopo/run_hiertopo_regression.sh [n_dags] [seed]` (exit 0 = pass, about 2 minutes). Needs
+`make -C src/db db_hierbool test_hier_topo` and a KLayout with Python. The script does three things:
+- Runs `test_hier_topo`, which covers the pixel oracle, decomposition independence, D4 equivariance,
+  and random hierarchical-vs-flat DAGs.
+- Generates nested, deep, arrayed designs with `mk_hiertopo_case.py`, using seeds 7, 11 and 23.
+  Their features: abutting arrays, all 8 orientations, parent-local geometry crossing instances,
+  a shared cell placed at several levels, and an x2 magnification.
+- Runs `db_hierbool --verify` for 25 operations, then checks the results against an independent
+  KLayout reference (`kl_hiertopo_check.py`) with `min_coherence=True`, i.e. corner contact does
+  not connect. The edge operations are compared as 1-unit strips on the interior side of A.
+The proofs are in `lean/HierBoolean/PolyTopo.lean`.
