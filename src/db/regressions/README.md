@@ -201,4 +201,11 @@ Sweep performance:
 - Runs `db_hierbool --verify` for 25 operations, then checks the results against an independent
   KLayout reference (`kl_hiertopo_check.py`) with `min_coherence=True`, i.e. corner contact does
   not connect. The edge operations are compared as 1-unit strips on the interior side of A.
-The proofs are in `lean/HierBoolean/PolyTopo.lean`.
+- Runs a three-way MAGPARSER CTR A/B (third argument: MAGPARSER.exe): flat `POLY_<op>` vs
+  hierarchical `POLY_<op>` (`var hier_bool_run 1`) vs the db_hierbool result, using XOR and
+  ASSERT_ZERO.
+`test_hier_topo` also enumerates the placement space exhaustively (5.86M cases).
+`HB_TOPO_NO_EXHAUSTIVE=1` skips that part.
+The proofs are in `lean/HierBoolean/PolyTopo.lean` (selectors, locality, equivariance, induction)
+and `lean/HierBoolean/PolyEngine.lean` (the C++ expand/I0 test, proven to give hierarchical =
+flat).

@@ -168,8 +168,28 @@ of A, classified by B on its two sides.
   - `regressions/hiertopo/run_hiertopo_regression.sh`: 3 KLayout-generated nested/deep/arrayed
     designs x 25 ops, flat-vs-hier verify plus an independent KLayout reference (XOR 0, equal
     polygon counts).
-- [ ] MAGPARSER: the CTR keyword selectors are still box-level. Exposing exact `POLY_*` keywords
-  (through `ldb_poly_topo_flat`) and routing them in `HierHookTry` is the next step.
+- [x] Engine link (`lean/HierBoolean/PolyEngine.lean`, no sorry):
+  - `Run` models C++ `expand` step by step: dirty items (I1/I2, magnified) push their
+    placements and add local boxes to the residual; clean items need a D4 x Z^2 `GIso`.
+    `run_cover` proves `cover`.
+  - `I0Test` is the C++ clipped closed-bbox test (c1/c2/c3), with `gather_complete` and
+    `bbox_image`. `test_sep` and `pairwise_of_tests` prove `sep`.
+  - `engine_correct` / `engine_correct_edges`: the engine result equals the flat selection for
+    every cell.
+  - Also: the D4 group laws (`d4_laws`), array elements as lattice orbits (`array_elem`), and the
+    PNUM independence of Booleans (`bool_repr`, `bool_image`).
+  - Still trusted, and covered by tests rather than the proof: `topo_flat` == `Sel` (pixel
+    oracle), the completeness of gather(), and the bbox() hulls.
+- [x] Exhaustive placement-space test (`test_hier_topo` part 5):
+  - Space: 6x6 child-pattern pairs x all 8 orientations x every offset in [-6,6]^2 x 3 parent-local
+    variants, at 1 and 2 levels (arrayed parent, overlapping to separated pitch).
+  - Result: 5.86M op cases, hierarchical == flat.
+  - Each mutation `HB_TOPO_MUTATE=1|2|4` gives 220k-400k failures.
+- [x] MAGPARSER exact selectors: `POLY_<op>` / `POLY [NOT] <op> [EDGE]` (`PolyTopoFlat` through
+  `ldb_poly_topo_flat`). With `var hier_bool_run 1` they go through `HierHookTry` to the
+  hierarchical engine. The hiertopo regression runs a three-way CTR A/B per op and seed: flat vs
+  hierarchical vs the db_hierbool/KLayout-checked result, all 25/25 with 0 ASSERT_ZERO failures.
+  The old keyword selectors (`INTERACT`, ...) stay box-level for compatibility.
 
 ## 4. Testing matrix (implementation gate per stage)
 

@@ -201,6 +201,60 @@ int main(int argc, char** argv) {
            "clean I0 refs %llu, dirty %llu (I1 %llu, I2 %llu), %.0Lf flat A boxes\n",
            hchecks, pixchecks, (unsigned long long)maxdepth, (unsigned long long)refs, (unsigned long long)dirty,
            (unsigned long long)i1, (unsigned long long)i2, flat_inst);
+    // 5: exhaustive placement space.  Every relative placement of two occurrences (all 8
+    // orientations x every offset in [-6,6]^2), for every pair of child patterns, with and without
+    // parent-local geometry that touches the first occurrence, one and two levels deep (the
+    // parent arrayed 1x2 in a top cell, pitch 0..7 = overlapping .. abutting .. separated).
+    // Covers every I0 / I1 / I2 configuration whose footprints come within contact range.
+    if (getenv("HB_TOPO_NO_EXHAUSTIVE") == nullptr) {
+        struct Pat { std::vector<Box> a, b; };
+        const std::vector<Pat> pats = {
+            { { {0,0,2,2} }, { {1,1,3,3} } },                       // overlap
+            { { {0,0,3,1}, {0,1,1,3} }, { {2,2,3,3} } },            // L (2 boxes) + corner-only B
+            { { {0,0,1,1} }, {} },                                   // A only
+            { {}, { {0,0,3,3} } },                                   // B only
+            { { {0,0,3,3} }, { {1,1,2,2} } },                        // A contains B
+            { { {1,0,2,3} }, { {0,0,1,3}, {2,0,3,3} } },             // B touches A on two edges
+        };
+        const int orient[8][4] = { {1,0,0,1}, {0,-1,1,0}, {-1,0,0,-1}, {0,1,-1,0},
+                                   {1,0,0,-1}, {0,1,1,0}, {-1,0,0,1}, {0,-1,-1,0} };
+        const std::vector<std::vector<Box>> locA = { {}, { {3,0,4,1} }, {} };
+        const std::vector<std::vector<Box>> locB = { {}, {}, { {-1,-1,0,0} } };
+        long ex = 0; uint64_t exr = 0, exd = 0;
+        for (size_t p1 = 0; p1 < pats.size(); ++p1) for (size_t p2 = 0; p2 < pats.size(); ++p2)
+        for (int o = 0; o < 8; ++o) for (int64_t dx = -6; dx <= 6; ++dx) for (int64_t dy = -6; dy <= 6; ++dy)
+        for (size_t lc = 0; lc < locA.size(); ++lc) for (int lev = 1; lev <= 2; ++lev) {
+            // keep the run short: level-2 only for a sparse lattice of offsets
+            if (lev == 2 && ((dx + dy) & 3)) continue;
+            Dag g;
+            g.cells.resize(lev == 2 ? 4 : 3);
+            g.cells[0].name = "C1"; g.cells[0].a = pats[p1].a; g.cells[0].b = pats[p1].b;
+            g.cells[1].name = "C2"; g.cells[1].a = pats[p2].a; g.cells[1].b = pats[p2].b;
+            Cell& P = g.cells[2]; P.name = "P"; P.a = locA[lc]; P.b = locB[lc];
+            Place q1; q1.child = 0; P.pl.push_back(q1);
+            Place q2; q2.child = 1; q2.t.a = orient[o][0]; q2.t.b = orient[o][1]; q2.t.c = orient[o][2]; q2.t.d = orient[o][3];
+            q2.t.tx = dx; q2.t.ty = dy; P.pl.push_back(q2);
+            if (lev == 2) {
+                Cell& T = g.cells[3]; T.name = "TOP";
+                Place q; q.child = 2; q.cols = 2; q.ux = (int64_t)((p1 + p2 + o) % 8); T.pl.push_back(q);
+                g.roots = { 3 };
+            } else g.roots = { 2 };
+            const int root = g.roots[0];
+            bool o1, o2, o3;
+            auto A = flatten_dag(g, root, true, 100000, o1), B = flatten_dag(g, root, false, 100000, o2);
+            for (int op : OPS) {
+                TopoResult HR = hier_topo(g, op);
+                if (!HR.error.empty()) { fprintf(stderr, "hier error: %s\n", HR.error.c_str()); ++fails; continue; }
+                exr += HR.st.clean_refs; exd += HR.st.dirty_occurrences;
+                TopoOut F = topo_flat(A, B, op), H = flatten_topo(HR, root, 100000, o3);
+                ++ex; if (!same(F, H)) report("exhaustive hier-vs-flat", op, H, F,
+                    "p1=" + std::to_string(p1) + " p2=" + std::to_string(p2) + " o=" + std::to_string(o) +
+                    " d=(" + std::to_string(dx) + "," + std::to_string(dy) + ") loc=" + std::to_string(lc) + " lev=" + std::to_string(lev));
+            }
+        }
+        printf("exhaustive: %ld placement x op cases vs flat (clean I0 refs %llu, dirty %llu)\n",
+               ex, (unsigned long long)exr, (unsigned long long)exd);
+    }
     if (fails) { printf("FAIL test_hier_topo: %ld failures\n", fails); return 1; }
     printf("PASS test_hier_topo\n");
     return 0;

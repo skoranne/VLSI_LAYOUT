@@ -90,6 +90,21 @@
 ### `exec run` text operators
 `OR2`, `ASSERT_ZERO`, `AND2`, `NOT`, `FRAMENOT`, `EXTENT`, `AND` (single-layer self-overlap), `XOR`, `INTERACT`, `NOT_INTERACT`, `CUT`, `NOT_CUT`, `TOUCH`, `NOT_TOUCH`, `INSIDE`, `NOT_INSIDE`, `OUTSIDE`, `NOT_OUTSIDE`, `INSIDE_EDGE`, `NOT_INSIDE_EDGE`, `OUTSIDE_EDGE`, `NOT_OUTSIDE_EDGE`, `COINCIDENT_INSIDE_EDGE`, `NOT_COINCIDENT_INSIDE_EDGE`, `COINCIDENT_OUTSIDE_EDGE`, `NOT_COINCIDENT_OUTSIDE_EDGE`, `EQUAL`, `NOT_EQUAL`, `DISJOINT`, `NOT_DISJOINT`, `MEET`, `NOT_MEET`, `OVERLAPS`, `NOT_OVERLAPS`, `COVERS`, `NOT_COVERS`, `COVEREDBY`, `NOT_COVEREDBY`, `CONTAINS`, `NOT_CONTAINS`, `COPY`, `GRID`, `GROW`, `SHRINK`, `SIZE`, `OVERUNDER`, `UNDEROVER`, `WORMHOLE` (parsed/logged, implementation TBD).
 
+The keyword selectors above are box-level. Their exact polygon-level counterparts are
+`POLY_<op>`, also written `POLY [NOT] <op> [EDGE]`. These classify PNUM polygons, i.e. the
+4-connected components of each layer, so corner contact does not connect two shapes and the result
+does not depend on how a layer is cut into boxes. The edge forms emit 1-unit strips on the
+interior side of A. KLayout equivalents (with `min_coherence = True`):
+- `POLY_INTERACT` = `A.overlapping(B)`
+- `POLY_OUTSIDE` = `A.not_interacting(B)`
+- `POLY_INSIDE` = `A.inside(B)`
+- `POLY_MEET` = `A.interacting(B) - A.overlapping(B)`
+- `POLY_CONTAINS` = `A.overlapping(B.inside(A))`
+- `POLY_INSIDE_EDGE` = `A.edges().inside_part(B)`
+With `var hier_bool_run 1`, a `POLY_*` op runs on the OASIS hierarchy, and that path is proven
+equal to the flat result (`lean/HierBoolean/PolyEngine.lean`). The check is
+`src/db/regressions/hiertopo/run_hiertopo_regression.sh`.
+
 `X OVERUNDER nothing d` = KLayout `X.sized(d).sized(-d)` and `X UNDEROVER nothing d` = `X.sized(-d).sized(d)`,
 but fused: both steps run on a k-times finer grid (default k up to 1024, env `MAGPARSER_MORPH_FUSE_K`) and only the
 result is rounded, so a sub-dbu gap or a short intermediate edge is not amplified by the second step
