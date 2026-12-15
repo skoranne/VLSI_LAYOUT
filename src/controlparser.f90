@@ -99,7 +99,8 @@ contains
   !> OASIS design, are still exactly as loaded (not written by an earlier exec run, no any-angle
   !> trapezoid geometry), and are named L<layer>_D<datatype>.  On any failure lhs is untouched and
   !> applied = .false., so the caller runs the flat operation.
-  subroutine HierHookTry( design_dbs, d1, l1, d2, l2, op_str, lhs_layer, line_no, tmp_dir, tmp_tag, dirty, applied )
+  subroutine HierHookTry( design_dbs, d1, l1, d2, l2, op_str, lhs_layer, line_no, tmp_dir, tmp_tag, dirty, applied, &
+                          lo, hi )
     use iso_c_binding, only: c_char, c_int, c_int64_t, c_size_t, c_null_char, c_ptr, c_funptr, &
                              c_null_ptr, c_funloc, c_associated
     use layoutdb_f_api, only: ldb_open_c, ldb_close_c
@@ -109,17 +110,19 @@ contains
     type(Layer), pointer :: lhs_layer
     type(hash_type), intent(inout) :: dirty
     logical, intent(out) :: applied
+    !> value range: DIM_* threshold (lo, dbu); POLY_ predicates select [lo, hi) (dbu / dbu^2)
+    integer(kind=int64), intent(in), optional :: lo, hi
     interface
-       function ldb_hierop_file_c(in_path, out_path, op, a_layer, a_dt, b_layer, b_dt, out_layer, out_dt, &
-                                  dist, errbuf, errbuf_sz) bind(C, name="ldb_hierop_file")
+       function ldb_hierop_file2_c(in_path, out_path, op, a_layer, a_dt, b_layer, b_dt, out_layer, out_dt, &
+                                   lo, hi, errbuf, errbuf_sz) bind(C, name="ldb_hierop_file2")
          import :: c_int, c_int64_t, c_char, c_size_t
-         integer(c_int) :: ldb_hierop_file_c
+         integer(c_int) :: ldb_hierop_file2_c
          character(kind=c_char), dimension(*), intent(in) :: in_path, out_path, op
          integer(c_int), value :: a_layer, a_dt, b_layer, b_dt, out_layer, out_dt
-         integer(c_int64_t), value :: dist
+         integer(c_int64_t), value :: lo, hi
          character(kind=c_char), dimension(*), intent(inout) :: errbuf
          integer(c_size_t), value :: errbuf_sz
-       end function ldb_hierop_file_c
+       end function ldb_hierop_file2_c
        function ldb_iterate_boxes_flat_c(f, cb, ud) bind(C, name="ldb_iterate_boxes_flat")
          import :: c_ptr, c_funptr, c_int
          integer(c_int) :: ldb_iterate_boxes_flat_c
@@ -133,9 +136,13 @@ contains
     character(kind=c_char, len=1024) :: c_err
     character(len=32) :: k1, k2
     integer :: aL, aD, bL, bD, rc, dv, dpos
+    integer(c_int64_t) :: vlo, vhi
     logical :: f1, f2
     type(c_ptr) :: fh
     applied = .false.
+    vlo = 0_c_int64_t; vhi = huge(vhi)
+    if( present(lo) ) vlo = int(lo, c_int64_t)
+    if( present(hi) ) vhi = int(hi, c_int64_t)
     if( .not. associated(lhs_layer) ) return
     if( d1 <= 0 .or. d2 <= 0 .or. l1 <= 0 .or. l2 <= 0 ) return
     fn1 = trim(design_dbs(d1)%fileName); fn2 = trim(design_dbs(d2)%fileName)
@@ -163,9 +170,9 @@ contains
     write(out_tmp,'(A,A,I0,A,A)') trim(tmp_dir), 'hierbool_l', line_no, trim(tmp_tag), '.oas'
     call TempFileRegister( trim(out_tmp) )
     c_err = c_null_char
-    rc = ldb_hierop_file_c( trim(fn1)//c_null_char, trim(out_tmp)//c_null_char, trim(op_str)//c_null_char, &
+    rc = ldb_hierop_file2_c( trim(fn1)//c_null_char, trim(out_tmp)//c_null_char, trim(op_str)//c_null_char, &
          int(aL,c_int), int(aD,c_int), int(bL,c_int), int(bD,c_int), int(aL,c_int), int(aD,c_int), &
-         0_c_int64_t, c_err, int(len(c_err),c_size_t) )
+         vlo, vhi, c_err, int(len(c_err),c_size_t) )
     if( rc /= 0 ) then
        write(*,*) 'INFO: hier_bool_run=1 hierarchical boolean fallback (rc=', rc, '): ', &
             trim(c_err(1:max(1,index(c_err, c_null_char)-1)))
@@ -205,12 +212,24 @@ contains
   !> POLY_NOT_*): polygons are the 4-connected components of the layer (PNUM), independent of how
   !> the layer is cut into boxes; edge ops return 1-unit strips on the interior side of the selected
   !> boundary edges of A.  Runs db/hier_topo.cpp topo_flat through ldb_poly_topo_flat.
-  subroutine PolyTopoFlat( A, B, C, op, line_no )
+  subroutine PolyTopoFlat( A, B, C, op, line_no, lo, hi )
     use iso_c_binding, only: c_char, c_int, c_int64_t, c_funptr, c_ptr, c_null_char, c_null_ptr, c_funloc
     type(Layer), pointer :: A, B, C
     character(len=*), intent(in) :: op
     integer, intent(in) :: line_no
+    !> polygon / edge predicates (POLY_AREA ... POLY_EDGE_LENGTH): select [lo, hi)
+    integer(kind=int64), intent(in), optional :: lo, hi
     interface
+       function ldb_poly_pred_flat_c(op, a, na, lo, hi, cb, ud, npoly) bind(C, name="ldb_poly_pred_flat")
+         import :: c_char, c_int64_t, c_int, c_funptr, c_ptr
+         integer(c_int) :: ldb_poly_pred_flat_c
+         character(kind=c_char), dimension(*), intent(in) :: op
+         integer(c_int64_t), dimension(*), intent(in) :: a
+         integer(c_int64_t), value :: na, lo, hi
+         type(c_funptr), value :: cb
+         type(c_ptr), value :: ud
+         integer(c_int64_t), intent(out) :: npoly
+       end function ldb_poly_pred_flat_c
        function ldb_poly_topo_flat_c(op, a, na, b, nb, cb, ud, npoly) bind(C, name="ldb_poly_topo_flat")
          import :: c_char, c_int64_t, c_int, c_funptr, c_ptr
          integer(c_int) :: ldb_poly_topo_flat_c
@@ -246,7 +265,12 @@ contains
     hook_collect_layer => C
     hook_collect_layer_id = -1
     hook_collect_datatype = -1
-    rc = ldb_poly_topo_flat_c( trim(op)//c_null_char, ba, na, bb, nb, c_funloc(hier_hook_box_cb), c_null_ptr, npoly )
+    if( present(lo) ) then
+       rc = ldb_poly_pred_flat_c( trim(op)//c_null_char, ba, na, int(lo,c_int64_t), int(hi,c_int64_t), &
+            c_funloc(hier_hook_box_cb), c_null_ptr, npoly )
+    else
+       rc = ldb_poly_topo_flat_c( trim(op)//c_null_char, ba, na, bb, nb, c_funloc(hier_hook_box_cb), c_null_ptr, npoly )
+    end if
     nullify( hook_collect_layer )
     if( rc /= 0 ) then
        write(*,'(A,I0,A,I0)') 'ERROR: line ', line_no, ': '//trim(op)//' failed, rc=', rc
@@ -258,6 +282,68 @@ contains
     C%is_compact = .false.
     write(*,'(A,A,A,I0,A,I0,A,I0)') ' INFO: ', trim(op), ': A boxes=', na, ' A polygons=', npoly, ' result boxes=', C%n_used
   end subroutine PolyTopoFlat
+
+  !> DIMENSIONAL check, flat (DIM_WIDTH / DIM_SPACE: A, B = nothing; DIM_ENCLOSURE: A = outer,
+  !> B = inner), projection metric, threshold d (dbu): the violating runs (hier_topo.hpp dim_flat).
+  subroutine DimFlat( A, B, C, op, d, line_no )
+    use iso_c_binding, only: c_char, c_int, c_int64_t, c_funptr, c_ptr, c_null_char, c_null_ptr, c_funloc
+    type(Layer), pointer :: A, B, C
+    character(len=*), intent(in) :: op
+    integer(kind=int64), intent(in) :: d
+    integer, intent(in) :: line_no
+    interface
+       function ldb_dim_flat_c(op, a, na, b, nb, ds, nds, cb, ud) bind(C, name="ldb_dim_flat")
+         import :: c_char, c_int64_t, c_int, c_funptr, c_ptr
+         integer(c_int) :: ldb_dim_flat_c
+         character(kind=c_char), dimension(*), intent(in) :: op
+         integer(c_int64_t), dimension(*), intent(in) :: a, b, ds
+         integer(c_int64_t), value :: na, nb
+         integer(c_int), value :: nds
+         type(c_funptr), value :: cb
+         type(c_ptr), value :: ud
+       end function ldb_dim_flat_c
+    end interface
+    integer(c_int64_t), allocatable :: ba(:), bb(:)
+    integer(c_int64_t) :: na, nb, i, ds(1)
+    integer(c_int) :: rc
+    if( .not. associated(A) .or. .not. associated(C) ) error stop "DIM_ check: missing layer"
+    if( d < 1 ) then
+       write(*,'(A,I0,A)') 'ERROR: line ', line_no, ': '//trim(op)//' needs a threshold >= 1 dbu'
+       error stop "DIM_ check threshold"
+    end if
+    na = A%n_used; nb = 0
+    if( associated(B) .and. trim(op) == 'DIM_ENCLOSURE' ) nb = B%n_used
+    if( A%n_traps > 0 .or. ( nb > 0 .and. B%n_traps > 0 ) ) then
+       write(*,'(A,I0,A)') 'ERROR: line ', line_no, ': '//trim(op)//' needs rectilinear (box) layers'
+       error stop "DIM_ check on any-angle layer"
+    end if
+    allocate( ba(4*max(na,1_c_int64_t)), bb(4*max(nb,1_c_int64_t)) )
+    do i = 1, na
+       ba(4*i-3) = A%layer_boxes(i)%x1; ba(4*i-2) = A%layer_boxes(i)%y1
+       ba(4*i-1) = A%layer_boxes(i)%x2; ba(4*i)   = A%layer_boxes(i)%y2
+    end do
+    do i = 1, nb
+       bb(4*i-3) = B%layer_boxes(i)%x1; bb(4*i-2) = B%layer_boxes(i)%y1
+       bb(4*i-1) = B%layer_boxes(i)%x2; bb(4*i)   = B%layer_boxes(i)%y2
+    end do
+    ds(1) = int(d, c_int64_t)
+    call ClearLayer( C )
+    hook_collect_layer => C
+    hook_collect_layer_id = 0          !> threshold 0 only (layer 100: zero-length ENCLOSURE edges)
+    hook_collect_datatype = -1
+    rc = ldb_dim_flat_c( trim(op)//c_null_char, ba, na, bb, nb, ds, 1_c_int, c_funloc(hier_hook_box_cb), c_null_ptr )
+    nullify( hook_collect_layer )
+    hook_collect_layer_id = -1
+    if( rc /= 0 ) then
+       write(*,'(A,I0,A,I0)') 'ERROR: line ', line_no, ': '//trim(op)//' failed, rc=', rc
+       error stop "DIM_ check failed"
+    end if
+    C%n_alloc = 0
+    if( allocated(C%layer_boxes) ) C%n_alloc = size(C%layer_boxes, kind=int64)
+    C%layerState = LAYER_STATE_NONE
+    C%is_compact = .false.
+    write(*,'(A,A,A,I0,A,I0,A,I0)') ' INFO: ', trim(op), ': d=', d, ' A boxes=', na, ' violation boxes=', C%n_used
+  end subroutine DimFlat
 
   !> "L<layer>_D<datatype>" -> layer, datatype
   logical function parse_ld_name( nm, l, d ) result(ok)
@@ -1420,6 +1506,7 @@ contains
     character(len=64)   :: run_op
     character(len=256)  :: run_rhs2
     integer             :: run_nargs
+    integer(kind=int64) :: vr_lo, vr_hi   !> DIM_ threshold / POLY_ predicate range (dbu, dbu^2)
     real(kind=real64)   :: run_args(16)
     type(Layer), target :: alias_scratch
     type(Layer), pointer :: alias_real
@@ -3090,7 +3177,8 @@ contains
                      if( primary_operator == 'ASSERT_THIN' ) primary_operator = 'ASSERT_ZERO'
                      !> HPLAN hierarchical hook (text ops): region Booleans only (the topological selectors
                      !> are box-level in MAGPARSER, so the hierarchical engine's results would differ)
-                     if( .not. banded_done .and. hier_bool_run == 1 .and. associated(rhs1_layer) .and. associated(rhs2_layer) ) then
+                     if( .not. banded_done .and. hier_bool_run == 1 .and. associated(rhs1_layer) .and. &
+                         ( associated(rhs2_layer) .or. is_value_op( primary_operator ) ) ) then
                         select case (trim(primary_operator))
                         case('OR2','OR','JOIN','PLUS','|','AND2','NOT','MINUS','SUBTRACT','XOR')
                            call HierHookTry( design_dbs, rhs1_db_index, rhs1_layer_index, rhs2_db_index, rhs2_layer_index, &
@@ -3099,7 +3187,21 @@ contains
                         case default
                            !> exact POLY_* selectors: the hierarchical engine (hier_topo) is proven equal
                            !> to the flat selection (lean/HierBoolean/PolyEngine.lean)
-                           if( index( primary_operator, 'POLY_' ) == 1 ) then
+                           if( is_value_op( primary_operator ) ) then
+                              !> DIM_* checks / POLY_ predicates (DimCheck.lean, PolyPred.lean); a unary
+                              !> check (second operand nothing) passes A as B
+                              call value_range( primary_operator, rvar, run_nargs, real(used_precision,real64), vr_lo, vr_hi )
+                              if( is_nothing_ref( rhs2_source_name ) .or. trim(primary_operator) /= 'DIM_ENCLOSURE' ) then
+                                 call HierHookTry( design_dbs, rhs1_db_index, rhs1_layer_index, rhs1_db_index, rhs1_layer_index, &
+                                      trim(primary_operator), lhs_layer, line_number, TEMPORARY_FOLDER, spill_suffix, hier_dirty, &
+                                      hier_applied, vr_lo, vr_hi )
+                              else
+                                 call HierHookTry( design_dbs, rhs1_db_index, rhs1_layer_index, rhs2_db_index, rhs2_layer_index, &
+                                      trim(primary_operator), lhs_layer, line_number, TEMPORARY_FOLDER, spill_suffix, hier_dirty, &
+                                      hier_applied, vr_lo, vr_hi )
+                              end if
+                              if( hier_applied ) banded_done = .true.
+                           else if( index( primary_operator, 'POLY_' ) == 1 ) then
                               call HierHookTry( design_dbs, rhs1_db_index, rhs1_layer_index, rhs2_db_index, rhs2_layer_index, &
                                    trim(primary_operator), lhs_layer, line_number, TEMPORARY_FOLDER, spill_suffix, hier_dirty, hier_applied )
                               if( hier_applied ) banded_done = .true.
@@ -3401,7 +3503,13 @@ contains
                         write(*,*) 'Found PRIMARY_OPERATOR = WORMHOLE'
                         !> d1:met1 WORMHOLE f1:met1_marker 5 100
                      case default
-                        if( index( primary_operator, 'POLY_' ) == 1 ) then
+                        if( index( primary_operator, 'DIM_' ) == 1 ) then
+                           call value_range( primary_operator, rvar, run_nargs, real(used_precision,real64), vr_lo, vr_hi )
+                           call DimFlat( rhs1_layer, rhs2_layer, lhs_layer, trim(primary_operator), vr_lo, line_number-1 )
+                        else if( is_value_op( primary_operator ) ) then
+                           call value_range( primary_operator, rvar, run_nargs, real(used_precision,real64), vr_lo, vr_hi )
+                           call PolyTopoFlat( rhs1_layer, rhs2_layer, lhs_layer, trim(primary_operator), line_number-1, vr_lo, vr_hi )
+                        else if( index( primary_operator, 'POLY_' ) == 1 ) then
                            call PolyTopoFlat( rhs1_layer, rhs2_layer, lhs_layer, trim(primary_operator), line_number-1 )
                         else
                         write(*,*) 'UNKNOWN primary_operator: ', primary_operator, ' on line: ', line_number-1
@@ -4734,6 +4842,33 @@ contains
 
   !> True for the dummy operand of unary ops: `nothing` or `<db>:nothing` (any db name,
   !> not only t1).
+  !> DIM_* checks and POLY_ polygon / edge predicates (operators that take a value range)
+  logical function is_value_op( op )
+    character(len=*), intent(in) :: op
+    select case( trim(op) )
+    case( 'DIM_WIDTH', 'DIM_SPACE', 'DIM_ENCLOSURE', 'POLY_AREA', 'POLY_NOT_AREA', 'POLY_PERIMETER', &
+          'POLY_NOT_PERIMETER', 'POLY_BBOX_MIN', 'POLY_NOT_BBOX_MIN', 'POLY_BBOX_MAX', 'POLY_NOT_BBOX_MAX', &
+          'POLY_RECT', 'POLY_NOT_RECT', 'POLY_EDGE_LENGTH', 'POLY_NOT_EDGE_LENGTH' )
+       is_value_op = .true.
+    case default
+       is_value_op = .false.
+    end select
+  end function is_value_op
+
+  !> user-unit arguments -> dbu range: lengths * precision, AREA * precision^2; hi absent = no bound
+  subroutine value_range( op, rv, nargs, prec, lo, hi )
+    character(len=*), intent(in) :: op
+    real(kind=real64), intent(in) :: rv(:), prec
+    integer, intent(in) :: nargs
+    integer(kind=int64), intent(out) :: lo, hi
+    real(kind=real64) :: sc
+    sc = prec
+    if( index( op, '_AREA' ) > 0 ) sc = prec*prec
+    lo = 0_int64; hi = huge(hi)
+    if( nargs >= 1 ) lo = nint( rv(1)*sc, int64 )
+    if( nargs >= 2 ) hi = nint( rv(2)*sc, int64 )
+  end subroutine value_range
+
   logical function is_nothing_ref( name )
     character(len=*), intent(in) :: name
     integer :: n
@@ -5615,6 +5750,11 @@ contains
        nmin = 0; nmax = 2
     case( 'WORMHOLE' )
        nmin = 0; nmax = size(args)
+    case( 'DIM_WIDTH', 'DIM_SPACE', 'DIM_ENCLOSURE' )
+       nmin = 1; nmax = 1                          !> threshold (user units)
+    case( 'POLY_AREA', 'POLY_NOT_AREA', 'POLY_PERIMETER', 'POLY_NOT_PERIMETER', 'POLY_BBOX_MIN', &
+          'POLY_NOT_BBOX_MIN', 'POLY_BBOX_MAX', 'POLY_NOT_BBOX_MAX', 'POLY_EDGE_LENGTH', 'POLY_NOT_EDGE_LENGTH' )
+       nmin = 1; nmax = 2                          !> lo [hi]: select lo <= value < hi
     case default
        if( AnyAnglePredCode( trim(op) ) > 0 ) then
           nmin = 0; nmax = 4; numeric = .false.   !> <cmp> <v> [<cmp> <v>] | <lo> <hi> | <W> <H>

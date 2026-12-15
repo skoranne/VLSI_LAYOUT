@@ -725,13 +725,17 @@ extern "C" int ldb_hiertopo_ex(const char* in, const char* outp, const char* op_
     const int op=hb::topo_code(op_s);
     if(op<0){ if(errbuf) snprintf(errbuf,errbuf_sz,"ldb_hiertopo_ex: '%s' is not a topological selector",op_s?op_s:""); return -2; }
     HierOpts ho=parse_hier_opts(opts_kv);
+    hb::TopoParam TP;   // predicate range lo=..;hi=.. (polygon / edge predicates, dbu or dbu^2)
+    { std::stringstream ss(opts_kv?opts_kv:""); std::string it;
+      while(std::getline(ss,it,';')){ auto q=it.find('='); if(q==std::string::npos) continue;
+        if(it.substr(0,q)=="lo") TP.lo=std::atoll(it.c_str()+q+1); else if(it.substr(0,q)=="hi") TP.hi=std::atoll(it.c_str()+q+1); } }
     ldb_file_t* fh=ldb_open(in,errbuf,errbuf_sz); if(!fh) return -1;
     auto* f=(LdbFile*)fh;
     hb::Dag g; std::string e=build_dag(f,la,da,lb,db,g);
     if(!e.empty()){ if(errbuf) snprintf(errbuf,errbuf_sz,"%s",e.c_str()); ldb_close(fh); return 3; }
     // runtime certificate of the bbox() hulls the pruning relies on (all array elements, up to 1e7)
     if(long nb=hb::bbox_selfcheck(g,10000000)){ if(errbuf) snprintf(errbuf,errbuf_sz,"hier topo: bbox self-check failed (%ld)",nb); ldb_close(fh); return 5; }
-    hb::TopoResult R=hb::hier_topo(g,op);
+    hb::TopoResult R=hb::hier_topo(g,op,50000000,TP);
     if(!R.error.empty()){ if(errbuf) snprintf(errbuf,errbuf_sz,"hier topo: %s",R.error.c_str()); ldb_close(fh); return 5; }
     LdbFile out; out.format=2; out.dbu_per_micron = f->dbu_per_micron>0? f->dbu_per_micron : 1000.0;
     std::vector<char> done(g.cells.size(),0), nonempty(g.cells.size(),0);
@@ -774,7 +778,7 @@ extern "C" int ldb_hiertopo_ex(const char* in, const char* outp, const char* op_
             auto A=hb::flatten_dag(g,r,true,ho.verify_budget,o1), B=hb::flatten_dag(g,r,false,ho.verify_budget,o2);
             hb::TopoOut H=hb::flatten_topo(R,r,ho.verify_budget,o3);
             if(o1||o2||o3){ fprintf(stderr,"[hiertopo] verify skipped for root %s: flat budget exceeded\n",g.cells[r].name.c_str()); continue; }
-            hb::TopoOut F=hb::topo_flat(A,B,op);
+            hb::TopoOut F=hb::topo_flat(A,B,op,TP);
             bool same = F.npoly==H.npoly && F.region.size()==H.region.size() && F.edges.size()==H.edges.size();
             for(size_t i=0; same && i<F.region.size(); ++i){ auto&x=F.region[i]; auto&y=H.region[i]; same = x.x1==y.x1&&x.y1==y.y1&&x.x2==y.x2&&x.y2==y.y2; }
             for(size_t i=0; same && i<F.edges.size(); ++i) same = F.edges[i]==H.edges[i];
@@ -791,6 +795,139 @@ extern "C" int ldb_hiertopo_ex(const char* in, const char* outp, const char* op_
     }
     ldb_close(fh); return 0;
  LDB_API_CATCH_EB(-1, errbuf, errbuf_sz) }
+
+// ============================================================================
+// DIMENSIONAL checks (WIDTH / SPACE / ENCLOSURE) through the hierarchical engine
+// (hier_topo.hpp hier_dim, lean/HierBoolean/DimCheck.lean).  All thresholds ds[0..nds) are
+// answered by one hierarchical plan (halo = max ds) and one run search per cell.
+// Output: threshold k -> layer out_layer / datatype out_dt+k (union of the violating runs);
+// ENCLOSURE zero-length markers (inner edge on the outer edge) -> datatype out_dt+100+k as
+// 1-unit strips on the inner side.
+// ============================================================================
+extern "C" int ldb_hierdim_ex(const char* in, const char* outp, const char* op_s,
+                              int la,int da,int lb,int db,int outl,int outd, const int64_t* ds, int nds,
+                              const char* opts_kv, char* errbuf, size_t errbuf_sz){ LDB_API_TRY
+    if(errbuf && errbuf_sz) errbuf[0]='\0';
+    const int op=hb::dim_code(op_s);
+    if(op<0){ if(errbuf) snprintf(errbuf,errbuf_sz,"ldb_hierdim_ex: '%s' is not WIDTH|SPACE|ENCLOSURE",op_s?op_s:""); return -2; }
+    if(nds<1||!ds){ if(errbuf) snprintf(errbuf,errbuf_sz,"ldb_hierdim_ex: no thresholds"); return -2; }
+    std::vector<int64_t> D(ds,ds+nds);
+    HierOpts ho=parse_hier_opts(opts_kv);
+    ldb_file_t* fh=ldb_open(in,errbuf,errbuf_sz); if(!fh) return -1;
+    auto* f=(LdbFile*)fh;
+    hb::Dag g; std::string e=build_dag(f,la,da,lb,db,g);
+    if(!e.empty()){ if(errbuf) snprintf(errbuf,errbuf_sz,"%s",e.c_str()); ldb_close(fh); return 3; }
+    if(long nb=hb::bbox_selfcheck(g,10000000)){ if(errbuf) snprintf(errbuf,errbuf_sz,"hier dim: bbox self-check failed (%ld)",nb); ldb_close(fh); return 5; }
+    hb::DimResult R=hb::hier_dim(g,op,D);
+    if(!R.error.empty()){ if(errbuf) snprintf(errbuf,errbuf_sz,"hier dim: %s",R.error.c_str()); ldb_close(fh); return 5; }
+    LdbFile out; out.format=2; out.dbu_per_micron = f->dbu_per_micron>0? f->dbu_per_micron : 1000.0;
+    std::vector<char> done(g.cells.size(),0), nonempty(g.cells.size(),0), emitted(g.cells.size(),0);
+    std::function<bool(int)> ne=[&](int c)->bool{
+        if(done[c]) return nonempty[c]; done[c]=1;
+        bool r=false; for(auto& x:R.cells[c].res) r = r || !x.h.empty() || !x.v.empty() || !x.e.empty();
+        for(auto& in:R.cells[c].inst) r = ne(in.cell) || r;
+        return nonempty[c]=r; };
+    uint64_t n_inst=0, n_box=0;
+    std::function<void(int)> emit=[&](int c){
+        if(emitted[c]) return; emitted[c]=1;
+        for(auto& in:R.cells[c].inst) if(ne(in.cell)) emit(in.cell);
+        LdbCell oc; oc.name=g.cells[c].name;
+        for(size_t k=0;k<R.cells[c].res.size();++k){
+            const hb::DimOut& x=R.cells[c].res[k];
+            std::vector<hb::Box> u=x.h; u.insert(u.end(),x.v.begin(),x.v.end()); u=hb::region_merge(u);
+            for(auto& b:u){ LdbBoxElem be; be.layer=outl; be.datatype=outd+(int)k; be.kind=2; be.x1=b.x1; be.y1=b.y1; be.x2=b.x2; be.y2=b.y2; oc.boxes.push_back(be); ++n_box; }
+            for(auto& b:hb::edges_to_boxes(x.e)){ LdbBoxElem be; be.layer=outl; be.datatype=outd+100+(int)k; be.kind=2; be.x1=b.x1; be.y1=b.y1; be.x2=b.x2; be.y2=b.y2; oc.boxes.push_back(be); ++n_box; }
+        }
+        for(auto& in:R.cells[c].inst){
+            if(!ne(in.cell)) continue;
+            LdbInstance li; li.ref_name=g.cells[in.cell].name; xf_to_ldb(in.t,li.tr);
+            oc.refs.insert(li.ref_name); oc.instances.push_back(std::move(li)); ++n_inst;
+        }
+        out.cell_index[oc.name]=out.cells.size(); out.cells.push_back(std::move(oc));
+    };
+    for(int r:g.roots) emit(r);
+    std::string dl; for(auto d:D) dl+=(dl.empty()?"":",")+std::to_string(d);
+    fprintf(stderr,"[hierdim] op=%s thresholds=%s (one plan, halo %lld) cells=%zu evaluated=%llu clean_I0_refs=%llu dirty=%llu (I1 %llu, I2 %llu, mag %llu) "
+            "residual A/B boxes=%llu/%llu out_cells=%zu out_inst=%llu out_boxes=%llu t=%.3fs\n",
+            hb::dim_name(op), dl.c_str(), (long long)*std::max_element(D.begin(),D.end()), g.cells.size(),
+            (unsigned long long)R.st.cells_evaluated, (unsigned long long)R.st.clean_refs, (unsigned long long)R.st.dirty_occurrences,
+            (unsigned long long)R.st.i1, (unsigned long long)R.st.i2, (unsigned long long)R.st.mag_dirty,
+            (unsigned long long)R.st.residual_a, (unsigned long long)R.st.residual_b, out.cells.size(),
+            (unsigned long long)n_inst, (unsigned long long)n_box, R.st.t_eval);
+    ldb_oasis_write_opts_t wo; ldb_oasis_write_opts_default(&wo);
+    int rc=ldb_write_oasis_opts((ldb_file_t*)&out,outp,&wo,errbuf,errbuf_sz);
+    if(rc!=0){ ldb_close(fh); return -1; }
+    if(ho.verify){
+        size_t checked=0;
+        for(int r:g.roots){
+            bool o1=false,o2=false,o3=false;
+            auto A=hb::flatten_dag(g,r,true,ho.verify_budget,o1), B=hb::flatten_dag(g,r,false,ho.verify_budget,o2);
+            auto H=hb::flatten_dim(R,r,ho.verify_budget,o3);
+            if(o1||o2||o3){ fprintf(stderr,"[hierdim] verify skipped for root %s: flat budget exceeded\n",g.cells[r].name.c_str()); continue; }
+            auto F=hb::dim_flat(op,A,B,D);
+            for(size_t k=0;k<D.size();++k){
+                if(!hb::dim_same(F[k],H[k])){
+                    fprintf(stderr,"[hierdim] verify root=%s threshold=%lld MISMATCH\n",g.cells[r].name.c_str(),(long long)D[k]);
+                    if(errbuf) snprintf(errbuf,errbuf_sz,"hierdim flat-vs-hier mismatch"); ldb_close(fh); return 4;
+                }
+            }
+            // the multi-threshold pass equals one pass per threshold
+            for(size_t k=0;k<D.size();++k){
+                auto one=hb::dim_flat(op,A,B,{D[k]});
+                if(!hb::dim_same(one[0],F[k])){ if(errbuf) snprintf(errbuf,errbuf_sz,"hierdim multi-threshold mismatch"); ldb_close(fh); return 4; }
+            }
+            ++checked;
+            fprintf(stderr,"[hierdim] verify root=%s OK: %zu thresholds identical to flat (and to single-threshold runs)\n",g.cells[r].name.c_str(),D.size());
+        }
+        fprintf(stderr,"[hierdim] verify OK: %zu/%zu roots\n",checked,g.roots.size());
+    }
+    ldb_close(fh); return 0;
+ LDB_API_CATCH_EB(-1, errbuf, errbuf_sz) }
+
+// Flat DIMENSIONAL check on box lists (MAGPARSER), threshold k -> cb with layer = k (union of the
+// violating runs; ENCLOSURE zero-length edges as strips with layer = 100 + k).
+extern "C" int ldb_dim_flat(const char* op_s, const int64_t* a, int64_t na, const int64_t* b, int64_t nb,
+                            const int64_t* ds, int nds, ldb_box_cb cb, void* ud){ LDB_API_TRY
+    const int op=hb::dim_code(op_s); if(op<0||!cb||nds<1) return -2;
+    std::vector<hb::Box> A((size_t)std::max<int64_t>(na,0)), B((size_t)std::max<int64_t>(nb,0));
+    for(int64_t i=0;i<na;++i) A[i]=hb::Box{a[4*i],a[4*i+1],a[4*i+2],a[4*i+3]};
+    for(int64_t i=0;i<nb;++i) B[i]=hb::Box{b[4*i],b[4*i+1],b[4*i+2],b[4*i+3]};
+    auto o=hb::dim_flat(op,A,B,std::vector<int64_t>(ds,ds+nds));
+    for(size_t k=0;k<o.size();++k){
+        std::vector<hb::Box> u=o[k].h; u.insert(u.end(),o[k].v.begin(),o[k].v.end());
+        for(auto& x:hb::region_merge(u)) cb(ud,"",(int)k,0,2,x.x1,x.y1,x.x2,x.y2);
+        for(auto& x:hb::edges_to_boxes(o[k].e)) cb(ud,"",100+(int)k,0,2,x.x1,x.y1,x.x2,x.y2);
+    }
+    return 0;
+ LDB_API_CATCH(-1) }
+extern "C" int ldb_is_dim_op(const char* op){ return hb::dim_code(op)>=0 ? 1 : 0; }
+
+// MAGPARSER hierarchical hook with a value range: DIMENSIONAL checks use lo as the threshold,
+// polygon / edge predicates select [lo, hi), everything else is ldb_hierop_file(dist = lo).
+extern "C" int ldb_hierop_file2(const char* in, const char* outp, const char* op_s,
+                                int la,int da,int lb,int db,int outl,int outd, int64_t lo, int64_t hi,
+                                char* errbuf, size_t errbuf_sz){ LDB_API_TRY
+    const int tc=hb::topo_code(op_s);
+    if(tc>=0 && hb::topo_is_pred(tc)){
+        std::string kv="lo="+std::to_string((long long)lo)+";hi="+std::to_string((long long)hi);
+        return ldb_hiertopo_ex(in,outp,op_s,la,da,lb,db,outl,outd,kv.c_str(),errbuf,errbuf_sz);
+    }
+    return ldb_hierop_file(in,outp,op_s,la,da,lb,db,outl,outd,lo,errbuf,errbuf_sz);
+ LDB_API_CATCH_EB(-1, errbuf, errbuf_sz) }
+
+// Flat polygon / edge predicate with range [lo, hi) (MAGPARSER POLY_AREA ...)
+extern "C" int ldb_poly_pred_flat(const char* op_s, const int64_t* a, int64_t na, int64_t lo, int64_t hi,
+                                  ldb_box_cb cb, void* ud, int64_t* npoly){ LDB_API_TRY
+    const int op=hb::topo_code(op_s); if(op<0||!hb::topo_is_pred(op)||!cb) return -2;
+    std::vector<hb::Box> A((size_t)std::max<int64_t>(na,0));
+    for(int64_t i=0;i<na;++i) A[i]=hb::Box{a[4*i],a[4*i+1],a[4*i+2],a[4*i+3]};
+    hb::TopoParam P; P.lo=lo; P.hi=hi;
+    hb::TopoOut o=hb::topo_flat(A,{},op,P);
+    std::vector<hb::Box> bx = hb::topo_is_edge(op) ? hb::edges_to_boxes(o.edges) : o.region;
+    for(auto& x:bx) cb(ud,"",0,0,2,x.x1,x.y1,x.x2,x.y2);
+    if(npoly) *npoly=(int64_t)o.npoly;
+    return 0;
+ LDB_API_CATCH(-1) }
 
 extern "C" int ldb_is_topo_op(const char* op){ return hb::topo_code(op)>=0 ? 1 : 0; }
 
@@ -816,6 +953,7 @@ extern "C" int ldb_hierop_file(const char* in, const char* outp, const char* op_
     // topological selectors: exact polygon / edge semantics (the legacy engine below was box-level,
     // i.e. dependent on how each cell cut its geometry into boxes)
     if(hb::topo_code(op_s)>=0) return ldb_hiertopo_ex(in,outp,op_s,la,da,lb,db,outl,outd,nullptr,errbuf,errbuf_sz);
+    if(hb::dim_code(op_s)>=0) return ldb_hierdim_ex(in,outp,op_s,la,da,lb,db,outl,outd,&dist,1,nullptr,errbuf,errbuf_sz);
     int op=op_code(op_s); if(op<0){ if(errbuf) snprintf(errbuf,errbuf_sz,"bad op"); return -2; }
     if(op<=3 && !getenv("HIERBOOL_LEGACY")) return ldb_hierbool_ex(in,outp,op_s,la,da,lb,db,outl,outd,nullptr,errbuf,errbuf_sz);
     ldb_file_t* fh=ldb_open(in,errbuf,errbuf_sz); if(!fh) return -1;

@@ -201,6 +201,56 @@ of A, classified by B on its two sides.
   hierarchical vs the db_hierbool/KLayout-checked result, all 25/25 with 0 ASSERT_ZERO failures.
   The old keyword selectors (`INTERACT`, ...) stay box-level for compatibility.
 
+### Stage H8 - Hierarchical DIMENSIONAL checks, polygon and edge predicates (done)
+Pixel model, projection metric with exact shielding.  A dimensional marker is a straight run of
+pixels along a row or a column: WIDTH (a run of A between two non-A pixels), SPACE (a run of non-A
+between two A pixels, notches included) and ENCLOSURE (a run of O minus I from an I-and-O pixel to a
+non-O pixel; length 0 = inner edge on the outer edge, reported as a boundary edge).
+- [x] `src/db/hier_topo.{hpp,cpp}`:
+  - `dim_flat`: elementary y-band sweep per orientation (columns by transposition).  Runs are found
+    once at dmax = max(ds) with their length and filtered per threshold, so WIDTH < 0.5 and
+    WIDTH < 0.6 (any number of thresholds) are ONE pass.  `dim_pixel_oracle` is the definition.
+  - `hier_dim`: a dimensional mode of the topo engine.  An occurrence is clean when no foreign box
+    of a layer the check reads (A; A and B for ENCLOSURE) meets the closed hull of its geometry
+    expanded by halo = dmax.  One plan at dmax serves every threshold.  `dim_xf` swaps H and V runs
+    under 90/270 degree placements.  `flatten_dim` for verification.
+  - Polygon predicates AREA, PERIMETER, BBOX_MIN, BBOX_MAX, RECT (and NOT_*), selecting values in
+    [lo, hi); edge predicate EDGE_LENGTH on maximal boundary edges.  They read A only, so only
+    condition c1 decides cleanliness.
+  - C API: `ldb_hierdim_ex` (all thresholds -> out datatype + k; ENCLOSURE zero-length markers ->
+    datatype + 100 + k), `ldb_dim_flat`, `ldb_poly_pred_flat`, `ldb_hierop_file2`;
+    `db_hierbool WIDTH|SPACE|ENCLOSURE --thresholds d1,d2,..` and `AREA|... --range lo,hi`, all with
+    `--verify` (hierarchical == flat, and every threshold == its single-threshold run).
+- [x] Lean, no sorry (axioms propext / Quot.sound / Classical.choice only):
+  - `lean/HierBoolean/DimCheck.lean`: `V_threshold` (thresholds by filtering), `V_decomp` /
+    `V_list` (locality of parts separated at dmax), `V_image` with `DIso` (`rotD`, `mirD`, `trD`,
+    `d4z2D`), `dim_hier_correct` (induction over the cell DAG in placement coordinate space),
+    `dim_hier_thresholds` (one plan at dmax answers every d <= dmax), `halo_sep` / `halo_sepD`
+    (the C++ closed-hull halo test gives distance >= h + 2, so any halo >= dmax - 1 suffices).
+  - `lean/HierBoolean/PolyPred.lean`: `psel_decomp` / `psel_list` / `psel_image` /
+    `pred_hier_correct` (any placement-invariant polygon predicate, c1 only); `rect_rotI`,
+    `rect_mirI`, `rect_trI`, `inv_comp` (RECT is D4 x Z^2-invariant); maximal edges `ERun`,
+    `erun_part`, `esel_run_decomp`, `erun_image` / `DirIso`, `epred_hier_correct`.
+- [x] Tests (`test_hier_dim`):
+  - flat vs pixel oracle, re-decomposition, D4 x Z^2 equivariance, multi-threshold == single
+    threshold: 43,200 checks; predicates: 28,800 checks.
+  - hierarchical vs flat on random deep/arrayed/abutting/magnified DAGs, 6 thresholds per plan
+    (1,431 op x root cases, 144k clean refs, 7.3M dirty); predicates 5,724 cases.
+  - exhaustive placement space: 4x4 patterns x 8 orientations x offsets [-9,9]^2 x 2 levels,
+    173,568 op cases.  Mutation `HB_DIM_MUTATE=1` (halo dmax-2) and `=2` (halo 0) are caught;
+    `HB_TOPO_MUTATE=1` (drop c1) is caught for the predicates.
+  - `regressions/hiertopo/run_hierdim_regression.sh`: 3 KLayout-generated metal/via designs x
+    (3 checks x 5 thresholds + 12 predicates), db_hierbool --verify, independent KLayout reference
+    (`kl_hierdim_check.py`: `width_check` / `space_check` / `enclosing_check` with projection
+    metric; `kl_hierpred_check.py`: `with_area`, `with_perimeter`, `with_bbox_min/max`,
+    `rectangles`, polygon edges), XOR 0; MAGPARSER CTR three-way A/B 8/8.
+- [x] MAGPARSER: `DIM_WIDTH a nothing d`, `DIM_SPACE a nothing d`, `DIM_ENCLOSURE outer inner d`,
+  `POLY_AREA|PERIMETER|BBOX_MIN|BBOX_MAX|EDGE_LENGTH a nothing lo [hi]` (and `POLY_NOT_*`),
+  `POLY_RECT a nothing`; values in user units.  With `var hier_bool_run 1` they run hierarchically.
+- Note: KLayout keeps a partially shielded edge pair whole; a run is per row / column.  The
+  KLayout reference reduces each pair to the rows / columns whose straight gap lies in the
+  marker's domain, after which the two agree exactly.
+
 ## 4. Testing matrix (implementation gate per stage)
 
 | Stage | Correctness | Performance/scale | Command/style |

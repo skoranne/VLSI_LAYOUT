@@ -209,3 +209,15 @@ Sweep performance:
 The proofs are in `lean/HierBoolean/PolyTopo.lean` (selectors, locality, equivariance, induction)
 and `lean/HierBoolean/PolyEngine.lean` (the C++ expand/I0 test, proven to give hierarchical =
 flat).
+
+`hiertopo/run_hierdim_regression.sh [n_dags] [seed] [MAGPARSER.exe]` (exit 0 = pass, a few
+minutes): hierarchical DIMENSIONAL checks (WIDTH / SPACE / ENCLOSURE, 5 thresholds in one pass)
+and polygon / edge predicates (AREA, PERIMETER, BBOX_MIN/MAX, RECT, EDGE_LENGTH, NOT_*).  Needs
+`make -C src/db db_hierbool test_hier_dim` and a KLayout with Python.
+- `test_hier_dim` (pixel oracle, multi-threshold == single threshold, D4 equivariance, random and
+  exhaustive hierarchical-vs-flat) plus a halo mutation that must be caught.
+- metal/via designs from `mk_hierdim_case.py` (seeds 5, 11, 23): `db_hierbool --verify`, then
+  `kl_hierdim_check.py` (KLayout `width_check` / `space_check` / `enclosing_check`, projection
+  metric) and `kl_hierpred_check.py`, XOR 0.
+- MAGPARSER three-way CTR A/B: flat `DIM_*` / `POLY_<pred>` vs `var hier_bool_run 1` vs db_hierbool.
+Proofs: `lean/HierBoolean/DimCheck.lean`, `lean/HierBoolean/PolyPred.lean`.
