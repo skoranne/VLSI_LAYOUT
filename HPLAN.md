@@ -251,6 +251,22 @@ non-O pixel; length 0 = inner edge on the outer edge, reported as a boundary edg
   KLayout reference reduces each pair to the rows / columns whose straight gap lies in the
   marker's domain, after which the two agree exactly.
 
+### Stage H9 - Hierarchical execution on by default (done)
+- [x] MAGPARSER runs every eligible Boolean, `POLY_*` selector / predicate and `DIM_*` check
+  hierarchically by default (`hier_bool_run = 1`).  An ineligible operation falls back to flat:
+  operands not from the same `.oas`, rewritten since load, any-angle, or an engine error.
+- [x] Flat is opt-in: CTR `var execution flat|hierarchical` (alias `var hier_bool_run 0|1`; it may
+  change mid-file); CLI `MAGPARSER.exe f.ctr N --flat|--hier`; env `MAGPARSER_EXECUTION=flat`.
+  Precedence: CTR > CLI > env > default.
+- [x] Gate:
+  - `regress.py --tier quick`: 32 PASS, 0 FAIL, and `compare` finds no differing case against the flat
+    baseline.  None of those cases is eligible for the hierarchical path: their inputs are not
+    `L<n>_D<m>` OASIS layers.  So this tier checks that the default changes nothing when the hook
+    falls back; it does not exercise the hierarchical engine.
+  - The hierbool, hiertopo and hierdim regressions pass; their flat reference sections now say
+    `var execution flat` explicitly.
+- [x] Docs: `docs/hierarchical/ch_hierarchical.tex` (+ standalone, README).
+
 ## 4. Testing matrix (implementation gate per stage)
 
 | Stage | Correctness | Performance/scale | Command/style |

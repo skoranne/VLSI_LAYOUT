@@ -57,6 +57,7 @@ for s in 5 11 23; do
         {
             echo "program dim_ab"; echo "var temp_folder $d/tmp/"; echo "var abort_on_assert_zero 1"
             echo "decl design d = $d/case.oas"; echo "decl memory f = nothing"; echo "decl memory h = nothing"
+            echo "var execution flat"   # flat reference (hierarchical is the default)
             # an empty reference (no violations) cannot be loaded as a design: assert empty instead
             i=0; for o in "${OPS[@]}"; do i=$((i+1)); ref="$d/${o#*|}.oas"
                 if "$DB/db_extent" "$ref" 2>&1 | grep -q 'EXTENT invalid'; then : > "$d/empty$i"; else echo "decl design r$i = $ref"; fi; done

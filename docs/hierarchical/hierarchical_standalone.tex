@@ -1,0 +1,18 @@
+% Stand-alone build of the hierarchical execution chapter (checks that it compiles on its own).
+%   cd <repo root> && pdflatex -output-directory=docs/hierarchical docs/hierarchical/hierarchical_standalone.tex
+% In a book: \input{docs/hierarchical/ch_hierarchical} (see the header of that file for packages).
+\documentclass[11pt,letterpaper,oneside]{report}
+\usepackage[margin=1in]{geometry}
+\usepackage[T1]{fontenc}
+\usepackage[utf8]{inputenc}
+\usepackage{lmodern}
+\usepackage{booktabs}
+\usepackage{listings}
+\usepackage{xcolor}
+\usepackage{amsmath,amssymb}
+\usepackage{tikz}
+\usetikzlibrary{arrows.meta,positioning,fit}
+\usepackage[hidelinks]{hyperref}
+\begin{document}
+\input{docs/hierarchical/ch_hierarchical}
+\end{document}

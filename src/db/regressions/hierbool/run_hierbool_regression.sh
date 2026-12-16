@@ -42,6 +42,7 @@ decl design d = $WD/hcase.oas
 decl design g = $WD/hbig.oas
 decl memory f = nothing
 decl memory h = nothing
+var hier_bool_run 0
 exec run f:and = d:1:0 * d:2:0
 exec run f:not = d:1:0 @ d:2:0
 exec run f:xor = d:1:0 ^ d:2:0
