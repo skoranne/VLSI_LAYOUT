@@ -1021,9 +1021,11 @@ contains
   !> `exec drc <db> [key=value ...]`: sky130 periphery BEOL DRC with KLayout sky130A_mr.drc
   !> semantics (drc_sky130.f90 -> db/drc_engine.cpp). source=file (default for a design read from
   !> GDSII/OASIS) lets the engine read the raw polygons; source=layers checks the MAGPARSER boxes.
-  subroutine DrcRef( args, line_no, design_dbs, ht )
+  subroutine DrcRef( args0, line_no, design_dbs, ht )
     use iso_c_binding, only: c_int32_t, c_int64_t, c_double, c_null_char
-    character(len=*), intent(in) :: args
+    character(len=*), intent(in) :: args0
+    character(len=:), allocatable :: args
+    character(len=4096) :: ebuf
     integer, intent(in) :: line_no
     type(Design), intent(inout), target :: design_dbs(:)
     type(hash_type), intent(inout) :: ht
@@ -1044,6 +1046,9 @@ contains
     integer(c_int32_t), allocatable :: buf(:)
     real(c_double) :: ldbu
     real(real64) :: u
+    ebuf = args0
+    call ExpandEnvVars( ebuf )   !> $VAR in csv= / markers= paths
+    args = trim(ebuf)
     sp = index( args, ' ' )
     if( sp == 0 ) sp = len(args) + 1
     db = args(1:sp-1)
@@ -1133,6 +1138,53 @@ contains
        write(*,'(A,I0)') 'DRC assert_violations ok: ', total
     end if
   end subroutine DrcRef
+
+  !> `exec metalfill <db> [key=value ...]`: density-driven, DRC/LVS/timing-aware SKY130 dummy metal fill
+  !> of the GDSII/OASIS file behind <db> (db/metal_fill.cpp).  Writes out= (fill only, L/28) and/or
+  !> merged= (flat copy + fill); `fail=1` stops the run when a self-check (DRC clearance, fill
+  !> width/area/space/grid, LVS isolation, timing budget) fails.  Options: docs/metalfill/README.md.
+  subroutine MetalFillRef( args, line_no, design_dbs, ht )
+    use iso_c_binding, only: c_char, c_int, c_null_char
+    character(len=*), intent(in) :: args
+    integer, intent(in) :: line_no
+    type(Design), intent(inout), target :: design_dbs(:)
+    type(hash_type), intent(inout) :: ht
+    interface
+       integer(c_int) function fmfill_run( path, opts ) bind(C, name='fmfill_run')
+         import :: c_char, c_int
+         character(kind=c_char), intent(in) :: path(*), opts(*)
+       end function fmfill_run
+    end interface
+    character(len=:), allocatable :: db, opts
+    character(len=4096) :: buf
+    integer :: sp, dbi, rc
+    logical :: found, abort_fail
+    buf = args
+    call ExpandEnvVars( buf )
+    sp = index( trim(buf), ' ' )
+    if( sp == 0 ) sp = len_trim(buf) + 1
+    db = buf(1:sp-1)
+    opts = ' '
+    if( sp <= len_trim(buf) ) opts = trim(adjustl(buf(sp:)))
+    abort_fail = index( ' '//opts//' ', ' fail=1 ' ) > 0
+    call hash_get( ht, db, dbi, found )
+    if( .not. found ) then
+       write(*,'(A,A)') 'ERROR: exec metalfill: unknown design ', db
+       return
+    end if
+    if( .not. allocated( design_dbs(dbi)%fileName ) ) then
+       write(*,'(A)') 'ERROR: exec metalfill: the design must be read from a GDSII/OASIS file'
+       return
+    end if
+    write(*,'(A,I0,A,A,A,A)') 'METALFILL line=', line_no, ' design=', db, ' file=', trim(design_dbs(dbi)%fileName)
+    rc = fmfill_run( trim(design_dbs(dbi)%fileName)//c_null_char, trim(opts)//c_null_char )
+    if( rc /= 0 ) then
+       write(*,'(A,I0)') 'METALFILL: FAIL rc=', rc
+       if( abort_fail ) error stop 'exec metalfill: self-check failed (fail=1)'
+    else
+       write(*,'(A)') 'METALFILL: PASS'
+    end if
+  end subroutine MetalFillRef
 
   !> db:layer operands of an exec drc line (for the liveness / demand-load scan)
   function DrcRefsString( args ) result( s )
@@ -2563,6 +2615,10 @@ contains
              !> exec drc <db> [key=value ...]: sky130 periphery BEOL DRC, KLayout sky130A_mr.drc
              !> semantics (drc_sky130.f90, db/drc_engine.cpp)
              call DrcRef( trim(adjustl(rest(pos+1:))), line_number, design_dbs, ht )
+             cycle read_loop
+          else if( trim(rest(1:pos-1)) == 'metalfill' ) then
+             !> exec metalfill <db> [key=value ...]: SKY130 dummy metal fill (db/metal_fill.cpp)
+             call MetalFillRef( trim(adjustl(rest(pos+1:))), line_number, design_dbs, ht )
              cycle read_loop
           else if( trim(rest(1:pos-1)) == 'waferwarp' ) then
              !> exec waferwarp <db:tsv_layer> [key=value ...]: wafer bow from the TSV density of

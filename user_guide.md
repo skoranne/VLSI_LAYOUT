@@ -554,3 +554,24 @@ The default `1600 x 900` window is divided into three regions:
 
 - Toggling `R`, `S`, or `T` logs the updated `tree_mode` or `target_depth` value to stdout.
 - Sub-pixel culling automatically filters geometry smaller than half a screen pixel (`min_span = 0.5 * zoom`) during interactive navigation.
+
+### sky130 dummy metal fill (`exec metalfill`, `db_metalfill`)
+
+```
+decl design d = chip_flat.oas
+exec metalfill d out=run/fill.oas merged=run/filled.oas merged_drawn=1 dc_max=0.05 fail=1
+exec metalfill d layers=met2,met3 met3.passes=slot:5.0:0.6:0.8:0.8:0.4 timing=0
+```
+
+`exec metalfill` adds floating dummy fill to li1 and met1..met5 so that the CMP pattern density of every
+700/70 um window approaches a target, while it keeps:
+- **DRC:** width, spacing, huge-metal spacing, area, hole-area and grid rules, plus a keepout from all conductors.
+- **LVS:** every fill shape is an isolated island.
+- **IR drop:** no drawn shape changes.
+- **Timing:** each signal net's added coupling stays within `dc_max` of its own wire C. The coupling is a
+  conservative estimate, checked against a 2-D field solver.
+
+Patterns: `square`, `stagger`, `bar`, `brick`, `slot` and `track`, in any number of coarse-to-fine passes per
+layer. The engine is `src/db/metal_fill.cpp`. Options, the verification, results on SKY130 designs and the
+regression (`src/regress/metalfill/`) are in `docs/metalfill/README.md`. The CTR flow
+`src/regress/metalfill/sky130_fill.ctr` runs DRC and density before and after the fill.
