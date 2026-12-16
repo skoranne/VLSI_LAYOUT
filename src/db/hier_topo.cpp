@@ -25,6 +25,8 @@ static const struct { const char* n; int c; } kTopoNames[] = {
     {"INSIDE_EDGE",60},{"NOT_INSIDE_EDGE",61},{"OUTSIDE_EDGE",62},{"NOT_OUTSIDE_EDGE",63},
     {"COINCIDENT_INSIDE_EDGE",64},{"NOT_COINCIDENT_INSIDE_EDGE",65},
     {"COINCIDENT_OUTSIDE_EDGE",66},{"NOT_COINCIDENT_OUTSIDE_EDGE",67},
+    {"AREA",80},{"NOT_AREA",81},{"PERIMETER",82},{"NOT_PERIMETER",83},{"BBOX_MIN",84},{"NOT_BBOX_MIN",85},
+    {"BBOX_MAX",86},{"NOT_BBOX_MAX",87},{"RECT",88},{"NOT_RECT",89},{"EDGE_LENGTH",90},{"NOT_EDGE_LENGTH",91},
 };
 int topo_code(const char* name) {
     if (!name) return -1;
@@ -66,6 +68,7 @@ bool topo_edge_select(int op, bool pB, bool qB) {
     case 62: s = !pB && !qB; break;               // OUTSIDE_EDGE
     case 64: s = pB && !qB; break;                // COINCIDENT_INSIDE (B interior on A's side)
     case 66: s = !pB && qB; break;                // COINCIDENT_OUTSIDE
+    case 90: return true;                         // EDGE_LENGTH: every boundary edge, filtered later
     default: return false;
     }
     return (op & 1) ? !s : s;
@@ -279,14 +282,65 @@ static void flat_edges(const std::vector<Box>& Am, const std::vector<Box>& Bm, c
     }
 }
 
-TopoOut topo_flat(const std::vector<Box>& A, const std::vector<Box>& B, int op) {
+static bool in_range(int op, i128 v, const TopoParam& P) {
+    bool s = (op & ~1) == 88 ? v == 1 : ((i128)P.lo <= v && v < (i128)P.hi);   // RECT ignores the range
+    return (op & 1) ? !s : s;
+}
+// polygon predicate value from area, perimeter, bbox
+static i128 pred_value(int op, i128 area, i128 perim, int64_t bw, int64_t bh) {
+    switch (op & ~1) {
+    case 80: return area;
+    case 82: return perim;
+    case 84: return std::min(bw, bh);
+    case 86: return std::max(bw, bh);
+    case 88: return area == (i128)bw * bh ? 1 : 0;
+    }
+    return 0;
+}
+static void edge_len_filter(int op, std::vector<Edge>& e, const TopoParam& P) {
+    std::vector<Edge> o;
+    for (auto& x : e) { int64_t L = (x.x2 - x.x1) + (x.y2 - x.y1); if (in_range(op, L, P)) o.push_back(x); }
+    e.swap(o);
+}
+
+TopoOut topo_flat(const std::vector<Box>& A, const std::vector<Box>& B, int op, const TopoParam& P) {
     TopoOut o;
-    std::vector<Box> Am = region_merge(A), Bm = region_merge(B);
+    const bool pred = topo_is_pred(op);
+    std::vector<Box> Am = region_merge(A), Bm = pred ? std::vector<Box>() : region_merge(B);
     CGrid gB; gB.build(Bm);
-    if (topo_is_edge(op)) { flat_edges(Am, Bm, gB, op, o.edges); o.edges = edges_canon(std::move(o.edges)); return o; }
+    if (topo_is_edge(op)) {
+        flat_edges(Am, Bm, gB, pred ? 90 : op, o.edges); o.edges = edges_canon(std::move(o.edges));
+        if (pred) edge_len_filter(op, o.edges, P);
+        return o;
+    }
     if (!topo_is_poly(op) || Am.empty()) return o;
     int nP = 0, nQ = 0;
     std::vector<int> pid = pnum_components(Am, nP);
+    if (pred) {   // polygon predicates: area, perimeter (box perimeters minus shared segments), bbox
+        std::vector<i128> ar(nP, 0), pe(nP, 0); std::vector<Box> bb(nP); std::vector<char> hb_(nP, 0);
+        CGrid gA; gA.build(Am);
+        for (size_t i = 0; i < Am.size(); ++i) {
+            const Box& a = Am[i]; const int c = pid[i];
+            ar[c] += (i128)(a.x2 - a.x1) * (a.y2 - a.y1);
+            pe[c] += 2 * (i128)((a.x2 - a.x1) + (a.y2 - a.y1));
+            bb[c] = hb_[c] ? hull(bb[c], a) : a; hb_[c] = 1;
+            gA.query(a, [&](uint32_t j) {
+                if (j == i) return;
+                int64_t dx, dy; cdims(a, Am[j], dx, dy);
+                if (dx > 0 && dy == 0) pe[c] -= dx;          // shared horizontal segment
+                else if (dy > 0 && dx == 0) pe[c] -= dy;     // shared vertical segment
+            });
+        }
+        std::vector<char> sel(nP, 0);
+        for (int c = 0; c < nP; ++c) {
+            sel[c] = in_range(op, pred_value(op, ar[c], pe[c], bb[c].x2 - bb[c].x1, bb[c].y2 - bb[c].y1), P);
+            if (sel[c]) ++o.npoly;
+        }
+        std::vector<Box> r;
+        for (size_t i = 0; i < Am.size(); ++i) if (sel[pid[i]]) r.push_back(Am[i]);
+        o.region = region_merge(r);
+        return o;
+    }
     const int base = op & ~1;
     const bool needQ = base == 42 || base == 44 || base == 46 || base == 50;
     std::vector<int> qid; std::vector<i128> aQ;
@@ -334,8 +388,9 @@ TopoOut topo_flat(const std::vector<Box>& A, const std::vector<Box>& B, int op) 
 }
 
 // ============================================================================ pixel oracle
-TopoOut topo_pixel_oracle(const std::vector<Box>& A, const std::vector<Box>& B, int op) {
+TopoOut topo_pixel_oracle(const std::vector<Box>& A, const std::vector<Box>& B, int op, const TopoParam& P) {
     TopoOut o;
+    const bool pred = topo_is_pred(op);
     Box h{ 0, 0, 0, 0 }; bool any = false;
     for (auto* v : { &A, &B }) for (auto& b : *v) if (okb(b)) { h = any ? hull(h, b) : b; any = true; }
     if (!any) return o;
@@ -345,7 +400,7 @@ TopoOut topo_pixel_oracle(const std::vector<Box>& A, const std::vector<Box>& B, 
     auto fill = [&](const std::vector<Box>& v, std::vector<char>& m) {
         for (auto& r : v) if (okb(r)) for (int64_t y = r.y1; y < r.y2; ++y) for (int64_t x = r.x1; x < r.x2; ++x) m[(y - Y0) * W + (x - X0)] = 1;
     };
-    fill(A, a); fill(B, b);
+    fill(A, a); if (!pred) fill(B, b);
     auto at = [&](const std::vector<char>& m, int64_t x, int64_t y) -> bool {
         if (x < 0 || y < 0 || x >= W || y >= H) return false;
         return m[y * W + x] != 0;
@@ -373,7 +428,7 @@ TopoOut topo_pixel_oracle(const std::vector<Box>& A, const std::vector<Box>& B, 
             for (int k = 0; k < 4; ++k) {
                 int64_t qx = x + nb[k].dx, qy = y + nb[k].dy;
                 if (at(a, qx, qy)) continue;
-                if (!topo_edge_select(op, at(b, x, y), at(b, qx, qy))) continue;
+                if (!topo_edge_select(pred ? 90 : op, at(b, x, y), at(b, qx, qy))) continue;
                 Edge e;
                 if (k == 0) { e.x1 = gx; e.x2 = gx + 1; e.y1 = e.y2 = gy + 1; e.side = 1; }
                 else if (k == 1) { e.x1 = gx; e.x2 = gx + 1; e.y1 = e.y2 = gy; e.side = 0; }
@@ -383,10 +438,27 @@ TopoOut topo_pixel_oracle(const std::vector<Box>& A, const std::vector<Box>& B, 
             }
         }
         o.edges = edges_canon(std::move(o.edges));
+        if (pred) edge_len_filter(op, o.edges, P);
         return o;
     }
     std::vector<int> pa, qb;
     int nP = comps(a, pa), nQ = comps(b, qb);
+    if (pred) {   // count pixels, unit boundary edges and the bbox of every 4-component
+        std::vector<int64_t> ar(nP, 0), pe(nP, 0), X1(nP, INT64_MAX), Y1(nP, INT64_MAX), X2(nP, INT64_MIN), Y2(nP, INT64_MIN);
+        for (int64_t y = 0; y < H; ++y) for (int64_t x = 0; x < W; ++x) {
+            if (!at(a, x, y)) continue;
+            int c = pa[y * W + x]; ar[c]++;
+            pe[c] += !at(a, x + 1, y) + !at(a, x - 1, y) + !at(a, x, y + 1) + !at(a, x, y - 1);
+            X1[c] = std::min(X1[c], x); Y1[c] = std::min(Y1[c], y); X2[c] = std::max(X2[c], x + 1); Y2[c] = std::max(Y2[c], y + 1);
+        }
+        std::vector<char> sel(nP, 0);
+        for (int c = 0; c < nP; ++c) { sel[c] = in_range(op, pred_value(op, ar[c], pe[c], X2[c] - X1[c], Y2[c] - Y1[c]), P); if (sel[c]) ++o.npoly; }
+        std::vector<Box> r;
+        for (int64_t y = 0; y < H; ++y) for (int64_t x = 0; x < W; ++x)
+            if (at(a, x, y) && sel[pa[y * W + x]]) r.push_back(Box{ x + X0, y + Y0, x + X0 + 1, y + Y0 + 1 });
+        o.region = region_merge(r);
+        return o;
+    }
     std::vector<int64_t> szP(nP, 0), szQ(nQ, 0), inP(nP, 0);
     std::vector<char> ov(nP, 0), ed(nP, 0), to(nP, 0);
     std::vector<std::map<int, int64_t>> sh(nP);
@@ -443,6 +515,8 @@ inline bool range1(int64_t lo, int64_t hi, int64_t step, int64_t n, int64_t& k0,
 
 struct HT {
     const Dag& g; int op; TopoResult& R; size_t maxel; size_t nel = 0;
+    DimResult* D = nullptr; int64_t halo = -1; std::vector<int64_t> ds;   // dimensional mode (D != nullptr)
+    TopoParam P;                                                          // predicate range
     std::vector<Box> fbA, fbB; std::vector<char> hA, hB, bst;
     // mutation testing only (test_hier_topo): HB_TOPO_MUTATE bit 1/2/4 drops condition c1/c2/c3
     int mutate = getenv("HB_TOPO_MUTATE") ? atoi(getenv("HB_TOPO_MUTATE")) : 0;
@@ -520,7 +594,10 @@ struct HT {
             for (int64_t r = 0; r < p.rows; ++r) for (int64_t k = 0; k < p.cols; ++k) {
                 if (++nel > maxel) throw std::runtime_error("element budget exceeded");
                 const Xf Te = T.compose(elem_xf(p, k, r));
-                const Box fp = Te.apply(fbU(d));
+                // dimensional mode: the window is the occurrence hull expanded by the halo (dmax)
+                const Box fp0 = Te.apply(D && D_needs_b() ? fbU(d) : (D ? fbA[d] : fbU(d)));
+                const Box fp = D ? Box{ fp0.x1 - halo, fp0.y1 - halo, fp0.x2 + halo, fp0.y2 + halo } : fp0;
+                if (D && !(D_needs_b() ? (hA[d] || hB[d]) : hA[d])) continue;   // reads nothing
                 fA.clear(); fB.clear();
                 for (auto& x : ctxA) if (covl(x, fp)) fA.push_back(clipc(x, fp));
                 for (auto& x : ctxB) if (covl(x, fp)) fB.push_back(clipc(x, fp));
@@ -541,6 +618,12 @@ struct HT {
                 // I0 test: (c1)+(c2) nothing foreign meets O's A footprint, (c3) no foreign A meets O's B
                 bool clean = Te.m == 1;
                 if (!clean) R.st.mag_dirty++;
+                if (D) {
+                    // I0 for a distance check: no foreign geometry of a layer the check reads within
+                    // the halo (the gather window is exactly that region)
+                    if (clean) for (auto& x : fA) { (void)x; clean = false; break; }
+                    if (clean && D_needs_b()) for (auto& x : fB) { (void)x; clean = false; break; }
+                } else
                 if (clean && hA[d]) {
                     const Box a = Te.apply(fbA[d]);
                     if (!(mutate & 1)) for (auto& x : fA) if (covl(x, a)) { clean = false; break; }
@@ -551,6 +634,7 @@ struct HT {
                     for (auto& x : fA) if (covl(x, b)) { clean = false; break; }
                 }
                 if (clean) {
+                    if (D) { if (hA[d] && (!D_needs_b() || hB[d])) { compute(d); W.inst.push_back(TopoInst{ d, Te }); R.st.clean_refs++; } continue; }
                     if (hA[d]) { compute(d); W.inst.push_back(TopoInst{ d, Te }); R.st.clean_refs++; }
                     continue;   // a clean B-only occurrence meets no A at all: contributes nothing
                 }
@@ -561,7 +645,23 @@ struct HT {
             }
         }
     }
+    bool D_needs_b() const { return op == D_ENCL; }
+    void compute_dim(int c) {
+        DimCell& dc = D->cells[c];
+        if (dc.state == 2) return;
+        if (dc.state == 1) throw std::runtime_error("cycle in cell DAG at " + g.cells[c].name);
+        dc.state = 1;
+        Work W;
+        expand(c, Xf{}, {}, {}, W);
+        R.st.residual_a += W.resA.size(); R.st.residual_b += W.resB.size();
+        std::vector<DimOut> o = dim_flat(op, W.resA, W.resB, ds);
+        DimCell& d2 = D->cells[c];
+        d2.res = std::move(o); d2.inst = std::move(W.inst); d2.state = 2;
+        R.st.cells_evaluated++;
+        for (auto& x : d2.res) R.st.out_boxes += x.h.size() + x.v.size(), R.st.out_edges += x.e.size();
+    }
     void compute(int c) {
+        if (D) { compute_dim(c); return; }
         TopoCell& tc = R.cells[c];
         if (tc.state == 2) return;
         if (tc.state == 1) throw std::runtime_error("cycle in cell DAG at " + g.cells[c].name);
@@ -569,7 +669,7 @@ struct HT {
         Work W;
         expand(c, Xf{}, {}, {}, W);
         R.st.residual_a += W.resA.size(); R.st.residual_b += W.resB.size();
-        TopoOut o = topo_flat(W.resA, W.resB, op);
+        TopoOut o = topo_flat(W.resA, W.resB, op, P);
         TopoCell& t2 = R.cells[c];   // R.cells is not resized, the reference stays valid
         t2.region = std::move(o.region); t2.edges = std::move(o.edges); t2.npoly = o.npoly; t2.inst = std::move(W.inst);
         t2.state = 2;
@@ -578,13 +678,18 @@ struct HT {
 };
 }  // namespace
 
-TopoResult hier_topo(const Dag& g, int op, size_t max_elements) {
+TopoResult hier_topo(const Dag& g0, int op, size_t max_elements, const TopoParam& P) {
     TopoResult R;
-    R.cells.resize(g.cells.size());
+    R.cells.resize(g0.cells.size());
     if (!topo_is_poly(op) && !topo_is_edge(op)) { R.error = "not a topological selector"; return R; }
+    // predicates read only A: drop B, so c2 / c3 hold vacuously and only c1 (no edge contact with
+    // foreign A) decides cleanliness (lean/HierBoolean/DimCheck.lean pred_* / edge_run_*)
+    Dag gp; if (topo_is_pred(op)) { gp = g0; for (auto& c : gp.cells) c.b.clear(); }
+    const Dag& g = topo_is_pred(op) ? gp : g0;
     auto t0 = std::chrono::steady_clock::now();
     try {
         HT h(g, op, R, max_elements);
+        h.P = P;
         for (size_t c = 0; c < g.cells.size(); ++c) h.bbox((int)c);
         std::vector<int> roots = g.roots;
         if (roots.empty()) { Dag t; (void)t; std::vector<char> ref(g.cells.size(), 0);
@@ -651,6 +756,234 @@ TopoOut flatten_topo(const TopoResult& r, int cell, size_t budget, bool& overflo
     rec(cell, Xf{});
     o.region = region_merge(o.region);
     o.edges = edges_canon(std::move(o.edges));
+    return o;
+}
+
+
+// ============================================================================ DIMENSIONAL checks
+static const struct { const char* n; int c; } kDimNames[] = {
+    { "WIDTH", D_WIDTH }, { "INTERNAL", D_WIDTH }, { "INTERNAL_WIDTH", D_WIDTH },
+    { "SPACE", D_SPACE }, { "EXTERNAL", D_SPACE }, { "EXTERNAL_SPACE", D_SPACE },
+    { "ENCLOSURE", D_ENCL }, { "ENCL", D_ENCL }, { "ENC", D_ENCL }, { "ENCLOSED", D_ENCL } };
+int dim_code(const char* name) {
+    if (!name) return -1;
+    std::string u(name); for (auto& ch : u) ch = (char)toupper((unsigned char)ch);
+    if (u.rfind("DIM_", 0) == 0) u = u.substr(4);
+    for (auto& k : kDimNames) if (u == k.n) return k.c;
+    return -1;
+}
+const char* dim_name(int op) { return op == D_WIDTH ? "WIDTH" : op == D_SPACE ? "SPACE" : op == D_ENCL ? "ENCLOSURE" : "?"; }
+bool dim_same(const DimOut& a, const DimOut& b) {
+    auto eqb = [](const std::vector<Box>& x, const std::vector<Box>& y) {
+        if (x.size() != y.size()) return false;
+        for (size_t i = 0; i < x.size(); ++i) if (x[i].x1 != y[i].x1 || x[i].y1 != y[i].y1 || x[i].x2 != y[i].x2 || x[i].y2 != y[i].y2) return false;
+        return true; };
+    return eqb(a.h, b.h) && eqb(a.v, b.v) && a.e == b.e;
+}
+
+namespace {
+typedef std::vector<std::pair<int64_t, int64_t>> Ivs;
+struct Band { int64_t y1, y2; Ivs a, b; };
+// merged x-intervals of A and B on every elementary y-band (bands where neither changes)
+static std::vector<Band> bands2(const std::vector<Box>& A, const std::vector<Box>& B) {
+    std::vector<int64_t> ys;
+    for (auto* v : { &A, &B }) for (auto& r : *v) if (okb(r)) { ys.push_back(r.y1); ys.push_back(r.y2); }
+    std::sort(ys.begin(), ys.end()); ys.erase(std::unique(ys.begin(), ys.end()), ys.end());
+    std::vector<Band> out;
+    if (ys.size() < 2) return out;
+    std::vector<const Box*> sa, sb;
+    for (auto& r : A) if (okb(r)) sa.push_back(&r);
+    for (auto& r : B) if (okb(r)) sb.push_back(&r);
+    auto by1 = [](const Box* p, const Box* q) { return p->y1 < q->y1; };
+    std::sort(sa.begin(), sa.end(), by1); std::sort(sb.begin(), sb.end(), by1);
+    std::vector<const Box*> ka, kb; size_t ia = 0, ib = 0;
+    for (size_t t = 0; t + 1 < ys.size(); ++t) {
+        const int64_t y1 = ys[t], y2 = ys[t + 1];
+        while (ia < sa.size() && sa[ia]->y1 <= y1) ka.push_back(sa[ia++]);
+        while (ib < sb.size() && sb[ib]->y1 <= y1) kb.push_back(sb[ib++]);
+        ka.erase(std::remove_if(ka.begin(), ka.end(), [&](const Box* p) { return p->y2 <= y1; }), ka.end());
+        kb.erase(std::remove_if(kb.begin(), kb.end(), [&](const Box* p) { return p->y2 <= y1; }), kb.end());
+        Band bd; bd.y1 = y1; bd.y2 = y2;
+        for (int L = 0; L < 2; ++L) {
+            Ivs v; for (auto* p : (L ? kb : ka)) v.push_back({ p->x1, p->x2 });
+            (L ? bd.b : bd.a) = iv_merge(std::move(v));
+        }
+        out.push_back(std::move(bd));
+    }
+    return out;
+}
+static bool iv_has(const Ivs& v, int64_t x) {   // pixel x in the union?
+    auto it = std::upper_bound(v.begin(), v.end(), std::make_pair(x, INT64_MAX));
+    if (it == v.begin()) return false;
+    --it; return it->first <= x && x < it->second;
+}
+struct Run { Box b; int64_t L; };
+// runs along rows (horizontal).  transposed: coordinates are (y, x) and the caller swaps back.
+static void row_runs(int op, const std::vector<Box>& A, const std::vector<Box>& B, int64_t dmax,
+                     std::vector<Run>& runs, std::vector<Edge>& zero) {
+    for (const Band& bd : bands2(A, B)) {
+        if (op == D_WIDTH) {
+            for (auto& iv : bd.a) { int64_t L = iv.second - iv.first; if (L < dmax) runs.push_back({ Box{ iv.first, bd.y1, iv.second, bd.y2 }, L }); }
+        } else if (op == D_SPACE) {
+            for (size_t i = 0; i + 1 < bd.a.size(); ++i) {
+                int64_t g0 = bd.a[i].second, g1 = bd.a[i + 1].first, L = g1 - g0;
+                if (L >= 1 && L < dmax) runs.push_back({ Box{ g0, bd.y1, g1, bd.y2 }, L });
+            }
+        } else {   // ENCL: O = a, I = b
+            // M = O minus I on this row
+            Ivs m;
+            for (auto& o : bd.a) {
+                int64_t x = o.first;
+                auto it = std::lower_bound(bd.b.begin(), bd.b.end(), std::make_pair(o.first, INT64_MIN));
+                if (it != bd.b.begin()) --it;
+                for (; it != bd.b.end() && it->first < o.second; ++it) {
+                    if (it->second <= x) continue;
+                    if (it->first > x) m.push_back({ x, it->first });
+                    x = std::max(x, it->second);
+                }
+                if (x < o.second) m.push_back({ x, o.second });
+            }
+            auto cls = [&](int64_t px) {   // 1: O and I, 2: not O, 0: other (O minus I cannot happen)
+                bool o = iv_has(bd.a, px), i = iv_has(bd.b, px);
+                return (o && i) ? 1 : (!o ? 2 : 0);
+            };
+            for (auto& r : m) {
+                int cl = cls(r.first - 1), cr = cls(r.second);
+                int64_t L = r.second - r.first;
+                if (((cl == 1 && cr == 2) || (cl == 2 && cr == 1)) && L < dmax) runs.push_back({ Box{ r.first, bd.y1, r.second, bd.y2 }, L });
+            }
+            // zero-length: an O boundary unit edge with I on the inner side
+            for (auto& o : bd.a) {
+                if (iv_has(bd.b, o.first)) zero.push_back(Edge{ o.first, bd.y1, o.first, bd.y2, 2 });
+                if (iv_has(bd.b, o.second - 1)) zero.push_back(Edge{ o.second, bd.y1, o.second, bd.y2, 3 });
+            }
+        }
+    }
+}
+static std::vector<Box> transpose(const std::vector<Box>& v) {
+    std::vector<Box> o; o.reserve(v.size()); for (auto& b : v) o.push_back(Box{ b.y1, b.x1, b.y2, b.x2 }); return o;
+}
+}  // namespace
+
+std::vector<DimOut> dim_flat(int op, const std::vector<Box>& A, const std::vector<Box>& B, const std::vector<int64_t>& ds) {
+    std::vector<DimOut> out(ds.size());
+    if (ds.empty()) return out;
+    const int64_t dmax = *std::max_element(ds.begin(), ds.end());
+    const std::vector<Box> noB;
+    const std::vector<Box>& Bu = op == D_ENCL ? B : noB;
+    std::vector<Run> hr, vr; std::vector<Edge> hz, vz;
+    row_runs(op, A, Bu, dmax, hr, hz);                         // one pass at dmax ...
+    row_runs(op, transpose(A), transpose(Bu), dmax, vr, vz);
+    for (auto& r : vr) r.b = Box{ r.b.y1, r.b.x1, r.b.y2, r.b.x2 };
+    for (auto& e : vz) e = Edge{ e.y1, e.x1, e.y2, e.x2, e.side == 2 ? 0 : 1 };
+    std::vector<Edge> zall = hz; zall.insert(zall.end(), vz.begin(), vz.end());
+    std::vector<Edge> zc = edges_canon(std::move(zall));
+    for (size_t k = 0; k < ds.size(); ++k) {                    // ... every threshold by filtering
+        std::vector<Box> h, v;
+        for (auto& r : hr) if (r.L < ds[k]) h.push_back(r.b);
+        for (auto& r : vr) if (r.L < ds[k]) v.push_back(r.b);
+        out[k].h = region_merge(h); out[k].v = region_merge(v);
+        if (op == D_ENCL && ds[k] >= 1) out[k].e = zc;
+    }
+    return out;
+}
+
+std::vector<DimOut> dim_pixel_oracle(int op, const std::vector<Box>& A, const std::vector<Box>& B, const std::vector<int64_t>& ds) {
+    std::vector<DimOut> out(ds.size());
+    Box bb; std::vector<Box> AB = A; if (op == D_ENCL) AB.insert(AB.end(), B.begin(), B.end());
+    if (!bbox_of(AB, bb) || ds.empty()) return out;
+    const int64_t dmax = *std::max_element(ds.begin(), ds.end()), m = dmax + 2;
+    const int64_t X0 = bb.x1 - m, Y0 = bb.y1 - m, W = bb.x2 - bb.x1 + 2 * m, H = bb.y2 - bb.y1 + 2 * m;
+    std::vector<char> ga((size_t)(W * H), 0), gb((size_t)(W * H), 0);
+    for (auto& r : A) if (okb(r)) for (int64_t y = r.y1; y < r.y2; ++y) for (int64_t x = r.x1; x < r.x2; ++x) ga[(y - Y0) * W + (x - X0)] = 1;
+    if (op == D_ENCL) for (auto& r : B) if (okb(r)) for (int64_t y = r.y1; y < r.y2; ++y) for (int64_t x = r.x1; x < r.x2; ++x) gb[(y - Y0) * W + (x - X0)] = 1;
+    auto inA = [&](int64_t x, int64_t y) { return x >= X0 && y >= Y0 && x < X0 + W && y < Y0 + H && ga[(y - Y0) * W + (x - X0)]; };
+    auto inB = [&](int64_t x, int64_t y) { return x >= X0 && y >= Y0 && x < X0 + W && y < Y0 + H && gb[(y - Y0) * W + (x - X0)]; };
+    static const int DX[4] = { 1, 0, -1, 0 }, DY[4] = { 0, 1, 0, -1 };
+    for (size_t k = 0; k < ds.size(); ++k) {
+        const int64_t d = ds[k];
+        std::vector<Box> h, v; std::vector<Edge> e;
+        for (int64_t y = Y0; y < Y0 + H; ++y) for (int64_t x = X0; x < X0 + W; ++x) {
+            for (int dir = 0; dir < 4; ++dir) {
+                if (op != D_ENCL && dir >= 2) break;   // symmetric checks: one direction per axis
+                for (int64_t s = 1; s <= d; ++s) {     // marker (p, q = p + s*e), dist s <= d
+                    const int64_t qx = x + s * DX[dir], qy = y + s * DY[dir];
+                    bool ok;
+                    auto between = [&](auto pred) { for (int64_t t = 1; t < s; ++t) if (!pred(x + t * DX[dir], y + t * DY[dir])) return false; return true; };
+                    if (op == D_WIDTH) ok = s >= 2 && !inA(x, y) && !inA(qx, qy) && between([&](int64_t u, int64_t w) { return inA(u, w); });
+                    else if (op == D_SPACE) ok = s >= 2 && inA(x, y) && inA(qx, qy) && between([&](int64_t u, int64_t w) { return !inA(u, w); });
+                    else ok = inB(x, y) && inA(x, y) && !inA(qx, qy) && between([&](int64_t u, int64_t w) { return inA(u, w) && !inB(u, w); });
+                    if (!ok) continue;
+                    if (s == 1) {   // ENCL zero-length: unit edge between p and q, interior at p
+                        if (dir == 0) e.push_back(Edge{ x + 1, y, x + 1, y + 1, 3 });
+                        else if (dir == 2) e.push_back(Edge{ x, y, x, y + 1, 2 });
+                        else if (dir == 1) e.push_back(Edge{ x, y + 1, x + 1, y + 1, 1 });
+                        else e.push_back(Edge{ x, y, x + 1, y, 0 });
+                        continue;
+                    }
+                    for (int64_t t = 1; t < s; ++t) {
+                        int64_t u = x + t * DX[dir], w = y + t * DY[dir];
+                        (dir % 2 == 0 ? h : v).push_back(Box{ u, w, u + 1, w + 1 });
+                    }
+                }
+            }
+        }
+        out[k].h = region_merge(h); out[k].v = region_merge(v); out[k].e = edges_canon(std::move(e));
+    }
+    return out;
+}
+
+DimOut dim_xf(const Xf& t, const DimOut& o) {
+    DimOut r;
+    const bool swap = t.a == 0;   // 90 / 270 degrees (with or without mirror): rows <-> columns
+    for (auto& b : o.h) (swap ? r.v : r.h).push_back(t.apply(b));
+    for (auto& b : o.v) (swap ? r.h : r.v).push_back(t.apply(b));
+    for (auto& e : o.e) r.e.push_back(xf_edge(t, e));
+    return r;
+}
+
+DimResult hier_dim(const Dag& g, int op, const std::vector<int64_t>& ds, size_t max_elements) {
+    DimResult R; R.ds = ds;
+    R.cells.resize(g.cells.size());
+    if (op != D_WIDTH && op != D_SPACE && op != D_ENCL) { R.error = "not a dimensional check"; return R; }
+    if (ds.empty()) { R.error = "no thresholds"; return R; }
+    for (auto d : ds) if (d < 1) { R.error = "thresholds must be >= 1 dbu"; return R; }
+    auto t0 = std::chrono::steady_clock::now();
+    TopoResult T; T.cells.resize(g.cells.size());
+    try {
+        HT h(g, op, T, max_elements);
+        h.D = &R; h.ds = ds; h.halo = *std::max_element(ds.begin(), ds.end());
+        // mutation testing only (test_hier_dim): HB_DIM_MUTATE=1 halo dmax-2 (dmax-1 is the tight bound for the closed test), =2 halo 0
+        if (const char* mu = getenv("HB_DIM_MUTATE")) h.halo = atoi(mu) == 1 ? h.halo - 2 : 0;
+        for (size_t c = 0; c < g.cells.size(); ++c) h.bbox((int)c);
+        std::vector<int> roots = g.roots;
+        if (roots.empty()) { std::vector<char> ref(g.cells.size(), 0);
+            for (auto& c : g.cells) for (auto& p : c.pl) ref[p.child] = 1;
+            for (size_t i = 0; i < g.cells.size(); ++i) if (!ref[i]) roots.push_back((int)i); }
+        for (int r : roots) h.compute(r);
+    } catch (const std::exception& e) { R.error = e.what(); }
+    R.st = T.st;
+    R.st.t_eval = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    return R;
+}
+
+std::vector<DimOut> flatten_dim(const DimResult& r, int cell, size_t budget, bool& overflow) {
+    std::vector<DimOut> o(r.ds.size()); overflow = false; size_t n = 0;
+    std::function<void(int, const Xf&)> rec = [&](int c, const Xf& T) {
+        if (overflow) return;
+        const DimCell& t = r.cells[c];
+        for (size_t k = 0; k < t.res.size(); ++k) {
+            DimOut x = dim_xf(T, t.res[k]);
+            n += x.h.size() + x.v.size() + x.e.size();
+            o[k].h.insert(o[k].h.end(), x.h.begin(), x.h.end());
+            o[k].v.insert(o[k].v.end(), x.v.begin(), x.v.end());
+            o[k].e.insert(o[k].e.end(), x.e.begin(), x.e.end());
+        }
+        if (n > budget) { overflow = true; return; }
+        for (auto& in : t.inst) rec(in.cell, T.compose(in.t));
+    };
+    rec(cell, Xf{});
+    for (auto& x : o) { x.h = region_merge(x.h); x.v = region_merge(x.v); x.e = edges_canon(std::move(x.e)); }
     return o;
 }
 

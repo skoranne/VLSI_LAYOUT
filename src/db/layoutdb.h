@@ -191,6 +191,23 @@ int ldb_hierbool_ex(const char* in_path, const char* out_path, const char* op,
 int ldb_hiertopo_ex(const char* in_path, const char* out_path, const char* op,
                     int a_layer, int a_dt, int b_layer, int b_dt, int out_layer, int out_dt,
                     const char* opts_kv, char* errbuf, size_t errbuf_sz);
+/* DIMENSIONAL checks WIDTH | SPACE | ENCLOSURE (A = layer / outer, B = inner), hierarchical, all
+   thresholds ds[0..nds) in one pass; threshold k -> out_layer/out_dt+k (ENCLOSURE zero-length
+   markers -> out_dt+100+k).  rc as ldb_hiertopo_ex. */
+int ldb_hierdim_ex(const char* in_path, const char* out_path, const char* op,
+                   int a_layer, int a_dt, int b_layer, int b_dt, int out_layer, int out_dt,
+                   const int64_t* ds, int nds, const char* opts_kv, char* errbuf, size_t errbuf_sz);
+/* Flat DIMENSIONAL check on box lists; threshold k -> cb layer k (zero-length strips: 100 + k). */
+int ldb_dim_flat(const char* op, const int64_t* a, int64_t na, const int64_t* b, int64_t nb,
+                 const int64_t* ds, int nds, ldb_box_cb cb, void* ud);
+int ldb_is_dim_op(const char* op);
+/* Hierarchical hook with a value range: DIM checks threshold lo; polygon / edge predicates
+   (AREA, PERIMETER, BBOX_MIN, BBOX_MAX, RECT, EDGE_LENGTH and NOT_*) select [lo, hi). */
+int ldb_hierop_file2(const char* in_path, const char* out_path, const char* op,
+                     int a_layer, int a_dt, int b_layer, int b_dt, int out_layer, int out_dt,
+                     int64_t lo, int64_t hi, char* errbuf, size_t errbuf_sz);
+int ldb_poly_pred_flat(const char* op, const int64_t* a, int64_t na, int64_t lo, int64_t hi,
+                       ldb_box_cb cb, void* ud, int64_t* npoly);
 /* 1 if op names a polygon / edge topological selector, else 0. */
 int ldb_is_topo_op(const char* op);
 /* Flat exact selector on box lists (4*n int64 x1,y1,x2,y2); output boxes through cb. */

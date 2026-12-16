@@ -105,6 +105,20 @@ With `var hier_bool_run 1`, a `POLY_*` op runs on the OASIS hierarchy, and that 
 equal to the flat result (`lean/HierBoolean/PolyEngine.lean`). The check is
 `src/db/regressions/hiertopo/run_hiertopo_regression.sh`.
 
+Dimensional checks and polygon / edge predicates (exact, projection metric; values in user units):
+- `a DIM_WIDTH nothing d` = `A.width_check(d, projection)`, `a DIM_SPACE nothing d` =
+  `A.space_check(d, projection)` (notches included), `outer DIM_ENCLOSURE inner d` =
+  `O.enclosing_check(I, d, projection)`.  The result is the violating runs (pixels between the
+  two edges), row by row and column by column: a partially shielded edge pair reports only the
+  unshielded part.
+- `a POLY_AREA nothing lo [hi]` = `A.with_area(lo, hi)`, `POLY_PERIMETER` = `with_perimeter`,
+  `POLY_BBOX_MIN` / `POLY_BBOX_MAX` = `with_bbox_min` / `with_bbox_max`, `POLY_RECT` =
+  `rectangles()`, `POLY_NOT_*` = the inverse; `POLY_EDGE_LENGTH lo [hi]` = polygon edges with
+  lo <= length < hi (1-unit strips on the interior side).
+With `var hier_bool_run 1` these run on the OASIS hierarchy (`lean/HierBoolean/DimCheck.lean`,
+`PolyPred.lean`); several thresholds in one pass: `db_hierbool --thresholds d1,d2,..`.  Check:
+`src/db/regressions/hiertopo/run_hierdim_regression.sh`.
+
 `X OVERUNDER nothing d` = KLayout `X.sized(d).sized(-d)` and `X UNDEROVER nothing d` = `X.sized(-d).sized(d)`,
 but fused: both steps run on a k-times finer grid (default k up to 1024, env `MAGPARSER_MORPH_FUSE_K`) and only the
 result is rounded, so a sub-dbu gap or a short intermediate edge is not amplified by the second step
