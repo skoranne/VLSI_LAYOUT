@@ -16,17 +16,17 @@ include $(dir $(lastword $(MAKEFILE_LIST)))nvcomp.mk
 CXXFLAGS += $(NVCOMP_CXXFLAGS)
 LDFLAGS += $(NVCOMP_LDLIBS) $(NVCOMP_CUDART) -pthread
 
-CORE_SRCS = layoutdb.cpp layoutdb_hier.cpp layoutdb_flatplan.cpp anyangle_capi.cpp array_synth.cpp trap_out.cpp gdsii.cpp oasis.cpp oasis_writer.cpp oasis_model_writer.cpp db_stats.cpp nvcomp_support.cpp lefdef_export.cpp oasis_tables.cpp oasis_sidecar.cpp prop_oasis_writer.cpp def_probe.cpp net_xcheck.cpp hier_engine.cpp hier_topo.cpp hierbool_lib.cpp dxf_reader.cpp keyhole.cpp dxf_model.cpp pic_geom.cpp pic_route.cpp drc_engine.cpp drc_checks.cpp
+CORE_SRCS = layoutdb.cpp layoutdb_hier.cpp layoutdb_flatplan.cpp anyangle_capi.cpp array_synth.cpp trap_out.cpp gdsii.cpp oasis.cpp oasis_writer.cpp oasis_model_writer.cpp db_stats.cpp nvcomp_support.cpp lefdef_export.cpp oasis_tables.cpp oasis_sidecar.cpp prop_oasis_writer.cpp def_probe.cpp net_xcheck.cpp hier_engine.cpp hier_topo.cpp hierbool_lib.cpp dxf_reader.cpp keyhole.cpp dxf_model.cpp pic_geom.cpp pic_route.cpp drc_engine.cpp drc_checks.cpp metal_fill.cpp
 CORE_OBJS = $(CORE_SRCS:.cpp=.o)
 
-TESTS = MPW_MERGE db_extent db_extent_by_cell_layer db_hierarchy db_propnames db_roundtrip db_oasis2lefdef db_hier_extent bin2oas db_oasinfo db_oas_stats db_mvi db_defcheck db_def2oas db_oasis_selftest db_rotcheck db_def2oasis db_oasis2def db_netxcheck db_hierbool test_hier_engine test_hier_topo test_hier_dim db_dxf2oas db_keyhole_test db_dxf2oasis db_oasis2dxf db_picroute db_drc db_multibeam_writer
+TESTS = MPW_MERGE db_extent db_extent_by_cell_layer db_hierarchy db_propnames db_roundtrip db_oasis2lefdef db_hier_extent bin2oas db_oasinfo db_oas_stats db_mvi db_defcheck db_def2oas db_oasis_selftest db_rotcheck db_def2oasis db_oasis2def db_netxcheck db_hierbool test_hier_engine test_hier_topo test_hier_dim db_dxf2oas db_keyhole_test db_dxf2oasis db_oasis2dxf db_picroute db_drc db_multibeam_writer db_metalfill
 
 all: $(TESTS) liblayoutdb.a liblayoutdb.so
 
 # Header dependencies: generated per object by the compiler (-MMD -MP -> *.d, included below);
 # the explicit list stays as a fallback for the first build.
 DEPFLAGS = -MMD -MP
-$(CORE_OBJS): %.o: %.cpp layoutdb.h layoutdb_internal.hpp db_stats.h fracture.hpp oasis_codec.hpp nvcomp_support.hpp oasis_parser.hpp oasis_writer.hpp flat_xform.hpp ldb_guard.hpp pic_api.h drc_engine.hpp drc_checks.hpp
+$(CORE_OBJS): %.o: %.cpp layoutdb.h layoutdb_internal.hpp db_stats.h fracture.hpp oasis_codec.hpp nvcomp_support.hpp oasis_parser.hpp oasis_writer.hpp flat_xform.hpp ldb_guard.hpp pic_api.h drc_engine.hpp drc_checks.hpp metal_fill.hpp
 	$(CXX) $(CXXFLAGS) $(DEPFLAGS) -c $< -o $@
 
 liblayoutdb.a: $(CORE_OBJS)
@@ -82,6 +82,10 @@ db_oasis2def: db_oasis2def.cpp lefdef_model.o lefdef_model.hpp def_oasis_schema.
 
 # sky130 periphery DRC on a GDSII/OASIS file (drc_engine.cpp; MAGPARSER `exec drc`, regress/drc)
 db_drc: db_drc.cpp drc_engine.hpp $(CORE_OBJS)
+	$(CXX) $(CXXFLAGS) $(filter %.cpp %.o,$^) -o $@ $(LDFLAGS)
+
+# SKY130 dummy metal fill (metal_fill.cpp; MAGPARSER `exec metalfill`, regress/metalfill)
+db_metalfill: db_metalfill.cpp metal_fill.hpp $(CORE_OBJS)
 	$(CXX) $(CXXFLAGS) $(filter %.cpp %.o,$^) -o $@ $(LDFLAGS)
 
 db_oasinfo: db_oasinfo.cpp $(CORE_OBJS)

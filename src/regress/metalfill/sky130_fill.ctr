@@ -1,0 +1,30 @@
+program SKY130_METALFILL
+# SKY130 dummy metal fill as a CTR flow: sign-off before, fill, sign-off after.
+#   MF_DESIGN=design_flat.oas MF_WORK=/abs/workdir MF_DIE=x0,y0,x1,y1 MF_OPTS='...' \
+#     MAGPARSER.exe sky130_fill.ctr 64
+# MF_DIE (um) is the prBoundary used for the density windows; MF_OPTS are extra exec metalfill
+# options (layers=, passes=, target=, dc_max=, ...; docs/metalfill/README.md).
+var temp_folder $MF_WORK/
+var temporary_layers 2
+decl design d = $MF_DESIGN
+decl memory t = nothing
+exec init t:nothing
+# ---- 1. before: sky130A_mr.drc BEOL rules (exec drc) and CMP pattern density (m*.pd.2a windows)
+exec drc d source=file csv=$MF_WORK/before_drc.csv quiet=1
+exec density d:68:20 700 0.0 1.0 step=70 extent=$MF_DIE csv=$MF_WORK/before_m1.csv
+exec density d:69:20 700 0.0 1.0 step=70 extent=$MF_DIE csv=$MF_WORK/before_m2.csv
+exec density d:70:20 700 0.0 1.0 step=70 extent=$MF_DIE csv=$MF_WORK/before_m3.csv
+exec density d:71:20 700 0.0 1.0 step=70 extent=$MF_DIE csv=$MF_WORK/before_m4.csv
+exec density d:72:20 700 0.0 1.0 step=70 extent=$MF_DIE csv=$MF_WORK/before_m5.csv
+# ---- 2. fill: fill.oas (fill only, L/28, cell <top>_FILL) and merged.oas (flat copy, fill on the
+#         drawn L/20 so that DRC and density below see fill and design as one mask layer)
+exec metalfill d out=$MF_WORK/fill.oas merged=$MF_WORK/merged.oas merged_drawn=1 report=$MF_WORK/fill_report.txt csv=$MF_WORK/fill fail=1 $MF_OPTS
+# ---- 3. after: the same DRC deck and density windows on design + fill
+decl design m = $MF_WORK/merged.oas
+exec drc m source=file csv=$MF_WORK/after_drc.csv quiet=1
+exec density m:68:20 700 0.0 1.0 step=70 extent=$MF_DIE csv=$MF_WORK/after_m1.csv
+exec density m:69:20 700 0.0 1.0 step=70 extent=$MF_DIE csv=$MF_WORK/after_m2.csv
+exec density m:70:20 700 0.0 1.0 step=70 extent=$MF_DIE csv=$MF_WORK/after_m3.csv
+exec density m:71:20 700 0.0 1.0 step=70 extent=$MF_DIE csv=$MF_WORK/after_m4.csv
+exec density m:72:20 700 0.0 1.0 step=70 extent=$MF_DIE csv=$MF_WORK/after_m5.csv
+end

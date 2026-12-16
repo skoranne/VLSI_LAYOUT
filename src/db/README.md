@@ -387,6 +387,14 @@ and the small routed SKY130 design `data/bubblesort.def.gz`) use only files in t
 and take about 15 s. `run_corpus.py` runs the same checks over a list of DEFs; 61 SKY130 designs from 0.1 MB
 to 313 MB passed.
 
+## db_metalfill: SKY130 dummy metal fill
+
+`db_metalfill in.oas|gds [key=value ...]` is the stand-alone form of MAGPARSER `exec metalfill`
+(`metal_fill.cpp`, C API `mfill_run` / `fmfill_run`). It fills li1/met1..met5 by density, keeping the DRC
+rules, LVS isolation, the drawn geometry and a per-net timing budget. It writes `out=` (fill only, L/28)
+and/or `merged=` (flat copy + fill). Exit status: 0 when every self-check passed, 1 otherwise, 2 on
+errors. See `docs/metalfill/README.md`.
+
 ## MPW_MERGE: multi-project-wafer shuttle assembly
 
 `MPW_MERGE` combines the per-slot OASIS files of an MPW shuttle into one OASIS
