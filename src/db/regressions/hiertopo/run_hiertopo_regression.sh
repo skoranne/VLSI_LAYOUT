@@ -42,6 +42,7 @@ for s in 7 11 23; do
         {
             echo "program polytopo_ab"; echo "var temp_folder $d/tmp/"; echo "var abort_on_assert_zero 1"
             echo "decl design d = $d/case.oas"; echo "decl memory f = nothing"; echo "decl memory h = nothing"
+            echo "var execution flat"   # flat reference (hierarchical is the default)
             i=0; for op in $OPS; do i=$((i+1)); echo "decl design r$i = $d/o_$op.oas"; done
             i=0; for op in $OPS; do i=$((i+1)); echo "exec run f:f$i = d:1:0 POLY_$op d:2:0"; done
             echo "var hier_bool_run 1"

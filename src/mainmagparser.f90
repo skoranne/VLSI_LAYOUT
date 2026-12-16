@@ -21,10 +21,10 @@
 !   - Output: Geometry data extraction and processing
 !
 ! Usage:
-!   - Program expects a file named "INV.mag" in the current working directory
-!   - The file must be in valid Magic VLSI layout format
-!   - The second parameter (10 verbosity level or
-!     processing option for the parser
+!   MAGPARSER.exe <control.ctr> <max_layers> [--flat|--hier]
+!   - Execution is HIERARCHICAL by default (OASIS designs: Booleans, POLY_* selectors and
+!     predicates, DIM_* checks run on the cell hierarchy, falling back to flat when ineligible).
+!   - --flat (or MAGPARSER_EXECUTION=flat, or `var execution flat` in the CTR) forces flat.
 !
 ! Dependencies:
 !   - MagicVLSILayoutParser module (contains parseMagicLayoutFile subroutine)
@@ -87,6 +87,32 @@ program mag_parser
      end if
   end if
 
+  !> execution mode: hierarchical by default; MAGPARSER_EXECUTION=flat|hierarchical, then the
+  !> options --flat / --hier after <file> <max_layers> (the CTR `var execution` overrides both)
+  block
+    character(len=32) :: ev
+    integer :: evlen, evstat, ia
+    call get_environment_variable( 'MAGPARSER_EXECUTION', ev, evlen, evstat )
+    if( evstat == 0 .and. evlen > 0 ) then
+       select case( trim(ev) )
+       case( 'flat', 'FLAT' );                             call SetExecutionMode( .false. )
+       case( 'hier', 'hierarchical', 'HIER', 'HIERARCHICAL' ); call SetExecutionMode( .true. )
+       case default; write(*,*) 'WARNING: MAGPARSER_EXECUTION must be flat or hierarchical: ', trim(ev)
+       end select
+    end if
+    do ia = 3, narg
+       call get_command_argument( ia, arg_string )
+       select case( trim(arg_string) )
+       case( '--flat' );                    call SetExecutionMode( .false. )
+       case( '--hier', '--hierarchical' );  call SetExecutionMode( .true. )
+       case default
+          write(*,*) 'ERROR: unknown option ', trim(arg_string), ' (expected --flat or --hier)'
+          stop 1
+       end select
+    end do
+    if( narg > 2 ) narg = 2
+  end block
+
   select case (narg)
   case (0)                     ! No arguments → use defaults
      error stop " MAGPARSER.exe CONTROL_FILE MAX_LAYERS"
@@ -114,7 +140,7 @@ program mag_parser
      end if
 
   case default                ! Anything else → print usage and quit
-     write (*,*) "Usage: mag_parser [file_name max_layers]"
+     write (*,*) "Usage: MAGPARSER.exe file_name max_layers [--flat|--hier]"
      write (*,*) "  file_name   : name of the Magic .mag file (default = '"// &
           trim(default_file)//"')"
      write (*,*) "  max_layers  : maximum number of layers to read (default = ", &

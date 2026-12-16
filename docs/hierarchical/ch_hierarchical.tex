@@ -1,0 +1,276 @@
+% Hierarchical execution: Booleans, DE-9IM topological selectors, polygon / edge predicates and
+% DIMENSIONAL checks on the cell hierarchy, with machine-checked proofs.
+% Packages: booktabs, listings, xcolor, tikz (arrows.meta, positioning), hyperref.
+% Stand-alone build: docs/hierarchical/hierarchical_standalone.tex
+\chapter{Hierarchical Execution}
+\label{ch:hierarchical}
+
+\section{Overview}
+A layout is a directed acyclic graph of cells.  Each cell holds local geometry and placements of
+other cells, and a placement is a transform in $D_4 \ltimes \mathbb{Z}^2$ (rotation by multiples of
+$90^\circ$, optional mirror, translation; optionally a magnification) or a lattice array of such
+transforms.  Flattening the graph multiplies the geometry by the number of instances, which for a
+real design is $10^6$--$10^9$.  The hierarchical engine evaluates an operation \emph{once per cell
+and per distinct context} and keeps the result as a hierarchy of references.
+
+Since 2026-12-15 hierarchical execution is the \textbf{default} in MAGPARSER.  The flat path is
+opt-in (Section~\ref{sec:hier-usage}).  The hierarchical path falls back to the flat path whenever
+an operation is not eligible, so the default never changes a result; it only changes how it is
+computed.
+
+\begin{table}[h]
+\centering
+\small
+\begin{tabular}{@{}p{2.7cm}p{6.3cm}p{2.0cm}p{2.6cm}@{}}
+\toprule
+Family & Operations & Engine & Proof \\
+\midrule
+Booleans & AND OR NOT XOR (\texttt{* + @ \textasciicircum}, OR2, \dots) & \texttt{hier\_engine} & \texttt{Context.lean} \\
+DE-9IM polygon selectors & INTERACT INSIDE OUTSIDE TOUCH CUT MEET EQUAL CONTAINS COVERS COVEREDBY
+  OVERLAPS DISJOINT, each with NOT\_ & \texttt{hier\_topo} & \texttt{PolyTopo.lean}, \texttt{PolyEngine.lean}, \texttt{Prune.lean} \\
+DE-9IM edge selectors & INSIDE\_EDGE OUTSIDE\_EDGE COINCIDENT\_\{IN,OUT\}SIDE\_EDGE & \texttt{hier\_topo} & \texttt{PolyTopo.lean} \\
+Polygon predicates & AREA PERIMETER BBOX\_MIN BBOX\_MAX RECT (NOT\_) & \texttt{hier\_topo} & \texttt{PolyPred.lean} \\
+Edge predicate & EDGE\_LENGTH (maximal edges, NOT\_) & \texttt{hier\_topo} & \texttt{PolyPred.lean} \\
+Dimensional checks & WIDTH SPACE ENCLOSURE, many thresholds at once & \texttt{hier\_dim} & \texttt{DimCheck.lean} \\
+\bottomrule
+\end{tabular}
+\caption{Hierarchical operations.  Engines are in \texttt{src/db/}, proofs in
+\texttt{lean/HierBoolean/} (plain Lean~4, no \texttt{sorry}; axioms \texttt{propext},
+\texttt{Quot.sound}, \texttt{Classical.choice} only).}
+\end{table}
+
+\section{Model}
+\paragraph{Pixels.}  All geometry is a union of integer boxes, so a region is exactly a set of
+unit pixels $[x,x+1]\times[y,y+1]$.  Every definition below is on pixels, which makes the results
+independent of how a layer happens to be cut into boxes (lemma \texttt{sel\_repr}).  Two pixels are
+\emph{area-related} if equal, \emph{edge-related} if equal or 4-adjacent and
+\emph{corner-related} if equal or 8-adjacent.
+
+\paragraph{Polygons.}  A polygon (the PNUM class) is a 4-connected component of a layer's pixels;
+corner contact does not connect.  The C++ union--find over boxes that share a segment gives
+exactly these components (\texttt{box\_conn}, \texttt{boxes\_pnum}).
+
+\paragraph{Lifted DAG.}  An operation on layers $A$ and $B$ runs on the lifted DAG
+\texttt{hb::Dag}: each cell keeps only its $A$ and $B$ boxes and its placements, and cells whose
+flattened subtree is empty on both layers are pruned.  It is built from the OASIS/GDSII reader
+without flattening (\texttt{build\_dag}).  Layers whose box view is an approximation (any-angle
+polygons, round path ends) are refused, so the hierarchical path never approximates.
+
+\section{Occurrence classes and the induction}
+Fix a cell $c$ and one occurrence $O$ of a child inside it.  Everything in $c$ outside $O$ is
+\emph{foreign}.  The engine classifies $O$:
+\begin{description}
+\item[I0 (clean)] $O$ does not interact with foreign geometry, in the sense the operation needs
+  (below).  Its result is the child's result, placed by $O$'s transform: a \emph{reference}.
+\item[I1] $O$ interacts with $c$'s local geometry.
+\item[I2] $O$ interacts with a sibling occurrence.
+\end{description}
+I1/I2 occurrences, and every magnified placement, are \emph{descended into}: their geometry joins
+$c$'s \emph{residual}, which is evaluated flat.  The cell's result is
+\[
+  R(c) \;=\; \mathrm{op}(\mathrm{residual}(c)) \;\cup \bigcup_{O \in I0(c)} g_O \cdot R(\mathrm{child}(O)).
+\]
+The correctness proof is always the same three steps, proven once per operation family:
+\begin{enumerate}
+\item \textbf{Locality.}  If two parts are \emph{separated}, the operation on their union is the
+  union of the operation on each part (\texttt{sel\_decomp}, \texttt{psel\_decomp},
+  \texttt{esel\_run\_decomp}, \texttt{V\_decomp}; list forms \texttt{*\_list}).
+\item \textbf{Equivariance.}  The operation commutes with every placement transform
+  (\texttt{sel\_image}, \texttt{psel\_image}, \texttt{erun\_image}, \texttt{V\_image}); the
+  generators \texttt{rotI}, \texttt{mirI}, \texttt{trI} and their compositions cover
+  $D_4 \ltimes \mathbb{Z}^2$.
+\item \textbf{Induction on placement coordinate space.}  Strong induction on a measure of the cell
+  DAG: if every cell's result is its residual's result plus its clean occurrences' results, placed,
+  and the residual and the placed occurrences are pairwise separated, then the hierarchical result
+  equals the flat result for every cell (\texttt{hier\_correct}, \texttt{hier\_correct\_edges},
+  \texttt{pred\_hier\_correct}, \texttt{epred\_hier\_correct}, \texttt{dim\_hier\_correct}).
+\end{enumerate}
+\texttt{PolyEngine.lean} closes the gap to the code: \texttt{Run} is the C++ \texttt{expand}
+recursion step by step, \texttt{run\_cover} proves that the parts cover the flattened cell, and
+\texttt{I0Test} is the C++ clean test, proven to establish separation (\texttt{test\_sep},
+\texttt{pairwise\_of\_tests}).  \texttt{Prune.lean} proves the integer arithmetic of the index
+pruning (floor/ceil division, array index ranges, the corner hull of an array).
+
+\begin{table}[h]
+\centering
+\begin{tabular}{@{}lp{0.62\textwidth}@{}}
+\toprule
+Operation & Separation needed for I0 \\
+\midrule
+Booleans & none: contexts are pulled back into the child and clipped to its own footprint;
+  one variant per (cell, context) \\
+DE-9IM selectors & c1: no edge contact between $O$'s $A$ and foreign $A$;
+  c2: no contact between $O$'s $A$ and foreign $B$; c3: no contact between $O$'s $B$ and foreign $A$ \\
+Polygon / edge predicates & c1 only (they read $A$ only) \\
+Dimensional checks & no foreign box of a layer the check reads meets the closed hull of $O$
+  expanded by $d_{\max}$ \\
+\bottomrule
+\end{tabular}
+\caption{Clean (I0) conditions.}
+\end{table}
+
+\section{Booleans (HPLAN H0--H6)}
+\texttt{src/db/hier\_engine.\{hpp,cpp\}}.  Booleans are local, so instead of descending, the engine
+pulls the foreign geometry that meets an occurrence back into child coordinates, clips it to the
+child's own flat footprint and hashes it: one \emph{variant} is evaluated per (cell, context).
+Responsibility (\texttt{cover\_decomp}, \texttt{resp\_A}, \texttt{owners\_A\_correct}): NOT needs
+$A$-owners, AND $A$- or $B$-owners, XOR both, OR no context (\texttt{or\_local}).  AND is monotone,
+so a child result can be patched instead of specialised (\texttt{and\_patch}); array elements with
+the same neighbour-presence mask share a context (\texttt{orbit\_ctx}).  The output is a hierarchy
+of the original cells and specialised variants (\texttt{name\$H<n>}).
+
+\section{DE-9IM topological selectors (H7)}
+A polygon selector is a Boolean formula over per-polygon facts about $B$: \emph{ov} (shares a
+pixel), \emph{edge} (segment contact), \emph{touch} (any contact), \emph{in} (every pixel in $B$),
+\emph{cont} (a component of $B$ lies inside), \emph{eq}, \emph{povl}.  The selected polygons are
+output whole.  An edge selector classifies every unit boundary edge $(p \in A, q \notin A)$ by
+$(p \in B, q \in B)$: INSIDE (1,1), OUTSIDE (0,0), COINCIDENT\_INSIDE (1,0), COINCIDENT\_OUTSIDE (0,1).
+COVEREDBY = INSIDE and COVERS = CONTAINS at polygon level (\texttt{inside\_one\_comp}).
+
+\section{Polygon and edge predicates (H8)}
+A polygon predicate is any property $\pi$ of a polygon's point set that placements leave unchanged.
+\texttt{PSel}~$\pi~A$ keeps the polygons satisfying $\pi$; with c1 the polygons of an occurrence
+are polygons of the root, so the predicate is local.  Implemented: AREA, PERIMETER (box perimeters
+minus shared segments), BBOX\_MIN, BBOX\_MAX (the smaller / larger bounding-box side, both
+rotation invariant), RECT; the value must lie in $[lo, hi)$ (NOT\_: outside).  RECT is proven
+invariant in Lean (\texttt{rect\_rotI}, \texttt{rect\_mirI}, \texttt{rect\_trI},
+\texttt{inv\_comp}); the others are invariant by construction and checked by the equivariance test.
+
+An edge predicate acts on a \emph{maximal} edge: the class of a unit boundary edge under parallel
+unit shifts along the boundary with the same outward direction (\texttt{ERun}).  Under c1 the
+maximal edge of an occurrence is a maximal edge of the root (\texttt{erun\_part}).
+EDGE\_LENGTH selects maximal edges with length in $[lo, hi)$; the output is a 1-unit strip on the
+interior side of each selected edge.
+
+\section{Dimensional checks (H8)}
+\paragraph{Semantics.}  Projection metric with exact shielding.  A marker is a straight run of
+pixels along a row or a column:
+\begin{description}
+\item[WIDTH $A<d$] a maximal run of $L \ge 1$ pixels of $A$ bounded by non-$A$ pixels, $L<d$.
+\item[SPACE $A<d$] a maximal run of $L \ge 1$ non-$A$ pixels bounded by $A$ pixels, $L<d$ (notches
+  included: both ends may belong to the same polygon).
+\item[ENCLOSURE $O, I<d$] a maximal run of $L \ge 0$ pixels of $O \setminus I$ with an
+  $I\cap O$ pixel at one end and a non-$O$ pixel at the other, $L<d$.  $L=0$ is an inner edge on
+  the outer edge and is reported as a boundary edge.
+\end{description}
+Runs of one orientation never touch, so the union of their pixels encodes the marker set exactly.
+In Lean a marker is a pair of aligned pixels $(x,y)$ at taxicab distance $\mathrm{dist}(x,y)=L+1$
+with the pixels strictly between them (\texttt{btw}) in the required layer (\texttt{V}).
+
+\paragraph{Many thresholds in one pass.}  WIDTH $<0.5$ and WIDTH $<0.6$ are nearly the same
+computation.  \texttt{dim\_flat} finds every run once, at $d_{\max}=\max_k d_k$, together with its
+length, and answers each threshold by filtering on the length.  This is exact:
+\texttt{V\_threshold} proves $V_d = V_{d_{\max}} \cap \{\mathrm{dist}\le d\}$.  The hierarchy is
+planned once as well, with halo $d_{\max}$: an occurrence clean at $d_{\max}$ is clean at every
+smaller $d$, and \texttt{dim\_hier\_thresholds} proves that filtering the hierarchical markers gives
+the flat markers at every $d\le d_{\max}$.  Five thresholds in one pass take 0.06\,s against
+0.29\,s for five separate runs on a 16-cell test design.
+
+\paragraph{Halo.}  The C++ clean test expands the occurrence's closed hull by $h$ and requires no
+foreign box of a layer the check reads to meet it.  \texttt{halo\_sep} proves that a pixel inside
+the hull and a foreign pixel outside the expanded hull are at distance $\ge h+2$, so
+\texttt{halo\_sepD} gives the separation \texttt{dim\_hier\_correct} needs for any
+$h \ge d_{\max}-1$.  The engine uses $h=d_{\max}$; the mutation test with $h=d_{\max}-2$ fails, as
+it must.
+
+\paragraph{Placement.}  Under $90^\circ$/$270^\circ$ placements rows become columns, so
+\texttt{dim\_xf} swaps the horizontal and vertical runs; \texttt{V\_image} proves the marker
+relation commutes with every distance- and alignment-preserving bijection (\texttt{DIso}:
+\texttt{rotD}, \texttt{mirD}, \texttt{trD}, \texttt{d4z2D}).
+
+\paragraph{Relation to KLayout.}  \texttt{width\_check}, \texttt{space\_check} and
+\texttt{enclosing\_check} with \texttt{Metrics.Projection} find the same edge pairs.  KLayout keeps a
+partially shielded pair whole, whereas a run is per row / column; reducing each KLayout pair to the
+rows / columns whose straight gap lies in the marker's domain makes the two agree exactly (XOR~0 in
+the regression).
+
+\section{Using it}
+\label{sec:hier-usage}
+\paragraph{MAGPARSER execution mode.}  Hierarchical is the default.  Flat is opt-in, in decreasing
+order of precedence:
+\begin{lstlisting}[basicstyle=\ttfamily\footnotesize]
+var execution flat            # CTR statement (also: var execution hierarchical,
+                              #   var hier_bool_run 0|1); may change mid-file
+MAGPARSER.exe design.ctr 64 --flat      # command line (--hier: the default)
+MAGPARSER_EXECUTION=flat MAGPARSER.exe design.ctr 64   # environment
+\end{lstlisting}
+An operation takes the hierarchical path only when its operands are layers \texttt{L<n>\_D<m>}
+of the same \texttt{.oas} design, are exactly as loaded (not written by an earlier
+\texttt{exec run}), hold no any-angle geometry, and the engine accepts the file.  Otherwise, or on
+any engine error, the flat operation runs and an \texttt{INFO} line says why.  Hierarchical results
+are read back flattened into the destination layer, so later operations see the same geometry as
+in flat mode.
+
+\paragraph{CTR operators} (values in user units, scaled by the design precision):
+\begin{lstlisting}[basicstyle=\ttfamily\footnotesize]
+exec run r:and = d:1:0 * d:2:0                  # also + @ ^ OR2 AND2 NOT XOR ...
+exec run r:sel = d:1:0 POLY_INTERACT d:2:0      # POLY [NOT] <selector> [EDGE]
+exec run r:w   = d:1:0 DIM_WIDTH nothing 0.005
+exec run r:s   = d:1:0 DIM_SPACE nothing 0.005
+exec run r:e   = d:1:0 DIM_ENCLOSURE d:2:0 0.003  # outer, inner
+exec run r:a   = d:1:0 POLY_AREA nothing 0 0.0002  # lo [hi]: lo <= area < hi
+exec run r:p   = d:1:0 POLY_NOT_PERIMETER nothing 0.02 0.06
+exec run r:b   = d:1:0 POLY_BBOX_MAX nothing 0.02
+exec run r:q   = d:1:0 POLY_RECT nothing
+exec run r:l   = d:1:0 POLY_EDGE_LENGTH nothing 0 0.005
+\end{lstlisting}
+
+\paragraph{Stand-alone tool} \texttt{db\_hierbool} (thresholds and ranges in dbu):
+\begin{lstlisting}[basicstyle=\ttfamily\footnotesize]
+db_hierbool [--verify] in.oas out.oas AND 1:0 2:0 100:0
+db_hierbool --verify in.oas out.oas POLY_COVERS 1:0 2:0 100:0
+db_hierbool --verify --thresholds 3,5,8,12 in.oas out.oas WIDTH 1:0 2:0 100:0
+db_hierbool --verify --range 0,200 in.oas out.oas AREA 1:0 2:0 100:0
+\end{lstlisting}
+\texttt{--verify} flattens the hierarchical result and compares it with the flat exact result (and
+every threshold with its single-threshold run); exit code 4 on a mismatch.  Threshold $k$ goes to
+datatype \texttt{out+k}; ENCLOSURE zero-length markers to \texttt{out+100+k}.  The C~API is
+\texttt{ldb\_hierbool\_ex}, \texttt{ldb\_hiertopo\_ex}, \texttt{ldb\_hierdim\_ex},
+\texttt{ldb\_hierop\_file2} and the flat \texttt{ldb\_poly\_topo\_flat}, \texttt{ldb\_poly\_pred\_flat},
+\texttt{ldb\_dim\_flat} (\texttt{src/db/layoutdb.h}).
+
+\section{Verification}
+\paragraph{What is proven and what is tested.}  The Lean files prove the mathematics of every
+family and, for the topological engine, the C++ recursion and clean test themselves.  Still
+trusted, and covered by tests: the flat kernels equal their pixel definitions, the spatial gather
+finds every foreign box that meets a footprint, and the bounding hulls contain each cell's geometry
+(the latter is re-checked at run time by \texttt{bbox\_selfcheck}; a failure refuses the result).
+
+\begin{table}[h]
+\centering
+\small
+\begin{tabular}{@{}lp{0.68\textwidth}@{}}
+\toprule
+Test & Content \\
+\midrule
+\texttt{test\_hier\_engine} & Booleans: hierarchical vs flat XOR on random DAGs (8 orientations,
+  magnification 2, skewed / transposed lattices), $>60$K op cases; shard determinism \\
+\texttt{test\_hier\_topo} & selectors vs pixel oracle, re-decomposition, $D_4$ equivariance (38,400
+  checks); random DAGs; exhaustive placement space (5.86M cases); mutations dropping c1/c2/c3 all
+  caught \\
+\texttt{test\_hier\_dim} & dimensional checks and predicates vs pixel oracle, multi-threshold =
+  single threshold, equivariance (72,000 checks); random DAGs; exhaustive placement space
+  (173,568 cases); halo and c1 mutations caught \\
+\texttt{regressions/hierbool} & KLayout-generated designs, KLayout XOR~0, MAGPARSER CTR A/B \\
+\texttt{regressions/hiertopo} & \texttt{run\_hiertopo\_regression.sh}: 25 selectors x 3 designs,
+  KLayout reference, CTR three-way A/B 25/25 \\
+ & \texttt{run\_hierdim\_regression.sh}: 3 checks x 5 thresholds + 12 predicates x 3 designs,
+  KLayout \texttt{width/space/enclosing\_check} and predicate filters XOR~0, CTR A/B 8/8 \\
+\texttt{regress.py --tier quick} & the engine regression suite with hierarchical execution on by
+  default: identical results to flat \\
+\bottomrule
+\end{tabular}
+\caption{Tests.  All pass on the default (hierarchical) build.}
+\end{table}
+
+\paragraph{Files.}
+\begin{itemize}
+\item Engines: \texttt{src/db/hier\_engine.\{hpp,cpp\}}, \texttt{src/db/hier\_topo.\{hpp,cpp\}},
+  \texttt{src/db/hierbool\_lib.cpp}, \texttt{src/db/db\_hierbool.cpp}.
+\item MAGPARSER: \texttt{src/controlparser.f90} (\texttt{HierHookTry}, \texttt{PolyTopoFlat},
+  \texttt{DimFlat}, \texttt{SetExecutionMode}), \texttt{src/mainmagparser.f90} (\texttt{--flat}).
+\item Proofs: \texttt{lean/HierBoolean/\{Context,PolyTopo,PolyEngine,Prune,PolyPred,DimCheck\}.lean};
+  build with \texttt{cd lean \&\& lake build HierBoolean}.
+\item Plan and status: \texttt{HPLAN.md} (stages H0--H8); KLayout mapping:
+  \texttt{KLAYOUT\_OPERATIONS.md}; regressions: \texttt{src/db/regressions/README.md}.
+\end{itemize}

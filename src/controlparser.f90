@@ -56,7 +56,11 @@ module ControlModule
   !> enforcer evicts the expanded layer whose next use is farthest (Belady), never one the
   !> current line reads.
   integer, save :: n_dag_uses = 0
-  integer, save :: hier_bool_run = 0   !> 1: try hierarchical boolean exec/run (safe fallback)
+  !> Hierarchical execution (HPLAN H2/H7/H8) is the DEFAULT: Booleans, POLY_* selectors and
+  !> predicates, DIM_* checks run on the OASIS hierarchy when eligible and fall back to the flat
+  !> path otherwise.  FLAT is opt-in: MAGPARSER.exe ... --flat, MAGPARSER_EXECUTION=flat,
+  !> or in the CTR `var execution flat` / `var hier_bool_run 0`.
+  integer, save :: hier_bool_run = 1
   character(len=128), allocatable, save :: dag_use_key(:)
   integer, allocatable, save :: dag_use_line(:)
   !> per design: last use of each layer index over all of its names (see dag_build_eff)
@@ -68,7 +72,7 @@ module ControlModule
   type(Layer), pointer, save :: hook_collect_layer => null()
   integer, save :: hook_collect_layer_id = -1
   integer, save :: hook_collect_datatype = -1
-  public :: ParseControlFile, GetLayerFromDBName
+  public :: ParseControlFile, GetLayerFromDBName, SetExecutionMode
   integer, parameter :: PARSE_OK = 0
   integer, parameter :: PARSE_ERR_SYNTAX = 1
   integer, parameter :: PARSE_ERR_UNKNOWN = 2
@@ -1852,6 +1856,20 @@ contains
                 end if
              end if
              write(*,*) 'INFO: VAR changing netxcheck = ', netxcheck_mode
+          else if( trim(rest(1:pos-1)) == 'execution' ) then
+             !> var execution flat|hier|hierarchical  (default hierarchical; flat is opt-in)
+             rest = adjustl(rest)
+             pos = index( rest, ' ' )
+             rest = trim( adjustl( rest(pos+1:)))
+             select case( lower_f( trim(rest) ) )
+             case( 'flat' )
+                hier_bool_run = 0
+             case( 'hier', 'hierarchical' )
+                hier_bool_run = 1
+             case default
+                write(*,*) 'WARNING: var execution takes flat|hierarchical, line: ', line_number
+             end select
+             write(*,*) 'INFO: VAR execution = ', merge('hierarchical', 'flat        ', hier_bool_run == 1)
           else if( trim(rest(1:pos-1)) == 'hier_bool_run' ) then
              rest = adjustl(rest)
              pos = index( rest, ' ' )
@@ -4842,6 +4860,13 @@ contains
 
   !> True for the dummy operand of unary ops: `nothing` or `<db>:nothing` (any db name,
   !> not only t1).
+  !> Execution mode from the command line / environment (main program): .true. = hierarchical
+  !> (default), .false. = flat.  A CTR `var execution` / `var hier_bool_run` overrides it.
+  subroutine SetExecutionMode( hierarchical )
+    logical, intent(in) :: hierarchical
+    hier_bool_run = merge( 1, 0, hierarchical )
+  end subroutine SetExecutionMode
+
   !> DIM_* checks and POLY_ polygon / edge predicates (operators that take a value range)
   logical function is_value_op( op )
     character(len=*), intent(in) :: op
