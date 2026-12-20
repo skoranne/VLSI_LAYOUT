@@ -104,7 +104,7 @@ theorem promote_conflict_minimal (r : Rule Obs) (laws : RuleLaws r) (x : Obs) :
   cases d with
   | keepRef =>
       have hc : r.conflict x = [] := (keep_admissible_iff_I0 r laws x).1 hd
-      simp [Decision.cost, hc, Decision.promoted, weight, List.foldl]
+      simp [Decision.cost, hc, Decision.promoted, weight]
   | promote delta =>
       simp [Decision.cost]
       exact admissible_promote_implies_conflict_le r laws x delta hd
@@ -180,42 +180,96 @@ theorem hier_minimal_of_pointwise (r : Rule Obs) :
               simp [hierCost]
               omega
 
-/-! ## Rule-family instantiations (Boolean / Topological / Dimensional) -/
+/-! ## Memory model (minimal-memory promotion) -/
 
-abbrev BoolObs := Nat × Nat × Nat -- (localGeom, foreignA, foreignB) abstracted witness ids
-abbrev TopoObs := Nat × Nat × Nat -- (compId, foreignA, foreignB)
-abbrev DimObs  := Nat × Nat × Nat -- (edgeRun, foreignA, foreignB)
+/-- Live memory for a decision: fixed frontier/reference cost plus promoted materialized bytes. -/
+def memCost (frontier : Nat) (d : Decision) : Nat := frontier + Decision.cost d
+
+theorem memCost_keep (frontier : Nat) : memCost frontier .keepRef = frontier := by
+  simp [memCost, Decision.cost, Decision.promoted, weight, List.foldl]
+
+theorem memCost_promote (frontier : Nat) (delta : List Atom) :
+    memCost frontier (.promote delta) = frontier + weight delta := by
+  simp [memCost, Decision.cost, Decision.promoted]
+
+/-- Minimal-memory rewrite: admissible and no larger live memory among admissible rewrites. -/
+def Rule.MinMemory (r : Rule Obs) (frontier : Nat) (x : Obs) (d : Decision) : Prop :=
+  r.Admissible x d ∧ ∀ d', r.Admissible x d' → memCost frontier d ≤ memCost frontier d'
+
+theorem minimal_implies_minMemory (r : Rule Obs) (_laws : RuleLaws r) (frontier : Nat) (x : Obs) (d : Decision)
+    (hm : r.Minimal x d) : r.MinMemory frontier x d := by
+  refine ⟨hm.1, ?_⟩
+  intro d' ha
+  have hle := hm.2 d' ha
+  simp [memCost]
+  omega
+
+theorem decide_minMemory (r : Rule Obs) (laws : RuleLaws r) (frontier : Nat) (x : Obs) :
+    r.MinMemory frontier x (decide r x) :=
+  minimal_implies_minMemory r laws frontier x (decide r x) (decide_minimal r laws x)
+
+/-! ## Rule-family instantiations
+BOOLEAN, TOPOLOGICAL, EDGE TOPOLOGICAL, MORPHOLOGY, DIMENSIONAL checks. -/
+
+abbrev BoolObs := Nat × Nat × Nat     -- (localGeom, foreignA, foreignB)
+abbrev TopoObs := Nat × Nat × Nat     -- (compId, foreignA, foreignB)
+abbrev EdgeTopoObs := Nat × Nat × Nat -- (edgeRunId, foreignA, foreignB)
+abbrev MorphObs := Nat × Nat × Nat    -- (shapeId, haloForeignA, haloForeignB)
+abbrev DimObs  := Nat × Nat × Nat     -- (markerRunId, foreignA, foreignB)
 
 structure BoolRule where
   base : Rule BoolObs
-
 structure TopoRule where
   base : Rule TopoObs
-
+structure EdgeTopoRule where
+  base : Rule EdgeTopoObs
+structure MorphRule where
+  base : Rule MorphObs
 structure DimRule where
   base : Rule DimObs
 
 theorem boolean_minimal (r : BoolRule) (laws : RuleLaws r.base) (x : BoolObs) :
     r.base.Minimal x (decide r.base x) := decide_minimal r.base laws x
+theorem boolean_minMemory (r : BoolRule) (laws : RuleLaws r.base) (frontier : Nat) (x : BoolObs) :
+    r.base.MinMemory frontier x (decide r.base x) := decide_minMemory r.base laws frontier x
 
 theorem topological_minimal (r : TopoRule) (laws : RuleLaws r.base) (x : TopoObs) :
     r.base.Minimal x (decide r.base x) := decide_minimal r.base laws x
+theorem topological_minMemory (r : TopoRule) (laws : RuleLaws r.base) (frontier : Nat) (x : TopoObs) :
+    r.base.MinMemory frontier x (decide r.base x) := decide_minMemory r.base laws frontier x
+
+theorem edge_topological_minimal (r : EdgeTopoRule) (laws : RuleLaws r.base) (x : EdgeTopoObs) :
+    r.base.Minimal x (decide r.base x) := decide_minimal r.base laws x
+theorem edge_topological_minMemory (r : EdgeTopoRule) (laws : RuleLaws r.base) (frontier : Nat) (x : EdgeTopoObs) :
+    r.base.MinMemory frontier x (decide r.base x) := decide_minMemory r.base laws frontier x
+
+theorem morphology_minimal (r : MorphRule) (laws : RuleLaws r.base) (x : MorphObs) :
+    r.base.Minimal x (decide r.base x) := decide_minimal r.base laws x
+theorem morphology_minMemory (r : MorphRule) (laws : RuleLaws r.base) (frontier : Nat) (x : MorphObs) :
+    r.base.MinMemory frontier x (decide r.base x) := decide_minMemory r.base laws frontier x
 
 theorem dimensional_minimal (r : DimRule) (laws : RuleLaws r.base) (x : DimObs) :
     r.base.Minimal x (decide r.base x) := decide_minimal r.base laws x
+theorem dimensional_minMemory (r : DimRule) (laws : RuleLaws r.base) (frontier : Nat) (x : DimObs) :
+    r.base.MinMemory frontier x (decide r.base x) := decide_minMemory r.base laws frontier x
 
 /-
 Interpretation:
-- Boolean: Obs encodes an owner/placement context; conflict atoms are foreign A/B fragments
-  that change op(A,B) on the footprint (resp_A/resp_B/or_local in Context.lean give the
-  semantic basis). I0 => keep; I1/I2 => promote only conflict atoms.
-- Topological: Obs encodes a component/edge neighborhood; conflict atoms are components/edges
-  whose DE-9IM facts change under foreign interaction (PolyTopo locality/equivariance basis).
-- Dimensional: Obs encodes a marker/run neighborhood; conflict atoms are foreign boxes within
-  halo dmax that can create/remove a violating marker (DimCheck locality/equivariance basis).
+- Boolean: Obs encodes owner/placement context; conflict atoms are foreign A/B fragments that
+  change op(A,B) on the footprint (Context.lean resp_A/resp_B/or_local basis). I0 keep, I1/I2
+  promote only conflicts.
+- Topological (polygon/DE-9IM): conflict atoms are components whose relation facts change under
+  foreign interaction (PolyTopo separation/equivariance basis).
+- Edge topological: conflict atoms are boundary-edge runs whose class changes under foreign
+  interaction (PolyTopo edge locality/equivariance basis).
+- Morphology (GROW/SIZE/halo-dependent): conflict atoms are shapes/halo-neighborhood fragments
+  within the morphological radius that change the result.
+- Dimensional: conflict atoms are foreign boxes within halo dmax creating/removing violating
+  markers (DimCheck separation/equivariance basis).
 
-The per-family soundness obligations (RuleLaws) are discharged by the existing separation/
-locality theorems plus a conflict-extractor that returns exactly the necessary witness set.
+Per-family RuleLaws are discharged by existing separation/locality/equivariance theorems plus an
+exact conflict extractor returning necessary witnesses. Memory minimality follows from cost
+minimality (memCost = frontier + promoted bytes).
 -/
 
 end HierBoolean.Minimal
