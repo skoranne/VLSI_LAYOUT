@@ -22,6 +22,7 @@
 #include "oasis_codec.hpp"
 #include "oasis_rec.hpp"
 #include "oasis_writer.hpp"
+#include "layoutdb_hier.h"
 #include "layoutdb_internal.hpp"
 #include <zlib.h>
 #include <sys/stat.h>
@@ -683,6 +684,53 @@ static void part_d(const std::string& dir) {
     ldb_close(f);
 }
 
+// ===========================================================================
+// E. declared tops.  A file may hold cells that nothing places and that are not its design: a
+//    DEF2OASIS lake keeps the LEF abstracts as <macro>$LEF.  S_TOP_CELL says which cells are
+//    the tops, and every reader that is not given a top starts from those (ldb_default_tops),
+//    in every open mode.  A geometry-only read keeps no property-string table, yet must still
+//    resolve S_TOP_CELL when its value is a reference number (strict mode).
+// ===========================================================================
+static void box_count_cb(void* ud, const char*, int layer, int, int, int64_t, int64_t, int64_t, int64_t) {
+    auto* c = static_cast<std::map<int, int>*>(ud); (*c)[layer] += 1;
+}
+static void part_e(const std::string& dir) {
+    for (int strict = 0; strict < 2; ++strict) for (int declare = 0; declare < 2; ++declare) {
+        const std::string path = dir + "/tops_" + (strict ? "strict" : "plain") + (declare ? "_declared" : "_auto") + ".oas";
+        oasis_writer::Writer w; oasis_writer::Options o; o.unit = 1000; o.strict = strict != 0; o.cblock_bytes = 1 << 16;
+        if (!w.open(path, o)) { check(false, "write " + path); continue; }
+        if (declare) w.add_top_cell("DESIGN");
+        w.begin_cell("VIEW$LEF"); w.rectangle(1, 0, 0, 0, 10, 10); w.end_cell();          // placed nowhere
+        w.begin_cell("LEAF"); w.rectangle(2, 0, 0, 0, 5, 5); w.end_cell();
+        w.begin_cell("DESIGN");
+        w.rectangle(3, 0, 100, 100, 20, 20);
+        for (int i = 0; i < 6000; ++i) {              // more property strings than a lean table keeps
+            Transform t; t.x = 1000 + 10 * i; t.y = 0; w.placement("LEAF", t);
+            w.property("S_GDS_PROPERTY", { PropValue::uint_(61), PropValue::str("inst_" + std::to_string(i)) }, true);
+        }
+        w.end_cell();
+        check(w.close(), "write " + path);
+        for (unsigned flags : { 0u, (unsigned)LDB_OPEN_GEOMETRY_ONLY, (unsigned)LDB_OPEN_PROPERTY }) {
+            char err[256] = ""; ldb_open_opts_t oo; memset(&oo, 0, sizeof oo); oo.flags = flags;
+            ldb_file_t* f = ldb_open_opts(path.c_str(), &oo, err, sizeof err);
+            const std::string what = path + " (flags " + std::to_string(flags) + ")";
+            check(f != nullptr, "open " + what + " " + err);
+            if (!f) continue;
+            const int want_tops = declare ? 1 : 2;
+            check(ldb_top_cell_count(f) == want_tops, "top cells = " + std::to_string(want_tops) + ": " + what + " (got " + std::to_string(ldb_top_cell_count(f)) + ")");
+            if (declare) { const char* t = ldb_top_cell_name(f, 0); check(t && std::string(t) == "DESIGN", "top cell is DESIGN: " + what); }
+            std::map<int, int> flat, hier;
+            ldb_iterate_boxes_flat(f, box_count_cb, &flat);
+            ldb_iterate_boxes_hier(f, "", -1, box_count_cb, &hier);
+            for (auto* m : { &flat, &hier })
+                check((*m)[3] == 1 && (*m)[2] == 6000 && (*m)[1] == (declare ? 0 : 1),
+                      std::string(m == &flat ? "flat" : "hier") + " iteration starts from the declared tops: " + what +
+                      " (layer 1/2/3: " + std::to_string((*m)[1]) + "/" + std::to_string((*m)[2]) + "/" + std::to_string((*m)[3]) + ")");
+            ldb_close(f);
+        }
+    }
+}
+
 int main(int argc, char** argv) {
     if (argc < 2) { fprintf(stderr, "usage: db_oasis_selftest OUTDIR\n"); return 2; }
     const std::string dir = argv[1];
@@ -761,6 +809,8 @@ int main(int argc, char** argv) {
     }
     printf("D. review regressions\n");
     part_d(dir);
+    printf("E. declared tops (S_TOP_CELL), geometry-only reads\n");
+    part_e(dir);
     printf("selftest: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail;
 }

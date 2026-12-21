@@ -46,9 +46,35 @@ int orient_inverse(int c) {
 }
 
 // ------------------------------------------------------------------ lexer
-// Whole file in memory (plain or gzip). Tokens: '(' ')' ';' alone, "..." with quotes and
-// escapes kept verbatim, '#' to end of line is a comment (outside quotes, at a token start).
+// Tokens: '(' ')' ';' alone, "..." with quotes and escapes kept verbatim, '#' to end of line is
+// a comment (outside quotes, at a token start).  A lexer reads either a text held in memory (LEF
+// files, single records) or a file (plain or gzip) through a sliding window: a DEF of several
+// gigabytes is never held whole.
 namespace {
+// File source of a streaming lexer: a window of the decompressed text, refilled on demand.
+struct Src {
+    gzFile g = nullptr;
+    std::vector<char> buf;
+    bool eof = false;
+    static constexpr size_t kChunk = 8u << 20;     // bytes read at a time
+    static constexpr size_t kMargin = 1u << 20;    // a token (or comment) is shorter than this
+    bool open(const std::string& path) {
+        g = gzopen(path.c_str(), "rb");
+        if (!g) return false;
+        gzbuffer(g, 1 << 20);
+        return true;
+    }
+    ~Src() { if (g) gzclose(g); }
+    // keep [p, e), append the next chunk; p and e are updated to the new window
+    void refill(const char*& p, const char*& e) {
+        const size_t keep = (size_t)(e - p);
+        if (keep && p != buf.data()) memmove(buf.data(), p, keep);
+        if (buf.size() < keep + kChunk) buf.resize(keep + kChunk);
+        const int n = gzread(g, buf.data() + keep, (unsigned)kChunk);
+        if (n <= 0) eof = true;
+        p = buf.data(); e = buf.data() + keep + (n > 0 ? (size_t)n : 0);
+    }
+};
 bool read_all(const std::string& path, std::string& out) {
     gzFile g = gzopen(path.c_str(), "rb");
     if (!g) return false;
@@ -67,16 +93,45 @@ bool read_all(const std::string& path, std::string& out) {
 struct Lexer {
     const char* p; const char* e;
     std::vector<std::string> pend;
+    Src* src = nullptr;
     explicit Lexer(const std::string& s) : p(s.data()), e(s.data() + s.size()) {}
+    explicit Lexer(Src& sr) : p(nullptr), e(nullptr), src(&sr) { src->refill(p, e); }
+    // streaming: at least kMargin bytes ahead, or the rest of the file
+    void fill() { while (src && !src->eof && (size_t)(e - p) < Src::kMargin) src->refill(p, e); }
+    // Skip the rest of a record or statement: up to and including the next ';' outside quotes
+    // and comments.  Same token rules as next(), without building tokens.  false at end of file.
+    bool skip_stmt() {
+        while (!pend.empty()) { const bool semi = pend.back() == ";"; pend.pop_back(); if (semi) return true; }
+        bool at_start = true;      // a '#' starts a comment only at a token start
+        for (;;) {
+            fill();
+            if (p >= e) return false;
+            const char* stop = src ? p + std::min<size_t>((size_t)(e - p), Src::kMargin / 2) : e;
+            while (p < stop) {
+                const char c = *p;
+                if (c == ';') { ++p; return true; }
+                if (c == '"') {
+                    ++p;
+                    while (p < e) { const char d = *p++; if (d == '\\' && p < e) { ++p; continue; } if (d == '"') break; }
+                    at_start = false; continue;
+                }
+                if (c == '#' && at_start) { while (p < e && *p != '\n') ++p; continue; }
+                at_start = isspace((unsigned char)c) || c == '(' || c == ')';
+                ++p;
+            }
+        }
+    }
     bool next(std::string& t) {
         if (!pend.empty()) { t.swap(pend.back()); pend.pop_back(); return true; }
         t.clear();
+        fill();
         for (;;) {
             while (p < e && isspace((unsigned char)*p)) ++p;
-            if (p >= e) return false;
+            if (p >= e) { if (src && !src->eof) { fill(); continue; } return false; }
             if (*p == '#') { while (p < e && *p != '\n') ++p; continue; }
             break;
         }
+        fill();                    // the token itself lies inside the window
         char c = *p;
         if (c == '(' || c == ')' || c == ';') { t.push_back(c); ++p; return true; }
         if (c == '"') {
@@ -383,10 +438,11 @@ bool read_stmt(Lexer& lx, const std::string& first, Tokens& r) {
 }
 } // namespace
 
-bool parse_def(const std::string& path, DefFile& d, std::string& err) {
-    std::string buf;
-    if (!read_all(path, buf)) { err = "cannot open DEF " + path; return false; }
-    Lexer lx(buf);
+bool scan_def(const std::string& path, DefFile& d, const DefScan& sc, std::string& err) {
+    Src src;
+    if (!src.open(path)) { err = "cannot open DEF " + path; return false; }
+    Lexer lx(src);
+    size_t n_comp = 0, n_pin = 0, n_net = 0;
     static const std::set<std::string> generic = {"VIAS", "REGIONS", "GROUPS", "SCANCHAINS", "NONDEFAULTRULES", "STYLES",
                                                   "PINPROPERTIES", "BLOCKAGES", "FILLS", "SLOTS", "PROPERTYDEFINITIONS"};
     std::string t;
@@ -396,14 +452,21 @@ bool parse_def(const std::string& path, DefFile& d, std::string& err) {
             DefItem it; it.kind = DefItem::SECTION; it.sec = t;
             read_stmt(lx, t, r); it.header = join(r);
             const bool special = (t == "SPECIALNETS");
-            it.first = (t == "COMPONENTS") ? (int)d.comps.size() : (t == "PINS") ? (int)d.pins.size() : (int)d.nets.size();
+            const int kind = (t == "COMPONENTS") ? 0 : (t == "PINS") ? 1 : 2;
+            it.first = (int)(kind == 0 ? n_comp : kind == 1 ? n_pin : n_net);
+            const bool want = kind == 0 ? (bool)sc.comp : kind == 1 ? (bool)sc.pin : (bool)sc.net;
             while (lx.next(t)) {
                 if (t == "END") { lx.next(t); break; }
                 if (t != "-") { d.warnings.push_back(it.sec + ": stray token " + t); continue; }
-                read_record(lx, t, r);
-                if (it.sec == "COMPONENTS") { Comp c; parse_comp(r, c, d); d.comps.push_back(std::move(c)); }
-                else if (it.sec == "PINS") { Pin p; parse_pin(r, p, d); d.pins.push_back(std::move(p)); }
-                else { Net n; n.special = special; parse_net(r, n, d); d.nets.push_back(std::move(n)); }
+                if (!want) {      // not asked for: counted, not built
+                    if (!lx.skip_stmt()) break;
+                } else {
+                    read_record(lx, t, r);
+                    if (kind == 0) { Comp c; parse_comp(r, c, d); sc.comp(c, n_comp); }
+                    else if (kind == 1) { Pin p; parse_pin(r, p, d); sc.pin(p, n_pin); }
+                    else { Net n; n.special = special; parse_net(r, n, d); sc.net(n, n_net); }
+                }
+                ++(kind == 0 ? n_comp : kind == 1 ? n_pin : n_net);
                 ++it.count;
             }
             d.items.push_back(std::move(it));
@@ -440,7 +503,16 @@ bool parse_def(const std::string& path, DefFile& d, std::string& err) {
         d.items.push_back(std::move(it));
     }
     if (d.units <= 0) d.units = 100;   // DEF default when UNITS is absent
+    d.n_comps = n_comp; d.n_pins = n_pin; d.n_nets = n_net;
     return true;
+}
+
+bool parse_def(const std::string& path, DefFile& d, std::string& err) {
+    DefScan sc;
+    sc.comp = [&](Comp& c, size_t) { d.comps.push_back(std::move(c)); };
+    sc.pin = [&](Pin& p, size_t) { d.pins.push_back(std::move(p)); };
+    sc.net = [&](Net& n, size_t) { d.nets.push_back(std::move(n)); };
+    return scan_def(path, d, sc, err);
 }
 
 static Tokens record_tokens(const std::string& text) {

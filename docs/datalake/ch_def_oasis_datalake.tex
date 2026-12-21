@@ -505,6 +505,37 @@ It also checks the negative-\texttt{ORIGIN} macro in all eight orientations
 All checks pass: 27 without \texttt{MAGPARSER=}, 29 with it.
 
 % ----------------------------------------------------------------------------
+\section{Large Designs}
+\label{sec:dl-large}
+
+The model of a DEF costs about 1.6\,kB per component and net, so a design of 35 million of each
+would need some 70\,GB. \texttt{db\_def2oasis} therefore converts in several scans of the file
+(\texttt{ldm::scan\_def}, a lexer over a sliding window of the plain or gzipped text) unless
+\texttt{--rewrite-def} or \texttt{--check-connectivity} needs the model: the first scan keeps the
+statements, generic sections, pins, unplaced components and the masters and vias in use; the net
+headers, the placements and the wires are each written from a further scan. The output is
+byte-identical to the in-memory conversion. On \texttt{tiled\_35m} (35{,}748{,}788 components,
+35{,}644{,}132 nets, 7.2\,GB of DEF text) the conversion takes 530\,s and 11.6\,GB and writes a
+1.19\,GB lake (CBLOCK, strict).
+
+\paragraph{Zero-length wires.} A DEF wire \texttt{( x y ) ( x y )} has no centre line, and an
+OASIS point list may not be empty. Schema~3 writes its footprint as a rectangle flagged
+\texttt{POINT} (the point is in the record's extra values); schema~2 wrote an invalid PATH that
+KLayout rejects and that came back from \texttt{db\_oasis2def} without the wire.
+
+\paragraph{What a reader flattens.} The lake declares its design cell with the standard property
+\texttt{S\_TOP\_CELL}. The \texttt{<macro>\$LEF} abstracts are placed nowhere, so a reader that
+flattens ``every unreferenced cell'' piles them up at the origin, on the wire layers. All readers
+of the library now start from the declared tops (\texttt{ldb\_default\_tops}): MAGPARSER loads the
+design, and nothing else. A geometry-only open keeps neither properties nor the property-string
+table (70 million strings here). MAGPARSER loads the 35M lake in under a minute and runs eight
+Booleans on its two 35-million-box wire layers in 83\,s at 15\,GB.
+
+\paragraph{What does not scale.} \texttt{db\_oasis2def}, \texttt{db\_netxcheck} and the automatic
+cross-check after \texttt{CONNECT} read every property: about 9\,GB per million components and
+nets. Run them on a slice of the DEF, and set \texttt{var netxcheck 0} for the full design.
+
+% ----------------------------------------------------------------------------
 \section{Limitations}
 \label{sec:dl-limits}
 

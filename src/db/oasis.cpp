@@ -47,6 +47,7 @@ static int parse_oasis_impl(LdbFile* f, ldb_box_cb stream_cb, void* stream_ud) {
     ps.low_memory_threshold = f->large_cell_box_threshold;
     if (f->open_flags & LDB_OPEN_GEOMETRY_ONLY) {
         ps.geometry_only = true; ps.want_props = false; ps.keep_polys = false; ps.keep_texts = false;
+        ps.propstrings.lean = true;
     }
     const db::CblockBackend backend = db::cblock_backend_from_env();
     std::unique_ptr<CblockSource> source;

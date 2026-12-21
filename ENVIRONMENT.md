@@ -45,6 +45,23 @@ cd /home/skoranne/GITHUB/VLSI_LAYOUT/src
 ./db/db_def2oasis ... --no-strict
 ```
 
+Large DEFs (tiled_35m: 35.7M components, 35.6M nets, 7.2 GB of text, 678 MB gz):
+- `db_def2oasis` scans the DEF several times instead of holding it (unless `--rewrite-def`,
+  `--check-connectivity` or `DEF2OASIS_INMEM=1` is given): 530 s, 11.6 GB peak, 1.19 GB OASIS
+  (CBLOCK + strict). In memory the same conversion needs about 70 GB. `DEF2OASIS_MEM=1` prints the
+  resident size per stage.
+- MAGPARSER loads that lake in under a minute and runs eight Booleans on the two 35M-box wire
+  layers in 83 s, 15 GB peak: `decl design lk = lake.oas`, layers `lk:L68_D20` (met1), `lk:L69_D20`
+  (met2), `lk:L67_D20` (li1 rails). It flattens the design cell only (the file's `S_TOP_CELL`),
+  not the unplaced `<macro>$LEF` abstracts.
+- Without `--cells` the placed masters are empty, so the design is geometry-flat and the
+  hierarchical operations fall back to the flat path by themselves (an `INFO` line says so).
+- Set `var netxcheck 0` before `CONNECT` on a lake of this size: the automatic property
+  cross-check (and `db_netxcheck`, `db_oasis2def`) reads every property and needs about 9 GB per
+  million components + nets. Check those on a slice of the DEF.
+- Lakes written before schema 3 (db_def2oasis 2.0) lose zero-length wires `( x y ) ( x y )` and
+  are rejected by KLayout ("Invalid point list: length is zero"): convert again.
+
 Notes:
 - `--cblock-mb 0` disables CBLOCK compression; default is 4 (MiB). `--no-strict` disables STRICT table mode. Both increase file size a lot (plain+no-strict can be ~10GB vs ~250MB cblock+strict for a 35M-instance design).
 - Inspect/validate: `./db/db_oasinfo <file.oas>`; extent: `./db/db_extent <file.oas>`.

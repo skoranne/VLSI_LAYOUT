@@ -28,6 +28,7 @@
 #include <set>
 #include <sstream>
 #include <unordered_map>
+#include <unordered_set>
 
 using namespace ldm;
 using dos::LD;
@@ -59,6 +60,13 @@ void wfprop(oasis_writer::Writer& w, const std::string& n, const PV& v) { w.file
 std::string basename_of(const std::string& p) { size_t s = p.find_last_of('/'); return s == std::string::npos ? p : p.substr(s + 1); }
 
 double now_s() { return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
+// resident set size in MB (Linux; 0 elsewhere).  DEF2OASIS_MEM=1 prints it at the stage boundaries.
+double rss_mb() {
+    FILE* f = fopen("/proc/self/statm", "r"); if (!f) return 0;
+    long a = 0, b = 0; int n = fscanf(f, "%ld %ld", &a, &b); fclose(f);
+    return n == 2 ? (double)b * 4096.0 / 1048576.0 : 0;
+}
+void mem_note(const char* what) { if (getenv("DEF2OASIS_MEM")) fprintf(stderr, "[def2oasis] %-28s rss %.0f MB\n", what, rss_mb()); }
 
 // ------------------------------------------------------------------ context
 struct Ctx {
@@ -171,6 +179,14 @@ bool seg_records(Ctx& cx, const Net& n, const WireSeg& s, std::vector<Rec>& out)
                 if (e.star_x) r.flags |= dos::F_STARX;
                 if (e.star_y) r.flags |= dos::F_STARY;
                 if (e.mask >= 0) { r.flags |= dos::F_MASK; r.extra.push_back(e.mask); }
+                if (loc.x == e.x && loc.y == e.y) {
+                    // a wire of zero length (a routing point).  An OASIS point list may not be empty
+                    // (KLayout: "Invalid point list: length is zero"), so the footprint goes out as
+                    // a rectangle, flagged, with the point itself in the extra values
+                    r.kind = 2; r.flags |= dos::F_POINT;
+                    r.pts = {{e.x - r.e0, e.y - r.hw}, {e.x + r.e1, e.y + r.hw}};
+                    r.extra.push_back(e.x); r.extra.push_back(e.y);
+                }
                 out.push_back(std::move(r));
             }
             loc = {e.x, e.y}; loc_idx = (int)i; have_loc = true;
@@ -287,25 +303,51 @@ int main(int argc, char** argv) {
     Ctx cx;
     std::string err;
     for (auto& l : lefs) if (!parse_lef(l, cx.lef, err)) { fprintf(stderr, "ERROR %s\n", err.c_str()); return 2; }
-    if (!parse_def(pos[0], cx.def, err)) { fprintf(stderr, "ERROR %s\n", err.c_str()); return 2; }
-    // def2oasis emits OASIS (not DEF text roundtrip): drop raw clause/item text to cut peak memory.
-    for (auto& c : cx.def.comps) { std::vector<std::string>().swap(c.items); c.name.shrink_to_fit(); c.macro.shrink_to_fit(); }
-    for (auto& p : cx.def.pins)  { std::vector<std::string>().swap(p.items); p.name.shrink_to_fit(); p.net.shrink_to_fit();
-        for (auto& pr : p.ports) { for (auto& sh : pr.shapes) { sh.name.shrink_to_fit(); std::string().swap(sh.mods); } } }
-    for (auto& n : cx.def.nets)  { std::vector<std::string>().swap(n.items); std::vector<std::string>().swap(n.conns); n.name.shrink_to_fit();
-        for (auto& s : n.segs) { s.status.shrink_to_fit(); s.shield_net.shrink_to_fit(); s.layer.shrink_to_fit(); s.shape.shrink_to_fit(); s.taper.shrink_to_fit(); s.gvia.shrink_to_fit();
-            for (auto& e : s.el) { e.via.shrink_to_fit(); } s.el.shrink_to_fit(); } n.segs.shrink_to_fit(); }
-    for (auto& it : cx.def.items) { std::string().swap(it.text); std::string().swap(it.header); std::vector<std::string>().swap(it.recs); }
-    { std::vector<ldm::DefItem> tmp; cx.def.items.swap(tmp); }
-    // LEF raw texts not needed after macro/via/layer maps are built
-    for (auto& kv : cx.lef.macros) { auto& m = kv.second; for (auto& it : m.items) { std::string().swap(it.text); std::string().swap(it.header); std::vector<std::string>().swap(it.recs);} std::vector<ldm::LefItem>().swap(m.items); }
-    for (auto& kv : cx.lef.vias) { auto& v = kv.second; std::vector<std::string>().swap(v.items); }
-    for (auto& it : cx.lef.items) { std::string().swap(it.text); std::string().swap(it.header); std::vector<std::string>().swap(it.recs);} { std::vector<ldm::LefItem> t; cx.lef.items.swap(t); }
+    // The whole DEF model in memory costs about 1.6 kB per component + net (55 GB for 35M of each).
+    // Unless an option needs the model (--rewrite-def, --check-connectivity), the DEF is therefore
+    // converted in several scans: this first one keeps the statements, the generic sections, the
+    // pins, the components without a location, and what the components and nets refer to; the
+    // records themselves are visited again when they are written.  The output is byte-identical
+    // to the in-memory conversion (DEF2OASIS_INMEM=1 forces that one).
+    const bool stream = rewrite_def.empty() && !check_conn && !getenv("DEF2OASIS_INMEM");
+    std::vector<std::string> macro_order;                 // component masters, in order of first use
+    std::set<std::string> used_vias;
+    std::vector<std::pair<size_t, Comp>> unplaced;        // streaming: components without a location
+    if (!stream) {
+        if (!parse_def(pos[0], cx.def, err)) { fprintf(stderr, "ERROR %s\n", err.c_str()); return 2; }
+    } else {
+        std::unordered_set<std::string> seen;
+        DefScan sc;
+        sc.comp = [&](Comp& c, size_t ci) {
+            if (seen.insert(c.macro).second) macro_order.push_back(c.macro);
+            if (!c.has_loc) unplaced.push_back({ci, c});
+        };
+        sc.pin = [&](Pin& p, size_t) { cx.def.pins.push_back(std::move(p)); };
+        sc.net = [&](Net& n, size_t) {
+            for (auto& s : n.segs) { if (s.geo == 3) used_vias.insert(s.gvia); for (auto& e : s.el) if (e.k == EK::VIA) used_vias.insert(e.via); }
+        };
+        if (!scan_def(pos[0], cx.def, sc, err)) { fprintf(stderr, "ERROR %s\n", err.c_str()); return 2; }
+    }
+    const size_t n_comps_all = cx.def.n_comps, n_nets_all = cx.def.n_nets;
+    // every component / net record, in file order: from memory, or by another scan of the file
+    auto each_comp = [&](const std::function<void(const Comp&, size_t)>& fn) {
+        if (!stream) { for (size_t i = 0; i < cx.def.comps.size(); ++i) fn(cx.def.comps[i], i); return; }
+        DefFile tmp; DefScan sc; std::string e;
+        sc.comp = [&](Comp& c, size_t i) { fn(c, i); };
+        if (!scan_def(pos[0], tmp, sc, e)) { fprintf(stderr, "ERROR %s\n", e.c_str()); exit(2); }
+    };
+    auto each_net = [&](const std::function<void(const Net&, size_t)>& fn) {
+        if (!stream) { for (size_t i = 0; i < cx.def.nets.size(); ++i) fn(cx.def.nets[i], i); return; }
+        DefFile tmp; DefScan sc; std::string e;
+        sc.net = [&](Net& n, size_t i) { fn(n, i); };
+        if (!scan_def(pos[0], tmp, sc, e)) { fprintf(stderr, "ERROR %s\n", e.c_str()); exit(2); }
+    };
     for (auto& w : cx.def.warnings) cx.w(w);
     cx.units = cx.def.units;
     const double t_parse = now_s();
+    mem_note("after parse");
     printf("DEF %s: design %s, units %" PRId64 ", %zu components, %zu pins, %zu nets; LEF: %zu layers, %zu vias, %zu macros (%.2fs)\n",
-           pos[0].c_str(), cx.def.design.c_str(), cx.units, cx.def.comps.size(), cx.def.pins.size(), cx.def.nets.size(),
+           pos[0].c_str(), cx.def.design.c_str(), cx.units, n_comps_all, cx.def.pins.size(), n_nets_all,
            cx.lef.layers.size(), cx.lef.vias.size(), cx.lef.macros.size(), t_parse - t0);
     if (!rewrite_def.empty()) { if (!write_def(cx.def, rewrite_def, err)) { fprintf(stderr, "ERROR %s\n", err.c_str()); return 2; } }
     if (!rewrite_lef.empty())
@@ -345,7 +387,6 @@ int main(int argc, char** argv) {
     }
 
     // ---- which vias / macros are used
-    std::set<std::string> used_vias;
     for (auto& n : cx.def.nets) for (auto& s : n.segs) { if (s.geo == 3) used_vias.insert(s.gvia); for (auto& e : s.el) if (e.k == EK::VIA) used_vias.insert(e.via); }
     for (auto& p : cx.def.pins) for (auto& pp : p.ports) for (auto& sh : pp.shapes) if (sh.kind == 2) used_vias.insert(sh.name);
 
@@ -380,6 +421,7 @@ int main(int argc, char** argv) {
         missing.insert(name);
     };
     for (auto& c : cx.def.comps) want(c.macro);
+    for (auto& m : macro_order) want(m);
     for (auto& m : missing) if (!cx.lef.macros.count(m)) cx.w("component master " + m + " neither in --cells nor in LEF (empty cell)");
         else cx.w("component master " + m + " not in --cells: written as an empty cell (LEF abstract in " + m + "$LEF)");
 
@@ -390,7 +432,7 @@ int main(int argc, char** argv) {
     if (!w.open(pos[1], opt)) { fprintf(stderr, "ERROR %s\n", w.error().c_str()); return 2; }
     w.add_top_cell(cx.def.design);
     wfprop(w, dos::P_GLOBAL, {U(dos::kSchemaVersion), S(dos::kWriterName), S(dos::kWriterVersion), S(cx.def.design),
-                              U((uint64_t)cx.units), U(cx.def.nets.size()), U(cx.def.comps.size()), U(cx.def.pins.size())});
+                              U((uint64_t)cx.units), U(n_nets_all), U(n_comps_all), U(cx.def.pins.size())});
     wfprop(w, dos::P_SCHEMA, {U(dos::kSchemaVersion), S("DEF2OASIS")});
     wfprop(w, "LEFDEF_LAYERMAP", {S(cx.map.text)});
     for (size_t f = 0; f < cx.lef.files.size(); ++f) {
@@ -470,17 +512,10 @@ int main(int argc, char** argv) {
 
     // ---- top cell
     // pre-pass: which segments need the text fallback
-    std::vector<std::vector<char>> seg_ok(cx.def.nets.size());
+    mem_note("before segment records");
     std::vector<Rec> recs;
     size_t n_fallback = 0;
-    for (size_t ni = 0; ni < cx.def.nets.size(); ++ni) {
-        const Net& n = cx.def.nets[ni];
-        seg_ok[ni].assign(n.segs.size(), 0);
-        for (size_t si = 0; si < n.segs.size(); ++si) {
-            seg_ok[ni][si] = seg_records(cx, n, n.segs[si], recs) ? 1 : 0;
-            if (!seg_ok[ni][si]) ++n_fallback;
-        }
-    }
+    mem_note("before top cell");
     w.begin_cell(cx.def.design);
     // DEF items
     for (size_t i = 0; i < cx.def.items.size(); ++i) {
@@ -491,8 +526,7 @@ int main(int argc, char** argv) {
         for (size_t r = 0; r < it.recs.size(); ++r) wprop(w, dos::P_DEF_ITEM, {U(i), S("REC"), S(it.sec), U(r), S(it.recs[r])});
     }
     // net headers
-    for (size_t ni = 0; ni < cx.def.nets.size(); ++ni) {
-        const Net& n = cx.def.nets[ni];
+    each_net([&](const Net& n, size_t ni) {
         PV v{U(ni), S(n.name), U(n.special ? 1 : 0), U(n.conns.size())};
         for (auto& c : n.conns) v.push_back(S(c));
         size_t seg = 0;
@@ -501,12 +535,12 @@ int main(int argc, char** argv) {
             v.push_back(S("@R"));
             size_t cl = seg < n.segs.size() ? (size_t)n.segs[seg].clause : 0;
             while (seg < n.segs.size() && (size_t)n.segs[seg].clause == cl) {
-                if (!seg_ok[ni][seg]) v.push_back(S("@SEG " + std::to_string(seg) + " " + routing_text(n, seg, 1)));
+                if (!seg_records(cx, n, n.segs[seg], recs)) v.push_back(S("@SEG " + std::to_string(seg) + " " + routing_text(n, seg, 1)));
                 ++seg;
             }
         }
         wprop(w, dos::P_NETREC, v);
-    }
+    });
     // pin headers
     for (size_t pi = 0; pi < cx.def.pins.size(); ++pi) {
         const Pin& p = cx.def.pins[pi];
@@ -530,14 +564,16 @@ int main(int argc, char** argv) {
         }
         wprop(w, dos::P_PINREC, v);
     }
+    mem_note("after net/pin headers");
     // components without a location
-    for (size_t ci = 0; ci < cx.def.comps.size(); ++ci) {
-        const Comp& c = cx.def.comps[ci];
-        if (c.has_loc) continue;
+    auto comprec = [&](const Comp& c, size_t ci) {
+        if (c.has_loc) return;
         PV v{U(ci), S(c.name), S(c.macro)};
         for (auto& it : c.items) v.push_back(S(it == "@PLACE" ? "+ " + c.status : it));
         wprop(w, dos::P_COMPREC, v);
-    }
+    };
+    for (size_t ci = 0; ci < cx.def.comps.size(); ++ci) comprec(cx.def.comps[ci], ci);
+    for (auto& u : unplaced) comprec(u.second, u.first);
 
     // die area (derived)
     if (cx.def.has_die) {
@@ -577,9 +613,8 @@ int main(int argc, char** argv) {
         t.angle = 90.0 * (c.orient & 3); t.mirror = c.orient >= 4;
     };
     size_t n_place = 0;
-    for (size_t ci = 0; ci < cx.def.comps.size(); ++ci) {
-        const Comp& c = cx.def.comps[ci];
-        if (!c.has_loc) continue;
+    each_comp([&](const Comp& c, size_t ci) {
+        if (!c.has_loc) return;
         Transform t;
         comp_transform(c, t);
         w.placement(c.macro, t);
@@ -588,8 +623,9 @@ int main(int argc, char** argv) {
         for (auto& it : c.items) v.push_back(S(it == "@PLACE" ? "@PLACE " + c.status : it));
         wprop(w, dos::P_COMP, v);
         ++n_place;
-    }
+    });
 
+    mem_note("after components");
     // pins
     size_t n_pin_shapes = 0, n_labels = 0;
     for (size_t pi = 0; pi < cx.def.pins.size(); ++pi) {
@@ -639,12 +675,11 @@ int main(int argc, char** argv) {
 
     // nets
     size_t n_paths = 0, n_vias = 0, n_rects = 0, n_polys = 0;
-    for (size_t ni = 0; ni < cx.def.nets.size(); ++ni) {
-        const Net& n = cx.def.nets[ni];
+    each_net([&](const Net& n, size_t ni) {
         for (size_t si = 0; si < n.segs.size(); ++si) {
             const WireSeg& s = n.segs[si];
-            seg_records(cx, n, s, recs);
-            const bool ok = seg_ok[ni][si];
+            const bool ok = seg_records(cx, n, s, recs);
+            if (!ok) ++n_fallback;
             bool first = true;
             const std::string purpose = n.special ? "SPNET" : "NET";
             for (auto& r : recs) {
@@ -692,9 +727,11 @@ int main(int argc, char** argv) {
                 }
             }
         }
-    }
+    });
+    mem_note("after wires");
     w.end_cell();
     if (!w.close()) { fprintf(stderr, "ERROR writing %s: %s\n", pos[1].c_str(), w.error().c_str()); return 2; }
+    mem_note("after close");
     const double t_write = now_s();
     printf("OASIS %s: %zu library cells, %zu missing, %zu via cells, %zu LEF abstracts; top: %zu placements, %zu pin shapes, %zu labels,\n"
            "  %zu paths, %zu vias, %zu rects, %zu polygons, %zu segments as text; %" PRIu64 " bytes (%.2fs)\n",

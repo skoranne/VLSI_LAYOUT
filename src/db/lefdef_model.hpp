@@ -17,6 +17,7 @@
 #pragma once
 #include <cstdint>
 #include <map>
+#include <functional>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -128,9 +129,23 @@ struct DefFile {
     int64_t units = 0;                // UNITS DISTANCE MICRONS
     bool has_die = false; std::vector<Pt> die;   // DIEAREA (2 points = rect)
     std::vector<std::string> warnings;
+    size_t n_comps = 0, n_pins = 0, n_nets = 0;  // records seen by the last parse / scan
 };
 
 bool parse_def(const std::string& path, DefFile& d, std::string& err);
+// One pass over a DEF (plain or gzip), read through a sliding window: the file is never held
+// whole.  Statements and generic sections go to d.items as in parse_def.  The records of the
+// modelled sections go to the callbacks, with their index in file order (nets: NETS and
+// SPECIALNETS together), and are not stored; a section whose callback is empty is skipped
+// without building its records (they are still counted: d.n_comps / n_pins / n_nets, and
+// DefItem::first / count).  parse_def is scan_def with callbacks that store everything.
+// A DEF too large for memory is processed in several scans (db_def2oasis).
+struct DefScan {
+    std::function<void(Comp&, size_t)> comp;
+    std::function<void(Pin&, size_t)> pin;
+    std::function<void(Net&, size_t)> net;
+};
+bool scan_def(const std::string& path, DefFile& d, const DefScan& sc, std::string& err);
 bool write_def(const DefFile& d, const std::string& path, std::string& err);
 
 // ------------------------------------------------------------------ LEF

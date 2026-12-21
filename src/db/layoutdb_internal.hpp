@@ -1,6 +1,7 @@
 #pragma once
 #include "layoutdb.h"
 #include <string>
+#include <unordered_set>
 #include <vector>
 #include <unordered_map>
 #include <map>
@@ -115,6 +116,11 @@ struct LdbFile {
     // lossless write-back reads them from there instead of a heap copy of the whole file.
     bool oasis_raw_from_map = false;
     std::vector<LdbProperty> file_properties;
+    // OASIS standard property S_TOP_CELL (file level): the cells the file declares as its tops.
+    // Filled in every open mode.  A DEF2OASIS data lake declares its design cell and also holds
+    // unplaced library views (<macro>$LEF): those are roots of the cell graph, not of the design.
+    std::vector<std::string> declared_tops;
+    std::string path;           // as given to ldb_open (key of ldb_note_geometry_flat)
     std::string error;
     size_t mem_bytes_extra = 0;
     std::vector<LdbFile*> external_libs; // non-owning; resolved most-recent-first for missing/stub cells
@@ -180,4 +186,28 @@ static inline void ldb_extent_merge(ldb_extent_t& dst, const ldb_extent_t& src) 
     if (!dst.valid) { dst = src; return; }
     dst.xmin = std::min(dst.xmin, src.xmin); dst.ymin = std::min(dst.ymin, src.ymin);
     dst.xmax = std::max(dst.xmax, src.xmax); dst.ymax = std::max(dst.ymax, src.ymax);
+}
+
+// "Geometry-flat": below its tops the file places no cell that holds a box (a flat file, or a
+// DEF2OASIS lake converted without --cells, whose placed masters are empty).  The hierarchical
+// engines have nothing to share there, so the MAGPARSER hook leaves such operands to the flat
+// path.  The loader records the answer per path when it flattens the file; -1 = not recorded.
+bool ldb_geometry_is_flat(struct LdbFile* f);
+void ldb_note_geometry_flat(const std::string& path, bool flat);
+int ldb_known_geometry_flat(const std::string& path);
+
+// The cells a flatten / iteration / hierarchical operation starts from when the caller names no
+// top: the tops the file declares (S_TOP_CELL) if it declares any that exist, else every cell no
+// other cell places, in file order, else (all cells in cycles) every cell.  One rule for the
+// loader (ldb_flat_plan_create, ldb_iterate_boxes_hier, ldb_iterate_boxes_flat), the extent and
+// top-cell queries, and the hierarchical engines.
+inline std::vector<std::string> ldb_default_tops(const LdbFile* f) {
+    std::vector<std::string> tops;
+    for (auto& t : f->declared_tops) if (f->cell_index.count(t)) tops.push_back(t);
+    if (!tops.empty()) return tops;
+    std::unordered_set<std::string> placed;
+    for (auto& c : f->cells) { for (auto& r : c.refs) placed.insert(r); for (auto& in : c.instances) placed.insert(in.ref_name); }
+    for (auto& c : f->cells) if (!placed.count(c.name)) tops.push_back(c.name);
+    if (tops.empty()) for (auto& c : f->cells) tops.push_back(c.name);
+    return tops;
 }

@@ -1,4 +1,5 @@
 #include "layoutdb_internal.hpp"
+#include <mutex>
 #include "ldb_guard.hpp"
 #include "layoutdb_hier.h"
 #include "flat_xform.hpp"
@@ -216,26 +217,56 @@ static void report_approx(const char* who, int64_t approx){
                 who, (long long)approx);
 }
 
+// ---------------------------------------------------------------- geometry-flat files
+bool ldb_geometry_is_flat(LdbFile* f){
+    if(!f) return true;
+    std::unordered_map<std::string,char> has;      // the subtree of the cell holds a box
+    std::function<bool(const std::string&, int)> geo=[&](const std::string& name, int depth)->bool{
+        auto m=has.find(name); if(m!=has.end()) return m->second;
+        if(depth>256) return true;                 // a cycle or absurd depth: do not call it flat
+        has[name]=0;
+        LdbCell* c=ldb_find_cell_with_libs(f, name);
+        if(!c) return false;
+        bool r=!c->boxes.empty() || !c->boxes_compact.empty() || c->boxes_on_disk || !c->polys.empty();
+        for(auto& in: c->instances){ if(r) break; r = geo(in.ref_name, depth+1); }
+        return has[name]=r;
+    };
+    for(auto& t: ldb_default_tops(f)){
+        LdbCell* c=ldb_find_cell_with_libs(f, t);
+        if(!c) continue;
+        for(auto& in: c->instances) if(geo(in.ref_name, 1)) return false;
+    }
+    return true;
+}
+namespace { std::mutex g_flat_mu; std::unordered_map<std::string,bool> g_flat; }
+void ldb_note_geometry_flat(const std::string& path, bool flat){
+    if(path.empty()) return;
+    std::lock_guard<std::mutex> lk(g_flat_mu); g_flat[path]=flat;
+}
+int ldb_known_geometry_flat(const std::string& path){
+    std::lock_guard<std::mutex> lk(g_flat_mu);
+    auto it=g_flat.find(path); return it==g_flat.end()? -1 : (it->second? 1 : 0);
+}
+
 extern "C" int ldb_iterate_boxes_hier(ldb_file_t* fh, const char* top_cell, int max_depth, ldb_box_cb cb, void* ud){ LDB_API_TRY
     auto* f=(LdbFile*)fh; if(!f||!cb) return -1;
     if(f->cells_consumed){ ldb_set_last_error("ldb_iterate_boxes_hier: model consumed by ldb_flat_plan_create"); return -1; }
     std::string top = (top_cell && top_cell[0]) ? std::string(top_cell) : std::string();
     ldbflat::Affine idtr; int64_t approx = 0;
     std::vector<const LdbCell*> visiting;
+    if(top.empty()) ldb_note_geometry_flat(f->path, ldb_geometry_is_flat(f));
     if(!top.empty()){
         ldb_check_flat_work(f, ldb_find_cell_with_libs(f, top), "ldb_iterate_boxes_hier");
         hier_iter_cell(f, ldb_find_cell_with_libs(f, top), top, idtr, 0, max_depth, cb, ud, visiting, approx);
         report_approx("ldb_iterate_boxes_hier", approx);
         return 0;
     }
-    // auto-detect tops: indegree 0
-    std::map<std::string,int> indeg;
-    for(auto& c: f->cells){ indeg[c.name]; for(auto& r: c.refs) indeg[r]++; for(auto& ins: c.instances) indeg[ins.ref_name]++; }
-    bool any=false;
-    for(auto& c: f->cells){
-        if(indeg[c.name]==0){ any=true; visiting.clear(); ldb_check_flat_work(f, ldb_find_cell_with_libs(f, c.name), "ldb_iterate_boxes_hier"); hier_iter_cell(f, ldb_find_cell_with_libs(f, c.name), c.name, idtr, 0, max_depth, cb, ud, visiting, approx); }
+    // no top named: the file's declared tops (S_TOP_CELL), else every cell of indegree 0
+    for(auto& t: ldb_default_tops(f)){
+        visiting.clear();
+        ldb_check_flat_work(f, ldb_find_cell_with_libs(f, t), "ldb_iterate_boxes_hier");
+        hier_iter_cell(f, ldb_find_cell_with_libs(f, t), t, idtr, 0, max_depth, cb, ud, visiting, approx);
     }
-    if(!any){ for(auto& c: f->cells){ visiting.clear(); ldb_check_flat_work(f, ldb_find_cell_with_libs(f, c.name), "ldb_iterate_boxes_hier"); hier_iter_cell(f, ldb_find_cell_with_libs(f, c.name), c.name, idtr, 0, max_depth, cb, ud, visiting, approx); } }
     report_approx("ldb_iterate_boxes_hier", approx);
     return 0;
  LDB_API_CATCH(-1) }
@@ -261,11 +292,7 @@ extern "C" int ldb_extent_whole_hier(ldb_file_t* fh, const char* top_cell, ldb_e
     if(!top.empty()){
         compute_one(top);
     } else {
-        std::map<std::string,int> indeg;
-        for(auto& c: f->cells){ indeg[c.name]; for(auto& r: c.refs) indeg[r]++; for(auto& ins: c.instances) indeg[ins.ref_name]++; }
-        bool any=false;
-        for(auto& c: f->cells){ if(indeg[c.name]==0){ any=true; compute_one(c.name); } }
-        if(!any){ for(auto& c: f->cells) compute_one(c.name); }
+        for(auto& t: ldb_default_tops(f)) compute_one(t);
     }
     if(result.valid){ *out = result; return 0; }
     // fallback to box iteration if memoized extent unavailable
@@ -276,20 +303,15 @@ extern "C" int ldb_extent_whole_hier(ldb_file_t* fh, const char* top_cell, ldb_e
 
 extern "C" int ldb_top_cell_count(ldb_file_t* fh){ LDB_API_TRY
     auto* f=(LdbFile*)fh; if(!f) return 0;
-    std::map<std::string,int> indeg;
-    for(auto& c: f->cells){ indeg[c.name]; for(auto& r: c.refs) indeg[r]++; for(auto& ins: c.instances) indeg[ins.ref_name]++; }
-    int n=0; for(auto& c: f->cells) if(indeg[c.name]==0) n++;
-    return n==0 ? (int)f->cells.size() : n;
+    return (int)ldb_default_tops(f).size();
  LDB_API_CATCH(0) }
 
 extern "C" const char* ldb_top_cell_name(ldb_file_t* fh, int i){ LDB_API_TRY
     auto* f=(LdbFile*)fh; if(!f) return nullptr;
-    std::map<std::string,int> indeg;
-    for(auto& c: f->cells){ indeg[c.name]; for(auto& r: c.refs) indeg[r]++; for(auto& ins: c.instances) indeg[ins.ref_name]++; }
-    int n=0;
-    for(auto& c: f->cells){ if(indeg[c.name]==0){ if(n==i) return c.name.c_str(); n++; } }
-    if(n==0 && i>=0 && i<(int)f->cells.size()) return f->cells[i].name.c_str();
-    return nullptr;
+    const std::vector<std::string> tops = ldb_default_tops(f);
+    if(i<0 || i>=(int)tops.size()) return nullptr;
+    auto it = f->cell_index.find(tops[(size_t)i]);        // a pointer that outlives this call
+    return it==f->cell_index.end() ? nullptr : f->cells[it->second].name.c_str();
  LDB_API_CATCH(nullptr) }
 
 // ---------------------------------------------------------------- cell view / layer summary

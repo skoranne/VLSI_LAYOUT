@@ -307,6 +307,7 @@ extern "C" ldb_file_t* ldb_open(const char* path, char* errbuf, size_t errbuf_sz
 extern "C" ldb_file_t* ldb_open_opts(const char* path, const ldb_open_opts_t* opts, char* errbuf, size_t errbuf_sz) { LDB_API_TRY
     ldb_file_t* r = do_open(path, opts, errbuf, errbuf_sz);
     if (!r) ldb_set_last_error(errbuf && errbuf_sz ? errbuf : "open failed");
+    else if (path) ((LdbFile*)r)->path = path;
     return r;
  LDB_API_CATCH_EB(nullptr, errbuf, errbuf_sz) }
 
@@ -440,13 +441,10 @@ extern "C" int ldb_iterate_boxes(ldb_file_t* fh, ldb_box_cb cb, void* ud){ LDB_A
     return 0;
  LDB_API_CATCH(-1) }
 
-// Top cells (indegree 0) of the file; all cells when there is none (a cycle).
+// Top cells of the file (ldb_default_tops: the declared S_TOP_CELL cells, else indegree 0, else all).
 static std::vector<size_t> ldb_flat_roots(LdbFile* f){
-    std::unordered_set<std::string> referenced;
-    for(auto& c: f->cells){ for(auto& r: c.refs) referenced.insert(r); for(auto& i: c.instances) referenced.insert(i.ref_name); }
     std::vector<size_t> roots;
-    for(size_t ci=0; ci<f->cells.size(); ci++) if(!referenced.count(f->cells[ci].name)) roots.push_back(ci);
-    if(roots.empty()) for(size_t ci=0; ci<f->cells.size(); ci++) roots.push_back(ci);
+    for(auto& t: ldb_default_tops(f)){ auto it=f->cell_index.find(t); if(it!=f->cell_index.end()) roots.push_back(it->second); }
     return roots;
 }
 

@@ -19,6 +19,7 @@
 #include <tuple>
 #include <vector>
 #include <sys/stat.h>
+#include <strings.h>
 
 std::vector<LdbBoxElem> ldb_load_boxes_on_demand(LdbCell& c);
 
@@ -646,6 +647,11 @@ static std::string build_dag(LdbFile* f,int la,int da,int lb,int db, hb::Dag& g)
     for(size_t i=0;i<bad.size();++i) for(auto& b:bad[i]) if(geo(b.first))
         return "non-orthogonal or non-integer-magnification placement of '"+g.cells[b.first].name+"' in '"+g.cells[i].name+"' carries operand geometry (accuracy guard)";
     g.compute_roots();
+    // the file's own tops when it declares them (S_TOP_CELL): a data lake also holds unplaced
+    // library views (<macro>$LEF), which are roots of the cell graph but not of the design
+    { std::vector<int> r;
+      for(auto& t: ldb_default_tops(f)){ auto it=id.find(t); if(it!=id.end()) r.push_back(it->second); }
+      if(!r.empty()) g.roots = r; }
     return "";
 }
 // The input file of the hierarchical operations, kept open between calls.  A MAGPARSER deck runs
@@ -654,6 +660,16 @@ static std::string build_dag(LdbFile* f,int la,int da,int lb,int db, hb::Dag& g)
 // HIERBOOL_FILE_CACHE=0 disables it, ldb_hier_cache_clear() frees it.  Not used in low-memory mode.
 struct HierFileCache { std::mutex mu; std::string path; uint32_t flags=0; long long size=-1, mtime=-1, mnsec=-1, ino=-1; ldb_file_t* fh=nullptr; bool busy=false; };
 static HierFileCache g_hfc;
+// The hierarchical operations read boxes and placements only.  An OASIS file is therefore opened
+// geometry-only: a strict-mode file would otherwise have every property parsed and kept, and a
+// DEF2OASIS data lake carries several per component and per wire (tens of GB for 35M components).
+// The accuracy guard does not need the exact shapes of an OASIS file (approx_layers); a GDSII
+// file keeps them, so it is opened as before.
+static uint32_t hier_open_flags(const char* in){
+    const std::string p = in ? in : "";
+    auto ends=[&](const char* e){ const size_t n=strlen(e); return p.size()>=n && strcasecmp(p.c_str()+p.size()-n,e)==0; };
+    return (ends(".oas") || ends(".oasis")) ? (uint32_t)LDB_OPEN_GEOMETRY_ONLY : 0u;
+}
 static ldb_file_t* hier_file_open(const char* in, const ldb_open_opts_t* o, char* eb, size_t n){
     const char* e=getenv("HIERBOOL_FILE_CACHE");
     struct stat st;
@@ -735,6 +751,7 @@ extern "C" int ldb_hierbool_ex(const char* in, const char* outp, const char* op_
     int op=op_code(op_s); if(op<0 || op>3){ if(errbuf) snprintf(errbuf,errbuf_sz,"ldb_hierbool_ex: op must be AND/OR/NOT/XOR"); return -2; }
     HierOpts ho=parse_hier_opts(opts_kv);
     ldb_open_opts_t oopts{0}; const char* lm=std::getenv("HIERBOOL_LOW_MEM"); bool lowmem = lm && (*lm=='1'||*lm=='t'||*lm=='T');
+    oopts.flags = hier_open_flags(in);
     if(lowmem) oopts.flags = LDB_OPEN_LOW_MEMORY | LDB_OPEN_GEOMETRY_ONLY;
     ldb_file_t* fh=hier_file_open(in,&oopts,errbuf,errbuf_sz); if(!fh) return -1;
     if(lowmem) ldb_apply_low_memory(fh,1);
@@ -845,6 +862,7 @@ extern "C" int ldb_hiertopo_ex(const char* in, const char* outp, const char* op_
       while(std::getline(ss,it,';')){ auto q=it.find('='); if(q==std::string::npos) continue;
         if(it.substr(0,q)=="lo") TP.lo=std::atoll(it.c_str()+q+1); else if(it.substr(0,q)=="hi") TP.hi=std::atoll(it.c_str()+q+1); } }
     ldb_open_opts_t oopts{0}; const char* lm=std::getenv("HIERBOOL_LOW_MEM"); bool lowmem = lm && (*lm=='1'||*lm=='t'||*lm=='T');
+    oopts.flags = hier_open_flags(in);
     if(lowmem) oopts.flags = LDB_OPEN_LOW_MEMORY | LDB_OPEN_GEOMETRY_ONLY;
     ldb_file_t* fh=hier_file_open(in,&oopts,errbuf,errbuf_sz); if(!fh) return -1;
     if(lowmem) ldb_apply_low_memory(fh,1);
@@ -905,6 +923,7 @@ extern "C" int ldb_hierdim_ex(const char* in, const char* outp, const char* op_s
     std::vector<int64_t> D(ds,ds+nds);
     HierOpts ho=parse_hier_opts(opts_kv);
     ldb_open_opts_t oopts{0}; const char* lm=std::getenv("HIERBOOL_LOW_MEM"); bool lowmem = lm && (*lm=='1'||*lm=='t'||*lm=='T');
+    oopts.flags = hier_open_flags(in);
     if(lowmem) oopts.flags = LDB_OPEN_LOW_MEMORY | LDB_OPEN_GEOMETRY_ONLY;
     ldb_file_t* fh=hier_file_open(in,&oopts,errbuf,errbuf_sz); if(!fh) return -1;
     if(lowmem) ldb_apply_low_memory(fh,1);
@@ -999,6 +1018,13 @@ extern "C" int ldb_is_dim_op(const char* op){ return hb::dim_code(op)>=0 ? 1 : 0
 extern "C" int ldb_hierop_file2(const char* in, const char* outp, const char* op_s,
                                 int la,int da,int lb,int db,int outl,int outd, int64_t lo, int64_t hi,
                                 char* errbuf, size_t errbuf_sz){ LDB_API_TRY
+    // The loader has seen this file and found no placed geometry below its tops (a flat file, or a
+    // data lake with empty masters): nothing to share, and reading it again costs as much as the
+    // operation.  rc 3: the caller runs the flat operation.
+    if(in && ldb_known_geometry_flat(in)==1 && !getenv("HIERBOOL_FORCE")){
+        if(errbuf) snprintf(errbuf,errbuf_sz,"no placed geometry below the top cell (flat design): flat path");
+        return 3;
+    }
     const int tc=hb::topo_code(op_s);
     if(tc>=0 && hb::topo_is_pred(tc)){
         std::string kv="lo="+std::to_string((long long)lo)+";hi="+std::to_string((long long)hi);
