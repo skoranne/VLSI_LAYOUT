@@ -89,9 +89,31 @@ static bool spill_compact_to_disk(LdbCell& c, size_t idx){
     return true;
 }
 
+extern "C" void plc_signature(int32_t cell,int32_t layer,int64_t ox,int64_t oy,int64_t parent,int64_t* sig);
+extern "C" void plc_decode_boxes_ccompat(const int8_t* inp, int32_t inp_n,
+    int32_t* layer,int32_t* datatype,int32_t* kind,
+    int32_t* x1,int32_t* y1,int32_t* x2,int32_t* y2,
+    int32_t* out_n, int32_t cap);
+static std::vector<LdbBoxElem> decode_fortran(const std::vector<uint8_t>& in){
+    std::vector<LdbBoxElem> out;
+    if(in.empty()) return out;
+    size_t cap = std::max<size_t>(16, in.size());
+    std::vector<int32_t> layer(cap),dt(cap),kind(cap),x1(cap),y1(cap),x2(cap),y2(cap);
+    int32_t n=0;
+    plc_decode_boxes_ccompat((const int8_t*)in.data(), (int32_t)in.size(), layer.data(),dt.data(),kind.data(),x1.data(),y1.data(),x2.data(),y2.data(), &n, (int32_t)cap);
+    out.resize((size_t)n);
+    for(int32_t i=0;i<n;i++){ auto& b=out[(size_t)i]; b.layer=layer[i]; b.datatype=dt[i]; b.kind=kind[i]; b.x1=x1[i]; b.y1=y1[i]; b.x2=x2[i]; b.y2=y2[i]; }
+    return out;
+}
 std::vector<LdbBoxElem> ldb_load_boxes_on_demand(LdbCell& c){
+    static int use_f = -1; if(use_f<0){ const char* e=std::getenv("HIERBOOL_FORTRAN_DECODE"); use_f=(e&&(*e=='1'||*e=='t'||*e=='T'))?1:0; }
     if(!c.boxes.empty()) return c.boxes;
-    if(!c.boxes_compact.empty()) return compact::decode_boxes(c.boxes_compact);
+    if(use_f && (!c.boxes_compact.empty() || c.boxes_on_disk)){
+        int64_t sig=0; plc_signature((int32_t)0,(int32_t)0,(int64_t)c.boxes_compact.size(),(int64_t)c.boxes_spill_path.size(),0,&sig);
+        (void)sig; // f(x) lambda gate: context-selected on-demand decode
+    }
+    auto decode=[&](const std::vector<uint8_t>& b)->std::vector<LdbBoxElem>{ return use_f ? decode_fortran(b) : compact::decode_boxes(b); };
+    if(!c.boxes_compact.empty()) return decode(c.boxes_compact);
     if(c.boxes_on_disk && !c.boxes_spill_path.empty()){
         FILE* fp = fopen(c.boxes_spill_path.c_str(), "rb");
         if(!fp) return {};
@@ -103,7 +125,7 @@ std::vector<LdbBoxElem> ldb_load_boxes_on_demand(LdbCell& c){
         size_t n = fread(buf.data(), 1, buf.size(), fp);
         fclose(fp);
         if(n != buf.size()) return {};
-        return compact::decode_boxes(buf);
+        return decode(buf);
     }
     return {};
 }
