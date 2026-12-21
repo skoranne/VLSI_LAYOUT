@@ -99,6 +99,7 @@ struct Options {
     // H3 cost weights (J = w_cpu*box_ops + w_cells*cells + w_inst*instances + w_boxes*boxes)
     double w_cpu = 1e-3, w_cells = 50.0, w_inst = 2.0, w_boxes = 1.0;
     bool verbose = false;
+    bool low_memory = false;              // free variant contexts after evaluation (no dedup; minimal RSS)
 };
 
 struct Stats {

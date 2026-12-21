@@ -1,4 +1,5 @@
 #include "layoutdb.h"
+#include "layoutdb_hier.h"
 #include "layoutdb_internal.hpp"
 #include "ldb_guard.hpp"
 #include "hier_engine.hpp"
@@ -657,7 +658,10 @@ extern "C" int ldb_hierbool_ex(const char* in, const char* outp, const char* op_
     if(errbuf && errbuf_sz) errbuf[0]='\0';
     int op=op_code(op_s); if(op<0 || op>3){ if(errbuf) snprintf(errbuf,errbuf_sz,"ldb_hierbool_ex: op must be AND/OR/NOT/XOR"); return -2; }
     HierOpts ho=parse_hier_opts(opts_kv);
-    ldb_file_t* fh=ldb_open(in,errbuf,errbuf_sz); if(!fh) return -1;
+    ldb_open_opts_t oopts{0}; const char* lm=std::getenv("HIERBOOL_LOW_MEM"); bool lowmem = lm && (*lm=='1'||*lm=='t'||*lm=='T');
+    if(lowmem) oopts.flags = LDB_OPEN_LOW_MEMORY | LDB_OPEN_GEOMETRY_ONLY;
+    ldb_file_t* fh=ldb_open_opts(in,&oopts,errbuf,errbuf_sz); if(!fh) return -1;
+    if(lowmem) ldb_apply_low_memory(fh,1);
     auto* f=(LdbFile*)fh;
     hb::Dag g; std::string e=build_dag(f,la,da,lb,db,g);
     if(!e.empty()){ if(errbuf) snprintf(errbuf,errbuf_sz,"%s",e.c_str()); ldb_close(fh); return 3; }
@@ -729,7 +733,10 @@ extern "C" int ldb_hiertopo_ex(const char* in, const char* outp, const char* op_
     { std::stringstream ss(opts_kv?opts_kv:""); std::string it;
       while(std::getline(ss,it,';')){ auto q=it.find('='); if(q==std::string::npos) continue;
         if(it.substr(0,q)=="lo") TP.lo=std::atoll(it.c_str()+q+1); else if(it.substr(0,q)=="hi") TP.hi=std::atoll(it.c_str()+q+1); } }
-    ldb_file_t* fh=ldb_open(in,errbuf,errbuf_sz); if(!fh) return -1;
+    ldb_open_opts_t oopts{0}; const char* lm=std::getenv("HIERBOOL_LOW_MEM"); bool lowmem = lm && (*lm=='1'||*lm=='t'||*lm=='T');
+    if(lowmem) oopts.flags = LDB_OPEN_LOW_MEMORY | LDB_OPEN_GEOMETRY_ONLY;
+    ldb_file_t* fh=ldb_open_opts(in,&oopts,errbuf,errbuf_sz); if(!fh) return -1;
+    if(lowmem) ldb_apply_low_memory(fh,1);
     auto* f=(LdbFile*)fh;
     hb::Dag g; std::string e=build_dag(f,la,da,lb,db,g);
     if(!e.empty()){ if(errbuf) snprintf(errbuf,errbuf_sz,"%s",e.c_str()); ldb_close(fh); return 3; }
@@ -813,7 +820,10 @@ extern "C" int ldb_hierdim_ex(const char* in, const char* outp, const char* op_s
     if(nds<1||!ds){ if(errbuf) snprintf(errbuf,errbuf_sz,"ldb_hierdim_ex: no thresholds"); return -2; }
     std::vector<int64_t> D(ds,ds+nds);
     HierOpts ho=parse_hier_opts(opts_kv);
-    ldb_file_t* fh=ldb_open(in,errbuf,errbuf_sz); if(!fh) return -1;
+    ldb_open_opts_t oopts{0}; const char* lm=std::getenv("HIERBOOL_LOW_MEM"); bool lowmem = lm && (*lm=='1'||*lm=='t'||*lm=='T');
+    if(lowmem) oopts.flags = LDB_OPEN_LOW_MEMORY | LDB_OPEN_GEOMETRY_ONLY;
+    ldb_file_t* fh=ldb_open_opts(in,&oopts,errbuf,errbuf_sz); if(!fh) return -1;
+    if(lowmem) ldb_apply_low_memory(fh,1);
     auto* f=(LdbFile*)fh;
     hb::Dag g; std::string e=build_dag(f,la,da,lb,db,g);
     if(!e.empty()){ if(errbuf) snprintf(errbuf,errbuf_sz,"%s",e.c_str()); ldb_close(fh); return 3; }
@@ -956,7 +966,10 @@ extern "C" int ldb_hierop_file(const char* in, const char* outp, const char* op_
     if(hb::dim_code(op_s)>=0) return ldb_hierdim_ex(in,outp,op_s,la,da,lb,db,outl,outd,&dist,1,nullptr,errbuf,errbuf_sz);
     int op=op_code(op_s); if(op<0){ if(errbuf) snprintf(errbuf,errbuf_sz,"bad op"); return -2; }
     if(op<=3 && !getenv("HIERBOOL_LEGACY")) return ldb_hierbool_ex(in,outp,op_s,la,da,lb,db,outl,outd,nullptr,errbuf,errbuf_sz);
-    ldb_file_t* fh=ldb_open(in,errbuf,errbuf_sz); if(!fh) return -1;
+    ldb_open_opts_t oopts{0}; const char* lm=std::getenv("HIERBOOL_LOW_MEM"); bool lowmem = lm && (*lm=='1'||*lm=='t'||*lm=='T');
+    if(lowmem) oopts.flags = LDB_OPEN_LOW_MEMORY | LDB_OPEN_GEOMETRY_ONLY;
+    ldb_file_t* fh=ldb_open_opts(in,&oopts,errbuf,errbuf_sz); if(!fh) return -1;
+    if(lowmem) ldb_apply_low_memory(fh,1);
     auto* f=(LdbFile*)fh;
     Engine E; E.f=f; E.la=la; E.da=da; E.lb=lb; E.db=db; E.op=op; E.outl=outl; E.outd=outd; E.dist=dist; E.build();
     fprintf(stderr,"[hierbool] build done cells=%zu\n", f->cells.size());
