@@ -288,6 +288,19 @@ int main(int argc, char** argv) {
     std::string err;
     for (auto& l : lefs) if (!parse_lef(l, cx.lef, err)) { fprintf(stderr, "ERROR %s\n", err.c_str()); return 2; }
     if (!parse_def(pos[0], cx.def, err)) { fprintf(stderr, "ERROR %s\n", err.c_str()); return 2; }
+    // def2oasis emits OASIS (not DEF text roundtrip): drop raw clause/item text to cut peak memory.
+    for (auto& c : cx.def.comps) { std::vector<std::string>().swap(c.items); c.name.shrink_to_fit(); c.macro.shrink_to_fit(); }
+    for (auto& p : cx.def.pins)  { std::vector<std::string>().swap(p.items); p.name.shrink_to_fit(); p.net.shrink_to_fit();
+        for (auto& pr : p.ports) { for (auto& sh : pr.shapes) { sh.name.shrink_to_fit(); std::string().swap(sh.mods); } } }
+    for (auto& n : cx.def.nets)  { std::vector<std::string>().swap(n.items); std::vector<std::string>().swap(n.conns); n.name.shrink_to_fit();
+        for (auto& s : n.segs) { s.status.shrink_to_fit(); s.shield_net.shrink_to_fit(); s.layer.shrink_to_fit(); s.shape.shrink_to_fit(); s.taper.shrink_to_fit(); s.gvia.shrink_to_fit();
+            for (auto& e : s.el) { e.via.shrink_to_fit(); } s.el.shrink_to_fit(); } n.segs.shrink_to_fit(); }
+    for (auto& it : cx.def.items) { std::string().swap(it.text); std::string().swap(it.header); std::vector<std::string>().swap(it.recs); }
+    { std::vector<ldm::DefItem> tmp; cx.def.items.swap(tmp); }
+    // LEF raw texts not needed after macro/via/layer maps are built
+    for (auto& kv : cx.lef.macros) { auto& m = kv.second; for (auto& it : m.items) { std::string().swap(it.text); std::string().swap(it.header); std::vector<std::string>().swap(it.recs);} std::vector<ldm::LefItem>().swap(m.items); }
+    for (auto& kv : cx.lef.vias) { auto& v = kv.second; std::vector<std::string>().swap(v.items); }
+    for (auto& it : cx.lef.items) { std::string().swap(it.text); std::string().swap(it.header); std::vector<std::string>().swap(it.recs);} { std::vector<ldm::LefItem> t; cx.lef.items.swap(t); }
     for (auto& w : cx.def.warnings) cx.w(w);
     cx.units = cx.def.units;
     const double t_parse = now_s();

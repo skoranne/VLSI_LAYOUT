@@ -39,14 +39,16 @@ int orient_inverse(int c);
 enum class EK : uint8_t { POINT, VIA, RECT, VIRTUAL };
 struct RElem {
     EK k = EK::POINT;
-    int64_t x = 0, y = 0;            // POINT / VIRTUAL coordinates (resolved '*'); VIA: location
-    int64_t ext = 0; bool has_ext = false;
-    int mask = -1;                   // MASK n before this element (-1: none)
-    std::string via; int orient = -1;          // VIA (orient -1: not given)
-    bool has_do = false; int64_t do_x = 0, do_y = 0, step_x = 0, step_y = 0;
-    int64_t r[4] = {0, 0, 0, 0};     // RECT deltas
-    // as written: '*' used for x / y (kept so the writer can reproduce the shorthand)
+    bool has_ext = false;
     bool star_x = false, star_y = false;
+    bool has_do = false;
+    int16_t mask = -1;                 // MASK n before this element (-1: none)
+    int16_t orient = -1;               // VIA (orient -1: not given)
+    int64_t x = 0, y = 0;              // POINT / VIRTUAL coordinates (resolved '*'); VIA: location
+    int64_t ext = 0;
+    int64_t do_x = 0, do_y = 0, step_x = 0, step_y = 0;
+    int64_t r[4] = {0, 0, 0, 0};       // RECT deltas
+    std::string via;                   // VIA name
 };
 
 // One wire segment: the part of a routing clause from its start (or a NEW) to the next NEW.
@@ -161,8 +163,8 @@ struct Lef {
     std::vector<LefFile> files;
     std::map<std::string, LefLayer> layers;
     std::vector<std::string> layer_order;
-    std::map<std::string, LefVia> vias;
-    std::map<std::string, LefMacro> macros;
+    std::unordered_map<std::string, LefVia> vias;
+    std::unordered_map<std::string, LefMacro> macros;
     std::map<std::string, std::map<std::string, double>> ndr_width;   // rule -> layer -> width (um)
     double dbu = 0;                   // UNITS DATABASE MICRONS
 };
