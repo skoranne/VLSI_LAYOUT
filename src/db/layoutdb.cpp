@@ -108,32 +108,17 @@ std::vector<LdbBoxElem> ldb_load_boxes_on_demand(LdbCell& c){
     return {};
 }
 
-// Low-memory form of one cell: cells with >= thr boxes keep only their compact encoding,
-// spilled to disk; smaller ones get the compact form too, and drop the expanded boxes from
-// 1024 boxes on. Also applied by the OASIS reader as each cell ends (oasis_parser.hpp), so
-// the expanded boxes of all cells never coexist; a cell already in this form is left alone.
+// Low-memory form of one cell: compact (delta+varint, lossless) and drop expanded boxes.
+// Supports chunked incremental compaction during parse: each call appends a compact chunk.
 void ldb_low_memory_cell(LdbCell& c, size_t i, uint64_t thr){
-    if(thr == 0) thr = 200000; // default: keep large cells compact/on-demand
-    if(c.boxes.size() >= thr){
-        // ensure compact form exists
-        if(c.boxes_compact.empty() && !c.boxes.empty()){
-            c.boxes_compact = compact::encode_boxes(c.boxes);
-        }
-        // drop expanded boxes to save memory
-        std::vector<LdbBoxElem>().swap(c.boxes);
-        // spill compact geometry to disk-access storage
-        if(!spill_compact_to_disk(c, i)){
-            // fallback: keep compact in memory (still on-demand decode)
-            c.boxes_on_disk = false;
-        }
-    } else if(!c.boxes.empty()){
-        // for smaller cells in low-memory mode, prefer compact in-memory over expanded
-        if(c.boxes_compact.empty()) c.boxes_compact = compact::encode_boxes(c.boxes);
-        // keep both? for small cells can drop expanded to reduce RAM; decode on demand
-        if(c.boxes.size() >= 1024){
-            std::vector<LdbBoxElem>().swap(c.boxes);
-        }
-    }
+    (void)i; (void)thr;
+    if(c.boxes.empty()) return;
+    // encode current expanded boxes as a chunk and append (lossless)
+    std::vector<uint8_t> chunk = compact::encode_boxes(c.boxes);
+    if(c.boxes_compact.empty()) c.boxes_compact.swap(chunk);
+    else { c.boxes_compact.insert(c.boxes_compact.end(), chunk.begin(), chunk.end()); }
+    std::vector<LdbBoxElem>().swap(c.boxes);
+    // keep compact in memory (entropy/delta compressed). spilling mid-parse would lose prior chunks.
 }
 
 void ldb_apply_low_memory_impl(LdbFile* f, uint64_t thr){

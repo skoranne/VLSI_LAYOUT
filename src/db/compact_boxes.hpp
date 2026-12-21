@@ -73,21 +73,24 @@ inline std::vector<LdbBoxElem> decode_boxes(const std::vector<uint8_t>& in){
     if(in.empty()) return boxes;
     const uint8_t* p = in.data();
     const uint8_t* end = p + in.size();
-    uint64_t n = dec_uvar(p,end);
-    boxes.resize((size_t)n);
-    int64_t px1=0, py1=0, px2=0, py2=0;
-    int pl=0, pd=0, pk=0;
-    for(size_t i=0;i<(size_t)n && p<end;i++){
-        pl = (int)((uint32_t)pl + (uint32_t)dec_svar(p,end));
-        pd = (int)((uint32_t)pd + (uint32_t)dec_svar(p,end));
-        pk = (int)((uint32_t)pk + (uint32_t)dec_svar(p,end));
-        px1 = wadd(px1, dec_svar(p,end));
-        py1 = wadd(py1, dec_svar(p,end));
-        px2 = wadd(px2, dec_svar(p,end));
-        py2 = wadd(py2, dec_svar(p,end));
-        auto& b = boxes[i];
-        b.layer=pl; b.datatype=pd; b.kind=pk;
-        b.x1=px1; b.y1=py1; b.x2=px2; b.y2=py2;
+    while(p < end){
+        uint64_t n = dec_uvar(p,end);
+        size_t base = boxes.size();
+        boxes.resize(base + (size_t)n);
+        int64_t px1=0, py1=0, px2=0, py2=0;
+        int pl=0, pd=0, pk=0;
+        for(size_t i=0;i<(size_t)n && p<end;i++){
+            pl = (int)((uint32_t)pl + (uint32_t)dec_svar(p,end));
+            pd = (int)((uint32_t)pd + (uint32_t)dec_svar(p,end));
+            pk = (int)((uint32_t)pk + (uint32_t)dec_svar(p,end));
+            px1 = wadd(px1, dec_svar(p,end));
+            py1 = wadd(py1, dec_svar(p,end));
+            px2 = wadd(px2, dec_svar(p,end));
+            py2 = wadd(py2, dec_svar(p,end));
+            auto& b = boxes[base+i];
+            b.layer=pl; b.datatype=pd; b.kind=pk;
+            b.x1=px1; b.y1=py1; b.x2=px2; b.y2=py2;
+        }
     }
     return boxes;
 }

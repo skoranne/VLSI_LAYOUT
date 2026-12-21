@@ -269,7 +269,23 @@ struct Parser {
     // --- geometry sinks ----------------------------------------------------
     size_t boxes_added = 0;                  // model mode: boxes stored (before any low-memory encoding)
     long le_cell = -1; int le_layer = 0, le_dt = 0; ldb_extent_t* le_ptr = nullptr;
+    static bool layer_wanted(int layer, int dt) {
+        static int init = 0; static bool on = false; static std::vector<std::pair<int,int>> wl;
+        if (!init) {
+            init = 1;
+            const char* e = std::getenv("HIERBOOL_ONLY_LAYERS");
+            if (e && *e) {
+                on = true;
+                std::string s(e);
+                for (size_t p=0; p<s.size();) { size_t q=s.find(',',p); if(q==std::string::npos) q=s.size(); int l=0,d=0; if(std::sscanf(s.substr(p,q-p).c_str(),"%d:%d",&l,&d)==2) wl.push_back({l,d}); p=q+1; }
+            }
+        }
+        if (!on) return true;
+        for (auto &p : wl) if (p.first==layer && p.second==dt) return true;
+        return false;
+    }
     void add_box(uint64_t layer, uint64_t dt, int kind, int64_t x1, int64_t y1, int64_t x2, int64_t y2) {
+        if (!layer_wanted((int)layer, (int)dt)) return;
         if (stream_cb) {
             if (skip) { --skip; return; }
             stream_cb(stream_ud, "", (int)layer, (int)dt, kind, std::min(x1, x2), std::min(y1, y2), std::max(x1, x2), std::max(y1, y2));
@@ -290,6 +306,9 @@ struct Parser {
         ldb_extent_t& le = *le_ptr;
         ldb_extent_add_point(le, be.x1, be.y1); ldb_extent_add_point(le, be.x2, be.y2);
         ldb_extent_add_point(c.cell_ext, be.x1, be.y1); ldb_extent_add_point(c.cell_ext, be.x2, be.y2);
+        if (low_memory && c.boxes.size() >= 65536) {
+            ldb_low_memory_cell(c, (size_t)cur, low_memory_threshold);
+        }
     }
     void emit(Reader& s, const Repetition& rep, int kind, int64_t x1, int64_t y1, int64_t x2, int64_t y2) {
         if (scan_only) return;
