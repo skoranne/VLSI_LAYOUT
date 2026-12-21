@@ -217,6 +217,7 @@ static bool range1d(int64_t a1, int64_t a2, int64_t s, int64_t w1, int64_t w2, i
 }
 
 // ============================================================================ engine
+extern "C" void plc_signature(int32_t cell,int32_t layer,int64_t ox,int64_t oy,int64_t parent,int64_t* sig);
 namespace {
 
 struct LStats { uint64_t gathers = 0, gather_boxes = 0, box_ops = 0; };
@@ -480,7 +481,16 @@ struct Engine {
     }
 
     static uint64_t ctx_key(int c, const std::vector<Box>& cA, const std::vector<Box>& cB) {
-        return mix64(mix64((uint64_t)c + 0x1234567ull) ^ region_hash(cA, 0xA11CEull) ^ (region_hash(cB, 0xB0Bull) * 3));
+        uint64_t k = mix64(mix64((uint64_t)c + 0x1234567ull) ^ region_hash(cA, 0xA11CEull) ^ (region_hash(cB, 0xB0Bull) * 3));
+        // Optional Fortran constant-placement-lambda f(x) (ISO_C_BINDING) for context selection key.
+        static int use_f = -1;
+        if (use_f < 0) { const char* e = std::getenv("HIERBOOL_FORTRAN_LAMBDA"); use_f = (e && (*e=='1'||*e=='t'||*e=='T')) ? 1 : 0; }
+        if (use_f) {
+            int64_t sig = 0;
+            plc_signature((int32_t)c, 0, (int64_t)(uint32_t)k, (int64_t)(uint32_t)(k>>32), 0, &sig);
+            k ^= (uint64_t)sig;
+        }
+        return k;
     }
     int find_variant(int c, uint64_t key, const std::vector<Box>& cA, const std::vector<Box>& cB) const {
         auto eq = [](const std::vector<Box>& x, const std::vector<Box>& y) {
