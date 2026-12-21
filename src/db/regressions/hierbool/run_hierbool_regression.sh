@@ -1,9 +1,11 @@
 #!/usr/bin/env bash
-# Hierarchical Boolean engine regression (HPLAN H1-H5):
-#   1. test_hier_engine: random DAGs (8 orientations, magnification, arrays, skewed lattices) x
-#      {AND,OR,NOT,XOR} x AND owners/patching, flat XOR area == 0, shard-plan determinism
-#   2. db_hierbool --verify on a synthetic hierarchical OASIS (two roots), every op
-#   3. KLayout ground truth: flat KLayout op vs flattened hierarchical output, XOR empty
+# Hierarchical Boolean engine regression (HPLAN H1-H5, H10):
+#   1. test_hier_min (the default engine, minimal promotion): Booleans vs flat on random DAGs,
+#      promoted set == Lean conflict set, variant sharing; test_hier_engine (the context-variant
+#      engine): random DAGs x {AND,OR,NOT,XOR} x AND owners/patching, shard-plan determinism
+#   2. db_hierbool --verify on a synthetic hierarchical OASIS (two roots), every op, with BOTH
+#      engines (default, and the context-variant engine selected by --json)
+#   3. KLayout ground truth for both: flat KLayout op vs flattened hierarchical output, XOR empty
 #   4. MAGPARSER `var hier_bool_run 1` CTR path (single-character and text operators, and a
 #      90K-box result above the compaction threshold), ASSERT_ZERO against the flat op
 #   5. optional: $HIERBOOL_EXTRA="file.oas A B top" (e.g. FFT16Complex16.oas 68/20 67/20 FFT16Complex16)
@@ -16,18 +18,26 @@ WD=${2:-$(mktemp -d -t hierbool.XXXXXX)}
 KL=${KLAYOUT:-klayout}
 mkdir -p "$WD"; cd "$WD" || exit 2
 fail=0
+"$DB/test_hier_min" 300 7 > min.log 2>&1 && tail -1 min.log || { echo "FAIL test_hier_min"; tail -5 min.log; fail=1; }
+if HB_TOPO_MUTATE=2 "$DB/test_hier_min" 60 7 > mut.log 2>&1; then echo "FAIL mutation HB_TOPO_MUTATE=2 (no B conflicts) not caught"; fail=1; else echo "mutation HB_TOPO_MUTATE=2 caught: $(tail -1 mut.log)"; fi
 "$DB/test_hier_engine" 300 7 > engine.log 2>&1 && tail -1 engine.log || { echo "FAIL test_hier_engine"; tail -5 engine.log; fail=1; }
 "$KL" -b -r "$HERE/mk_hier_case.py" -rd out="$WD/hcase.oas" || exit 2
 "$KL" -b -r "$HERE/mk_hier_big.py" -rd out="$WD/hbig.oas" || exit 2
 check() {   # file A B top ops...
   local f=$1 a=$2 b=$3 top=$4; shift 4
   for op in "$@"; do
-    "$DB/db_hierbool" --verify --json "$WD/plan_$op.json" "$f" "$WD/out_$op.oas" $op ${a/\//:} ${b/\//:} 100:0 > "hb_$op.log" 2>&1 \
+    # default engine (minimal promotion), then the context-variant engine (--json selects it)
+    "$DB/db_hierbool" --verify "$f" "$WD/out_$op.oas" $op ${a/\//:} ${b/\//:} 100:0 > "hb_$op.log" 2>&1 \
       || { echo "FAIL db_hierbool $op rc=$?"; tail -3 "hb_$op.log"; fail=1; continue; }
-    grep -h 'verify' "hb_$op.log"
+    grep -q 'spliced' "hb_$op.log" || { echo "FAIL $op did not run the minimal-promotion engine"; fail=1; }
+    "$DB/db_hierbool" --verify --json "$WD/plan_$op.json" "$f" "$WD/outc_$op.oas" $op ${a/\//:} ${b/\//:} 100:0 > "hbc_$op.log" 2>&1 \
+      || { echo "FAIL db_hierbool (context engine) $op rc=$?"; tail -3 "hbc_$op.log"; fail=1; continue; }
+    grep -h 'verify' "hb_$op.log" "hbc_$op.log"
     for t in $top; do
-      "$KL" -b -r "$HERE/kl_hier_check.py" -rd inp="$f" -rd outp="$WD/out_$op.oas" -rd op=$op -rd a=$a -rd b=$b -rd o=100/0 -rd top=$t \
-        | tee -a kl.log | grep -q ' OK$' || { echo "FAIL KLayout $op $t"; tail -1 kl.log; fail=1; }
+      for o in out outc; do
+        "$KL" -b -r "$HERE/kl_hier_check.py" -rd inp="$f" -rd outp="$WD/${o}_$op.oas" -rd op=$op -rd a=$a -rd b=$b -rd o=100/0 -rd top=$t \
+          | tee -a kl.log | grep -q ' OK$' || { echo "FAIL KLayout $op $t ($o)"; tail -1 kl.log; fail=1; }
+      done
     done
   done
 }

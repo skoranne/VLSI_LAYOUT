@@ -1,0 +1,1094 @@
+// hier_min.cpp -- hierarchical evaluation by MINIMAL PROMOTION: polygon / edge topological
+// selectors, polygon / edge predicates and dimensional checks (hier_topo.hpp).
+// Proofs: lean/HierBoolean/MinimalHier.lean (view locality, cover, promotion plan, necessity).
+//
+// Atoms.  The atoms are the POLYGONS of layer A: the 4-connected components of the point set.
+// Every result of these operators is attached to one polygon of the flattened design:
+//     polygon selector / predicate   the polygon itself, selected or not
+//     edge selector / EDGE_LENGTH    the boundary edges of the polygon
+//     WIDTH, ENCLOSURE               runs of pixels inside the polygon
+//     SPACE                          runs of pixels that start at a pixel of the polygon
+// and it depends on the polygon and on a VIEW of what lies next to it:
+//     selectors, ENCLOSURE           layer B at the level the operator reads (area overlap,
+//                                    4-neighbourhood or 8-neighbourhood of the polygon)
+//     SPACE                          layer A within the straight distance dmax of the polygon
+//     predicates, WIDTH              nothing
+// (Lean: facts_view, sel_view, esel_view.)
+//
+// Holder.  A polygon P of an occurrence O of a cell is in CONFLICT with the geometry foreign to
+// O when a foreign A box has edge contact with P (P is then only a part of a root polygon), or
+// lies within the SPACE halo of P, or a foreign B box touches P at the operator's level (the
+// view of P is then not the cell's own).  A polygon in conflict is PROMOTED into the parent,
+// where it joins the parent's own boxes and the polygons promoted out of its siblings; nothing
+// else moves.  A polygon without conflict is HELD by its cell: it is a polygon of the root, and
+// its view lies inside the cell's own subtree (Lean: held_exact).  So every root polygon is held
+// by exactly one cell occurrence, at the lowest level where it is complete, and is evaluated
+// there against a view gathered read-only from that cell's subtree (Lean: sel_cover).
+//
+// Variants.  An occurrence keeps its cell minus the promoted polygons: a VARIANT.  A variant is
+// (cell, removed polygons of the cell, child-element overrides), which is a function of the set
+// of promoted polygons alone (Lean: plan_delta), so two occurrences with different foreign
+// geometry but the same conflict pattern share one variant.  The result of a held polygon does
+// not depend on the variant (its view is context free), so every polygon is evaluated ONCE per
+// cell, never once per placement or per variant.
+//
+// Output.  A cell with one live variant is one result cell.  A cell with several is a shared
+// CORE (the polygons no variant promotes, and the child placements no variant overrides) plus
+// one small cell per variant that references the core.
+//
+// Cost.  Each placement element is classified once per cell (not once per flat instance): the
+// foreign geometry inside its window is gathered through per-cell R-trees and matched against
+// the child's held polygons, top down, only where the two meet.
+#include "hier_topo.hpp"
+#include "hier_prune.hpp"
+
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <functional>
+#include <mutex>
+#include <stdexcept>
+#include <thread>
+#include <unordered_map>
+
+namespace hb {
+using namespace detail;
+namespace {
+
+const Box kNone{ 1, 1, 0, 0 };
+inline Box grow(const Box& b, int64_t d) { return Box{ b.x1 - d, b.y1 - d, b.x2 + d, b.y2 + d }; }
+const Box kAll{ INT64_MIN / 8, INT64_MIN / 8, INT64_MAX / 8, INT64_MAX / 8 };
+
+int n_threads() {
+    static int n = [] { const char* e = getenv("HIERBOOL_THREADS"); int t = e ? atoi(e) : (int)std::thread::hardware_concurrency();
+                        return std::max(1, std::min(t, 64)); }();
+    return n;
+}
+double now() { return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
+
+thread_local uint64_t tl_gathers = 0, tl_view = 0;
+
+// sort [b, e): chunks sorted in threads, then merged pairwise (large inputs only)
+template <class It, class Cmp> void par_sort(It b, It e, Cmp cmp) {
+    const size_t n = (size_t)(e - b);
+    const size_t T = std::min<size_t>((size_t)n_threads(), 16);
+    if (n < (1u << 18) || T < 2) { std::sort(b, e, cmp); return; }
+    std::vector<size_t> cut(T + 1);
+    for (size_t i = 0; i <= T; ++i) cut[i] = n * i / T;
+    {
+        std::vector<std::thread> th;
+        for (size_t i = 1; i < T; ++i) th.emplace_back([&, i] { std::sort(b + cut[i], b + cut[i + 1], cmp); });
+        std::sort(b + cut[0], b + cut[1], cmp);
+        for (auto& t : th) t.join();
+    }
+    for (size_t w = 1; w < T; w *= 2) {
+        std::vector<std::thread> th;
+        for (size_t i = 0; i + w < T; i += 2 * w)
+            th.emplace_back([&, i] { std::inplace_merge(b + cut[i], b + cut[i + w], b + cut[std::min(T, i + 2 * w)], cmp); });
+        for (auto& t : th) t.join();
+    }
+}
+
+// ---------------------------------------------------------------------------- static R-tree
+// Sort-tile-recursive packing over a fixed box array; closed-box queries; no mutable state, so
+// concurrent queries are safe.  Unlike a uniform grid it stays logarithmic for long wires.
+struct RT {
+    static constexpr uint32_t F = 16;
+    const std::vector<Box>* it = nullptr;
+    std::vector<uint32_t> perm;           // item indices in leaf order
+    std::vector<std::vector<Box>> lv;     // lv[0][g]: hull of perm[g*F ..]; lv[k+1][g]: hull of lv[k][g*F ..]
+    // strict: index only boxes with positive area; otherwise every box with x1 <= x2, y1 <= y2
+    void build(const std::vector<Box>& v, bool strict) {
+        it = &v; perm.clear(); lv.clear();
+        for (uint32_t i = 0; i < v.size(); ++i)
+            if (strict ? okb(v[i]) : (v[i].x1 <= v[i].x2 && v[i].y1 <= v[i].y2)) perm.push_back(i);
+        const size_t n = perm.size();
+        if (n <= F) return;
+        // ties broken by index: the tree, and with it every query order, is deterministic
+        par_sort(perm.begin(), perm.end(), [&](uint32_t a, uint32_t b) {
+            const int64_t ca = v[a].x1 + v[a].x2, cb = v[b].x1 + v[b].x2; return ca != cb ? ca < cb : a < b; });
+        const size_t nleaf = (n + F - 1) / F;
+        const size_t slab = (size_t)std::ceil(std::sqrt((double)nleaf)) * F;
+        auto ysort = [&](size_t s) {
+            std::sort(perm.begin() + s, perm.begin() + std::min(n, s + slab), [&](uint32_t a, uint32_t b) {
+                const int64_t ca = v[a].y1 + v[a].y2, cb = v[b].y1 + v[b].y2; return ca != cb ? ca < cb : a < b; });
+        };
+        const size_t nslab = (n + slab - 1) / slab;
+        if (n < (1u << 18) || n_threads() < 2) { for (size_t i = 0; i < nslab; ++i) ysort(i * slab); }
+        else {
+            std::atomic<size_t> nx(0);
+            auto work = [&] { for (;;) { const size_t i = nx.fetch_add(1); if (i >= nslab) break; ysort(i * slab); } };
+            std::vector<std::thread> th; for (int t = 1; t < std::min(n_threads(), 16); ++t) th.emplace_back(work);
+            work(); for (auto& t : th) t.join();
+        }
+        std::vector<Box> cur(nleaf);
+        for (size_t gi = 0; gi < nleaf; ++gi) {
+            Box h = v[perm[gi * F]];
+            for (size_t j = gi * F + 1; j < std::min(n, (gi + 1) * F); ++j) h = hull(h, v[perm[j]]);
+            cur[gi] = h;
+        }
+        lv.push_back(std::move(cur));
+        while (lv.back().size() > F) {
+            const std::vector<Box>& lo = lv.back();
+            std::vector<Box> up((lo.size() + F - 1) / F);
+            for (size_t gi = 0; gi < up.size(); ++gi) {
+                Box h = lo[gi * F];
+                for (size_t j = gi * F + 1; j < std::min(lo.size(), (gi + 1) * F); ++j) h = hull(h, lo[j]);
+                up[gi] = h;
+            }
+            lv.push_back(std::move(up));
+        }
+    }
+    bool empty() const { return perm.empty(); }
+    template <class Fn> void query(const Box& w, Fn&& f) const {
+        if (perm.empty()) return;
+        const std::vector<Box>& v = *it;
+        if (lv.empty()) { for (uint32_t i : perm) if (covl(v[i], w)) f(i); return; }
+        struct S { uint32_t l, i; };
+        S st[(8 + 2) * F]; int sp = 0;
+        const uint32_t top = (uint32_t)lv.size() - 1;
+        for (uint32_t i = 0; i < lv[top].size(); ++i) if (covl(lv[top][i], w)) st[sp++] = S{ top, i };
+        while (sp > 0) {
+            const S s = st[--sp];
+            if (s.l == 0) {
+                const size_t e = std::min(perm.size(), (size_t)(s.i + 1) * F);
+                for (size_t j = (size_t)s.i * F; j < e; ++j) if (covl(v[perm[j]], w)) f(perm[j]);
+            } else {
+                const std::vector<Box>& lo = lv[s.l - 1];
+                const size_t e = std::min(lo.size(), (size_t)(s.i + 1) * F);
+                for (size_t j = (size_t)s.i * F; j < e; ++j) if (covl(lo[j], w)) st[sp++] = S{ s.l - 1, (uint32_t)j };
+            }
+        }
+    }
+};
+
+struct UF {
+    std::vector<uint32_t> p;
+    explicit UF(size_t n) : p(n) { for (size_t i = 0; i < n; ++i) p[i] = (uint32_t)i; }
+    uint32_t f(uint32_t x) { while (p[x] != x) { p[x] = p[p[x]]; x = p[x]; } return x; }
+    void u(uint32_t a, uint32_t b) { a = f(a); b = f(b); if (a != b) p[std::max(a, b)] = std::min(a, b); }
+};
+
+// ---------------------------------------------------------------------------- plan objects
+// What a context removes from a variant: polygons of the variant's own cell, and (recursively)
+// from the variants its child elements keep.
+struct Desc {
+    std::vector<uint32_t> rem;                          // sorted polygon ids of the cell
+    std::vector<std::pair<uint64_t, Desc>> sub;         // (element, removal inside it), sorted by element
+    bool empty() const { return rem.empty() && sub.empty(); }
+};
+// A variant of a cell: the cell with nothing promoted, minus `removed`, with the child elements
+// in `over` keeping the given variant instead of the one they keep in the cell itself.
+struct Var {
+    int cell = -1;
+    std::vector<uint32_t> removed;                      // sorted
+    std::vector<std::pair<uint64_t, int>> over;         // sorted by element
+};
+
+struct Res {
+    std::vector<Box> region; std::vector<Edge> edges; uint64_t npoly = 0;   // topological
+    std::vector<DimOut> dim;                                                // dimensional, per threshold
+    int parts = 0;
+    bool empty() const {
+        if (!region.empty() || !edges.empty()) return false;
+        for (auto& d : dim) if (!d.h.empty() || !d.v.empty() || !d.e.empty()) return false;
+        return true;
+    }
+    void add(const Res& o) {
+        region.insert(region.end(), o.region.begin(), o.region.end());
+        edges.insert(edges.end(), o.edges.begin(), o.edges.end());
+        npoly += o.npoly;
+        if (dim.size() < o.dim.size()) dim.resize(o.dim.size());
+        for (size_t k = 0; k < o.dim.size(); ++k) {
+            dim[k].h.insert(dim[k].h.end(), o.dim[k].h.begin(), o.dim[k].h.end());
+            dim[k].v.insert(dim[k].v.end(), o.dim[k].v.begin(), o.dim[k].v.end());
+            dim[k].e.insert(dim[k].e.end(), o.dim[k].e.begin(), o.dim[k].e.end());
+        }
+        ++parts;
+    }
+    // o placed by t (an orthogonal transform without magnification)
+    void add_placed(const Res& o, const Xf& t) {
+        for (auto& b : o.region) region.push_back(t.apply(b));
+        for (auto& e : o.edges) edges.push_back(xf_edge(t, e));
+        npoly += o.npoly;
+        if (dim.size() < o.dim.size()) dim.resize(o.dim.size());
+        for (size_t k = 0; k < o.dim.size(); ++k) {
+            DimOut x = dim_xf(t, o.dim[k]);
+            dim[k].h.insert(dim[k].h.end(), x.h.begin(), x.h.end());
+            dim[k].v.insert(dim[k].v.end(), x.v.begin(), x.v.end());
+            dim[k].e.insert(dim[k].e.end(), x.e.begin(), x.e.end());
+        }
+        parts += 2;
+    }
+    // several parts: a SPACE run between two polygons is reported by both of their tasks
+    void canon() {
+        if (parts <= 1) return;
+        edges = edges_canon(std::move(edges));
+        for (auto& d : dim) { d.h = region_merge(d.h); d.v = region_merge(d.v); d.e = edges_canon(std::move(d.e)); }
+    }
+};
+
+struct MCell {
+    bool hA = false, hB = false; Box fbA{}, fbB{};      // hulls of the flattened subtree
+    RT ia, ib, ipa, ipb;                                // local A / B boxes, placement hulls on A / B
+    std::vector<Box> phA, phB;                          // hull over all elements of each placement (kNone: empty)
+    std::vector<uint64_t> eoff;                         // element index of each placement's element (0, 0)
+    double wt = 1;                                      // size of one occurrence (work estimate)
+    bool heavy = false;                                 // classify this cell's elements in parallel
+    // the plan of the cell with nothing promoted
+    std::vector<Box> rb;                                // held boxes: local A and the boxes promoted into the cell
+    std::vector<uint32_t> rpoly;                        // polygon of each box
+    std::vector<uint32_t> poff, pbox;                   // polygon q = rb[pbox[j]], j in [poff[q], poff[q+1])
+    RT irb;
+    std::vector<int32_t> evar;                          // variant each element keeps (-1: nothing / inlined)
+    int base = -1;
+    std::vector<int> live;                              // reachable variants
+};
+
+struct OCell { std::string name; int src = -1; Res res; std::vector<TopoInst> inst; bool used = false; };
+
+enum Fam { F_POLY, F_EDGE, F_PRED, F_WIDTH, F_SPACE, F_ENCL, F_BOOL };
+
+struct ME {
+    const Dag& g;
+    int fam = F_POLY, op = 0; TopoParam P; std::vector<int64_t> ds;
+    bool useA = true;        // foreign A conflicts (polygon identity); Booleans are pointwise and have none
+    bool useB = false;
+    bool boxAtoms = false;   // Booleans: the atom is the box, not the polygon
+    bool swap = false;       // the roles of the Dag's layers a and b are exchanged
+    int bop = -1;            // Booleans: OP_AND / OP_NOT of the owner layer against its B view, OP_OR: owner alone
+    int lvlB = 2;            // contact with B the operator reads: 0 area overlap, 1 edge, 2 corner
+    int64_t halo = 0;        // SPACE: straight distance at which foreign A conflicts (dmax)
+    int64_t vhalo = 0;       // SPACE: reach of the A view (dmax)
+    int64_t hA = 1, hB = 1;  // growth of an element's A hull that bounds the foreign A / B to gather
+    int64_t hBv = 1;         // growth of a held box that bounds its B view
+    bool prof = getenv("HB_MIN_PROF") != nullptr;   // per-cell plan timings on stderr
+    int mutate = 0;          // tests only: HB_TOPO_MUTATE bit 1 / 2 drops the A / B conflicts, 4 shrinks the B view
+    size_t maxel, ctx_cap = 4000000, chunk = 4096;
+    std::vector<MCell> mc; std::vector<int> topo, roots;
+    std::vector<Var> vars; std::unordered_map<uint64_t, std::vector<int>> itab;
+    TopoStats st; std::atomic<uint64_t> a_gathers{ 0 }, a_view{ 0 };
+
+    const std::vector<Box>& LA(const Cell& C) const { return swap ? C.b : C.a; }
+    const std::vector<Box>& LB(const Cell& C) const { return swap ? C.a : C.b; }
+
+    // kind: 0 topological selector / predicate, 1 dimensional check, 2 Boolean pass (op_ = bop)
+    ME(const Dag& g_, int kind, int op_, const TopoParam& P_, const std::vector<int64_t>& ds_, size_t maxel_, bool swap_ = false)
+        : g(g_), op(op_), P(P_), ds(ds_), swap(swap_), maxel(maxel_) {
+        const bool dim = kind == 1;
+        if (const char* m = getenv("HB_TOPO_MUTATE")) mutate = atoi(m);
+        if (kind == 2) {
+            // Boolean pass: the owner layer's boxes are the atoms.  op(A, B) is pointwise, so only
+            // foreign B over an own A box can change what that box emits; A against A never does.
+            fam = F_BOOL; bop = op_; boxAtoms = true; useA = false;
+            useB = bop != OP_OR; lvlB = 0;
+        } else if (dim) {
+            const int64_t dmax = *std::max_element(ds.begin(), ds.end());
+            if (op == D_WIDTH) fam = F_WIDTH;
+            else if (op == D_SPACE) {
+                fam = F_SPACE; halo = vhalo = dmax;
+                // tests only: HB_DIM_MUTATE=1 conflict halo dmax-1 (one short of the tight bound), =2 none
+                if (const char* m = getenv("HB_DIM_MUTATE")) halo = atoi(m) == 1 ? dmax - 1 : 0;
+            } else { fam = F_ENCL; useB = true; lvlB = 0; }
+        } else if (topo_is_pred(op)) fam = F_PRED;
+        else if (topo_is_edge(op)) { fam = F_EDGE; useB = true; lvlB = 1; }
+        else {
+            fam = F_POLY; useB = true;
+            switch (op & ~1) {
+            case 30: case 32: case 38: case 48: lvlB = 0; break;           // ov, inside
+            case 36: case 42: case 44: case 46: case 50: lvlB = 1; break;  // edge, equal, contains, overlaps
+            default: lvlB = 2; break;                                      // touch: OUTSIDE, DISJOINT, MEET
+            }
+        }
+        hA = std::max<int64_t>(1, vhalo);
+        hB = lvlB == 0 ? 0 : 1;
+        hBv = (mutate & 4) ? 0 : hB;
+    }
+
+    // ------------------------------------------------------------------ conflict relations
+    // own held box b against a foreign A box x
+    bool relA(const Box& b, const Box& x) const {
+        int64_t dx, dy; cdims(b, x, dx, dy);
+        if (dx >= 0 && dy >= 0 && (dx > 0 || dy > 0)) return true;                 // edge contact or overlap
+        return halo > 0 && ((dy > 0 && dx > -halo) || (dx > 0 && dy > -halo));    // straight gap < halo
+    }
+    // own held box b against a foreign B box x
+    bool relB(const Box& b, const Box& x) const {
+        int64_t dx, dy; cdims(b, x, dx, dy);
+        if (lvlB == 0) return dx > 0 && dy > 0;
+        if (lvlB == 1) return dx >= 0 && dy >= 0 && (dx > 0 || dy > 0);
+        return dx >= 0 && dy >= 0;
+    }
+
+    // EFFECTIVE B conflict (Lean ConfB / view_iff): the foreign B box x lies next to the held box
+    // b at the operator's level, and some of that part of x is not already B of the holder's own
+    // cell.  Foreign B that the cell's own B shadows leaves the view unchanged, so it promotes
+    // nothing (a well drawn again by the parent over a cell that has its own).
+    bool effB(int cell, const Box& b, const Box& x) const {
+        if (!relB(b, x)) return false;
+        if (!mc[cell].hB) return true;
+        Box n[2]; int nn = 0;
+        if (lvlB == 0) n[nn++] = b;
+        else if (lvlB == 1) { n[nn++] = Box{ b.x1 - 1, b.y1, b.x2 + 1, b.y2 }; n[nn++] = Box{ b.x1, b.y1 - 1, b.x2, b.y2 + 1 }; }
+        else n[nn++] = grow(b, 1);
+        std::vector<Box> own, one(1);
+        for (int k = 0; k < nn; ++k) {
+            const Box r = isect(n[k], x);
+            if (!okb(r)) continue;
+            own.clear();
+            gather(cell, Xf{}, 1, r, own, SIZE_MAX);
+            if (own.empty()) return true;
+            if (own.size() == 1 && own[0].x1 == r.x1 && own[0].y1 == r.y1 && own[0].x2 == r.x2 && own[0].y2 == r.y2) continue;
+            one[0] = r;
+            if (!region_op(one, own, OP_NOT).empty()) return true;
+        }
+        return false;
+    }
+
+    // ------------------------------------------------------------------ parallel loop
+    void flush_tls() { a_gathers += tl_gathers; a_view += tl_view; tl_gathers = tl_view = 0; }
+    template <class Fn> void pfor(size_t n, bool par, size_t grain, Fn&& f) {
+        const int nt = n_threads();
+        if (!par || nt <= 1 || n < 2) { for (size_t j = 0; j < n; ++j) f(j); flush_tls(); return; }
+        if (grain == 0) grain = std::max<size_t>(1, n / ((size_t)nt * 16));
+        std::atomic<size_t> next(0); std::exception_ptr ep; std::mutex emu;
+        auto work = [&] {
+            try {
+                for (;;) { size_t j0 = next.fetch_add(grain); if (j0 >= n) break; for (size_t j = j0; j < std::min(n, j0 + grain); ++j) f(j); }
+            } catch (...) { std::lock_guard<std::mutex> lk(emu); if (!ep) ep = std::current_exception(); next = n; }
+            flush_tls();
+        };
+        std::vector<std::thread> th; for (int t = 1; t < nt; ++t) th.emplace_back(work);
+        work(); for (auto& t : th) t.join();
+        if (ep) std::rethrow_exception(ep);
+    }
+
+    // ------------------------------------------------------------------ static data
+    void order() {
+        roots = g.roots;
+        const size_t n = g.cells.size();
+        if (roots.empty()) {
+            std::vector<char> ref(n, 0);
+            for (auto& c : g.cells) for (auto& p : c.pl) if (p.child >= 0 && (size_t)p.child < n) ref[p.child] = 1;
+            for (size_t i = 0; i < n; ++i) if (!ref[i]) roots.push_back((int)i);
+        }
+        std::vector<char> s(n, 0);
+        std::function<void(int)> dfs = [&](int c) {
+            if (s[c] == 2) return;
+            if (s[c] == 1) throw std::runtime_error("cycle in cell DAG at " + g.cells[c].name);
+            s[c] = 1;
+            for (auto& p : g.cells[c].pl) {
+                if (p.child < 0 || (size_t)p.child >= n) throw std::runtime_error("placement of an undefined cell in " + g.cells[c].name);
+                if (p.cols < 1 || p.rows < 1) throw std::runtime_error("empty array placement in " + g.cells[c].name);
+                dfs(p.child);
+            }
+            s[c] = 2; topo.push_back(c);
+        };
+        for (int r : roots) dfs(r);
+    }
+    void statics() {
+        mc.resize(g.cells.size());
+        uint64_t nel = 0;
+        for (int c : topo) {
+            const Cell& C = g.cells[c]; MCell& M = mc[c];
+            for (auto& b : LA(C)) if (okb(b)) { M.fbA = M.hA ? hull(M.fbA, b) : b; M.hA = true; }
+            if (useB) for (auto& b : LB(C)) if (okb(b)) { M.fbB = M.hB ? hull(M.fbB, b) : b; M.hB = true; }
+            M.phA.assign(C.pl.size(), kNone); M.phB.assign(C.pl.size(), kNone);
+            M.eoff.assign(C.pl.size() + 1, 0);
+            double wt = (double)(C.a.size() + C.b.size()) + 1, cw = 0;
+            for (size_t pi = 0; pi < C.pl.size(); ++pi) {
+                const Place& p = C.pl[pi]; const MCell& D = mc[p.child];
+                for (int L = 0; L < (useB ? 2 : 1); ++L) {
+                    if (!(L ? D.hB : D.hA)) continue;
+                    const Box e0 = p.t.apply(L ? D.fbB : D.fbA);
+                    Box t = e0;
+                    const int64_t cx[2] = { 0, p.cols - 1 }, rx[2] = { 0, p.rows - 1 };
+                    for (int i = 0; i < 2; ++i) for (int j = 0; j < 2; ++j) {       // Lean array_corners
+                        const int64_t dx = cx[i] * p.ux + rx[j] * p.vx, dy = cx[i] * p.uy + rx[j] * p.vy;
+                        t = hull(t, Box{ e0.x1 + dx, e0.y1 + dy, e0.x2 + dx, e0.y2 + dy });
+                    }
+                    (L ? M.phB : M.phA)[pi] = t;
+                    Box& f = L ? M.fbB : M.fbA; bool& h = L ? M.hB : M.hA;
+                    f = h ? hull(f, t) : t; h = true;
+                }
+                const uint64_t ne = D.hA ? (uint64_t)p.cols * (uint64_t)p.rows : 0;
+                M.eoff[pi + 1] = M.eoff[pi] + ne;
+                wt += 1; cw += (double)ne * std::min(D.wt, 1e7);
+            }
+            M.wt = wt + std::min(cw, 1e12);
+            M.heavy = M.eoff.back() >= 256 || cw >= 20000;
+            nel += M.eoff.back();
+            if (nel > maxel) throw std::runtime_error("element budget exceeded");
+        }
+        st.elements = nel;
+        // indices: the four trees of a cell are independent, and so are the cells
+        std::vector<int> big, small;
+        for (int c : topo) (g.cells[c].a.size() + g.cells[c].b.size() + g.cells[c].pl.size() > 20000 ? big : small).push_back(c);
+        auto build = [&](int c, int k) {
+            MCell& M = mc[c]; const Cell& C = g.cells[c];
+            if (k == 0) M.ia.build(LA(C), true); else if (k == 1) { if (useB) M.ib.build(LB(C), true); }
+            else if (k == 2) M.ipa.build(M.phA, false); else if (useB) M.ipb.build(M.phB, false);
+        };
+        for (int c : big) pfor(4, true, 1, [&](size_t k) { build(c, (int)k); });
+        pfor(small.size(), small.size() > 2000, 0, [&](size_t j) { for (int k = 0; k < 4; ++k) build(small[j], k); });
+    }
+
+    // ------------------------------------------------------------------ geometry access
+    // layer L of the flattened subtree of c, placed by T, inside the half-open window W; clipped to W
+    void gather(int c, const Xf& T, int L, const Box& W, std::vector<Box>& out, size_t cap) const {
+        const MCell& M = mc[c];
+        if (!(L ? M.hB : M.hA) || out.size() > cap) return;
+        if (!ovl(T.apply(L ? M.fbB : M.fbA), W)) return;
+        ++tl_gathers;
+        const Cell& C = g.cells[c];
+        const std::vector<Box>& loc = L ? LB(C) : LA(C);
+        const Box wc = inv_window(T, W);
+        (L ? M.ib : M.ia).query(wc, [&](uint32_t i) { const Box t = isect(T.apply(loc[i]), W); if (okb(t)) out.push_back(t); });
+        (L ? M.ipb : M.ipa).query(wc, [&](uint32_t pi) {
+            const Place& p = C.pl[pi]; const MCell& D = mc[p.child];
+            elems_in(p, p.t.apply(L ? D.fbB : D.fbA), wc, [&](int64_t k, int64_t r) {
+                gather(p.child, T.compose(elem_xf(p, k, r)), L, W, out, cap);
+            });
+        });
+    }
+    // layer L foreign to element (pi; k, r) of cell c, inside W (coordinates of c)
+    void foreign(int c, uint32_t pi, int64_t k, int64_t r, int L, const Box& W, std::vector<Box>& out) const {
+        const MCell& M = mc[c]; const Cell& C = g.cells[c];
+        const std::vector<Box>& loc = L ? LB(C) : LA(C);
+        (L ? M.ib : M.ia).query(W, [&](uint32_t i) { const Box t = isect(loc[i], W); if (okb(t)) out.push_back(t); });
+        (L ? M.ipb : M.ipa).query(W, [&](uint32_t pj) {
+            const Place& q = C.pl[pj]; const MCell& D = mc[q.child];
+            elems_in(q, q.t.apply(L ? D.fbB : D.fbA), W, [&](int64_t k2, int64_t r2) {
+                if (pj == pi && k2 == k && r2 == r) return;
+                gather(q.child, elem_xf(q, k2, r2), L, W, out, ctx_cap);
+            });
+        });
+    }
+    void decode(const MCell& M, const Cell& C, uint64_t e, uint32_t& pi, int64_t& k, int64_t& r) const {
+        pi = (uint32_t)(std::upper_bound(M.eoff.begin(), M.eoff.end(), e) - M.eoff.begin() - 1);
+        const uint64_t l = e - M.eoff[pi];
+        const int64_t cols = C.pl[pi].cols;
+        r = (int64_t)(l / (uint64_t)cols); k = (int64_t)(l % (uint64_t)cols);
+    }
+    int child_var(const Var& w, const MCell& M, uint64_t e) const {
+        auto it = std::lower_bound(w.over.begin(), w.over.end(), e, [](const std::pair<uint64_t, int>& a, uint64_t b) { return a.first < b; });
+        if (it != w.over.end() && it->first == e) return it->second;
+        return M.evar[e];
+    }
+
+    // ------------------------------------------------------------------ conflicts of a variant
+    // The held polygons of variant wv (deep) in conflict with the context (cA, cB; coordinates of
+    // the variant's cell).  d receives what to remove; up receives the removed boxes through T.
+    // Read-only on the plan, so elements are classified in parallel.
+    void hit(int wv, const Xf& T, const std::vector<Box>& cA, const std::vector<Box>& cB, Desc& d, std::vector<Box>& up) const {
+        const Var& w = vars[wv]; const MCell& M = mc[w.cell]; const Cell& C = g.cells[w.cell];
+        if (!M.rb.empty()) {
+            std::vector<uint32_t> rem;
+            for (auto& x : cA) M.irb.query(grow(x, halo), [&](uint32_t i) { if (relA(M.rb[i], x)) rem.push_back(M.rpoly[i]); });
+            const size_t na = rem.size();
+            for (auto& x : cB) M.irb.query(x, [&](uint32_t i) {
+                const uint32_t q = M.rpoly[i];
+                if (rem.size() > na && rem.back() == q) return;        // this polygon is already out
+                if (effB(w.cell, M.rb[i], x)) rem.push_back(q);
+            });
+            if (!rem.empty()) {
+                std::sort(rem.begin(), rem.end()); rem.erase(std::unique(rem.begin(), rem.end()), rem.end());
+                std::set_difference(rem.begin(), rem.end(), w.removed.begin(), w.removed.end(), std::back_inserter(d.rem));
+                for (uint32_t q : d.rem) for (uint32_t i = M.poff[q]; i < M.poff[q + 1]; ++i) up.push_back(T.apply(M.rb[M.pbox[i]]));
+            }
+        }
+        if (M.eoff.back() == 0) return;
+        // child elements whose window a context box meets
+        auto descend = [&](uint64_t e, const std::vector<Box>& sA, const std::vector<Box>& sB) {
+            uint32_t pi; int64_t k, r; decode(M, C, e, pi, k, r);
+            const Place& p = C.pl[pi];
+            const Xf Te = elem_xf(p, k, r), Ti = Te.inverse();
+            std::vector<Box> a2, b2; a2.reserve(sA.size()); b2.reserve(sB.size());
+            for (auto& x : sA) a2.push_back(Ti.apply(x));
+            for (auto& x : sB) b2.push_back(Ti.apply(x));
+            Desc sd;
+            hit(child_var(w, M, e), T.compose(Te), a2, b2, sd, up);
+            if (!sd.empty()) d.sub.push_back({ e, std::move(sd) });
+        };
+        auto win = [&](uint64_t e, Box& WA, Box& WB) -> bool {       // false: the element keeps nothing
+            if (child_var(w, M, e) < 0) return false;
+            uint32_t pi; int64_t k, r; decode(M, C, e, pi, k, r);
+            const Place& p = C.pl[pi];
+            const Box fa = elem_xf(p, k, r).apply(mc[p.child].fbA);
+            WA = grow(fa, hA); WB = grow(fa, hB);
+            return true;
+        };
+        std::vector<Box> sA, sB;
+        if (cA.size() + cB.size() <= 64) {
+            // few context boxes: (element, box) pairs
+            std::vector<std::pair<uint64_t, uint32_t>> hits;   // box index; B boxes offset by cA.size()
+            for (int L = 0; L < 2; ++L) {
+                const std::vector<Box>& cx = L ? cB : cA;
+                for (uint32_t i = 0; i < cx.size(); ++i) {
+                    const Box wq = grow(cx[i], L ? hB : hA);
+                    M.ipa.query(wq, [&](uint32_t pi) {
+                        const Place& p = C.pl[pi];
+                        elems_in(p, p.t.apply(mc[p.child].fbA), wq, [&](int64_t k, int64_t r) {
+                            hits.push_back({ M.eoff[pi] + (uint64_t)r * (uint64_t)p.cols + (uint64_t)k, (uint32_t)(L ? cA.size() + i : i) });
+                        });
+                    });
+                }
+            }
+            std::sort(hits.begin(), hits.end());
+            for (size_t i = 0; i < hits.size();) {
+                const uint64_t e = hits[i].first; size_t j = i;
+                while (j < hits.size() && hits[j].first == e) ++j;
+                Box WA, WB;
+                if (win(e, WA, WB)) {
+                    sA.clear(); sB.clear();
+                    for (size_t t = i; t < j; ++t) {
+                        const uint32_t bi = hits[t].second;
+                        if (bi < cA.size()) { const Box x = isect(cA[bi], WA); if (okb(x)) sA.push_back(x); }
+                        else { const Box x = isect(cB[bi - cA.size()], WB); if (okb(x)) sB.push_back(x); }
+                    }
+                    if (!sA.empty() || !sB.empty()) descend(e, sA, sB);
+                }
+                i = j;
+            }
+        } else {
+            // many context boxes: index them, and visit the elements under their hull once each
+            RT ta, tb; ta.build(cA, true); tb.build(cB, true);
+            Box hc{}; bool any = false;
+            for (auto& x : cA) { hc = any ? hull(hc, x) : x; any = true; }
+            for (auto& x : cB) { hc = any ? hull(hc, x) : x; any = true; }
+            const Box wq = grow(hc, hA);
+            std::vector<uint64_t> els;
+            M.ipa.query(wq, [&](uint32_t pi) {
+                const Place& p = C.pl[pi];
+                elems_in(p, p.t.apply(mc[p.child].fbA), wq, [&](int64_t k, int64_t r) {
+                    els.push_back(M.eoff[pi] + (uint64_t)r * (uint64_t)p.cols + (uint64_t)k);
+                });
+            });
+            std::sort(els.begin(), els.end());
+            for (uint64_t e : els) {
+                Box WA, WB;
+                if (!win(e, WA, WB)) continue;
+                sA.clear(); sB.clear();
+                ta.query(WA, [&](uint32_t i) { const Box x = isect(cA[i], WA); if (okb(x)) sA.push_back(x); });
+                tb.query(WB, [&](uint32_t i) { const Box x = isect(cB[i], WB); if (okb(x)) sB.push_back(x); });
+                if (!sA.empty() || !sB.empty()) descend(e, sA, sB);
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------ variants (hash-consed)
+    static uint64_t mix(uint64_t z) { z += 0x9e3779b97f4a7c15ull; z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ull; z = (z ^ (z >> 27)) * 0x94d049bb133111ebull; return z ^ (z >> 31); }
+    int intern_var(Var&& nv) {
+        uint64_t h = mix((uint64_t)nv.cell + 0x51ull);
+        for (uint32_t q : nv.removed) h = mix(h ^ q);
+        for (auto& kv : nv.over) { h = mix(h ^ kv.first); h = mix(h ^ (uint64_t)(uint32_t)kv.second); }
+        std::vector<int>& bucket = itab[h];
+        for (int v : bucket) if (vars[v].cell == nv.cell && vars[v].removed == nv.removed && vars[v].over == nv.over) return v;
+        const int id = (int)vars.size();
+        vars.push_back(std::move(nv)); bucket.push_back(id);
+        return id;
+    }
+    // variant wv minus d
+    int apply_desc(int wv, const Desc& d) {
+        if (d.empty()) return wv;
+        Var nv; nv.cell = vars[wv].cell;
+        const MCell& M = mc[nv.cell];
+        std::set_union(vars[wv].removed.begin(), vars[wv].removed.end(), d.rem.begin(), d.rem.end(), std::back_inserter(nv.removed));
+        std::vector<std::pair<uint64_t, int>> ch; ch.reserve(d.sub.size());
+        for (auto& s : d.sub) { const int cur = child_var(vars[wv], M, s.first); ch.push_back({ s.first, apply_desc(cur, s.second) }); }
+        const std::vector<std::pair<uint64_t, int>>& ov = vars[wv].over;   // vars may have grown: re-read
+        size_t i = 0, j = 0;
+        while (i < ov.size() || j < ch.size()) {
+            if (j == ch.size() || (i < ov.size() && ov[i].first < ch[j].first)) nv.over.push_back(ov[i++]);
+            else { if (i < ov.size() && ov[i].first == ch[j].first) ++i; nv.over.push_back(ch[j++]); }
+        }
+        return intern_var(std::move(nv));
+    }
+
+    // ------------------------------------------------------------------ the plan of one cell
+    struct Slot { Desc d; std::vector<Box> up; bool inl = false; };
+    static uint64_t count_rem(const Desc& d) { uint64_t n = d.rem.size(); for (auto& s : d.sub) n += count_rem(s.second); return n; }
+    void classify(int c, uint64_t e, Slot& s) const {
+        const MCell& M = mc[c]; const Cell& C = g.cells[c];
+        uint32_t pi; int64_t k, r; decode(M, C, e, pi, k, r);
+        const Place& p = C.pl[pi]; const int d = p.child;
+        const Xf Te = elem_xf(p, k, r);
+        if (Te.m != 1) { s.inl = true; gather(d, Te, 0, kAll, s.up, SIZE_MAX); return; }   // magnified: promoted whole
+        const Box fa = Te.apply(mc[d].fbA);
+        std::vector<Box> cA, cB;
+        if (useA && !(mutate & 1)) foreign(c, pi, k, r, 0, grow(fa, hA), cA);
+        if (useB && !(mutate & 2)) foreign(c, pi, k, r, 1, grow(fa, hB), cB);
+        if (cA.empty() && cB.empty()) return;
+        if (cA.size() + cB.size() > ctx_cap) {   // context too large to carry: promote the element whole (always sound)
+            s.inl = true; gather(d, Te, 0, kAll, s.up, SIZE_MAX); return;
+        }
+        const Xf Ti = Te.inverse();
+        for (auto& b : cA) b = Ti.apply(b);
+        for (auto& b : cB) b = Ti.apply(b);
+        hit(mc[d].base, Te, cA, cB, s.d, s.up);
+    }
+    void polygons(std::vector<Box>& res, MCell& M) {
+        const size_t n = res.size();
+        M.rb = std::move(res);
+        M.poff.assign(1, 0);
+        if (n == 0) return;
+        const std::vector<Box>& rb = M.rb;
+        double tq0 = now();
+        M.irb.build(rb, true);
+        double tq1 = now();
+        if (boxAtoms) {      // every box is its own atom
+            M.rpoly.resize(n); M.poff.resize(n + 1); M.pbox.resize(n);
+            for (size_t i = 0; i < n; ++i) { M.rpoly[i] = M.pbox[i] = (uint32_t)i; M.poff[i] = (uint32_t)i; }
+            M.poff[n] = (uint32_t)n;
+            return;
+        }
+        UF uf(n);
+        const bool par = n > 200000;
+        const size_t nb = par ? (size_t)n_threads() * 8 : 1;
+        std::vector<std::vector<std::pair<uint32_t, uint32_t>>> prs(nb);
+        pfor(nb, par, 1, [&](size_t b) {
+            auto& out = prs[b];
+            for (size_t i = n * b / nb; i < n * (b + 1) / nb; ++i)
+                M.irb.query(rb[i], [&](uint32_t j) {
+                    if (j <= i) return;
+                    int64_t dx, dy; cdims(rb[i], rb[j], dx, dy);
+                    if (dx >= 0 && dy >= 0 && (dx > 0 || dy > 0)) out.push_back({ (uint32_t)i, j });   // shared segment or area
+                });
+        });
+        double tq2 = now(); size_t npr = 0;
+        for (auto& v : prs) { npr += v.size(); for (auto& pr : v) uf.u(pr.first, pr.second); std::vector<std::pair<uint32_t, uint32_t>>().swap(v); }
+        double tq3 = now();
+        if (prof && n > 100000) fprintf(stderr, "[hier_min]   polygons n=%zu: tree %.2fs pairs %.2fs (%zu) union %.2fs\n", n, tq1 - tq0, tq2 - tq1, npr, tq3 - tq2);
+        // canonical polygon numbering: by the least box of each polygon (independent of the order
+        // the boxes arrived in, and of the thread count)
+        auto less = [](const Box& a, const Box& b) {
+            if (a.y1 != b.y1) return a.y1 < b.y1;
+            if (a.x1 != b.x1) return a.x1 < b.x1;
+            if (a.y2 != b.y2) return a.y2 < b.y2;
+            return a.x2 < b.x2; };
+        std::vector<uint32_t> root(n), least(n, UINT32_MAX), reps;
+        for (size_t i = 0; i < n; ++i) {
+            root[i] = uf.f((uint32_t)i);
+            uint32_t& m = least[root[i]];
+            if (m == UINT32_MAX) { m = (uint32_t)i; reps.push_back(root[i]); }
+            else if (less(rb[i], rb[m])) m = (uint32_t)i;
+        }
+        // two polygons never share their least box (equal boxes overlap), so this order is total
+        par_sort(reps.begin(), reps.end(), [&](uint32_t a, uint32_t b) { return less(rb[least[a]], rb[least[b]]); });
+        std::vector<uint32_t>& rank = least;                 // reuse: polygon number of each root
+        for (uint32_t q = 0; q < reps.size(); ++q) rank[reps[q]] = q;
+        M.rpoly.resize(n);
+        M.poff.assign(reps.size() + 1, 0);
+        for (size_t i = 0; i < n; ++i) { M.rpoly[i] = rank[root[i]]; ++M.poff[M.rpoly[i] + 1]; }
+        for (size_t q = 0; q < reps.size(); ++q) M.poff[q + 1] += M.poff[q];
+        M.pbox.resize(n);
+        std::vector<uint32_t> fill(M.poff.begin(), M.poff.end() - 1);
+        for (size_t i = 0; i < n; ++i) M.pbox[fill[M.rpoly[i]]++] = (uint32_t)i;
+    }
+    void plan_cell(int c) {
+        MCell& M = mc[c]; const Cell& C = g.cells[c];
+        const uint64_t NE = M.eoff.back();
+        M.evar.assign(NE, -1);
+        std::vector<Box> res;
+        for (auto& b : LA(C)) if (okb(b)) res.push_back(b);
+        const size_t BL = 1 << 16;
+        std::vector<Slot> slot(std::min<uint64_t>(BL, NE));
+        double tc = 0, ti = 0, tp = 0, t0 = now();
+        for (uint64_t e0 = 0; e0 < NE; e0 += BL) {
+            const size_t nb = (size_t)std::min<uint64_t>(BL, NE - e0);
+            t0 = now();
+            pfor(nb, M.heavy, 0, [&](size_t j) { classify(c, e0 + j, slot[j]); });
+            tc += now() - t0; t0 = now();
+            for (size_t j = 0; j < nb; ++j) {      // sequential, in element order: variant ids are deterministic
+                Slot& s = slot[j];
+                uint32_t pi; int64_t k, r; decode(M, C, e0 + j, pi, k, r);
+                const int d = C.pl[pi].child;
+                if (s.inl) { ++st.inlined; if (elem_xf(C.pl[pi], k, r).m != 1) ++st.mag_dirty; }
+                else {
+                    const int v = apply_desc(mc[d].base, s.d);
+                    M.evar[e0 + j] = v;
+                    st.promoted_polys += count_rem(s.d);
+                    if (v != mc[d].base) ++st.partial; else ++st.clean_refs;
+                }
+                if (!s.up.empty()) { st.promoted_boxes += s.up.size(); res.insert(res.end(), s.up.begin(), s.up.end()); }
+                s = Slot();
+            }
+            ti += now() - t0;
+        }
+        st.residual_a += res.size();
+        const size_t nres = res.size();
+        t0 = now();
+        polygons(res, M);
+        tp = now() - t0;
+        st.polys += M.poff.size() - 1;
+        if (prof && tc + ti + tp > 0.05)
+            fprintf(stderr, "[hier_min] plan %-28s elements=%llu held boxes=%zu polygons=%zu  classify %.2fs intern %.2fs polygons %.2fs\n",
+                    C.name.c_str(), (unsigned long long)NE, nres, M.poff.size() - 1, tc, ti, tp);
+        Var b; b.cell = c;
+        M.base = intern_var(std::move(b));
+    }
+
+    // ------------------------------------------------------------------ evaluation of held polygons
+    Res eval_polys(int c, const uint32_t* q, size_t nq) const {
+        const MCell& M = mc[c];
+        std::vector<Box> own, Bv;
+        for (size_t i = 0; i < nq; ++i) for (uint32_t j = M.poff[q[i]]; j < M.poff[q[i] + 1]; ++j) own.push_back(M.rb[M.pbox[j]]);
+        if (useB) { for (auto& b : own) gather(c, Xf{}, 1, grow(b, hBv), Bv, SIZE_MAX); tl_view += Bv.size(); }
+        Res r; r.parts = 1;
+        switch (fam) {
+        case F_BOOL:  r.region = bop == OP_OR ? region_merge(own) : region_op(own, Bv, bop); break;
+        case F_WIDTH: r.dim = dim_flat(D_WIDTH, own, Bv, ds); break;
+        case F_ENCL:  r.dim = dim_flat(D_ENCL, own, Bv, ds); break;
+        case F_SPACE: {
+            std::vector<Box> Av = own;      // everything a straight run of length < dmax from an own pixel can reach
+            for (auto& b : own) {
+                gather(c, Xf{}, 0, Box{ b.x1 - vhalo, b.y1, b.x2 + vhalo, b.y2 }, Av, SIZE_MAX);
+                gather(c, Xf{}, 0, Box{ b.x1, b.y1 - vhalo, b.x2, b.y2 + vhalo }, Av, SIZE_MAX);
+            }
+            tl_view += Av.size() - own.size();
+            r.dim = dim_flat_own(Av, own, ds); break;
+        }
+        default: {
+            TopoOut o = topo_flat(own, Bv, op, P);
+            r.region = std::move(o.region); r.edges = std::move(o.edges); r.npoly = o.npoly; break;
+        }
+        }
+        return r;
+    }
+
+    // element -> output cell (or -1) map of an array placement to instances: whole array, else
+    // runs along the rows, merged across equal consecutive rows
+    static void emit_array(const Place& p, const std::vector<int>& ev, std::vector<TopoInst>& out) {
+        const int64_t C = p.cols, Rr = p.rows;
+        bool same = true; for (int x : ev) if (x != ev[0]) { same = false; break; }
+        if (same) { if (ev[0] >= 0) out.push_back(TopoInst{ ev[0], p.t, C, Rr, p.ux, p.uy, p.vx, p.vy }); return; }
+        struct Run { int64_t k0, len; int var; bool operator<(const Run& o) const { return k0 != o.k0 ? k0 < o.k0 : len != o.len ? len < o.len : var < o.var; } };
+        std::vector<std::pair<Run, int64_t>> open, nxt;   // sorted runs of the previous row, with their first row
+        std::vector<Run> row;
+        auto close = [&](const Run& u, int64_t r0, int64_t r1) {
+            out.push_back(TopoInst{ u.var, p.t.translated(u.k0 * p.ux + r0 * p.vx, u.k0 * p.uy + r0 * p.vy), u.len, r1 - r0, p.ux, p.uy, p.vx, p.vy });
+        };
+        for (int64_t r = 0; r <= Rr; ++r) {
+            row.clear();
+            if (r < Rr) for (int64_t k = 0; k < C;) {
+                const int var = ev[(size_t)(r * C + k)]; int64_t k1 = k;
+                while (k1 < C && ev[(size_t)(r * C + k1)] == var) ++k1;
+                if (var >= 0) row.push_back(Run{ k, k1 - k, var });
+                k = k1;
+            }
+            nxt.clear(); size_t i = 0;
+            for (auto& u : row) {     // both lists are sorted by k0
+                while (i < open.size() && open[i].first < u) { close(open[i].first, open[i].second, r); ++i; }
+                if (i < open.size() && !(u < open[i].first)) { nxt.push_back(open[i]); ++i; }
+                else nxt.push_back({ u, r });
+            }
+            for (; i < open.size(); ++i) close(open[i].first, open[i].second, r);
+            open.swap(nxt);
+        }
+    }
+
+    // ------------------------------------------------------------------ liveness, evaluation, emission
+    void finish(std::vector<OCell>& oc) {
+        const size_t nc = g.cells.size();
+        double t0 = now();
+        std::vector<char> lv(vars.size(), 0);
+        auto mark = [&](int v) { if (v >= 0 && !lv[v]) { lv[v] = 1; mc[vars[v].cell].live.push_back(v); } };
+        for (int r : roots) mark(mc[r].base);
+        std::vector<std::vector<uint64_t>> ovr(nc);      // elements some live variant overrides
+        for (auto it = topo.rbegin(); it != topo.rend(); ++it) {
+            const int c = *it; MCell& M = mc[c];
+            if (M.live.empty()) continue;
+            std::sort(M.live.begin(), M.live.end());
+            st.live_variants += M.live.size();
+            std::vector<uint64_t>& O = ovr[c];
+            for (int v : M.live) for (auto& kv : vars[v].over) O.push_back(kv.first);
+            std::sort(O.begin(), O.end()); O.erase(std::unique(O.begin(), O.end()), O.end());
+            size_t oi = 0;
+            for (uint64_t e = 0; e < M.evar.size(); ++e) { if (oi < O.size() && O[oi] == e) { ++oi; continue; } mark(M.evar[e]); }
+            for (int v : M.live) for (uint64_t e : O) mark(child_var(vars[v], M, e));
+        }
+        // ---- tasks: polygons no live variant removes (core, in chunks) and polygons only some
+        // live variants remove (one task each, so every variant can pick its own)
+        struct CE { std::vector<uint32_t> corep, ncp; std::vector<Res> cres, nres; };
+        std::vector<CE> ce(nc);
+        struct Task { int c; uint32_t i0, i1, slot; bool core; };
+        std::vector<Task> tasks;
+        for (int c : topo) {
+            MCell& M = mc[c];
+            if (M.live.empty()) continue;
+            const uint32_t np = (uint32_t)M.poff.size() - 1;
+            if (np == 0) continue;
+            ++st.cells_evaluated;
+            const uint32_t nl = (uint32_t)M.live.size();
+            std::vector<uint32_t> cnt(np, 0);
+            for (int v : M.live) for (uint32_t q : vars[v].removed) ++cnt[q];
+            CE& E = ce[c];
+            for (uint32_t q = 0; q < np; ++q) { if (cnt[q] == 0) E.corep.push_back(q); else if (cnt[q] < nl) E.ncp.push_back(q); }
+            st.eval_polys += E.corep.size() + E.ncp.size();
+            uint32_t i0 = 0; size_t nb = 0;
+            for (uint32_t i = 0; i < E.corep.size(); ++i) {
+                nb += M.poff[E.corep[i] + 1] - M.poff[E.corep[i]];
+                if (nb >= chunk || i + 1 == E.corep.size()) { tasks.push_back(Task{ c, i0, i + 1, (uint32_t)E.cres.size(), true }); E.cres.emplace_back(); i0 = i + 1; nb = 0; }
+            }
+            E.nres.resize(E.ncp.size());
+            for (uint32_t i = 0; i < E.ncp.size(); ++i) tasks.push_back(Task{ c, i, i + 1, i, false });
+        }
+        st.eval_tasks = tasks.size();
+        st.t_plan += now() - t0; t0 = now();
+        pfor(tasks.size(), st.residual_a > 20000, 1, [&](size_t j) {
+            const Task& t = tasks[j]; CE& E = ce[t.c];
+            if (t.core) E.cres[t.slot] = eval_polys(t.c, E.corep.data() + t.i0, t.i1 - t.i0);
+            else E.nres[t.slot] = eval_polys(t.c, E.ncp.data() + t.i0, 1);
+        });
+        st.t_cmp += now() - t0; t0 = now();
+        // ---- emission, children first
+        std::vector<int> vout(vars.size(), -1);
+        oc.assign(nc, OCell());
+        std::vector<int> ev;
+        for (int c : topo) {
+            MCell& M = mc[c];
+            if (M.live.empty()) continue;
+            const Cell& C = g.cells[c]; CE& E = ce[c];
+            const std::vector<uint64_t>& O = ovr[c];
+            Res core; for (auto& r : E.cres) core.add(r);
+            std::vector<Res>().swap(E.cres);
+            // mode 0: every element as variant v keeps it; 1: the elements no live variant
+            // overrides; 2: the overridden elements as variant v keeps them
+            auto place = [&](int mode, int v, std::vector<TopoInst>& out) {
+                for (uint32_t pi = 0; pi < C.pl.size(); ++pi) {
+                    const uint64_t e0 = M.eoff[pi], n = M.eoff[pi + 1] - e0;
+                    if (n == 0) continue;
+                    const Place& p = C.pl[pi];
+                    const size_t lo = std::lower_bound(O.begin(), O.end(), e0) - O.begin();
+                    const size_t hi = std::lower_bound(O.begin(), O.end(), e0 + n) - O.begin();
+                    if (mode == 2 && lo == hi) continue;
+                    auto outof = [&](int cv) { return cv >= 0 ? vout[cv] : -1; };
+                    if (n == 1) {
+                        if (mode == 1 && lo != hi) continue;
+                        const int x = outof(mode == 1 ? M.evar[e0] : child_var(vars[v], M, e0));
+                        if (x >= 0) out.push_back(TopoInst{ x, p.t });
+                        continue;
+                    }
+                    ev.assign((size_t)n, -1);
+                    if (mode == 2) { for (size_t i = lo; i < hi; ++i) ev[(size_t)(O[i] - e0)] = outof(child_var(vars[v], M, O[i])); }
+                    else {
+                        size_t oi = lo;
+                        for (uint64_t l = 0; l < n; ++l) {
+                            const bool inO = oi < hi && O[oi] == e0 + l;
+                            if (inO) ++oi;
+                            if (mode == 1) { if (!inO) ev[(size_t)l] = outof(M.evar[e0 + l]); }
+                            else ev[(size_t)l] = outof(inO ? child_var(vars[v], M, e0 + l) : M.evar[e0 + l]);
+                        }
+                    }
+                    emit_array(p, ev, out);
+                }
+            };
+            auto put = [&](OCell&& X, int v, bool at_base) {
+                X.res.canon(); X.used = true; X.src = c;
+                if (at_base) { vout[v] = c; oc[c] = std::move(X); } else { vout[v] = (int)oc.size(); oc.push_back(std::move(X)); }
+            };
+            if (M.live.size() == 1) {
+                const int v = M.live[0];
+                OCell X; X.name = C.name; X.res = std::move(core);
+                place(0, v, X.inst);
+                if (!X.res.empty() || !X.inst.empty()) put(std::move(X), v, v == M.base);
+                continue;
+            }
+            int kidx = -1;
+            {
+                OCell K; K.name = C.name + "$C"; K.res = std::move(core); K.src = c;
+                place(1, -1, K.inst);
+                if (!K.res.empty() || !K.inst.empty()) { K.res.canon(); K.used = true; kidx = (int)oc.size(); oc.push_back(std::move(K)); ++st.core_cells; }
+            }
+            int nvar = 0;
+            for (int v : M.live) {
+                OCell X;
+                if (kidx >= 0) X.inst.push_back(TopoInst{ kidx, Xf{} });
+                const std::vector<uint32_t>& rem = vars[v].removed;
+                for (size_t i = 0; i < E.ncp.size(); ++i)
+                    if (!std::binary_search(rem.begin(), rem.end(), E.ncp[i]) && !E.nres[i].empty()) X.res.add(E.nres[i]);
+                place(2, v, X.inst);
+                if (X.res.empty() && X.inst.empty()) continue;
+                if (v != M.base && X.res.empty() && X.inst.size() == 1 && kidx >= 0) { vout[v] = kidx; continue; }   // the core alone
+                X.name = v == M.base ? C.name : C.name + "$T" + std::to_string(++nvar);
+                put(std::move(X), v, v == M.base);
+            }
+            std::vector<Res>().swap(E.nres);
+        }
+        // ---- a variant or core cell that is referenced exactly once is spliced into its parent
+        // (one cell and one reference less; the Dag cells themselves, index < nc, always stay)
+        if (!getenv("HB_MIN_NO_INLINE")) {
+            std::vector<uint32_t> refs(oc.size(), 0);
+            for (auto& x : oc) if (x.used) for (auto& in : x.inst) refs[in.cell] += in.cols * in.rows == 1 ? 1 : 2;
+            std::vector<char> done(oc.size(), 0);
+            std::function<void(int)> expand = [&](int i) {
+                if (done[i]) return;
+                done[i] = 1;
+                std::vector<TopoInst> keep; bool any = false;
+                for (auto& in : oc[i].inst) {
+                    expand(in.cell);
+                    OCell& X = oc[in.cell];
+                    if ((size_t)in.cell < nc || refs[in.cell] != 1) { keep.push_back(in); continue; }
+                    any = true; ++st.inlined_cells;
+                    oc[i].res.add_placed(X.res, in.t);
+                    for (auto& ci : X.inst) {
+                        TopoInst n = ci; n.t = in.t.compose(ci.t);
+                        int64_t zx, zy, ux, uy, vx, vy;
+                        in.t.apply(0, 0, zx, zy); in.t.apply(ci.ux, ci.uy, ux, uy); in.t.apply(ci.vx, ci.vy, vx, vy);
+                        n.ux = ux - zx; n.uy = uy - zy; n.vx = vx - zx; n.vy = vy - zy;
+                        keep.push_back(n);
+                    }
+                    X = OCell();        // unused from here on
+                }
+                if (any) { oc[i].inst.swap(keep); oc[i].res.canon(); }
+            };
+            for (int r : roots) if (oc[r].used) expand(r);
+        }
+        st.t_emit += now() - t0;
+    }
+
+    void run(std::vector<OCell>& oc) {
+        double t0 = now();
+        order(); statics();
+        st.t_index = now() - t0; t0 = now();
+        for (int c : topo) plan_cell(c);
+        st.variants = vars.size();
+        st.t_plan = now() - t0;
+        finish(oc);
+        flush_tls();
+        st.gathers = a_gathers; st.residual_b = a_view;
+        st.dirty_occurrences = st.partial + st.inlined; st.i1 = st.partial;
+    }
+};
+
+bool legacy_engine() { const char* e = getenv("HB_HIER_LEGACY"); return e && *e && *e != '0'; }
+
+}  // namespace
+
+namespace {
+void topo_from(std::vector<OCell>& oc, ME& e, TopoResult& R) {
+    R.cells.resize(oc.size());
+    for (size_t i = 0; i < oc.size(); ++i) {
+        OCell& o = oc[i]; TopoCell& t = R.cells[i];
+        if (!o.used) continue;
+        t.region = std::move(o.res.region); t.edges = std::move(o.res.edges); t.npoly = o.res.npoly;
+        t.inst = std::move(o.inst); t.name = std::move(o.name); t.src = o.src; t.state = 2;
+        e.st.out_boxes += t.region.size(); e.st.out_edges += t.edges.size();
+    }
+}
+void add_stats(TopoStats& a, const TopoStats& b) {
+    a.cells_evaluated += b.cells_evaluated; a.clean_refs += b.clean_refs; a.dirty_occurrences += b.dirty_occurrences;
+    a.i1 += b.i1; a.mag_dirty += b.mag_dirty; a.residual_a += b.residual_a; a.residual_b += b.residual_b;
+    a.gathers += b.gathers; a.out_boxes += b.out_boxes; a.out_edges += b.out_edges; a.elements += b.elements;
+    a.partial += b.partial; a.inlined += b.inlined; a.variants += b.variants; a.live_variants += b.live_variants;
+    a.polys += b.polys; a.promoted_polys += b.promoted_polys; a.promoted_boxes += b.promoted_boxes;
+    a.eval_polys += b.eval_polys; a.eval_tasks += b.eval_tasks; a.core_cells += b.core_cells; a.inlined_cells += b.inlined_cells;
+    a.t_index += b.t_index; a.t_plan += b.t_plan; a.t_cmp += b.t_cmp; a.t_emit += b.t_emit;
+}
+}  // namespace
+
+TopoResult hier_topo(const Dag& g, int op, size_t max_elements, const TopoParam& P) {
+    if (legacy_engine()) return hier_topo_legacy(g, op, max_elements, P);
+    TopoResult R;
+    R.cells.resize(g.cells.size());
+    if (!topo_is_poly(op) && !topo_is_edge(op)) { R.error = "not a topological selector"; return R; }
+    const double t0 = now();
+    try {
+        ME e(g, 0, op, P, {}, max_elements);
+        std::vector<OCell> oc;
+        e.run(oc);
+        topo_from(oc, e, R);
+        R.st = e.st;
+    } catch (const std::exception& ex) { R.error = ex.what(); }
+    R.st.t_eval = now() - t0;
+    return R;
+}
+
+// ---------------------------------------------------------------------------- Booleans
+// op(A, B) is pointwise, so a Boolean needs no polygon identity: the atoms are the BOXES of an
+// owner layer, and the only conflict is foreign B over an own A box that the cell's own B does
+// not already cover there.  A pass lets every A box emit itself against its B view:
+//     AND  one pass, A n view(B)   (either layer may own; the one with more geometry above the
+//                                   leaves does, since geometry at the root has nothing foreign)
+//     NOT  one pass, A - view(B)
+//     XOR  two passes: (A - B) with A as owner, then (B - A) with B as owner
+//     OR   two passes without any conflict: A, then B
+// The passes are separate result hierarchies under the same root (cells of the second pass carry
+// the suffix $B).  Overlaps between emitted boxes are allowed (region semantics).
+TopoResult hier_bool_min(const Dag& g, int op, size_t max_elements, int and_owner) {
+    TopoResult R;
+    const size_t nc = g.cells.size();
+    R.cells.resize(nc);
+    if (op != OP_AND && op != OP_OR && op != OP_NOT && op != OP_XOR) { R.error = "not a Boolean"; return R; }
+    const double t0 = now();
+    try {
+        struct Pass { int bop; bool swap; };
+        std::vector<Pass> passes;
+        if (op == OP_AND) {
+            int own = and_owner;
+            if (own != 0 && own != 1) {
+                uint64_t na = 0, nb = 0;
+                for (auto& c : g.cells) if (!c.pl.empty()) { na += c.a.size(); nb += c.b.size(); }
+                own = na >= nb ? 0 : 1;
+            }
+            passes.push_back({ OP_AND, own == 1 });
+        } else if (op == OP_NOT) passes.push_back({ OP_NOT, false });
+        else if (op == OP_XOR) { passes.push_back({ OP_NOT, false }); passes.push_back({ OP_NOT, true }); }
+        else { passes.push_back({ OP_OR, false }); passes.push_back({ OP_OR, true }); }
+        for (size_t pi = 0; pi < passes.size(); ++pi) {
+            ME e(g, 2, passes[pi].bop, TopoParam(), {}, max_elements, passes[pi].swap);
+            std::vector<OCell> oc;
+            e.run(oc);
+            TopoResult P1;
+            topo_from(oc, e, P1);
+            if (pi == 0) { R.cells = std::move(P1.cells); R.st = e.st; continue; }
+            // second pass: its cells follow the first pass's, its roots hang under the same roots
+            const int off = (int)R.cells.size();
+            for (size_t i = 0; i < P1.cells.size(); ++i) {
+                TopoCell& t = P1.cells[i];
+                for (auto& in : t.inst) in.cell += off;
+                if (t.state == 2) t.name = (t.name.empty() ? g.cells[i < nc ? i : (size_t)t.src].name : t.name) + "$B";
+                R.cells.push_back(std::move(t));
+            }
+            for (int r : e.roots) if (R.cells[(size_t)off + r].state == 2) {
+                TopoCell& t = R.cells[r];
+                if (t.state != 2) { t.state = 2; t.src = r; t.name = g.cells[r].name; }
+                t.inst.push_back(TopoInst{ off + r, Xf{} });
+            }
+            add_stats(R.st, e.st);
+        }
+    } catch (const std::exception& ex) { R.error = ex.what(); }
+    R.st.t_eval = now() - t0;
+    return R;
+}
+
+DimResult hier_dim(const Dag& g, int op, const std::vector<int64_t>& ds, size_t max_elements) {
+    if (legacy_engine()) return hier_dim_legacy(g, op, ds, max_elements);
+    DimResult R; R.ds = ds;
+    R.cells.resize(g.cells.size());
+    if (op != D_WIDTH && op != D_SPACE && op != D_ENCL) { R.error = "not a dimensional check"; return R; }
+    if (ds.empty()) { R.error = "no thresholds"; return R; }
+    for (auto d : ds) if (d < 1) { R.error = "thresholds must be >= 1 dbu"; return R; }
+    const double t0 = now();
+    try {
+        ME e(g, 1, op, TopoParam(), ds, max_elements);
+        std::vector<OCell> oc;
+        e.run(oc);
+        R.cells.resize(oc.size());
+        for (size_t i = 0; i < oc.size(); ++i) {
+            OCell& o = oc[i]; DimCell& t = R.cells[i];
+            if (!o.used) continue;
+            t.res = std::move(o.res.dim); t.res.resize(ds.size());
+            t.inst = std::move(o.inst); t.name = std::move(o.name); t.src = o.src; t.state = 2;
+            for (auto& x : t.res) { e.st.out_boxes += x.h.size() + x.v.size(); e.st.out_edges += x.e.size(); }
+        }
+        R.st = e.st;
+    } catch (const std::exception& ex) { R.error = ex.what(); }
+    R.st.t_eval = now() - t0;
+    return R;
+}
+
+}  // namespace hb

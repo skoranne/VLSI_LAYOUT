@@ -1,6 +1,7 @@
 // hier_topo.cpp -- exact polygon / edge topological selectors, flat and hierarchical.
 // See hier_topo.hpp for the model and lean/HierBoolean/PolyTopo.lean for the proofs.
 #include "hier_topo.hpp"
+#include "hier_prune.hpp"
 #include <algorithm>
 #include <chrono>
 #include <cmath>
@@ -13,6 +14,7 @@
 #include <unordered_map>
 
 namespace hb {
+using namespace detail;   // covl, cdims, elem_xf, fdiv, cdiv, inv_window, range1 (hier_prune.hpp)
 
 typedef __int128 i128;
 
@@ -121,9 +123,6 @@ Edge xf_edge(const Xf& t, const Edge& e) {
 }
 
 // ============================================================================ closed-box index
-static inline bool covl(const Box& a, const Box& b) {   // closed boxes meet
-    return a.x1 <= b.x2 && b.x1 <= a.x2 && a.y1 <= b.y2 && b.y1 <= a.y2;
-}
 static inline Box clipc(const Box& a, const Box& w) { return isect(a, w); }   // may be degenerate
 namespace {
 struct CGrid {
@@ -176,11 +175,6 @@ struct UF {
     int f(int x) { while (p[x] != x) { p[x] = p[p[x]]; x = p[x]; } return x; }
     void u(int a, int b) { a = f(a); b = f(b); if (a != b) p[std::max(a, b)] = std::min(a, b); }
 };
-// closed intersection dimensions
-inline void cdims(const Box& a, const Box& b, int64_t& dx, int64_t& dy) {
-    dx = std::min(a.x2, b.x2) - std::max(a.x1, b.x1);
-    dy = std::min(a.y2, b.y2) - std::max(a.y1, b.y1);
-}
 }  // namespace
 
 // ============================================================================ PNUM
@@ -493,26 +487,6 @@ TopoOut topo_pixel_oracle(const std::vector<Box>& A, const std::vector<Box>& B, 
 
 // ============================================================================ hierarchical
 namespace {
-inline Xf elem_xf(const Place& p, int64_t k, int64_t r) { return p.t.translated(k * p.ux + r * p.vx, k * p.uy + r * p.vy); }
-// floor / ceil division (d > 0)
-inline int64_t fdiv(int64_t a, int64_t d) { return a >= 0 ? a / d : -((-a + d - 1) / d); }
-inline int64_t cdiv(int64_t a, int64_t d) { return a >= 0 ? (a + d - 1) / d : -((-a) / d); }
-// integer closed box containing T^-1(w)
-inline Box inv_window(const Xf& T, const Box& w) {
-    Box s{ w.x1 - T.tx, w.y1 - T.ty, w.x2 - T.tx, w.y2 - T.ty };
-    if (T.m != 1) s = Box{ fdiv(s.x1, T.m), fdiv(s.y1, T.m), cdiv(s.x2, T.m), cdiv(s.y2, T.m) };
-    Xf L; L.a = T.a; L.b = T.c; L.c = T.b; L.d = T.d;   // L^-1 = L^T
-    return L.apply(s);
-}
-// k with k*step in [lo, hi], clamped to [0, n-1]; returns false if empty
-inline bool range1(int64_t lo, int64_t hi, int64_t step, int64_t n, int64_t& k0, int64_t& k1) {
-    if (step == 0) { if (lo <= 0 && 0 <= hi) { k0 = 0; k1 = n - 1; return n > 0; } return false; }
-    if (step > 0) { k0 = cdiv(lo, step); k1 = fdiv(hi, step); }
-    else { k0 = cdiv(-hi, -step); k1 = fdiv(-lo, -step); }
-    k0 = std::max<int64_t>(k0, 0); k1 = std::min<int64_t>(k1, n - 1);
-    return k0 <= k1;
-}
-
 struct HT {
     const Dag& g; int op; TopoResult& R; size_t maxel; size_t nel = 0;
     DimResult* D = nullptr; int64_t halo = -1; std::vector<int64_t> ds;   // dimensional mode (D != nullptr)
@@ -678,7 +652,7 @@ struct HT {
 };
 }  // namespace
 
-TopoResult hier_topo(const Dag& g0, int op, size_t max_elements, const TopoParam& P) {
+TopoResult hier_topo_legacy(const Dag& g0, int op, size_t max_elements, const TopoParam& P) {
     TopoResult R;
     R.cells.resize(g0.cells.size());
     if (!topo_is_poly(op) && !topo_is_edge(op)) { R.error = "not a topological selector"; return R; }
@@ -751,7 +725,9 @@ TopoOut flatten_topo(const TopoResult& r, int cell, size_t budget, bool& overflo
         for (auto& e : t.edges) o.edges.push_back(xf_edge(T, e));
         o.npoly += t.npoly;
         if (o.region.size() + o.edges.size() > budget) { overflow = true; return; }
-        for (auto& in : t.inst) rec(in.cell, T.compose(in.t));
+        for (auto& in : t.inst)
+            for (int64_t r = 0; r < in.rows; ++r) for (int64_t k = 0; k < in.cols; ++k)
+                rec(in.cell, T.compose(in.t.translated(k * in.ux + r * in.vx, k * in.uy + r * in.vy)));
     };
     rec(cell, Xf{});
     o.region = region_merge(o.region);
@@ -824,10 +800,13 @@ static void row_runs(int op, const std::vector<Box>& A, const std::vector<Box>& 
     for (const Band& bd : bands2(A, B)) {
         if (op == D_WIDTH) {
             for (auto& iv : bd.a) { int64_t L = iv.second - iv.first; if (L < dmax) runs.push_back({ Box{ iv.first, bd.y1, iv.second, bd.y2 }, L }); }
-        } else if (op == D_SPACE) {
+        } else if (op == D_SPACE || op == D_SPACE_OWN) {
             for (size_t i = 0; i + 1 < bd.a.size(); ++i) {
                 int64_t g0 = bd.a[i].second, g1 = bd.a[i + 1].first, L = g1 - g0;
-                if (L >= 1 && L < dmax) runs.push_back({ Box{ g0, bd.y1, g1, bd.y2 }, L });
+                if (!(L >= 1 && L < dmax)) continue;
+                // ownership (b = the owned part of a): one of the two A pixels that bound the run is owned
+                if (op == D_SPACE_OWN && !iv_has(bd.b, g0 - 1) && !iv_has(bd.b, g1)) continue;
+                runs.push_back({ Box{ g0, bd.y1, g1, bd.y2 }, L });
             }
         } else {   // ENCL: O = a, I = b
             // M = O minus I on this row
@@ -870,7 +849,7 @@ std::vector<DimOut> dim_flat(int op, const std::vector<Box>& A, const std::vecto
     if (ds.empty()) return out;
     const int64_t dmax = *std::max_element(ds.begin(), ds.end());
     const std::vector<Box> noB;
-    const std::vector<Box>& Bu = op == D_ENCL ? B : noB;
+    const std::vector<Box>& Bu = (op == D_ENCL || op == D_SPACE_OWN) ? B : noB;
     std::vector<Run> hr, vr; std::vector<Edge> hz, vz;
     row_runs(op, A, Bu, dmax, hr, hz);                         // one pass at dmax ...
     row_runs(op, transpose(A), transpose(Bu), dmax, vr, vz);
@@ -886,6 +865,10 @@ std::vector<DimOut> dim_flat(int op, const std::vector<Box>& A, const std::vecto
         if (op == D_ENCL && ds[k] >= 1) out[k].e = zc;
     }
     return out;
+}
+
+std::vector<DimOut> dim_flat_own(const std::vector<Box>& A, const std::vector<Box>& own, const std::vector<int64_t>& ds) {
+    return dim_flat(D_SPACE_OWN, A, own, ds);
 }
 
 std::vector<DimOut> dim_pixel_oracle(int op, const std::vector<Box>& A, const std::vector<Box>& B, const std::vector<int64_t>& ds) {
@@ -942,7 +925,7 @@ DimOut dim_xf(const Xf& t, const DimOut& o) {
     return r;
 }
 
-DimResult hier_dim(const Dag& g, int op, const std::vector<int64_t>& ds, size_t max_elements) {
+DimResult hier_dim_legacy(const Dag& g, int op, const std::vector<int64_t>& ds, size_t max_elements) {
     DimResult R; R.ds = ds;
     R.cells.resize(g.cells.size());
     if (op != D_WIDTH && op != D_SPACE && op != D_ENCL) { R.error = "not a dimensional check"; return R; }
@@ -980,7 +963,9 @@ std::vector<DimOut> flatten_dim(const DimResult& r, int cell, size_t budget, boo
             o[k].e.insert(o[k].e.end(), x.e.begin(), x.e.end());
         }
         if (n > budget) { overflow = true; return; }
-        for (auto& in : t.inst) rec(in.cell, T.compose(in.t));
+        for (auto& in : t.inst)
+            for (int64_t r = 0; r < in.rows; ++r) for (int64_t k = 0; k < in.cols; ++k)
+                rec(in.cell, T.compose(in.t.translated(k * in.ux + r * in.vx, k * in.uy + r * in.vy)));
     };
     rec(cell, Xf{});
     for (auto& x : o) { x.h = region_merge(x.h); x.v = region_merge(x.v); x.e = edges_canon(std::move(x.e)); }

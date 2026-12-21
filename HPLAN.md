@@ -267,6 +267,118 @@ non-O pixel; length 0 = inner edge on the outer edge, reported as a boundary edg
     `var execution flat` explicitly.
 - [x] Docs: `docs/hierarchical/ch_hierarchical.tex` (+ standalone, README).
 
+### Stage H10 - Minimal promotion: every family, large designs (done 2026-12-21)
+Branch `feat/hier-minimal-promotion`. Engine `src/db/hier_min.cpp`; proofs
+`lean/HierBoolean/MinimalHier.lean`, `MinimalDim.lean` (no `sorry`; axioms propext / Quot.sound /
+Classical.choice).
+
+Why: the H7/H8 engine classified whole occurrences. One abutting rail made a standard cell I2, and
+then all of its geometry was evaluated in the parent, once per placement, with a linear scan of
+the parent's boxes and placements per element. On a placed and routed design the top residual was
+the flat design: every selector, predicate and dimensional check timed out (150 s) on MW4x4_HIER,
+on any layer pair. The Boolean engine made one variant per distinct context geometry (473K for XOR).
+
+- [x] Atom = polygon of A (Booleans: box of the owner layer). A polygon of an occurrence is
+  promoted to the parent exactly when it is in conflict with foreign geometry; everything else
+  is held by its cell and evaluated there once, against a view gathered read-only from the
+  cell's own subtree. Conflicts:
+  | operation | foreign A | foreign B |
+  |---|---|---|
+  | INTERACT INSIDE CUT COVEREDBY | edge contact | area overlap |
+  | TOUCH EQUAL CONTAINS COVERS OVERLAPS, edge selectors | edge contact | edge contact |
+  | OUTSIDE DISJOINT MEET | edge contact | corner contact |
+  | AREA PERIMETER BBOX RECT EDGE_LENGTH, WIDTH | edge contact | none |
+  | ENCLOSURE | edge contact | area overlap |
+  | SPACE | straight gap < dmax | none |
+  | AND, NOT (per box) | none | area overlap |
+  | OR | none | none |
+  A foreign B conflict counts only where the cell's own B does not already cover it (`effB`).
+  WIDTH and ENCLOSURE need no halo (their markers lie inside one polygon); condition c3 is gone
+  (B is read through a view, not partitioned).
+- [x] Variant = (cell, removed polygons, child overrides): a function of the promoted SET, not of
+  the foreign geometry. Hash-consed. Every polygon is evaluated once per cell, never per
+  placement or per variant (`eval_polys`).
+- [x] Output: one cell per live variant; a cell with several is a shared core (polygons no variant
+  promotes, placements no variant overrides) plus a small cell per variant (`name$C`, `name$T<n>`,
+  Booleans' second pass `$B`); once-referenced variant / core cells are spliced into the parent;
+  arrays are kept as arrays (row runs merged across rows).
+- [x] Cost: each placement element is classified once per cell (not per flat instance) through
+  per-cell static R-trees (`RT`, thread-safe, logarithmic for long wires); classification and
+  evaluation in parallel, variant numbering sequential (output independent of the thread count).
+- [x] Booleans by the same engine (`hier_bool_min`, default in `ldb_hierbool_ex`): AND / NOT one
+  pass, XOR two NOT passes with the roles exchanged, OR two passes without conflicts. The
+  context-variant engine stays for PRESERVE_HIERARCHY, `--json`, `--shards`, or
+  `HIERBOOL_ENGINE=context`.
+- [x] Lean:
+  - `facts_view`, `sel_view`, `esel_view`, `sel_window`: facts depend on B only next to the
+    polygon, at `lvl f` (`lvl_table` = the C++ table).
+  - `sel_cover`, `esel_cover`, `min_correct`, `min_correct_edges`: cover by held parts with their
+    own views; induction over the DAG of variants.
+  - Minimality: `root_poly_iff`, `view_iff`, `held_iff` (holdable iff no effective conflict),
+    `held_exact`, `least_promotion` (a promotion set is sound iff it contains the conflict set),
+    `keep_unsound` (EQUAL observes an A conflict), `contact_trichotomy` (a contact always forces a
+    promotion, or the two polygons are duplicates), `tests_sound`.
+  - Variants: `contact_union`, `touchB_union` (conflicts additive: delta against the cell),
+    `contact_comp`.
+  - Booleans: `bool_cover`, `xor_two_pass`, `bool_conflict_necessary` (pointwise necessity),
+    `bool_held_exact`.
+  - `MinimalDim.lean`: `width_part` / `width_cover`, `encl_part` / `encl_cover` (no halo),
+    `V_view`, `space_owner` (SPACE from views), `dim_min_correct_width`, `dim_min_correct_encl`,
+    `gap_iff`.
+  - Scope: for a B conflict of a selector the proven claim is "least promotion that keeps every
+    view context free"; a particular selector can give the same answer on a changed view. Still
+    trusted and covered by tests: the flat kernels, the completeness of `gather`, the hulls, and
+    that the code establishes the hypotheses of `min_correct` (cover / nocontact / view).
+- [x] Tests:
+  - `test_hier_min`: Booleans vs flat on random DAGs (18,000 cases); MINIMALITY ORACLE: the
+    promoted set equals the Lean conflict set computed by brute force, 21 operator families x
+    3,000 designs = 63,000 cases; sharing (a row of abutting cells keeps ONE variant and 51
+    polygon evaluations whether it is 20 or 200 wide); shadowed B promotes nothing; determinism.
+    Mutations `HB_TOPO_MUTATE=1|2` fail it.
+  - `test_hier_topo` / `test_hier_dim` run this engine: random DAGs, exhaustive placement space
+    (5,861,376 and 173,568 cases), all PASS; mutations `HB_TOPO_MUTATE=1|2|4` (A conflicts, B
+    conflicts, one level of the B view) and `HB_DIM_MUTATE=1|2` (SPACE halo dmax-1 / none) caught.
+  - Real designs, `db_hierbool --verify` (hierarchical == flat exact): FFT16Complex16.oas and
+    cmac_int8_tile_top.gds, 5 layer pairs x 24 selectors / predicates / checks = 240 OK; Booleans
+    5 pairs x 4 ops x 2 designs = 40 OK.
+  - KLayout regressions (`run_hiertopo_regression.sh`, `run_hierdim_regression.sh`,
+    `run_hierbool_regression.sh`, now with both Boolean engines) and the MAGPARSER CTR three-way
+    A/B: PASS.
+- [x] Results (GB10, 20 threads, host shared at load ~35; engine s / wall s / peak RSS):
+  | design, operation | before | after |
+  |---|---|---|
+  | MW4x4 INTERACT poly, diff | > 150 s (timeout) | 0.4 / 5 / 1.3 GB |
+  | MW4x4 INSIDE_EDGE poly, diff | > 150 s | 0.8 / 8 / 1.5 GB |
+  | MW4x4 WIDTH poly; AREA poly | > 150 s | 0.3 / 5 / 1.3 GB |
+  | MW4x4 INTERACT met1, li1 | > 150 s | 13 / 21 / 2.1 GB |
+  | MW4x4 NOT_TOUCH li1, met1 | > 150 s | 18 / 26 / 2.8 GB |
+  | MW4x4 COINCIDENT_OUTSIDE_EDGE met1, li1 | > 150 s | 8.6 / 12 / 1.8 GB |
+  | MW4x4 WIDTH li1 (2 thresholds) | > 150 s | 7.0 / 12 / 1.9 GB |
+  | MW4x4 SPACE met1 (2 thresholds) | > 150 s | 14 / 21 / 2.2 GB |
+  | NVDLA top (2.8M placements, routed) INTERACT / edge / SPACE / WIDTH / ENCLOSURE / AREA | not run | 11 / 7.5 / 16 / 6.5 / 15 / 8.5 s engine, 10-20 s wall, 2.1-2.4 GB |
+  | MW4x4 XOR met1, li1 | 473,474 variants, 29,227 cells, 56 s wall | 70,894 variants, 15,655 cells, 36 s wall |
+  | MW4x4 NOT met1, li1 | 244,683 variants, 42,284 cells, 20 s | 687 variants, 174 cells, 19 s |
+  | MW4x4 AND met1, li1 | 3,515 variants, 47 s | 687 variants, 32 s |
+  | NVDLA XOR / NOT met1, li1 | 136,159 / 110,344 variants | 18,550 / 457 variants |
+- [x] One input file stays open between hierarchical operations (`hier_file_open`, keyed by
+  path / size / mtime / inode; `HIERBOOL_FILE_CACHE=0` disables, `ldb_hier_cache_clear()` frees):
+  a deck runs hundreds of operations on one design, and reading the file cost more than the
+  operation. Not used with `HIERBOOL_LOW_MEM`.
+- Note: a SPACE run between two polygons held by different cells is reported by both holders
+  (identical boxes). No orientation-independent rule can pick one of them from inside a cell.
+  Booleans may likewise emit overlapping boxes. Regions are equal; box counts are not.
+- [ ] Open:
+  - Lazy (two-sided) contexts. The foreign geometry of an element is gathered as boxes; over
+    `ctx_cap` (4M boxes) the element is promoted whole, which is sound but flat for that element.
+    Two large subtrees that overlap each other need a dual descent instead.
+  - Array orbit classes: elements of a large array are classified one by one (budget
+    `max_elements` = 50M per run); interior elements could share one classification.
+  - MAGPARSER still reads a hierarchical result back flattened (H1 `[~]`), so a chain of
+    operations is hierarchical per operation, not end to end. Flat inputs (one cell, e.g.
+    MW64.oas, SDT16_6x6.oas) gain nothing and load fully; they belong on the flat banded path.
+  - `polygons()` (union-find over the held boxes of a cell) and the OASIS read/write are the
+    remaining hot spots; plan and evaluation are a few seconds.
+
 ## 4. Testing matrix (implementation gate per stage)
 
 | Stage | Correctness | Performance/scale | Command/style |
@@ -278,6 +390,7 @@ non-O pixel; length 0 = inner edge on the outer edge, reported as a boundary edg
 | H4 | emitted hierarchy flattens XOR-empty | output size/reuse metrics | count/area/digest report |
 | H5 | single-node == cluster == flat | speedup, network bytes, retries | `cluster/mp/mpcoord.jl --ctr ... --verify cross` |
 | H6 | no regressions in quick/full | large OASIS budget | opt-in large tier only |
+| H10 | hier == flat (all families), promoted set == Lean conflict set | MW4x4 / NVDLA every family in seconds | `test_hier_min`, `test_hier_topo`, `test_hier_dim`, `db_hierbool --verify`, KLayout regressions |
 
 KLayout use for ground truth: 0.30.3 Python API only (`klayout -b -r`, LD_LIBRARY_PATH as in AGENTS.md). Ruby only via system KLayout 0.27.8 `RBA::`.
 

@@ -9,8 +9,13 @@ instead of the flattened design:
   EDGE_LENGTH (H8);
 - the DIMENSIONAL checks WIDTH / SPACE / ENCLOSURE, with any number of thresholds in one pass (H8).
 
-The chapter covers the pixel model, the I0/I1/I2 occurrence classes and the induction over
-placement coordinate space. It maps every step to its Lean proof in `lean/HierBoolean/` and to its
+All of them run by minimal promotion (`src/db/hier_min.cpp`, HPLAN H10): the atom is the polygon
+(for a Boolean, the box); only atoms in conflict with foreign geometry are promoted to the parent,
+each atom is evaluated once per cell, and a placement keeps a variant of its cell that is shared
+by promoted set.
+
+The chapter covers the pixel model, minimal promotion and its conflict table, the I0/I1/I2
+occurrence classes of the earlier engine and the induction over placement coordinate space. It maps every step to its Lean proof in `lean/HierBoolean/` and to its
 tests, and explains how to use these operations.
 
 Build the PDF from the repository root:

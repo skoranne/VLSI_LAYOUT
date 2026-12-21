@@ -13,10 +13,12 @@
 #include <cstdlib>
 #include <cstring>
 #include <map>
+#include <mutex>
 #include <set>
 #include <string>
 #include <tuple>
 #include <vector>
+#include <sys/stat.h>
 
 std::vector<LdbBoxElem> ldb_load_boxes_on_demand(LdbCell& c);
 
@@ -646,11 +648,85 @@ static std::string build_dag(LdbFile* f,int la,int da,int lb,int db, hb::Dag& g)
     g.compute_roots();
     return "";
 }
+// The input file of the hierarchical operations, kept open between calls.  A MAGPARSER deck runs
+// hundreds of operations on the layers of one design; reading and decoding the file each time
+// costs more than the operation.  One file is cached (path, size, mtime, inode, open flags);
+// HIERBOOL_FILE_CACHE=0 disables it, ldb_hier_cache_clear() frees it.  Not used in low-memory mode.
+struct HierFileCache { std::mutex mu; std::string path; uint32_t flags=0; long long size=-1, mtime=-1, mnsec=-1, ino=-1; ldb_file_t* fh=nullptr; bool busy=false; };
+static HierFileCache g_hfc;
+static ldb_file_t* hier_file_open(const char* in, const ldb_open_opts_t* o, char* eb, size_t n){
+    const char* e=getenv("HIERBOOL_FILE_CACHE");
+    struct stat st;
+    if((e && *e=='0') || (o->flags & LDB_OPEN_LOW_MEMORY) || !in || stat(in,&st)!=0) return ldb_open_opts(in,o,eb,n);
+    std::lock_guard<std::mutex> lk(g_hfc.mu);
+    if(g_hfc.busy) return ldb_open_opts(in,o,eb,n);        // in use by another call: a private handle
+    if(g_hfc.fh && g_hfc.path==in && g_hfc.flags==o->flags && g_hfc.size==(long long)st.st_size &&
+       g_hfc.mtime==(long long)st.st_mtim.tv_sec && g_hfc.mnsec==(long long)st.st_mtim.tv_nsec && g_hfc.ino==(long long)st.st_ino){
+        g_hfc.busy=true; return g_hfc.fh;
+    }
+    if(g_hfc.fh){ ldb_close(g_hfc.fh); g_hfc.fh=nullptr; }
+    ldb_file_t* fh=ldb_open_opts(in,o,eb,n);
+    if(!fh) return nullptr;
+    g_hfc.path=in; g_hfc.flags=o->flags; g_hfc.size=(long long)st.st_size; g_hfc.mtime=(long long)st.st_mtim.tv_sec;
+    g_hfc.mnsec=(long long)st.st_mtim.tv_nsec; g_hfc.ino=(long long)st.st_ino; g_hfc.fh=fh; g_hfc.busy=true;
+    return fh;
+}
+static void hier_file_close(ldb_file_t* fh){
+    { std::lock_guard<std::mutex> lk(g_hfc.mu); if(fh && fh==g_hfc.fh){ g_hfc.busy=false; return; } }
+    ldb_close(fh);
+}
+// one line of plan statistics for the minimal-promotion engine (hier_min.cpp)
+static void hier_min_report(const char* tag, const char* what, const hb::Dag& g, const hb::TopoStats& s, size_t out_cells, uint64_t out_inst){
+    fprintf(stderr,"[%s] op=%s cells=%zu roots=%zu elements=%llu kept_refs=%llu partial=%llu inlined=%llu (mag %llu) "
+            "variants=%llu (live %llu) polygons=%llu promoted_boxes=%llu evaluated: cells=%llu polys=%llu tasks=%llu "
+            "held/view boxes=%llu/%llu out_cells=%zu (cores %llu, spliced %llu) out_inst=%llu out_boxes=%llu out_edges=%llu "
+            "t=%.3fs [index %.2f plan %.2f eval %.2f emit %.2f]\n",
+            tag, what, g.cells.size(), g.roots.size(), (unsigned long long)s.elements, (unsigned long long)s.clean_refs,
+            (unsigned long long)s.partial, (unsigned long long)s.inlined, (unsigned long long)s.mag_dirty,
+            (unsigned long long)s.variants, (unsigned long long)s.live_variants, (unsigned long long)s.polys,
+            (unsigned long long)s.promoted_boxes, (unsigned long long)s.cells_evaluated, (unsigned long long)s.eval_polys,
+            (unsigned long long)s.eval_tasks, (unsigned long long)s.residual_a, (unsigned long long)s.residual_b,
+            out_cells, (unsigned long long)s.core_cells, (unsigned long long)s.inlined_cells, (unsigned long long)out_inst, (unsigned long long)s.out_boxes,
+            (unsigned long long)s.out_edges, s.t_eval, s.t_index, s.t_plan, s.t_cmp, s.t_emit);
+}
 static void xf_to_ldb(const hb::Xf& t, LdbTransform& tr){
     int det=t.a*t.d-t.b*t.c; tr.mirror_x = det<0;
     int r = (t.a==1)?0:(t.c==1)?1:(t.a==-1)?2:3; tr.angle_deg = 90.0*r; tr.mag=(double)t.m; tr.ox=t.tx; tr.oy=t.ty;
 }
+// Result cells of the minimal-promotion engine -> output cells, children first.  Result cells
+// [0, Dag cells) are the Dag cells with nothing promoted; the rest are variants and shared cores.
+// A cell is emitted only if its flattened result is nonempty.
+static void emit_topo_cells(const hb::Dag& g, const hb::TopoResult& R, bool edges, int outl, int outd, LdbFile& out, uint64_t& n_inst){
+    auto rname=[&](int c)->std::string{ return !R.cells[c].name.empty()? R.cells[c].name : g.cells[c].name; };
+    std::vector<char> done(R.cells.size(),0), nonempty(R.cells.size(),0), emitted(R.cells.size(),0);
+    std::function<bool(int)> ne=[&](int c)->bool{
+        if(done[c]) return nonempty[c]; done[c]=1;
+        bool r=!R.cells[c].region.empty() || !R.cells[c].edges.empty();
+        for(auto& in:R.cells[c].inst) r = ne(in.cell) || r;
+        return nonempty[c]=r; };
+    std::function<void(int)> emit=[&](int c){
+        if(emitted[c]) return; emitted[c]=1;
+        for(auto& in:R.cells[c].inst) if(ne(in.cell)) emit(in.cell);
+        LdbCell oc; oc.name=rname(c);
+        std::vector<hb::Box> eb; if(edges) eb=hb::edges_to_boxes(R.cells[c].edges);
+        for(auto& b: edges? eb : R.cells[c].region){ LdbBoxElem be; be.layer=outl; be.datatype=outd; be.kind=2; be.x1=b.x1; be.y1=b.y1; be.x2=b.x2; be.y2=b.y2; oc.boxes.push_back(be); }
+        for(auto& in:R.cells[c].inst){
+            if(!ne(in.cell)) continue;
+            LdbInstance li; li.ref_name=rname(in.cell); xf_to_ldb(in.t,li.tr);
+            li.tr.cols=in.cols; li.tr.rows=in.rows; li.tr.dx=in.ux; li.tr.dy=in.uy; li.tr.row_dx=in.vx; li.tr.row_dy=in.vy;
+            oc.refs.insert(li.ref_name); oc.instances.push_back(std::move(li)); ++n_inst;
+        }
+        out.cell_index[oc.name]=out.cells.size(); out.cells.push_back(std::move(oc));
+    };
+    for(int r:g.roots) emit(r);
+    if(out.cells.empty()){ LdbCell oc; oc.name = g.roots.empty()? "TOP" : g.cells[g.roots.back()].name; out.cell_index[oc.name]=0; out.cells.push_back(oc); }
+}
 }  // namespace
+
+extern "C" void ldb_hier_cache_clear(void){
+    std::lock_guard<std::mutex> lk(g_hfc.mu);
+    if(g_hfc.fh && !g_hfc.busy){ ldb_close(g_hfc.fh); g_hfc.fh=nullptr; g_hfc.path.clear(); }
+}
 
 extern "C" int ldb_hierbool_ex(const char* in, const char* outp, const char* op_s,
                                int la,int da,int lb,int db,int outl,int outd, const char* opts_kv,
@@ -660,15 +736,50 @@ extern "C" int ldb_hierbool_ex(const char* in, const char* outp, const char* op_
     HierOpts ho=parse_hier_opts(opts_kv);
     ldb_open_opts_t oopts{0}; const char* lm=std::getenv("HIERBOOL_LOW_MEM"); bool lowmem = lm && (*lm=='1'||*lm=='t'||*lm=='T');
     if(lowmem) oopts.flags = LDB_OPEN_LOW_MEMORY | LDB_OPEN_GEOMETRY_ONLY;
-    ldb_file_t* fh=ldb_open_opts(in,&oopts,errbuf,errbuf_sz); if(!fh) return -1;
+    ldb_file_t* fh=hier_file_open(in,&oopts,errbuf,errbuf_sz); if(!fh) return -1;
     if(lowmem) ldb_apply_low_memory(fh,1);
     auto* f=(LdbFile*)fh;
     hb::Dag g; std::string e=build_dag(f,la,da,lb,db,g);
-    if(!e.empty()){ if(errbuf) snprintf(errbuf,errbuf_sz,"%s",e.c_str()); ldb_close(fh); return 3; }
+    if(!e.empty()){ if(errbuf) snprintf(errbuf,errbuf_sz,"%s",e.c_str()); hier_file_close(fh); return 3; }
     if(ho.report) fputs(hb::dag_report(g).c_str(), stderr);
+    // Default: minimal promotion (hier_min.cpp), every box evaluated once per cell, variants shared
+    // by promoted set.  The context-variant engine (one result cell per distinct context geometry)
+    // stays for what only it has: PRESERVE_HIERARCHY, the JSON plan and the shard plan; or
+    // HIERBOOL_ENGINE=context.
+    { const char* en=getenv("HIERBOOL_ENGINE");
+      const bool ctx_engine = (en && !strcmp(en,"context")) || !ho.preserve.empty() || !ho.json.empty() || ho.shards>0 || !ho.inline_;
+      if(!ctx_engine){
+        hb::TopoResult R=hb::hier_bool_min(g,op,50000000,ho.and_owner);
+        if(!R.error.empty()){ if(errbuf) snprintf(errbuf,errbuf_sz,"hier engine: %s",R.error.c_str()); hier_file_close(fh); return 5; }
+        LdbFile out; out.format=2; out.dbu_per_micron = f->dbu_per_micron>0? f->dbu_per_micron : 1000.0;
+        uint64_t n_inst=0;
+        emit_topo_cells(g,R,false,outl,outd,out,n_inst);
+        hier_min_report("hierbool", op_name(op), g, R.st, out.cells.size(), n_inst);
+        ldb_oasis_write_opts_t wo; ldb_oasis_write_opts_default(&wo);
+        int rc=ldb_write_oasis_opts((ldb_file_t*)&out,outp,&wo,errbuf,errbuf_sz);
+        if(rc!=0){ hier_file_close(fh); return -1; }
+        if(ho.verify){
+            size_t vchecked=0; long double varea=0;
+            for(int r:g.roots){
+                bool ov1=false,ov2=false,ov3=false;
+                auto A=hb::flatten_dag(g,r,true,ho.verify_budget,ov1);
+                auto B=hb::flatten_dag(g,r,false,ho.verify_budget,ov2);
+                hb::TopoOut H=hb::flatten_topo(R,r,ho.verify_budget,ov3);
+                if(ov1||ov2||ov3){ fprintf(stderr,"[hierbool] verify skipped for root %s: flat budget %zu exceeded\n",g.cells[r].name.c_str(),ho.verify_budget); continue; }
+                auto ref=hb::region_op(A,B,op); auto x=hb::region_op(ref,H.region,hb::OP_XOR);
+                long double xa=hb::region_area(x);
+                vchecked++; varea+=hb::region_area(ref);
+                if(xa!=0){ fprintf(stderr,"[hierbool] verify root=%s flat_area=%.0Lf xor_area=%.0Lf MISMATCH\n",g.cells[r].name.c_str(),hb::region_area(ref),xa);
+                    if(errbuf) snprintf(errbuf,errbuf_sz,"hierbool xor_vs_flat nonzero (area %.0Lf)",xa); hier_file_close(fh); return 4; }
+            }
+            fprintf(stderr,"[hierbool] verify OK: %zu/%zu roots flat-vs-hier XOR area 0 (total flat area %.0Lf)\n",vchecked,g.roots.size(),varea);
+        }
+        hier_file_close(fh); return 0;
+      }
+    }
     hb::Options o; o.op=op; o.preserve=ho.preserve; o.inline_singletons=ho.inline_; o.and_owner=ho.and_owner; o.and_patch=ho.and_patch;
     hb::Result R=hb::hier_bool(g,o);
-    if(!R.error.empty()){ if(errbuf) snprintf(errbuf,errbuf_sz,"hier engine: %s",R.error.c_str()); ldb_close(fh); return 5; }
+    if(!R.error.empty()){ if(errbuf) snprintf(errbuf,errbuf_sz,"hier engine: %s",R.error.c_str()); hier_file_close(fh); return 5; }
     hb::finalize_output(g,R,o);
     // emit: post-order from roots so children precede parents
     LdbFile out; out.format=2; out.dbu_per_micron = f->dbu_per_micron>0? f->dbu_per_micron : 1000.0;
@@ -693,7 +804,7 @@ extern "C" int ldb_hierbool_ex(const char* in, const char* outp, const char* op_
         (unsigned long long)R.st.out_boxes,R.st.out_flat_boxes,R.st.cost_J,R.st.t_build,R.st.t_eval,R.st.t_emit,R.st.t_plan,R.st.t_ctx,R.st.t_resolve,R.st.t_leaf);
     ldb_oasis_write_opts_t wo; ldb_oasis_write_opts_default(&wo);
     int rc=ldb_write_oasis_opts((ldb_file_t*)&out,outp,&wo,errbuf,errbuf_sz);
-    if(rc!=0){ ldb_close(fh); return -1; }
+    if(rc!=0){ hier_file_close(fh); return -1; }
     if(!ho.json.empty()){ FILE* jf=fopen(ho.json.c_str(),"w"); if(jf){ fputs(hb::stats_json(g,R,o).c_str(),jf); fclose(jf); } }
     if(ho.shards>0 && !ho.shard_json.empty()){ FILE* jf=fopen(ho.shard_json.c_str(),"w"); if(jf){ fputs(hb::shard_plan(g,R,ho.shards).c_str(),jf); fclose(jf); } }
     if(ho.verify){
@@ -709,11 +820,11 @@ extern "C" int ldb_hierbool_ex(const char* in, const char* outp, const char* op_
             long double xa=hb::region_area(x);
             vchecked++; varea+=hb::region_area(ref);
             if(xa!=0) fprintf(stderr,"[hierbool] verify root=%s flat_area=%.0Lf xor_area=%.0Lf MISMATCH\n",g.cells[g.roots[i]].name.c_str(),hb::region_area(ref),xa);
-            if(xa!=0){ if(errbuf) snprintf(errbuf,errbuf_sz,"hierbool xor_vs_flat nonzero (area %.0Lf)",xa); ldb_close(fh); return 4; }
+            if(xa!=0){ if(errbuf) snprintf(errbuf,errbuf_sz,"hierbool xor_vs_flat nonzero (area %.0Lf)",xa); hier_file_close(fh); return 4; }
         }
         fprintf(stderr,"[hierbool] verify OK: %zu/%zu roots flat-vs-hier XOR area 0 (total flat area %.0Lf)\n",vchecked,g.roots.size(),varea);
     }
-    ldb_close(fh); return 0;
+    hier_file_close(fh); return 0;
  LDB_API_CATCH_EB(-1, errbuf, errbuf_sz) }
 
 // ============================================================================
@@ -735,49 +846,22 @@ extern "C" int ldb_hiertopo_ex(const char* in, const char* outp, const char* op_
         if(it.substr(0,q)=="lo") TP.lo=std::atoll(it.c_str()+q+1); else if(it.substr(0,q)=="hi") TP.hi=std::atoll(it.c_str()+q+1); } }
     ldb_open_opts_t oopts{0}; const char* lm=std::getenv("HIERBOOL_LOW_MEM"); bool lowmem = lm && (*lm=='1'||*lm=='t'||*lm=='T');
     if(lowmem) oopts.flags = LDB_OPEN_LOW_MEMORY | LDB_OPEN_GEOMETRY_ONLY;
-    ldb_file_t* fh=ldb_open_opts(in,&oopts,errbuf,errbuf_sz); if(!fh) return -1;
+    ldb_file_t* fh=hier_file_open(in,&oopts,errbuf,errbuf_sz); if(!fh) return -1;
     if(lowmem) ldb_apply_low_memory(fh,1);
     auto* f=(LdbFile*)fh;
     hb::Dag g; std::string e=build_dag(f,la,da,lb,db,g);
-    if(!e.empty()){ if(errbuf) snprintf(errbuf,errbuf_sz,"%s",e.c_str()); ldb_close(fh); return 3; }
+    if(!e.empty()){ if(errbuf) snprintf(errbuf,errbuf_sz,"%s",e.c_str()); hier_file_close(fh); return 3; }
     // runtime certificate of the bbox() hulls the pruning relies on (all array elements, up to 1e7)
-    if(long nb=hb::bbox_selfcheck(g,10000000)){ if(errbuf) snprintf(errbuf,errbuf_sz,"hier topo: bbox self-check failed (%ld)",nb); ldb_close(fh); return 5; }
+    if(long nb=hb::bbox_selfcheck(g,10000000)){ if(errbuf) snprintf(errbuf,errbuf_sz,"hier topo: bbox self-check failed (%ld)",nb); hier_file_close(fh); return 5; }
     hb::TopoResult R=hb::hier_topo(g,op,50000000,TP);
-    if(!R.error.empty()){ if(errbuf) snprintf(errbuf,errbuf_sz,"hier topo: %s",R.error.c_str()); ldb_close(fh); return 5; }
+    if(!R.error.empty()){ if(errbuf) snprintf(errbuf,errbuf_sz,"hier topo: %s",R.error.c_str()); hier_file_close(fh); return 5; }
     LdbFile out; out.format=2; out.dbu_per_micron = f->dbu_per_micron>0? f->dbu_per_micron : 1000.0;
-    std::vector<char> done(g.cells.size(),0), nonempty(g.cells.size(),0);
-    // a result cell is emitted only if its flattened result is nonempty
-    std::function<bool(int)> ne=[&](int c)->bool{
-        if(done[c]) return nonempty[c]; done[c]=1;
-        bool r=!R.cells[c].region.empty() || !R.cells[c].edges.empty();
-        for(auto& in:R.cells[c].inst) r = ne(in.cell) || r;
-        return nonempty[c]=r; };
-    std::vector<char> emitted(g.cells.size(),0);
     uint64_t n_inst=0;
-    std::function<void(int)> emit=[&](int c){
-        if(emitted[c]) return; emitted[c]=1;
-        for(auto& in:R.cells[c].inst) if(ne(in.cell)) emit(in.cell);
-        LdbCell oc; oc.name=g.cells[c].name;
-        std::vector<hb::Box> bx = hb::topo_is_edge(op) ? hb::edges_to_boxes(R.cells[c].edges) : R.cells[c].region;
-        for(auto& b:bx){ LdbBoxElem be; be.layer=outl; be.datatype=outd; be.kind=2; be.x1=b.x1; be.y1=b.y1; be.x2=b.x2; be.y2=b.y2; oc.boxes.push_back(be); }
-        for(auto& in:R.cells[c].inst){
-            if(!ne(in.cell)) continue;
-            LdbInstance li; li.ref_name=g.cells[in.cell].name; xf_to_ldb(in.t,li.tr);
-            oc.refs.insert(li.ref_name); oc.instances.push_back(std::move(li)); ++n_inst;
-        }
-        out.cell_index[oc.name]=out.cells.size(); out.cells.push_back(std::move(oc));
-    };
-    for(int r:g.roots) emit(r);
-    fprintf(stderr,"[hiertopo] op=%s cells=%zu roots=%zu evaluated=%llu clean_I0_refs=%llu dirty=%llu (I1 %llu, I2 %llu, mag %llu) "
-            "residual A/B boxes=%llu/%llu out_cells=%zu out_inst=%llu out_boxes=%llu out_edges=%llu t=%.3fs\n",
-            hb::topo_name(op), g.cells.size(), g.roots.size(), (unsigned long long)R.st.cells_evaluated,
-            (unsigned long long)R.st.clean_refs, (unsigned long long)R.st.dirty_occurrences, (unsigned long long)R.st.i1,
-            (unsigned long long)R.st.i2, (unsigned long long)R.st.mag_dirty, (unsigned long long)R.st.residual_a,
-            (unsigned long long)R.st.residual_b, out.cells.size(), (unsigned long long)n_inst,
-            (unsigned long long)R.st.out_boxes, (unsigned long long)R.st.out_edges, R.st.t_eval);
+    emit_topo_cells(g,R,hb::topo_is_edge(op),outl,outd,out,n_inst);
+    hier_min_report("hiertopo", hb::topo_name(op), g, R.st, out.cells.size(), n_inst);
     ldb_oasis_write_opts_t wo; ldb_oasis_write_opts_default(&wo);
     int rc=ldb_write_oasis_opts((ldb_file_t*)&out,outp,&wo,errbuf,errbuf_sz);
-    if(rc!=0){ ldb_close(fh); return -1; }
+    if(rc!=0){ hier_file_close(fh); return -1; }
     if(ho.verify){
         size_t checked=0;
         for(int r:g.roots){
@@ -792,7 +876,7 @@ extern "C" int ldb_hiertopo_ex(const char* in, const char* outp, const char* op_
             if(!same){
                 fprintf(stderr,"[hiertopo] verify root=%s MISMATCH flat npoly=%llu boxes=%zu edges=%zu hier npoly=%llu boxes=%zu edges=%zu\n",
                         g.cells[r].name.c_str(),(unsigned long long)F.npoly,F.region.size(),F.edges.size(),(unsigned long long)H.npoly,H.region.size(),H.edges.size());
-                if(errbuf) snprintf(errbuf,errbuf_sz,"hiertopo flat-vs-hier mismatch"); ldb_close(fh); return 4;
+                if(errbuf) snprintf(errbuf,errbuf_sz,"hiertopo flat-vs-hier mismatch"); hier_file_close(fh); return 4;
             }
             ++checked;
             fprintf(stderr,"[hiertopo] verify root=%s OK: polygons=%llu boxes=%zu edges=%zu identical to flat\n",
@@ -800,7 +884,7 @@ extern "C" int ldb_hiertopo_ex(const char* in, const char* outp, const char* op_
         }
         fprintf(stderr,"[hiertopo] verify OK: %zu/%zu roots\n",checked,g.roots.size());
     }
-    ldb_close(fh); return 0;
+    hier_file_close(fh); return 0;
  LDB_API_CATCH_EB(-1, errbuf, errbuf_sz) }
 
 // ============================================================================
@@ -822,16 +906,17 @@ extern "C" int ldb_hierdim_ex(const char* in, const char* outp, const char* op_s
     HierOpts ho=parse_hier_opts(opts_kv);
     ldb_open_opts_t oopts{0}; const char* lm=std::getenv("HIERBOOL_LOW_MEM"); bool lowmem = lm && (*lm=='1'||*lm=='t'||*lm=='T');
     if(lowmem) oopts.flags = LDB_OPEN_LOW_MEMORY | LDB_OPEN_GEOMETRY_ONLY;
-    ldb_file_t* fh=ldb_open_opts(in,&oopts,errbuf,errbuf_sz); if(!fh) return -1;
+    ldb_file_t* fh=hier_file_open(in,&oopts,errbuf,errbuf_sz); if(!fh) return -1;
     if(lowmem) ldb_apply_low_memory(fh,1);
     auto* f=(LdbFile*)fh;
     hb::Dag g; std::string e=build_dag(f,la,da,lb,db,g);
-    if(!e.empty()){ if(errbuf) snprintf(errbuf,errbuf_sz,"%s",e.c_str()); ldb_close(fh); return 3; }
-    if(long nb=hb::bbox_selfcheck(g,10000000)){ if(errbuf) snprintf(errbuf,errbuf_sz,"hier dim: bbox self-check failed (%ld)",nb); ldb_close(fh); return 5; }
+    if(!e.empty()){ if(errbuf) snprintf(errbuf,errbuf_sz,"%s",e.c_str()); hier_file_close(fh); return 3; }
+    if(long nb=hb::bbox_selfcheck(g,10000000)){ if(errbuf) snprintf(errbuf,errbuf_sz,"hier dim: bbox self-check failed (%ld)",nb); hier_file_close(fh); return 5; }
     hb::DimResult R=hb::hier_dim(g,op,D);
-    if(!R.error.empty()){ if(errbuf) snprintf(errbuf,errbuf_sz,"hier dim: %s",R.error.c_str()); ldb_close(fh); return 5; }
+    if(!R.error.empty()){ if(errbuf) snprintf(errbuf,errbuf_sz,"hier dim: %s",R.error.c_str()); hier_file_close(fh); return 5; }
     LdbFile out; out.format=2; out.dbu_per_micron = f->dbu_per_micron>0? f->dbu_per_micron : 1000.0;
-    std::vector<char> done(g.cells.size(),0), nonempty(g.cells.size(),0), emitted(g.cells.size(),0);
+    auto rname=[&](int c)->std::string{ return !R.cells[c].name.empty()? R.cells[c].name : g.cells[c].name; };
+    std::vector<char> done(R.cells.size(),0), nonempty(R.cells.size(),0), emitted(R.cells.size(),0);
     std::function<bool(int)> ne=[&](int c)->bool{
         if(done[c]) return nonempty[c]; done[c]=1;
         bool r=false; for(auto& x:R.cells[c].res) r = r || !x.h.empty() || !x.v.empty() || !x.e.empty();
@@ -841,7 +926,7 @@ extern "C" int ldb_hierdim_ex(const char* in, const char* outp, const char* op_s
     std::function<void(int)> emit=[&](int c){
         if(emitted[c]) return; emitted[c]=1;
         for(auto& in:R.cells[c].inst) if(ne(in.cell)) emit(in.cell);
-        LdbCell oc; oc.name=g.cells[c].name;
+        LdbCell oc; oc.name=rname(c);
         for(size_t k=0;k<R.cells[c].res.size();++k){
             const hb::DimOut& x=R.cells[c].res[k];
             std::vector<hb::Box> u=x.h; u.insert(u.end(),x.v.begin(),x.v.end()); u=hb::region_merge(u);
@@ -850,23 +935,20 @@ extern "C" int ldb_hierdim_ex(const char* in, const char* outp, const char* op_s
         }
         for(auto& in:R.cells[c].inst){
             if(!ne(in.cell)) continue;
-            LdbInstance li; li.ref_name=g.cells[in.cell].name; xf_to_ldb(in.t,li.tr);
+            LdbInstance li; li.ref_name=rname(in.cell); xf_to_ldb(in.t,li.tr);
+            li.tr.cols=in.cols; li.tr.rows=in.rows; li.tr.dx=in.ux; li.tr.dy=in.uy; li.tr.row_dx=in.vx; li.tr.row_dy=in.vy;
             oc.refs.insert(li.ref_name); oc.instances.push_back(std::move(li)); ++n_inst;
         }
         out.cell_index[oc.name]=out.cells.size(); out.cells.push_back(std::move(oc));
     };
     for(int r:g.roots) emit(r);
+    if(out.cells.empty()){ LdbCell oc; oc.name = g.roots.empty()? "TOP" : g.cells[g.roots.back()].name; out.cell_index[oc.name]=0; out.cells.push_back(oc); }
     std::string dl; for(auto d:D) dl+=(dl.empty()?"":",")+std::to_string(d);
-    fprintf(stderr,"[hierdim] op=%s thresholds=%s (one plan, halo %lld) cells=%zu evaluated=%llu clean_I0_refs=%llu dirty=%llu (I1 %llu, I2 %llu, mag %llu) "
-            "residual A/B boxes=%llu/%llu out_cells=%zu out_inst=%llu out_boxes=%llu t=%.3fs\n",
-            hb::dim_name(op), dl.c_str(), (long long)*std::max_element(D.begin(),D.end()), g.cells.size(),
-            (unsigned long long)R.st.cells_evaluated, (unsigned long long)R.st.clean_refs, (unsigned long long)R.st.dirty_occurrences,
-            (unsigned long long)R.st.i1, (unsigned long long)R.st.i2, (unsigned long long)R.st.mag_dirty,
-            (unsigned long long)R.st.residual_a, (unsigned long long)R.st.residual_b, out.cells.size(),
-            (unsigned long long)n_inst, (unsigned long long)n_box, R.st.t_eval);
+    hier_min_report("hierdim", (std::string(hb::dim_name(op))+" thresholds="+dl).c_str(), g, R.st, out.cells.size(), n_inst);
+    (void)n_box;
     ldb_oasis_write_opts_t wo; ldb_oasis_write_opts_default(&wo);
     int rc=ldb_write_oasis_opts((ldb_file_t*)&out,outp,&wo,errbuf,errbuf_sz);
-    if(rc!=0){ ldb_close(fh); return -1; }
+    if(rc!=0){ hier_file_close(fh); return -1; }
     if(ho.verify){
         size_t checked=0;
         for(int r:g.roots){
@@ -878,20 +960,20 @@ extern "C" int ldb_hierdim_ex(const char* in, const char* outp, const char* op_s
             for(size_t k=0;k<D.size();++k){
                 if(!hb::dim_same(F[k],H[k])){
                     fprintf(stderr,"[hierdim] verify root=%s threshold=%lld MISMATCH\n",g.cells[r].name.c_str(),(long long)D[k]);
-                    if(errbuf) snprintf(errbuf,errbuf_sz,"hierdim flat-vs-hier mismatch"); ldb_close(fh); return 4;
+                    if(errbuf) snprintf(errbuf,errbuf_sz,"hierdim flat-vs-hier mismatch"); hier_file_close(fh); return 4;
                 }
             }
             // the multi-threshold pass equals one pass per threshold
             for(size_t k=0;k<D.size();++k){
                 auto one=hb::dim_flat(op,A,B,{D[k]});
-                if(!hb::dim_same(one[0],F[k])){ if(errbuf) snprintf(errbuf,errbuf_sz,"hierdim multi-threshold mismatch"); ldb_close(fh); return 4; }
+                if(!hb::dim_same(one[0],F[k])){ if(errbuf) snprintf(errbuf,errbuf_sz,"hierdim multi-threshold mismatch"); hier_file_close(fh); return 4; }
             }
             ++checked;
             fprintf(stderr,"[hierdim] verify root=%s OK: %zu thresholds identical to flat (and to single-threshold runs)\n",g.cells[r].name.c_str(),D.size());
         }
         fprintf(stderr,"[hierdim] verify OK: %zu/%zu roots\n",checked,g.roots.size());
     }
-    ldb_close(fh); return 0;
+    hier_file_close(fh); return 0;
  LDB_API_CATCH_EB(-1, errbuf, errbuf_sz) }
 
 // Flat DIMENSIONAL check on box lists (MAGPARSER), threshold k -> cb with layer = k (union of the

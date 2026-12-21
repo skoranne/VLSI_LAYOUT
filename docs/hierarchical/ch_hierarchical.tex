@@ -10,8 +10,10 @@ A layout is a directed acyclic graph of cells.  Each cell holds local geometry a
 other cells, and a placement is a transform in $D_4 \ltimes \mathbb{Z}^2$ (rotation by multiples of
 $90^\circ$, optional mirror, translation; optionally a magnification) or a lattice array of such
 transforms.  Flattening the graph multiplies the geometry by the number of instances, which for a
-real design is $10^6$--$10^9$.  The hierarchical engine evaluates an operation \emph{once per cell
-and per distinct context} and keeps the result as a hierarchy of references.
+real design is $10^6$--$10^9$.  The hierarchical engine evaluates an operation \emph{once per cell}
+and keeps the result as a hierarchy of references.  Since 2026-12-21 every family runs by
+\emph{minimal promotion} (Section~\ref{sec:hier-min}): only the atoms of an occurrence that are in
+conflict with foreign geometry leave their cell, and nothing is evaluated twice.
 
 Since 2026-12-15 hierarchical execution is the \textbf{default} in MAGPARSER.  The flat path is
 opt-in (Section~\ref{sec:hier-usage}).  The hierarchical path falls back to the flat path whenever
@@ -25,18 +27,19 @@ computed.
 \toprule
 Family & Operations & Engine & Proof \\
 \midrule
-Booleans & AND OR NOT XOR (\texttt{* + @ \textasciicircum}, OR2, \dots) & \texttt{hier\_engine} & \texttt{Context.lean} \\
+Booleans & AND OR NOT XOR (\texttt{* + @ \textasciicircum}, OR2, \dots) & \texttt{hier\_bool\_min} & \texttt{MinimalHier.lean} \S6, \texttt{Context.lean} \\
 DE-9IM polygon selectors & INTERACT INSIDE OUTSIDE TOUCH CUT MEET EQUAL CONTAINS COVERS COVEREDBY
-  OVERLAPS DISJOINT, each with NOT\_ & \texttt{hier\_topo} & \texttt{PolyTopo.lean}, \texttt{PolyEngine.lean}, \texttt{Prune.lean} \\
-DE-9IM edge selectors & INSIDE\_EDGE OUTSIDE\_EDGE COINCIDENT\_\{IN,OUT\}SIDE\_EDGE & \texttt{hier\_topo} & \texttt{PolyTopo.lean} \\
-Polygon predicates & AREA PERIMETER BBOX\_MIN BBOX\_MAX RECT (NOT\_) & \texttt{hier\_topo} & \texttt{PolyPred.lean} \\
+  OVERLAPS DISJOINT, each with NOT\_ & \texttt{hier\_topo} & \texttt{MinimalHier.lean}, \texttt{PolyTopo.lean}, \texttt{Prune.lean} \\
+DE-9IM edge selectors & INSIDE\_EDGE OUTSIDE\_EDGE COINCIDENT\_\{IN,OUT\}SIDE\_EDGE & \texttt{hier\_topo} & \texttt{MinimalHier.lean} \\
+Polygon predicates & AREA PERIMETER BBOX\_MIN BBOX\_MAX RECT (NOT\_) & \texttt{hier\_topo} & \texttt{PolyPred.lean}, \texttt{MinimalHier.lean} \\
 Edge predicate & EDGE\_LENGTH (maximal edges, NOT\_) & \texttt{hier\_topo} & \texttt{PolyPred.lean} \\
-Dimensional checks & WIDTH SPACE ENCLOSURE, many thresholds at once & \texttt{hier\_dim} & \texttt{DimCheck.lean} \\
+Dimensional checks & WIDTH SPACE ENCLOSURE, many thresholds at once & \texttt{hier\_dim} & \texttt{MinimalDim.lean}, \texttt{DimCheck.lean} \\
 \bottomrule
 \end{tabular}
-\caption{Hierarchical operations.  Engines are in \texttt{src/db/}, proofs in
-\texttt{lean/HierBoolean/} (plain Lean~4, no \texttt{sorry}; axioms \texttt{propext},
-\texttt{Quot.sound}, \texttt{Classical.choice} only).}
+\caption{Hierarchical operations.  All of them run in \texttt{src/db/hier\_min.cpp}; the earlier
+engines (\texttt{hier\_engine.cpp}, the whole-occurrence engine in \texttt{hier\_topo.cpp}) remain
+as references.  Proofs in \texttt{lean/HierBoolean/} (plain Lean~4, no \texttt{sorry}; axioms
+\texttt{propext}, \texttt{Quot.sound}, \texttt{Classical.choice} only).}
 \end{table}
 
 \section{Model}
@@ -109,7 +112,96 @@ Dimensional checks & no foreign box of a layer the check reads meets the closed 
 \caption{Clean (I0) conditions.}
 \end{table}
 
+\section{Minimal promotion (HPLAN H10)}
+\label{sec:hier-min}
+The whole-occurrence rule above is exact but coarse: one abutting power rail makes a standard cell
+I2, and then all of its geometry is evaluated in the parent, for every placement.  On a placed and
+routed design nearly every occurrence is I1 or I2, so the residual of the top cell becomes the flat
+design.  \texttt{src/db/hier\_min.cpp} replaces the occurrence by a finer atom.
+
+\paragraph{Atoms and conflicts.}  The atom is the \emph{polygon} of layer $A$ (for a Boolean, the
+\emph{box} of the owner layer).  Every result of these operators belongs to one polygon of the
+flattened design and depends on that polygon and on a \emph{view} of what lies next to it:
+layer $B$ at the level the operator reads (area overlap, 4-neighbourhood or 8-neighbourhood), or,
+for SPACE only, layer $A$ within the straight distance $d_{\max}$.  A polygon $P$ of an occurrence
+$O$ is in \emph{conflict} when
+\begin{itemize}
+\item a foreign $A$ box has edge contact with $P$ ($P$ is then only part of a root polygon), or,
+  for SPACE, lies within the straight distance $d_{\max}$ of $P$; or
+\item a foreign $B$ box lies next to $P$ at the operator's level, and that part of it is not
+  already $B$ of the cell itself (foreign $B$ under the cell's own $B$ changes no view).
+\end{itemize}
+A polygon in conflict is \emph{promoted} into the parent, where it joins the parent's own boxes
+and the polygons promoted out of its siblings.  Every other polygon is \emph{held} by its cell and
+evaluated there, once, against a view gathered read-only from the cell's own subtree.  So every
+root polygon is held by exactly one cell, at the lowest level where it is complete.
+
+\begin{table}[h]
+\centering
+\small
+\begin{tabular}{@{}lll@{}}
+\toprule
+Operation & conflict with foreign $A$ & conflict with foreign $B$ \\
+\midrule
+INTERACT, INSIDE, CUT, COVEREDBY & edge contact & area overlap \\
+TOUCH, EQUAL, CONTAINS, COVERS, OVERLAPS, edge selectors & edge contact & edge contact \\
+OUTSIDE, DISJOINT, MEET & edge contact & corner contact \\
+AREA, PERIMETER, BBOX, RECT, EDGE\_LENGTH, WIDTH & edge contact & none \\
+ENCLOSURE & edge contact & area overlap \\
+SPACE & straight gap $< d_{\max}$ & none \\
+AND, NOT (per box of the owner layer) & none & area overlap \\
+OR & none & none \\
+\bottomrule
+\end{tabular}
+\caption{Conflicts of minimal promotion.  WIDTH and ENCLOSURE markers lie inside one polygon, so
+they need no halo; only SPACE reads across polygons.  XOR is two NOT passes with the roles of the
+layers exchanged, OR two passes without conflicts.}
+\end{table}
+
+\paragraph{Variants.}  An occurrence keeps its cell minus the promoted polygons: a \emph{variant},
+identified by (cell, removed polygons, child elements that keep another variant).  That is a
+function of the \emph{set} of promoted polygons, not of the foreign geometry, so every placement of
+a standard cell whose two rails abut keeps the same variant, whatever its neighbours are.  The
+result of a held polygon does not depend on the variant, so each polygon is evaluated once per
+cell, never per placement and never per variant.  A cell with several live variants is emitted as
+a shared \emph{core} (the polygons no variant promotes and the placements no variant overrides)
+and one small cell per variant; a variant or core referenced once is spliced into its parent.
+
+\paragraph{Cost.}  Each placement element is classified once per cell, not once per flat instance:
+the foreign geometry inside its window is gathered through per-cell R-trees and matched against
+the child's held polygons, top down, only where the two meet.  Classification and evaluation run
+in parallel; variants are numbered sequentially, so the output does not depend on the thread count.
+
+\paragraph{Proofs.}  \texttt{MinimalHier.lean}: \texttt{facts\_view} (the facts of a polygon
+depend on $B$ only next to it, at the level \texttt{lvl}), \texttt{sel\_view} and
+\texttt{sel\_cover} (parts without edge contact, each with its own view: $B$ is read, never
+partitioned, which is why the old condition c3 is gone), \texttt{min\_correct} and
+\texttt{min\_correct\_edges} (induction over the DAG of variants).  Minimality:
+\texttt{held\_iff} (a polygon can be held, context free, iff it has no effective conflict),
+\texttt{least\_promotion} (a promotion set is sound iff it contains the conflict set, so the
+conflict set is the least sound promotion), \texttt{keep\_unsound} (an $A$ conflict is observable:
+EQUAL tells the cell polygon and the root polygon apart), \texttt{contact\_trichotomy} (when two
+parts touch, one of the two polygons is not a root polygon, or they are duplicates), and for
+Booleans \texttt{bool\_conflict\_necessary} (at a conflict point the cell alone emits the wrong
+value).  \texttt{contact\_union} makes conflicts additive in the foreign geometry, which is what
+lets a variant be computed as a delta and shared by promoted set.  \texttt{MinimalDim.lean}:
+\texttt{width\_part}, \texttt{encl\_part} (no halo), \texttt{V\_view} and \texttt{space\_owner}
+(SPACE from views), \texttt{dim\_min\_correct\_width/encl}.
+For a $B$ conflict of a selector the claim is weaker than for $A$: the conflict set is the least
+promotion that keeps every view context free; a particular selector may happen to give the same
+answer on a changed view.
+
+\paragraph{Effect.}  MW4x4 (970{,}599 placements, 16.4M flat instances; 20 threads, shared host):
+every selector, predicate and dimensional check timed out at 150\,s with the whole-occurrence
+engine, on any layer pair.  With minimal promotion: poly against diffusion 0.3--0.8\,s; routed
+layers (li1, met1; every rail abuts) 6--18\,s; peak RSS 1.3--2.8\,GB.  NVDLA top (2.8M placements
+under one routed root): 6--16\,s.  Booleans on MW4x4 met1/li1: XOR 473{,}474 context variants
+become 70{,}894 promoted-set variants (15{,}655 output cells), NOT 244{,}683 become 687.
+
 \section{Booleans (HPLAN H0--H6)}
+The default Boolean engine is minimal promotion (above).  The context-variant engine described
+here remains for \texttt{PRESERVE\_HIERARCHY}, the JSON plan and the shard plan, and with
+\texttt{HIERBOOL\_ENGINE=context}.
 \texttt{src/db/hier\_engine.\{hpp,cpp\}}.  Booleans are local, so instead of descending, the engine
 pulls the foreign geometry that meets an occurrence back into child coordinates, clips it to the
 child's own flat footprint and hashes it: one \emph{variant} is evaluated per (cell, context).
@@ -243,11 +335,15 @@ finds every foreign box that meets a footprint, and the bounding hulls contain e
 \toprule
 Test & Content \\
 \midrule
-\texttt{test\_hier\_engine} & Booleans: hierarchical vs flat XOR on random DAGs (8 orientations,
-  magnification 2, skewed / transposed lattices), $>60$K op cases; shard determinism \\
+\texttt{test\_hier\_min} & minimal promotion: Booleans vs flat on random DAGs; the promoted set
+  equals the Lean conflict set, computed by brute force, for 21 operator families (63{,}000
+  cases); variant sharing (one variant for a row of abutting cells of any length, one evaluation
+  per held polygon); mutations dropping the $A$ / $B$ conflicts caught \\
+\texttt{test\_hier\_engine} & context-variant Booleans: hierarchical vs flat XOR on random DAGs
+  (8 orientations, magnification 2, skewed / transposed lattices), $>60$K op cases; shard determinism \\
 \texttt{test\_hier\_topo} & selectors vs pixel oracle, re-decomposition, $D_4$ equivariance (38,400
-  checks); random DAGs; exhaustive placement space (5.86M cases); mutations dropping c1/c2/c3 all
-  caught \\
+  checks); random DAGs; exhaustive placement space (5.86M cases); mutations dropping the $A$
+  conflicts, the $B$ conflicts or one level of the $B$ view all caught \\
 \texttt{test\_hier\_dim} & dimensional checks and predicates vs pixel oracle, multi-threshold =
   single threshold, equivariance (72,000 checks); random DAGs; exhaustive placement space
   (173,568 cases); halo and c1 mutations caught \\
@@ -265,12 +361,14 @@ Test & Content \\
 
 \paragraph{Files.}
 \begin{itemize}
-\item Engines: \texttt{src/db/hier\_engine.\{hpp,cpp\}}, \texttt{src/db/hier\_topo.\{hpp,cpp\}},
-  \texttt{src/db/hierbool\_lib.cpp}, \texttt{src/db/db\_hierbool.cpp}.
+\item Engines: \texttt{src/db/hier\_min.cpp} (minimal promotion, all families),
+  \texttt{src/db/hier\_topo.\{hpp,cpp\}} (flat kernels, whole-occurrence reference engine:
+  \texttt{HB\_HIER\_LEGACY=1}), \texttt{src/db/hier\_engine.\{hpp,cpp\}} (context-variant Booleans),
+  \texttt{src/db/hier\_prune.hpp}, \texttt{src/db/hierbool\_lib.cpp}, \texttt{src/db/db\_hierbool.cpp}.
 \item MAGPARSER: \texttt{src/controlparser.f90} (\texttt{HierHookTry}, \texttt{PolyTopoFlat},
   \texttt{DimFlat}, \texttt{SetExecutionMode}), \texttt{src/mainmagparser.f90} (\texttt{--flat}).
-\item Proofs: \texttt{lean/HierBoolean/\{Context,PolyTopo,PolyEngine,Prune,PolyPred,DimCheck\}.lean};
+\item Proofs: \texttt{lean/HierBoolean/\{MinimalHier,MinimalDim,Context,PolyTopo,PolyEngine,Prune,PolyPred,DimCheck\}.lean};
   build with \texttt{cd lean \&\& lake build HierBoolean}.
-\item Plan and status: \texttt{HPLAN.md} (stages H0--H8); KLayout mapping:
+\item Plan and status: \texttt{HPLAN.md} (stages H0--H10); KLayout mapping:
   \texttt{KLAYOUT\_OPERATIONS.md}; regressions: \texttt{src/db/regressions/README.md}.
 \end{itemize}

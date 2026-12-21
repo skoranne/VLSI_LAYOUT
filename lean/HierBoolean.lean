@@ -5,3 +5,8 @@ import HierBoolean.PolyEngine
 import HierBoolean.Prune
 import HierBoolean.DimCheck
 import HierBoolean.PolyPred
+import HierBoolean.MinimalPromotion
+import HierBoolean.RuleLawsBoolean
+import HierBoolean.PlacementLambda
+import HierBoolean.MinimalHier
+import HierBoolean.MinimalDim

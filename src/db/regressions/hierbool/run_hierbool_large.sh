@@ -12,9 +12,8 @@ pass=0; fail=0
 
 run_case() {
   local name="$1"; shift
-  local out="$TMP/${name}.oas"
   echo "== $name =="
-  if /usr/bin/time -p "$BIN" "$@" "$out" >"$TMP/${name}.log" 2>&1; then
+  if /usr/bin/time -p "$BIN" "$@" >"$TMP/${name}.log" 2>&1; then
     echo "  PASS $(tail -1 "$TMP/${name}.log")"
     pass=$((pass+1))
   else

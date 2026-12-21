@@ -11,6 +11,13 @@
     * The canonical decision (keep on I0, else promote only conflicts) is minimal.
     * Boolean, Topological and Dimensional checks instantiate the same theorem schema.
 
+  This file is the abstract schema (the `RuleLaws` are hypotheses).  The geometric content is in
+  MinimalHier.lean and MinimalDim.lean, which prove the laws for the engine's actual atoms:
+    (A1) keep is exact iff no conflict     `MinimalHier.held_iff`, `held_exact`, `bool_held_exact`
+    (A2) promoting the conflicts is exact   `conflicts_sound`, `min_correct`, `dim_min_correct_*`
+    (A3) conflicts are necessary            `least_promotion`, `keep_unsound`,
+                                            `contact_trichotomy`, `bool_conflict_necessary`
+
   This formalizes the plan objective:
     - I0: keep reference (no promotion)
     - I1/I2: promote/materialize only the conflict witness set Δ
