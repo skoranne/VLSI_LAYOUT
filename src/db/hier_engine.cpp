@@ -463,6 +463,22 @@ struct Engine {
     }
 
     // ---------------------------------------------------------------- variants
+    // Constant placement-enumeration lambda: context signature (hash) + lossless compressed ctx.
+    // Dedup by (cell, ctx_key, ctx bytes) => minimal hierarchy promotion (no duplicate variants).
+    std::vector<std::vector<uint8_t>> vctxAc, vctxBc; // compressed ctx (low_memory mode)
+
+    static std::vector<uint8_t> enc_ctx(const std::vector<Box>& v){
+        std::vector<uint8_t> out; out.reserve(v.size()*8);
+        auto putu=[&](uint64_t x){ while(x>=0x80){ out.push_back((uint8_t)(x|0x80)); x>>=7; } out.push_back((uint8_t)x); };
+        auto puts=[&](int64_t x){ uint64_t zz=((uint64_t)x<<1) ^ (uint64_t)(x>>63); putu(zz); };
+        putu(v.size()); int64_t px1=0,py1=0,px2=0,py2=0;
+        for(auto &b: v){ puts((int64_t)b.x1-px1); puts((int64_t)b.y1-py1); puts((int64_t)b.x2-px2); puts((int64_t)b.y2-py2); px1=b.x1; py1=b.y1; px2=b.x2; py2=b.y2; }
+        return out;
+    }
+    static bool eq_ctx_enc(const std::vector<uint8_t>& enc, const std::vector<Box>& b){
+        return enc == enc_ctx(b);
+    }
+
     static uint64_t ctx_key(int c, const std::vector<Box>& cA, const std::vector<Box>& cB) {
         return mix64(mix64((uint64_t)c + 0x1234567ull) ^ region_hash(cA, 0xA11CEull) ^ (region_hash(cB, 0xB0Bull) * 3));
     }
@@ -473,7 +489,16 @@ struct Engine {
             return true; };
         auto it = memo.find(key);
         if (it != memo.end())
-            for (int v : it->second) if (R.vars[v].cell == c && eq(vctxA[v], cA) && eq(vctxB[v], cB)) return v;
+            for (int v : it->second) {
+                if (R.vars[v].cell != c) continue;
+                if (o.low_memory) {
+                    // compressed ctx may be freed after eval; only match when still present
+                    if (vctxAc[v].empty() && vctxBc[v].empty() && !(cA.empty() && cB.empty())) continue;
+                    if (eq_ctx_enc(vctxAc[v], cA) && eq_ctx_enc(vctxBc[v], cB)) return v;
+                } else {
+                    if (eq(vctxA[v], cA) && eq(vctxB[v], cB)) return v;
+                }
+            }
         return -1;
     }
     int lookup_or_make(int c, std::vector<Box>&& cA, std::vector<Box>&& cB, bool& made) {
@@ -485,8 +510,14 @@ struct Engine {
         R.vars.emplace_back();
         R.vars[v].cell = c; R.vars[v].key = key; R.vars[v].ctx_empty = cA.empty() && cB.empty();
         R.vars[v].ctx_boxes = cA.size() + cB.size();
-        vctxA.push_back(std::move(cA)); vctxB.push_back(std::move(cB));
-        memo[key].push_back(v);
+        if (o.low_memory) {
+            vctxAc.push_back(enc_ctx(cA)); vctxBc.push_back(enc_ctx(cB));
+            vctxA.emplace_back(); vctxB.emplace_back(); // keep indices aligned
+        } else {
+            vctxAc.emplace_back(); vctxBc.emplace_back();
+            vctxA.push_back(std::move(cA)); vctxB.push_back(std::move(cB));
+        }
+        memo[key].push_back(v); // keep dedup => minimal hierarchy promotion
         R.st.variants++; if (!R.vars[v].ctx_empty) R.st.variants_ctx++;
         made = true;
         return v;
@@ -501,6 +532,8 @@ struct Engine {
         R.vars[v].state = 1;
         if (ci[R.vars[v].cell].pl.empty()) local_out(v, true); else body(v);
         R.vars[v].state = 2;
+        // keep compressed ctx in low_memory for dedup/minimal promotion; drop expanded copy if any
+        if (o.low_memory) { std::vector<Box>().swap(vctxA[v]); std::vector<Box>().swap(vctxB[v]); }
     }
 
     // R restricted to this cell's responsibility region inside window W (cell coords), appended to out
@@ -784,10 +817,12 @@ struct Engine {
 
 Result hier_bool(const Dag& g, const Options& o) {
     Result R;
+    Options oo = o;
+    if (const char* lm = std::getenv("HIERBOOL_LOW_MEM")) oo.low_memory = (*lm == '1' || *lm == 't' || *lm == 'T');
     // no copy of the DAG (it holds every local box): only the root list may need computing
     const std::vector<int> roots = g.roots.empty() ? roots_of(g) : g.roots;
     auto t0 = std::chrono::steady_clock::now();
-    Engine E(g, o, R);
+    Engine E(g, oo, R);
     tls = LStats();
     if (!E.build()) return R;
     E.set_roles();
