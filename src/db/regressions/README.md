@@ -215,7 +215,8 @@ families), variant sharing and determinism. Environment switches:
 - `HIERBOOL_ENGINE=context`: the context-variant Boolean engine (also chosen by `--json`,
   `--shards`, `--preserve`, `--no-inline`).
 - `HB_MIN_PROF=1`: per-cell plan timings on stderr. `HB_MIN_NO_INLINE=1`: keep once-referenced
-  variant cells. `HIERBOOL_THREADS=n`.
+  variant cells. `HB_MIN_CTX_CHUNK=n`: foreign boxes matched at a time (default 1M; the plan does
+  not depend on it). `HIERBOOL_THREADS=n`. `HIERBOOL_FILE_CACHE=0`: reopen the input per operation.
 - Mutations (tests must fail): `HB_TOPO_MUTATE=1|2|4` drop the A conflicts, the B conflicts, one
   level of the B view; `HB_DIM_MUTATE=1|2` SPACE halo dmax-1 / none.
 

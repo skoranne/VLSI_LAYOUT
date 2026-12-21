@@ -38,7 +38,8 @@
 //
 // Cost.  Each placement element is classified once per cell (not once per flat instance): the
 // foreign geometry inside its window is gathered through per-cell R-trees and matched against
-// the child's held polygons, top down, only where the two meet.
+// the child's held polygons, top down, only where the two meet.  Conflicts are additive in the
+// foreign geometry (Lean contact_union), so it is matched in bounded pieces and never held whole.
 #include "hier_topo.hpp"
 #include "hier_prune.hpp"
 
@@ -267,7 +268,8 @@ struct ME {
     int64_t hBv = 1;         // growth of a held box that bounds its B view
     bool prof = getenv("HB_MIN_PROF") != nullptr;   // per-cell plan timings on stderr
     int mutate = 0;          // tests only: HB_TOPO_MUTATE bit 1 / 2 drops the A / B conflicts, 4 shrinks the B view
-    size_t maxel, ctx_cap = 4000000, chunk = 4096;
+    size_t maxel, chunk = 4096;
+    size_t ctx_chunk = 1u << 20;   // foreign boxes matched at a time (HB_MIN_CTX_CHUNK; tests use 1)
     std::vector<MCell> mc; std::vector<int> topo, roots;
     std::vector<Var> vars; std::unordered_map<uint64_t, std::vector<int>> itab;
     TopoStats st; std::atomic<uint64_t> a_gathers{ 0 }, a_view{ 0 };
@@ -280,6 +282,7 @@ struct ME {
         : g(g_), op(op_), P(P_), ds(ds_), swap(swap_), maxel(maxel_) {
         const bool dim = kind == 1;
         if (const char* m = getenv("HB_TOPO_MUTATE")) mutate = atoi(m);
+        if (const char* m = getenv("HB_MIN_CTX_CHUNK")) ctx_chunk = (size_t)std::max(1, atoi(m));
         if (kind == 2) {
             // Boolean pass: the owner layer's boxes are the atoms.  op(A, B) is pointwise, so only
             // foreign B over an own A box can change what that box emits; A against A never does.
@@ -339,7 +342,7 @@ struct ME {
             const Box r = isect(n[k], x);
             if (!okb(r)) continue;
             own.clear();
-            gather(cell, Xf{}, 1, r, own, SIZE_MAX);
+            gather(cell, Xf{}, 1, r, own);
             if (own.empty()) return true;
             if (own.size() == 1 && own[0].x1 == r.x1 && own[0].y1 == r.y1 && own[0].x2 == r.x2 && own[0].y2 == r.y2) continue;
             one[0] = r;
@@ -438,32 +441,41 @@ struct ME {
 
     // ------------------------------------------------------------------ geometry access
     // layer L of the flattened subtree of c, placed by T, inside the half-open window W; clipped to W
-    void gather(int c, const Xf& T, int L, const Box& W, std::vector<Box>& out, size_t cap) const {
+    // sink: when given, it is called whenever out holds ctx_chunk boxes, and must empty it (the
+    // foreign geometry of an element is matched in bounded pieces: conflicts are additive)
+    typedef std::function<void()> Sink;
+    void gather(int c, const Xf& T, int L, const Box& W, std::vector<Box>& out, const Sink* sink = nullptr) const {
         const MCell& M = mc[c];
-        if (!(L ? M.hB : M.hA) || out.size() > cap) return;
+        if (!(L ? M.hB : M.hA)) return;
         if (!ovl(T.apply(L ? M.fbB : M.fbA), W)) return;
         ++tl_gathers;
         const Cell& C = g.cells[c];
         const std::vector<Box>& loc = L ? LB(C) : LA(C);
         const Box wc = inv_window(T, W);
-        (L ? M.ib : M.ia).query(wc, [&](uint32_t i) { const Box t = isect(T.apply(loc[i]), W); if (okb(t)) out.push_back(t); });
+        (L ? M.ib : M.ia).query(wc, [&](uint32_t i) {
+            const Box t = isect(T.apply(loc[i]), W);
+            if (okb(t)) { out.push_back(t); if (sink && out.size() >= ctx_chunk) (*sink)(); }
+        });
         (L ? M.ipb : M.ipa).query(wc, [&](uint32_t pi) {
             const Place& p = C.pl[pi]; const MCell& D = mc[p.child];
             elems_in(p, p.t.apply(L ? D.fbB : D.fbA), wc, [&](int64_t k, int64_t r) {
-                gather(p.child, T.compose(elem_xf(p, k, r)), L, W, out, cap);
+                gather(p.child, T.compose(elem_xf(p, k, r)), L, W, out, sink);
             });
         });
     }
     // layer L foreign to element (pi; k, r) of cell c, inside W (coordinates of c)
-    void foreign(int c, uint32_t pi, int64_t k, int64_t r, int L, const Box& W, std::vector<Box>& out) const {
+    void foreign(int c, uint32_t pi, int64_t k, int64_t r, int L, const Box& W, std::vector<Box>& out, const Sink& sink) const {
         const MCell& M = mc[c]; const Cell& C = g.cells[c];
         const std::vector<Box>& loc = L ? LB(C) : LA(C);
-        (L ? M.ib : M.ia).query(W, [&](uint32_t i) { const Box t = isect(loc[i], W); if (okb(t)) out.push_back(t); });
+        (L ? M.ib : M.ia).query(W, [&](uint32_t i) {
+            const Box t = isect(loc[i], W);
+            if (okb(t)) { out.push_back(t); if (out.size() >= ctx_chunk) sink(); }
+        });
         (L ? M.ipb : M.ipa).query(W, [&](uint32_t pj) {
             const Place& q = C.pl[pj]; const MCell& D = mc[q.child];
             elems_in(q, q.t.apply(L ? D.fbB : D.fbA), W, [&](int64_t k2, int64_t r2) {
                 if (pj == pi && k2 == k && r2 == r) return;
-                gather(q.child, elem_xf(q, k2, r2), L, W, out, ctx_cap);
+                gather(q.child, elem_xf(q, k2, r2), L, W, out, &sink);
             });
         });
     }
@@ -481,9 +493,9 @@ struct ME {
 
     // ------------------------------------------------------------------ conflicts of a variant
     // The held polygons of variant wv (deep) in conflict with the context (cA, cB; coordinates of
-    // the variant's cell).  d receives what to remove; up receives the removed boxes through T.
-    // Read-only on the plan, so elements are classified in parallel.
-    void hit(int wv, const Xf& T, const std::vector<Box>& cA, const std::vector<Box>& cB, Desc& d, std::vector<Box>& up) const {
+    // the variant's cell).  d receives what to remove.  Read-only on the plan, so elements are
+    // classified in parallel.
+    void hit(int wv, const std::vector<Box>& cA, const std::vector<Box>& cB, Desc& d) const {
         const Var& w = vars[wv]; const MCell& M = mc[w.cell]; const Cell& C = g.cells[w.cell];
         if (!M.rb.empty()) {
             std::vector<uint32_t> rem;
@@ -497,7 +509,6 @@ struct ME {
             if (!rem.empty()) {
                 std::sort(rem.begin(), rem.end()); rem.erase(std::unique(rem.begin(), rem.end()), rem.end());
                 std::set_difference(rem.begin(), rem.end(), w.removed.begin(), w.removed.end(), std::back_inserter(d.rem));
-                for (uint32_t q : d.rem) for (uint32_t i = M.poff[q]; i < M.poff[q + 1]; ++i) up.push_back(T.apply(M.rb[M.pbox[i]]));
             }
         }
         if (M.eoff.back() == 0) return;
@@ -505,12 +516,12 @@ struct ME {
         auto descend = [&](uint64_t e, const std::vector<Box>& sA, const std::vector<Box>& sB) {
             uint32_t pi; int64_t k, r; decode(M, C, e, pi, k, r);
             const Place& p = C.pl[pi];
-            const Xf Te = elem_xf(p, k, r), Ti = Te.inverse();
+            const Xf Ti = elem_xf(p, k, r).inverse();
             std::vector<Box> a2, b2; a2.reserve(sA.size()); b2.reserve(sB.size());
             for (auto& x : sA) a2.push_back(Ti.apply(x));
             for (auto& x : sB) b2.push_back(Ti.apply(x));
             Desc sd;
-            hit(child_var(w, M, e), T.compose(Te), a2, b2, sd, up);
+            hit(child_var(w, M, e), a2, b2, sd);
             if (!sd.empty()) d.sub.push_back({ e, std::move(sd) });
         };
         auto win = [&](uint64_t e, Box& WA, Box& WB) -> bool {       // false: the element keeps nothing
@@ -611,24 +622,54 @@ struct ME {
     // ------------------------------------------------------------------ the plan of one cell
     struct Slot { Desc d; std::vector<Box> up; bool inl = false; };
     static uint64_t count_rem(const Desc& d) { uint64_t n = d.rem.size(); for (auto& s : d.sub) n += count_rem(s.second); return n; }
+    // a := a u b (removals found against different pieces of the foreign geometry; Lean contact_union)
+    static void merge_desc(Desc& a, Desc&& b) {
+        if (b.empty()) return;
+        if (a.empty()) { a = std::move(b); return; }
+        std::vector<uint32_t> r; r.reserve(a.rem.size() + b.rem.size());
+        std::set_union(a.rem.begin(), a.rem.end(), b.rem.begin(), b.rem.end(), std::back_inserter(r));
+        a.rem.swap(r);
+        std::vector<std::pair<uint64_t, Desc>> sub; sub.reserve(a.sub.size() + b.sub.size());
+        size_t i = 0, j = 0;
+        while (i < a.sub.size() || j < b.sub.size()) {
+            if (j == b.sub.size() || (i < a.sub.size() && a.sub[i].first < b.sub[j].first)) sub.push_back(std::move(a.sub[i++]));
+            else if (i == a.sub.size() || b.sub[j].first < a.sub[i].first) sub.push_back(std::move(b.sub[j++]));
+            else { merge_desc(a.sub[i].second, std::move(b.sub[j].second)); sub.push_back(std::move(a.sub[i])); ++i; ++j; }
+        }
+        a.sub.swap(sub);
+    }
+    // the boxes d removes from variant wv, placed by T
+    void collect_up(int wv, const Desc& d, const Xf& T, std::vector<Box>& up) const {
+        const Var& w = vars[wv]; const MCell& M = mc[w.cell]; const Cell& C = g.cells[w.cell];
+        for (uint32_t q : d.rem) for (uint32_t i = M.poff[q]; i < M.poff[q + 1]; ++i) up.push_back(T.apply(M.rb[M.pbox[i]]));
+        for (auto& s : d.sub) {
+            uint32_t pi; int64_t k, r; decode(M, C, s.first, pi, k, r);
+            collect_up(child_var(w, M, s.first), s.second, T.compose(elem_xf(C.pl[pi], k, r)), up);
+        }
+    }
     void classify(int c, uint64_t e, Slot& s) const {
         const MCell& M = mc[c]; const Cell& C = g.cells[c];
         uint32_t pi; int64_t k, r; decode(M, C, e, pi, k, r);
         const Place& p = C.pl[pi]; const int d = p.child;
         const Xf Te = elem_xf(p, k, r);
-        if (Te.m != 1) { s.inl = true; gather(d, Te, 0, kAll, s.up, SIZE_MAX); return; }   // magnified: promoted whole
+        if (Te.m != 1) { s.inl = true; gather(d, Te, 0, kAll, s.up); return; }   // magnified: promoted whole
         const Box fa = Te.apply(mc[d].fbA);
-        std::vector<Box> cA, cB;
-        if (useA && !(mutate & 1)) foreign(c, pi, k, r, 0, grow(fa, hA), cA);
-        if (useB && !(mutate & 2)) foreign(c, pi, k, r, 1, grow(fa, hB), cB);
-        if (cA.empty() && cB.empty()) return;
-        if (cA.size() + cB.size() > ctx_cap) {   // context too large to carry: promote the element whole (always sound)
-            s.inl = true; gather(d, Te, 0, kAll, s.up, SIZE_MAX); return;
-        }
         const Xf Ti = Te.inverse();
-        for (auto& b : cA) b = Ti.apply(b);
-        for (auto& b : cB) b = Ti.apply(b);
-        hit(mc[d].base, Te, cA, cB, s.d, s.up);
+        std::vector<Box> cA, cB;
+        // match what has been gathered so far, then forget it
+        const Sink flush = [&] {
+            if (cA.empty() && cB.empty()) return;
+            for (auto& b : cA) b = Ti.apply(b);
+            for (auto& b : cB) b = Ti.apply(b);
+            Desc part;
+            hit(mc[d].base, cA, cB, part);
+            merge_desc(s.d, std::move(part));
+            cA.clear(); cB.clear();
+        };
+        if (useA && !(mutate & 1)) foreign(c, pi, k, r, 0, grow(fa, hA), cA, flush);
+        if (useB && !(mutate & 2)) foreign(c, pi, k, r, 1, grow(fa, hB), cB, flush);
+        flush();
+        if (!s.d.empty()) collect_up(mc[d].base, s.d, Te, s.up);
     }
     void polygons(std::vector<Box>& res, MCell& M) {
         const size_t n = res.size();
@@ -736,7 +777,7 @@ struct ME {
         const MCell& M = mc[c];
         std::vector<Box> own, Bv;
         for (size_t i = 0; i < nq; ++i) for (uint32_t j = M.poff[q[i]]; j < M.poff[q[i] + 1]; ++j) own.push_back(M.rb[M.pbox[j]]);
-        if (useB) { for (auto& b : own) gather(c, Xf{}, 1, grow(b, hBv), Bv, SIZE_MAX); tl_view += Bv.size(); }
+        if (useB) { for (auto& b : own) gather(c, Xf{}, 1, grow(b, hBv), Bv); tl_view += Bv.size(); }
         Res r; r.parts = 1;
         switch (fam) {
         case F_BOOL:  r.region = bop == OP_OR ? region_merge(own) : region_op(own, Bv, bop); break;
@@ -745,8 +786,8 @@ struct ME {
         case F_SPACE: {
             std::vector<Box> Av = own;      // everything a straight run of length < dmax from an own pixel can reach
             for (auto& b : own) {
-                gather(c, Xf{}, 0, Box{ b.x1 - vhalo, b.y1, b.x2 + vhalo, b.y2 }, Av, SIZE_MAX);
-                gather(c, Xf{}, 0, Box{ b.x1, b.y1 - vhalo, b.x2, b.y2 + vhalo }, Av, SIZE_MAX);
+                gather(c, Xf{}, 0, Box{ b.x1 - vhalo, b.y1, b.x2 + vhalo, b.y2 }, Av);
+                gather(c, Xf{}, 0, Box{ b.x1, b.y1 - vhalo, b.x2, b.y2 + vhalo }, Av);
             }
             tl_view += Av.size() - own.size();
             r.dim = dim_flat_own(Av, own, ds); break;

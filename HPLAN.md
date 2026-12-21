@@ -333,7 +333,8 @@ on any layer pair. The Boolean engine made one variant per distinct context geom
   - `test_hier_min`: Booleans vs flat on random DAGs (18,000 cases); MINIMALITY ORACLE: the
     promoted set equals the Lean conflict set computed by brute force, 21 operator families x
     3,000 designs = 63,000 cases; sharing (a row of abutting cells keeps ONE variant and 51
-    polygon evaluations whether it is 20 or 200 wide); shadowed B promotes nothing; determinism.
+    polygon evaluations whether it is 20 or 200 wide); shadowed B promotes nothing; determinism;
+    the same plan when the foreign geometry is matched one box at a time (`HB_MIN_CTX_CHUNK=1`).
     Mutations `HB_TOPO_MUTATE=1|2` fail it.
   - `test_hier_topo` / `test_hier_dim` run this engine: random DAGs, exhaustive placement space
     (5,861,376 and 173,568 cases), all PASS; mutations `HB_TOPO_MUTATE=1|2|4` (A conflicts, B
@@ -368,9 +369,12 @@ on any layer pair. The Boolean engine made one variant per distinct context geom
   (identical boxes). No orientation-independent rule can pick one of them from inside a cell.
   Booleans may likewise emit overlapping boxes. Regions are equal; box counts are not.
 - [ ] Open:
-  - Lazy (two-sided) contexts. The foreign geometry of an element is gathered as boxes; over
-    `ctx_cap` (4M boxes) the element is promoted whole, which is sound but flat for that element.
-    Two large subtrees that overlap each other need a dual descent instead.
+  - Two-sided descent. The foreign geometry of an element is gathered as boxes and matched in
+    bounded pieces (`ctx_chunk`, 1M boxes; conflicts are additive, Lean `contact_union`), so
+    memory stays bounded and no element is ever promoted whole for its size (only magnified
+    placements are). The work is still proportional to the foreign geometry inside the element's
+    window: two large subtrees that overlap each other would be faster with a dual descent of
+    both trees.
   - Array orbit classes: elements of a large array are classified one by one (budget
     `max_elements` = 50M per run); interior elements could share one classification.
   - MAGPARSER still reads a hierarchical result back flattened (H1 `[~]`), so a chain of

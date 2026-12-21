@@ -169,8 +169,9 @@ and one small cell per variant; a variant or core referenced once is spliced int
 
 \paragraph{Cost.}  Each placement element is classified once per cell, not once per flat instance:
 the foreign geometry inside its window is gathered through per-cell R-trees and matched against
-the child's held polygons, top down, only where the two meet.  Classification and evaluation run
-in parallel; variants are numbered sequentially, so the output does not depend on the thread count.
+the child's held polygons, top down, only where the two meet.  Conflicts are additive in the
+foreign geometry, so it is matched in bounded pieces and never held whole.  Classification and
+evaluation run in parallel; variants are numbered sequentially, so the output does not depend on the thread count.
 
 \paragraph{Proofs.}  \texttt{MinimalHier.lean}: \texttt{facts\_view} (the facts of a polygon
 depend on $B$ only next to it, at the level \texttt{lvl}), \texttt{sel\_view} and

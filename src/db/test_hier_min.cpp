@@ -14,6 +14,8 @@
 //     geometry differs but hits the same polygon share a variant; foreign B that the cell's own
 //     B shadows promotes nothing.
 //  4. Determinism: two runs give identical result cells.
+// Parts 1 and 2 are repeated with HB_MIN_CTX_CHUNK=1: the foreign geometry of an element is then
+// matched one box at a time, and the plan must not change (conflicts are additive).
 // The hierarchical == flat property of the topological selectors and dimensional checks is in
 // test_hier_topo / test_hier_dim (both run this engine).
 // Mutations: HB_TOPO_MUTATE=1|2 (drop the A / B conflicts) must fail parts 1 and 2.
@@ -174,10 +176,16 @@ static Dag two_level(std::mt19937_64& rng) {
 }
 
 int main(int argc, char** argv) {
-    const int n = argc > 1 ? atoi(argv[1]) : 300;
+    const int n_all = argc > 1 ? atoi(argv[1]) : 300;
     const uint64_t seed = argc > 2 ? strtoull(argv[2], nullptr, 10) : 1;
     std::mt19937_64 rng(seed);
 
+    // parts 1 and 2 run twice: as shipped, and with the foreign geometry of every element matched
+    // one box at a time (HB_MIN_CTX_CHUNK=1), which must give the same plan (conflicts are additive)
+    for (int pass = 0; pass < 2; ++pass) {
+    const int n = pass == 0 ? n_all : std::max(1, n_all / 4);
+    if (pass == 1) setenv("HB_MIN_CTX_CHUNK", "1", 1);
+    const char* how = pass == 0 ? "" : " [context streamed box by box]";
     // ---- 1. Booleans on random DAGs
     int nmag = 0; long nok = 0;
     for (int i = 0; i < n; ++i) {
@@ -186,7 +194,7 @@ int main(int argc, char** argv) {
         for (int op = 0; op < 4; ++op)
             for (int ow = -1; ow < (op == OP_AND ? 2 : 0); ++ow) nok += check_bool(g, op, ow, tag);
     }
-    printf("booleans: %ld op x DAG cases equal to flat (%d magnified placements)\n", nok, nmag);
+    printf("booleans: %ld op x DAG cases equal to flat (%d magnified placements)%s\n", nok, nmag, how);
 
     // ---- 2. minimality oracle
     const int64_t DM = 3;
@@ -221,8 +229,10 @@ int main(int argc, char** argv) {
             ++ncase; nprom += got; nkept += elems;
         }
     }
-    printf("minimality oracle: %ld family x design cases, promoted set == conflict set (%llu atoms promoted, %llu elements kept whole)\n",
-           ncase, (unsigned long long)nprom, (unsigned long long)nkept);
+    printf("minimality oracle: %ld family x design cases, promoted set == conflict set (%llu atoms promoted, %llu elements kept whole)%s\n",
+           ncase, (unsigned long long)nprom, (unsigned long long)nkept, how);
+    }
+    unsetenv("HB_MIN_CTX_CHUNK");
 
     // ---- 3. sharing
     {   // disjoint cells: one variant, one array reference

@@ -106,7 +106,7 @@ struct TopoStats {
     // minimal-promotion engine (hier_min.cpp)
     uint64_t elements = 0;            // placement elements classified (once per cell, not per flat instance)
     uint64_t partial = 0;             // elements that keep a specialised variant (some polygons promoted)
-    uint64_t inlined = 0;             // elements promoted whole (magnified, or context over the cap)
+    uint64_t inlined = 0;             // elements promoted whole (magnified placements)
     uint64_t variants = 0, live_variants = 0;   // (cell, promoted set) classes created / reachable
     uint64_t polys = 0;               // polygons held over all cells (each root polygon is held once per holder cell)
     uint64_t promoted_polys = 0, promoted_boxes = 0;   // promoted out of an element into its parent
