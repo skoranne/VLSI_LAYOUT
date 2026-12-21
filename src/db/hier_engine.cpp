@@ -217,7 +217,10 @@ static bool range1d(int64_t a1, int64_t a2, int64_t s, int64_t w1, int64_t w2, i
 }
 
 // ============================================================================ engine
-extern "C" void plc_signature(int32_t cell,int32_t layer,int64_t ox,int64_t oy,int64_t parent,int64_t* sig);
+extern "C" __attribute__((weak)) void plc_signature(int32_t cell,int32_t layer,int64_t ox,int64_t oy,int64_t parent,int64_t* sig);
+static inline void plc_signature_safe(int32_t cell,int32_t layer,int64_t ox,int64_t oy,int64_t parent,int64_t* sig){
+    if(plc_signature) plc_signature(cell,layer,ox,oy,parent,sig); else *sig = (int64_t)((uint64_t)cell*1469598103934665603ull ^ (uint64_t)layer*1099511628211ull ^ (uint64_t)ox ^ ((uint64_t)oy<<1) ^ (uint64_t)parent);
+}
 namespace {
 
 struct LStats { uint64_t gathers = 0, gather_boxes = 0, box_ops = 0; };
@@ -487,7 +490,7 @@ struct Engine {
         if (use_f < 0) { const char* e = std::getenv("HIERBOOL_FORTRAN_LAMBDA"); use_f = (e && (*e=='1'||*e=='t'||*e=='T')) ? 1 : 0; }
         if (use_f) {
             int64_t sig = 0;
-            plc_signature((int32_t)c, 0, (int64_t)(uint32_t)k, (int64_t)(uint32_t)(k>>32), 0, &sig);
+            plc_signature_safe((int32_t)c, 0, (int64_t)(uint32_t)k, (int64_t)(uint32_t)(k>>32), 0, &sig);
             k ^= (uint64_t)sig;
         }
         return k;
