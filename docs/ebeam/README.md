@@ -211,3 +211,15 @@ cross-checks agree on every row (274/274 regression checks against golden.toml).
 - Build on macOS: master's db tools need
   `make db_multibeam_writer LDFLAGS="-lz -pthread -Wl,-U,_plc_signature -Wl,-U,_plc_decode_boxes_ccompat"`.
   The undefined weak symbols come from commit 2c7e48b, before this work.
+
+## Virtual multi-column multibeam writer (`src/regress/ebeam_writer/`)
+A parameterised (hypothetical) multi-column raster multibeam mask writer with MAPPER-class (5 keV)
+and MBMW-class (50 keV) presets, run end to end on SKY130 met1 stepped onto a 6025 plate: hex
+column lattice and frame assignment, data volume and rates, blanking schedule, write time, VSB
+shot-count comparison (through this tool's `fracture=circle` rectangle count), layered-blank MC
+PSFs (EUV and Cr/quartz, checked against GEANT4 11.2.2), shot / beamlet / placement noise,
+resist and plate heating with a thermal throttle verdict, in-column sensor feed-forward limits,
+and PEC by rules, iterative MC forward imaging and a U-Net surrogate.  `db_multibeam_writer` is
+not modified (byte identity checked by `src/regress/ebeam_writer/legacy/check_legacy_tools.sh`).
+Full write-up (design, physics, thermal verdict, sensors, PEC comparison, assumptions, how to run):
+[`VIRTUAL_WRITER.md`](VIRTUAL_WRITER.md). Code-level detail: `src/regress/ebeam_writer/README.md`.

@@ -1,0 +1,214 @@
+[MAPPER-5kV-13k]
+beams = 13260
+charge_C = 0.0012393522266111996
+charge_bound_h = 0.00231809219047619
+col_current_uA = 148.512
+columns = 1
+data_rate_used_Gbps = 25257.142857142855
+energy_keV = 5.0
+field_um = 26520.0
+frames = 20
+frames_cover_exactly_once = true
+limit = "current"
+pitch_mm = 132.0
+pixel_rate_per_s = 2.5257142857142855e13
+raw_TB = 140.08163265306118
+stage_v_mm_s = 11.666666666666668
+write_time_h = 0.014079365079365079
+
+[MAPPER-5kV-65k]
+beams = 65000
+charge_C = 0.0012393522266111996
+charge_bound_h = 0.002364454034285714
+col_current_uA = 145.6
+columns = 1
+data_rate_used_Gbps = 24761.904761904752
+energy_keV = 5.0
+field_um = 130000.0
+frames = 2
+frames_cover_exactly_once = true
+limit = "current"
+pitch_mm = 132.0
+pixel_rate_per_s = 2.4761904761904754e13
+raw_TB = 140.08163265306118
+stage_v_mm_s = 2.333333333333333
+write_time_h = 0.0170436507936508
+
+[MBMW-50kV-262k]
+beams = 262144
+charge_C = 0.0041311740887039995
+charge_bound_h = 0.07172177237333333
+col_current_uA = 1.0
+columns = 16
+data_rate_used_Gbps = 11.4688
+energy_keV = 50.0
+field_um = 81.92
+frames = 2047240
+frames_cover_exactly_once = true
+limit = "stage"
+pitch_mm = 37.715
+pixel_rate_per_s = 2.8672e9
+raw_TB = 137.27999999999997
+stage_v_mm_s = 3.5
+write_time_h = 2.507812533333317
+
+[MBMW-50kV-590k]
+beams = 589824
+charge_C = 0.0041311740887039995
+charge_bound_h = 0.07172177237333333
+col_current_uA = 1.0
+columns = 16
+data_rate_used_Gbps = 17.203199999999995
+energy_keV = 50.0
+field_um = 122.88
+frames = 910525
+frames_cover_exactly_once = true
+limit = "stage"
+pitch_mm = 37.715
+pixel_rate_per_s = 4.300799999999999e9
+raw_TB = 137.27999999999997
+stage_v_mm_s = 3.5
+write_time_h = 1.677063288888894
+
+[fog_MAPPER-5kV-13k]
+eta = 0.02
+max = 0.007165113629035959
+sigma_mm = 0.5
+
+[fog_MBMW-50kV-262k]
+eta = 0.03
+max = 0.009716215628312834
+sigma_mm = 5.0
+
+[thermal]
+I_need_nA = 1003.1488556070262
+cd_heat_max_nm = 1.8860352241546807
+cd_heat_p99_nm = 1.2075658710417816
+crosstalk_K_mean = 0.07454983414733629
+dCD_dT_nm_per_K = 0.28500000000000003
+dT_ref_K = 7.611164361999415
+rho_need = 0.7516475256656935
+sensitivity_per_K = 0.003
+
+    [thermal."MAPPER-5kV-13k/LTEM (ULE-type)"]
+    I_full_nA = 92820.00000000001
+    P_abs_mW = 293.917224087032
+    dTfield_K = 0.5127995683412712
+    dTmax_K = 0.7769690429413199
+    etaE = 0.36669419502901973
+    infield_placement_nm = 0.04439246507793737
+    per_density = true
+    stack = "EUV(TaBN/Ru/MoSi/LTEM)"
+
+    [thermal."MAPPER-5kV-13k/fused silica"]
+    I_full_nA = 92820.00000000001
+    P_abs_mW = 384.77599811393554
+    dTfield_K = 0.6674109231720711
+    dTmax_K = 1.011228671472835
+    etaE = 0.1709200643957434
+    infield_placement_nm = 1.0084960105793885
+    per_density = true
+    stack = "Cr/quartz"
+
+    [thermal."MBMW-50kV-262k/LTEM (ULE-type)"]
+    I_full_nA = 143.36
+    P_abs_mW = 6.297365562919252
+    dTfield_K = 21.796245749696574
+    dTmax_K = 26.543248652301056
+    etaE = 0.12146127749452405
+    infield_placement_nm = 0.04122123159161292
+    per_density = true
+    stack = "EUV(TaBN/Ru/MoSi/LTEM)"
+
+    [thermal."MBMW-50kV-262k/fused silica"]
+    I_full_nA = 143.36
+    P_abs_mW = 6.607241725166184
+    dTfield_K = 21.380579317234872
+    dTmax_K = 26.00391615122395
+    etaE = 0.07823078610962843
+    infield_placement_nm = 0.6806009173071047
+    per_density = true
+    stack = "Cr/quartz"
+
+    [thermal.plate_ltem]
+    E_in_J = 181.1992621038688
+    dT_write_max_K = 0.2067393024439229
+    dT_write_mean_K = 0.10684493611826139
+    placement_affine3s_nm = 0.04836277178244333
+    placement_raw3s_nm = 0.17028508848417473
+    placement_sim3s_nm = 0.048384768760981946
+
+    [thermal.plate_quartz]
+    E_in_J = 190.07769145780478
+    dT_write_max_K = 0.2091305731445016
+    dT_write_mean_K = 0.1163370310130132
+    placement_affine3s_nm = 0.8327880123253137
+    placement_raw3s_nm = 2.968371631743702
+    placement_sim3s_nm = 0.833100742269897
+
+    [thermal.throttle."nominal, 80 % dose correction"]
+    cd_err_max_nm = 0.37720704483093614
+    dT_limit_K = 16.383094186560818
+    extra_revisit = 0.0
+    extra_shared = 0.0
+    power_gain = 1.0
+    throttled = 0
+    too_cold = 0
+
+    [thermal.throttle."nominal, no dose correction"]
+    cd_err_max_nm = 1.8860352241546807
+    dT_limit_K = 9.365550326911695
+    extra_revisit = 0.0
+    extra_shared = 0.0
+    power_gain = 1.0
+    throttled = 0
+    too_cold = 57060
+
+    [thermal.throttle."same, band-limited (reference set by the coldest patterned frame)"]
+    cd_err_max_nm = 1.6444922085612101
+    dT_limit_K = 21.87516243941079
+    extra_revisit = 1.3981559579730674
+    extra_shared = 0.6138704059599835
+    power_gain = 4.359654017857142
+    throttled = 1745868
+    too_cold = 0
+
+    [thermal.throttle."stage at the current limit (x4.36 power), 80 % correction"]
+    cd_err_max_nm = 1.6444922085612101
+    dT_limit_K = 41.95397311592325
+    extra_revisit = 0.0
+    extra_shared = 0.0
+    power_gain = 4.359654017857142
+    throttled = 0
+    too_cold = 50460
+
+[vsb]
+breakeven_shots_16col = 5.1589286399999664e10
+breakeven_shots_1col = 8.254285823999946e11
+plate_shots = 3.0535945349093056e9
+plate_time_h = 0.1484386232247579
+shots_per_slab = 1.0285506219492992
+
+    [vsb.frames.dense]
+    row_runs = 23732
+    slabs = 657
+    vsb_s = 0.000120925
+    vsb_shots = 691
+
+    [vsb.frames.edge]
+    row_runs = 1904
+    slabs = 45
+    vsb_s = 8.05e-6
+    vsb_shots = 46
+
+    [vsb.frames.isolated]
+    row_runs = 208
+    slabs = 6
+    vsb_s = 1.05e-6
+    vsb_shots = 6
+
+    [vsb.frames.sparse]
+    row_runs = 8186
+    slabs = 174
+    vsb_s = 3.1675e-5
+    vsb_shots = 181
