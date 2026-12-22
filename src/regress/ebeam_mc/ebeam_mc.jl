@@ -4,6 +4,8 @@
 # Usage:
 #   julia --project=@. ebeam_mc.jl --input boxes.tsv --layer LI1 --out outdir [--nprimary 20000] [--gpu]
 #   julia ebeam_mc.jl --synthetic-sky130 --layer LI1 --out outdir
+#   julia ebeam_mc.jl --shots shots.csv --target target.tsv --out outdir [--combine max|sum] [--beam-blur-nm 10]
+#       (circular shots from src/regress/ebeam_circle; see main_shots for the options)
 # Notes:
 # - CPU reference is default; GPU path uses CUDA.jl if available and --gpu is set.
 # - Long runs belong in regressions (GPU Monte Carlo can take long runtime).
@@ -243,7 +245,222 @@ function analyze(mask,dose,phonon,photon,pixel_nm,layer)
             phonon_share=phonon_share, photon_share=photon_share, pass=pass)
 end
 
+# ======================= circular-shot mode (CircleRule / CircleOpt verification) =======================
+# A circular e-beam shot is a disc of radius r written with a Gaussian beam blur sigma_beam.
+# Electrons enter uniformly over the disc (density proportional to its dose q), are displaced by the
+# blur and then transported with scatter_step! (the same physics as simulate_cpu).
+# combine=:max exposes the union of the shots once (a proposal is accepted with probability
+# 1/number-of-shots-covering-it, as when a raster writer renders the circles); combine=:sum lets
+# overlapping shots add dose (a per-shot circular beam).  The deposited energy is normalised so that a
+# large uniformly written area reads 1 (dose_rel), which is the scale of the analytic model in
+# src/regress/ebeam_circle/CircleFrac.jl.  shots: (x_nm, y_nm, r_nm, q).
+function simulate_shots_cpu(shots::Vector{NTuple{4,Float64}}, nx::Int, ny::Int, pixel_nm::Float64,
+                            ox::Float64, oy::Float64; combine::Symbol=:max, sigma_beam_nm::Float64=10.0,
+                            e_per_px::Float64=400.0, energy_keV::Float64=50.0, thickness_nm::Float64=100.0,
+                            seed::Int=130)
+    rng = MersenneTwister(seed)
+    dose = zeros(Float64,nx,ny); phonon_map = zeros(Float64,nx,ny); photon_map = zeros(Float64,nx,ny)
+    isempty(shots) && return dose, phonon_map, photon_map, (nprop=0,nacc=0,ebar_keV=0.0,nphonon=0,nphoton=0,nback=0)
+    w = [combine === :sum ? s[4]*pi*s[3]^2 : pi*s[3]^2 for s in shots]
+    W = sum(w); cw = cumsum(w)
+    nprop = max(1, round(Int, e_per_px * W / pixel_nm^2))
+    rho = nprop / W                                   # electrons per nm^2 at unit dose
+    bs = 2.0 * maximum(s[3] for s in shots)
+    buckets = Dict{Tuple{Int,Int},Vector{Int}}()
+    for (k,s) in enumerate(shots)
+        for bx in floor(Int,(s[1]-s[3])/bs):floor(Int,(s[1]+s[3])/bs), by in floor(Int,(s[2]-s[3])/bs):floor(Int,(s[2]+s[3])/bs)
+            push!(get!(buckets,(bx,by),Int[]), k)
+        end
+    end
+    nacc=0; etot=0.0; nphonon=0; nphoton=0; nback=0
+    @inbounds for _ in 1:nprop
+        k = min(searchsortedfirst(cw, rand(rng)*W), length(shots))
+        s = shots[k]
+        rr = s[3]*sqrt(rand(rng)); th = 2pi*rand(rng)
+        x = s[1] + rr*cos(th); y = s[2] + rr*sin(th)
+        if combine === :max
+            c = 0
+            for kk in get(buckets, (floor(Int,x/bs), floor(Int,y/bs)), Int[])
+                t = shots[kk]; ((x-t[1])^2 + (y-t[2])^2 <= t[3]^2) && (c += 1)
+            end
+            rand(rng)*max(c,1) < 1.0 || continue
+        end
+        nacc += 1
+        x += sigma_beam_nm*randn(rng); y += sigma_beam_nm*randn(rng)
+        z=0.0; ux=0.0; uy=0.0; uz=1.0; E=energy_keV
+        while E > 0.5 && z >= -50.0 && z <= thickness_nm+50.0
+            x,y,z,ux,uy,uz,E,dE,phonon,photon,secondary,absorbed = scatter_step!(rng,x,y,z,ux,uy,uz,E,thickness_nm)
+            etot += dE
+            ixp = Int(floor((x-ox)/pixel_nm))+1
+            iyp = Int(floor((y-oy)/pixel_nm))+1
+            if 1<=ixp<=nx && 1<=iyp<=ny
+                dose[ixp,iyp] += dE; phonon_map[ixp,iyp] += phonon; photon_map[ixp,iyp] += photon
+            end
+            if photon > 0; nphoton += 1; end
+            if phonon > 0; nphonon += 1; end
+            absorbed && break
+        end
+        if z < 0; nback += 1; end
+    end
+    ebar = etot / max(1, nacc)
+    dose .*= 1.0 / (ebar * rho * pixel_nm^2)
+    return dose, phonon_map, photon_map, (nprop=nprop,nacc=nacc,ebar_keV=ebar,nphonon=nphonon,nphoton=nphoton,nback=nback)
+end
+
+"""
+Point-beam PSF of the MC transport (no beam blur): energy-weighted lateral second moment
+sigma_mc = sqrt(<r^2>/2) (a 2-D Gaussian has <r^2> = 2 sigma^2), the energy fraction beyond 3 sigma_mc,
+and the mean deposit per electron.  Used to calibrate the forward-scatter sigma of the analytic
+model: sigma_f = sqrt(sigma_beam^2 + sigma_mc^2).
+"""
+function mc_point_psf(; n::Int=20000, energy_keV::Float64=50.0, thickness_nm::Float64=100.0, seed::Int=131)
+    rng = MersenneTwister(seed)
+    rs = Float64[]; es = Float64[]
+    for _ in 1:n
+        x=0.0; y=0.0; z=0.0; ux=0.0; uy=0.0; uz=1.0; E=energy_keV
+        while E > 0.5 && z >= -50.0 && z <= thickness_nm+50.0
+            x,y,z,ux,uy,uz,E,dE,_,_,_,absorbed = scatter_step!(rng,x,y,z,ux,uy,uz,E,thickness_nm)
+            push!(rs, hypot(x,y)); push!(es, dE)
+            absorbed && break
+        end
+    end
+    etot = sum(es)
+    sigma = sqrt(sum(es .* rs.^2) / (2etot))
+    tail = sum(es[rs .> 3sigma]) / etot
+    return (sigma_nm=sigma, tail_frac=tail, ebar_keV=etot/n, n=n)
+end
+
+const CIRCLEFRAC_JL = joinpath(@__DIR__, "..", "ebeam_circle", "CircleFrac.jl")
+function load_circlefrac()
+    isdefined(Main, :CircleFrac) || Base.include(Main, CIRCLEFRAC_JL)
+    return getfield(Main, :CircleFrac)
+end
+
+"""
+MC exposure at every process corner of the CircleFrac model m (same order as m.corners): the
+nominal and each blur corner are separate MC runs whose beam blur makes the total forward sigma
+sqrt(sigma_beam^2 + sigma_mc^2) equal the corner's sigma_f; dose corners scale the nominal run.
+The MC film has no substrate, so the long-range backscatter term eta Gb*D of the writer PSF is
+added analytically (hybrid), as in the optimiser.  D = exact rendering of the shots on the grid.
+All runs share the seed (common random numbers).
+"""
+function mc_corner_exposures(CF, m, shots::Vector{NTuple{4,Float64}}, D; combine::Symbol, sigma_mc::Float64,
+                             e_per_px::Float64=400.0, energy_keV::Float64=50.0, thickness_nm::Float64=100.0, seed::Int=130)
+    g = m.g
+    Lfog = CF.conv(m.Kb, D)
+    sf = m.sigf_nm
+    blurs = m.blur_delta > 0 ? [sf, sf*(1-m.blur_delta), sf*(1+m.blur_delta)] : [sf]
+    runs = Dict{Int,Any}()
+    Es = Matrix{Float64}[]
+    for (s,b) in m.corners
+        if !haskey(runs, b)
+            sb = sqrt(max(0.0, blurs[b]^2 - sigma_mc^2))
+            runs[b] = simulate_shots_cpu(shots, g.nx, g.ny, g.p, g.ox, g.oy; combine=combine, sigma_beam_nm=sb,
+                                         e_per_px=e_per_px, energy_keV=energy_keV, thickness_nm=thickness_nm, seed=seed)
+        end
+        push!(Es, s .* (runs[b][1] .+ m.eta .* Lfog) ./ (1 + m.eta))
+    end
+    return Es, runs[1]
+end
+
+"""
+MC verification of a circular shot list against a target: MC and analytic L2/PVB/EPE, plus the
+dose/phonon/photon metrics of analyze().  agree = the MC confirms the analytic printed image:
+|d mean EPE| <= 1 nm, |d EPE violations| <= max(3, 10%), and
+|dL2| <= max(0.3 L2_analytic, 32 px^2, 0.25 px^2 per target boundary pixel * sqrt(400/e_per_px)).
+The last term is the MC shot-noise floor: noise moves threshold crossings by a fraction of a pixel,
+so an optimised (edge-on-target) shot list reads a higher MC L2; it shrinks with more electrons
+(li1 CircleOpt: MC L2 2080 at 400 e/px, 1024 at 1600 e/px, analytic 896).
+"""
+function mc_verify_shots(CF, g, T, circles_nm; combine::Symbol=:max, sigma_beam_nm::Float64=10.0,
+                         sigma_long_um::Float64=10.0, eta::Float64=0.5, dose_delta::Float64=0.05,
+                         blur_delta::Float64=0.10, epe_nm::Float64=5.0, e_per_px::Float64=400.0,
+                         energy_keV::Float64=50.0, thickness_nm::Float64=100.0, seed::Int=130, psf=nothing)
+    psf === nothing && (psf = mc_point_psf(energy_keV=energy_keV, thickness_nm=thickness_nm))
+    sigf = sqrt(sigma_beam_nm^2 + psf.sigma_nm^2)
+    m = CF.EModel(g, T; sigf_nm=sigf, sigb_nm=sigma_long_um*1000, eta=eta, dose_delta=dose_delta, blur_delta=blur_delta)
+    samples = CF.epe_samples(T)
+    cpx = [CF.to_px(g, c) for c in circles_nm]
+    D = CF.render_exact(g, cpx; combine=combine)
+    an = CF.evaluate(m, T, D; samples=samples, epe_nm=epe_nm)
+    shots = [(c.x, c.y, c.r, c.q) for c in circles_nm]
+    Es, run = mc_corner_exposures(CF, m, shots, D; combine=combine, sigma_mc=psf.sigma_nm, e_per_px=e_per_px,
+                                  energy_keV=energy_keV, thickness_nm=thickness_nm, seed=seed)
+    mc = CF.metrics(m, T, Es; samples=samples, epe_nm=epe_nm)
+    dose, phonon, photon, st = run
+    q = analyze(T, dose, phonon, photon, g.p, "shots")
+    nb = count(T[i,j] && (i == 1 || j == 1 || i == g.nx || j == g.ny || !T[i-1,j] || !T[i+1,j] || !T[i,j-1] || !T[i,j+1])
+               for i in 1:g.nx, j in 1:g.ny)
+    l2tol = max(0.3*an.L2, 32*g.p^2, 0.25*nb*g.p^2*sqrt(400.0/e_per_px))
+    agree = abs(mc.L2 - an.L2) <= l2tol && abs(mc.epe_mean - an.epe_mean) <= 1.0 &&
+            abs(mc.epe_viol - an.epe_viol) <= max(3, 0.1*an.epe_n)
+    return (mc=mc, analytic=an, quality=q, stats=st, psf=psf, sigf_nm=sigf, th=m.th, agree=agree)
+end
+
+function main_shots(args)
+    shots=""; target=""; outdir="out_ebeam_mc_shots"; combine=:max; sb=10.0; epp=400.0; eta=0.5; sl=10.0
+    dd=0.05; bd=0.10; epe=5.0; energy=50.0; thick=100.0; seed=130
+    i=1
+    while i <= length(args)
+        a=args[i]
+        if a=="--shots"; i+=1; shots=args[i]
+        elseif a=="--target"; i+=1; target=args[i]
+        elseif a=="--out"; i+=1; outdir=args[i]
+        elseif a=="--combine"; i+=1; combine=Symbol(args[i]); combine in (:max,:sum) || error("--combine max|sum")
+        elseif a=="--beam-blur-nm"; i+=1; sb=parse(Float64,args[i])
+        elseif a=="--e-per-px"; i+=1; epp=parse(Float64,args[i])
+        elseif a=="--eta"; i+=1; eta=parse(Float64,args[i])
+        elseif a=="--sigma-long-um"; i+=1; sl=parse(Float64,args[i])
+        elseif a=="--dose-delta"; i+=1; dd=parse(Float64,args[i])
+        elseif a=="--blur-delta"; i+=1; bd=parse(Float64,args[i])
+        elseif a=="--epe-nm"; i+=1; epe=parse(Float64,args[i])
+        elseif a=="--energy-keV"; i+=1; energy=parse(Float64,args[i])
+        elseif a=="--thickness-nm"; i+=1; thick=parse(Float64,args[i])
+        elseif a=="--seed"; i+=1; seed=parse(Int,args[i])
+        else error("unknown arg in --shots mode: $a")
+        end
+        i+=1
+    end
+    (isempty(shots) || isempty(target)) && error("--shots needs --target target.tsv (CircleFrac.write_target_tsv)")
+    CF = load_circlefrac()
+    return Base.invokelatest(main_shots_impl, CF, shots, target, outdir, combine, sb, epp, eta, sl, dd, bd, epe, energy, thick, seed)
+end
+
+function main_shots_impl(CF, shots, target, outdir, combine, sb, epp, eta, sl, dd, bd, epe, energy, thick, seed)
+    mkpath(outdir)
+    g, T = CF.read_target_tsv(target)
+    cs = CF.read_shots_csv(shots)
+    t0 = time()
+    v = mc_verify_shots(CF, g, T, cs; combine=combine, sigma_beam_nm=sb, sigma_long_um=sl, eta=eta,
+                        dose_delta=dd, blur_delta=bd, epe_nm=epe, e_per_px=epp, energy_keV=energy,
+                        thickness_nm=thick, seed=seed)
+    dt = time() - t0
+    pass = v.agree        # the MC confirms the analytic printed image; quality_pass is informational
+    report = joinpath(outdir, "report_shots.txt")
+    open(report, "w") do io
+        println(io, "mode=shots shots=$shots target=$target n_shots=$(length(cs)) combine=$combine")
+        println(io, "grid=$(g.nx)x$(g.ny) pixel_nm=$(g.p) energy_keV=$energy thickness_nm=$thick e_per_px=$epp seed=$seed")
+        @printf(io, "psf_sigma_mc_nm=%.4f psf_tail_frac=%.4g beam_blur_nm=%.3f sigma_f_nm=%.4f eta=%.3f sigma_long_um=%.3f th=%.5f\n",
+                v.psf.sigma_nm, v.psf.tail_frac, sb, v.sigf_nm, eta, sl, v.th)
+        println(io, "electrons_proposed=$(v.stats.nprop) electrons_written=$(v.stats.nacc) ebar_keV=$(v.stats.ebar_keV)")
+        for (tag, r) in (("mc", v.mc), ("analytic", v.analytic))
+            @printf(io, "%s_L2_nm2=%.1f %s_PVB_nm2=%.1f %s_EPE_viol=%d %s_EPE_mean_nm=%.3f %s_EPE_max_nm=%.3f EPE_samples=%d\n",
+                    tag, r.L2, tag, r.PVB, tag, r.epe_viol, tag, r.epe_mean, tag, r.epe_max, r.epe_n)
+        end
+        q = v.quality
+        println(io, "contrast=$(q.contrast) proximity_fp=$(q.proximity_fp) missing=$(q.missing) quality_pass=$(q.pass)")
+        println(io, "phonon_share=$(q.phonon_share) photon_share=$(q.photon_share)")
+        println(io, "n_phonon_events=$(v.stats.nphonon) n_photon_events=$(v.stats.nphoton) n_backscatter=$(v.stats.nback)")
+        println(io, "mc_analytic_agree=$(v.agree) runtime_s=$(round(dt,digits=3))")
+        println(io, "pass=$pass")
+    end
+    println("EBEAM_MC SHOTS REPORT")
+    print(read(report, String))
+    return pass ? 0 : 1
+end
+
 function main(args=ARGS)
+    "--shots" in args && return main_shots(args)
     cfg=parse_args(args)
     mkpath(cfg.outdir)
     boxes = cfg.synthetic_sky130 ? synthetic_sky130(cfg.layer) : read_boxes_tsv(cfg.input)
