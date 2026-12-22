@@ -182,7 +182,7 @@ FORCE:
 # sources are recompiled position-independent and CPU-only (the trap engine is CPU code) into
 # picso/, so the main build's objects and .mod files are untouched.
 PICSO_F90 = commonmodule.f90 version_mod.f90 systeminfo.f90 systeminfo_gpu.f90 hashtable.f90 geometry.f90 profiler.f90 \
-            geom_backend.f90 compact_layer.f90 wide_int.f90 exact_predicates.f90 trapezoid.f90 trap_arena.f90 \
+            geom_backend.f90 compact_layer.f90 wide_int.f90 exact_predicates.f90 trapezoid.f90 trap_arena.f90 region_split.f90 slab_pairs.f90 \
             trap_out_capi.f90 trap_merge.f90 trap_pnum.f90 trap_morph.f90 region_capi.f90
 PICSO_OBJS = $(addprefix picso/,$(PICSO_F90:.f90=.o))
 PICSO_FFLAGS ?= -O3 -g -fpic -Mpreprocess -mp -U_CUDA -U__NVCOMPILER -U__NVCOMPILER_LLVM__
@@ -199,8 +199,9 @@ picso/exact_predicates.o: picso/wide_int.o
 picso/trapezoid.o: picso/wide_int.o picso/exact_predicates.o
 picso/trap_arena.o: picso/trapezoid.o
 picso/trap_out_capi.o: picso/trapezoid.o
-picso/trap_merge.o: picso/wide_int.o picso/exact_predicates.o picso/trapezoid.o picso/trap_arena.o picso/compact_layer.o
-picso/trap_pnum.o: picso/trapezoid.o picso/wide_int.o picso/compact_layer.o picso/trap_out_capi.o
+picso/slab_pairs.o: picso/wide_int.o picso/exact_predicates.o
+picso/trap_merge.o: picso/region_split.o picso/slab_pairs.o picso/wide_int.o picso/exact_predicates.o picso/trapezoid.o picso/trap_arena.o picso/compact_layer.o
+picso/trap_pnum.o: picso/slab_pairs.o picso/trapezoid.o picso/wide_int.o picso/compact_layer.o picso/trap_out_capi.o
 picso/trap_morph.o: picso/trapezoid.o picso/trap_merge.o picso/trap_pnum.o picso/trap_out_capi.o
 picso/region_capi.o: picso/trapezoid.o picso/trap_merge.o picso/trap_pnum.o picso/trap_morph.o picso/wide_int.o
 picso/gpu_morton_cpu.o: gpu_morton.cu
@@ -344,6 +345,8 @@ test_measure.exe: test_measure.o $(LIBRARY)
 W3_DIR = regress/review/w3
 test_box_predicates.exe: $(W3_DIR)/test_box_predicates.f90 $(LIBRARY)
 	$(FORTRAN_COMPILER) $(FCFLAGS) $^ -o $@ $(LDFLAGS) $(LDLIBS)
+test_edge_select.exe test_crowded.exe: test_%.exe: regress/review/w7/test_%.f90 $(LIBRARY) db/liblayoutdb.a
+	$(FORTRAN_COMPILER) $(FCFLAGS) $< $(LIBRARY) -o $@ $(LDFLAGS) $(LDLIBS)
 test_w3_units.exe: $(W3_DIR)/test_w3_units.f90 $(LIBRARY) db/liblayoutdb.a
 	$(FORTRAN_COMPILER) $(FCFLAGS) $(W3_DIR)/test_w3_units.f90 $(LIBRARY) -o $@ $(LDFLAGS) $(LDLIBS)
 
@@ -403,7 +406,7 @@ TRAPFIG.exe: trapfig_main.o $(LIBRARY) db/liblayoutdb.a
 # nvfortran 26.1 cannot compile test_qsortgpu.f90 ("Missing branch target block" in its
 # target region); test_qsortgpu2.f90 covers the same sort.
 # December 2026 review regressions (src/regress/review, docs/review)
-REVIEW_UNIT = test_compact_roundtrip.exe test_spill_format.exe test_clw_fuzz.exe test_box_predicates.exe test_w3_units.exe test_trapmorph.exe test_trappred.exe test_trapscan.exe test_traptopo.exe test_replmemo.exe
+REVIEW_UNIT = test_compact_roundtrip.exe test_spill_format.exe test_clw_fuzz.exe test_box_predicates.exe test_w3_units.exe test_trapmorph.exe test_trappred.exe test_trapscan.exe test_traptopo.exe test_replmemo.exe test_crowded.exe test_edge_select.exe
 CHECK_UNIT_EXTRA ?= $(REVIEW_UNIT) test_trapsr_gpu.exe
 CHECK_UNIT_SKIP ?= test_qsortgpu.exe
 # make check: dependency check, unit tests (built and run), db fuzz/bombs, review regressions

@@ -62,7 +62,8 @@ others. This chapter is a reference for the language as implemented by
   every memory database, to its backing files (Chapter~\ref{ch:ug-io}). \\
 \texttt{delete \textit{db}} & Deletes a whole database; any later use of the handle is an error. \\
 \texttt{delete \textit{db}:\textit{layer}} & Clears one layer (frees its memory). \\
-\texttt{end} & Stops reading the file. Lines after \texttt{end} are ignored. \\
+\texttt{end} & Stops reading the file. The exit status is 1 when any \texttt{ERROR} line was printed; a
+  design or library that cannot be loaded stops the run at once. Lines after \texttt{end} are ignored. \\
 \texttt{CONNECT \dots} & Builds nets across a layer stack (Section~\ref{sec:ug-ctr-connect},
   Chapter~\ref{ch:ug-fascl}). \\
 \texttt{PROPERTY:\textit{NAMES} = \dots{} FASCL [ \dots{} ] \dots} & Computes per-polygon properties
@@ -153,6 +154,8 @@ Each \texttt{var} takes effect from its line onwards.
 \texttt{temporary\_\allowbreak{}layers} & 1, 2 & 1 & 1: layers of memory databases stay in memory. 2: a layer
   whose backing file does not exist is read as empty, and \texttt{flush} also writes memory
   databases to their backing files. \\
+\texttt{precision} & 1--1000000 & from the first design, else 1000 & Database units per micron. Put it
+  before the first \texttt{decl}. \\
 \texttt{band\_boxes} & integer & 48M & Target input boxes per band of banded operations (same as
   \texttt{MAGPARSER\_\allowbreak{}BAND\_\allowbreak{}BOXES}; 0 disables banding). \\
 \texttt{anyangle} & 0, 1 & 0 & 1: designs declared afterwards keep non-Manhattan layers exactly as
@@ -253,8 +256,12 @@ memory database prints a \texttt{MEMORY LEAK: Reusing LHS Layer name} notice (ex
 
 \paragraph{Units.} Distances (\texttt{GROW}, \texttt{SHRINK}, \texttt{SIZE},
 \texttt{OVERUNDER}, \texttt{UNDEROVER}) and predicate values are given in user units: the
-number is multiplied by 1000 and rounded to database units, so they are microns on a
-1000~dbu/\textmu m grid. \texttt{ASSERT\_THIN} takes an integer number of dbu.
+number is microns; it is multiplied by the database units per micron and rounded. The first
+GDSII, OASIS or DXF design of the control file sets the database unit (1000 per micron when there
+is none), and OASIS outputs are written with it. A later design with another unit is an error,
+because coordinates are not rescaled. \texttt{var precision \textit{n}} sets the unit instead and
+turns that error into a warning. \texttt{.mag} and \texttt{.bin} files carry no unit.
+\texttt{ASSERT\_THIN} takes an integer number of dbu.
 
 \paragraph{Execution.} Section~\ref{sec:ug-pipeline} lists the three execution paths. Every
 operation prints its timing. With \texttt{MAGPARSER\_\allowbreak{}LAYER\_\allowbreak{}DIGEST=1}, it also prints a
@@ -399,7 +406,9 @@ polygon-based tools, and it is why the TRS optimizer treats selectors specially.
 \end{longtable}
 \end{center}
 
-The edge selectors write each selected edge as a marker box one dbu thick, shortened by one dbu
+The edge selectors examine the whole edge, not samples of it: an edge is inside when both of its
+sides are covered by $B$ all along, and outside when no point of it touches $B$. It is coincident when
+it runs along the boundary of $B$ over some length. They write each selected edge as a marker box one dbu thick, shortened by one dbu
 at each end.
 
 \paragraph{On any-angle layers the selectors are polygon-level.} When either operand holds

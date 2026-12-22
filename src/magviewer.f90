@@ -2458,6 +2458,12 @@ program magviewer
      end if
   else if (is_layoutdb) then
      vstats%format = 'GDSII'
+     block
+       real(c_double) :: units
+       if (fdef_layout_dbu(trim(filename)//c_null_char, units) == 0) then
+          if (units > 0) vstats%unit_per_um = units
+       end if
+     end block
   else if (.not. is_single_layer) then
      vstats%format = 'Magic'
   end if

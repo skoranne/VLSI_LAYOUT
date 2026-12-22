@@ -184,6 +184,12 @@ function parse_ctr(path)
             for t in eachmatch(r"[A-Za-z_0-9]+:[A-Za-z_0-9.]+", s)
                 haskey(cur, t.match) && push!(r, (cur[t.match], 0))
             end
+            if startswith(s, "exec ")   # a db name alone: the command may read every layer of it
+                bare = replace(s, r"[A-Za-z_0-9]+:[A-Za-z_0-9.]+" => " ")
+                for t in eachmatch(r"[A-Za-z_0-9]+(?![A-Za-z_0-9:=])", bare), (nm, v) in cur
+                    v > 0 && dbof(nm) == t.match && push!(r, (v, 0))
+                end
+            end
             P.refs[li] = r
             continue
         end

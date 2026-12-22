@@ -26,6 +26,8 @@ module ControlModule
   use CommonModule
   use hash_mod
   use DesignModule
+  use RTreeBuilder, only: RTreeNode
+  use layoutdb_f_api, only: fdef_layout_dbu
   use BandExecModule
   use SystemInformationModule
   use MagicVLSILayoutParser
@@ -78,20 +80,13 @@ module ControlModule
   type(Layer), pointer, save :: hook_collect_layer => null()
   integer, save :: hook_collect_layer_id = -1
   integer, save :: hook_collect_datatype = -1
+  integer, save, public, protected :: ctr_errors = 0     !> ERROR lines so far: the exit status is 1 when not 0
   public :: ParseControlFile, GetLayerFromDBName, SetExecutionMode
   integer, parameter :: PARSE_OK = 0
   integer, parameter :: PARSE_ERR_SYNTAX = 1
   integer, parameter :: PARSE_ERR_UNKNOWN = 2
   !> default at-rest entropy budget (GB of FOR payload kept computable); < 0 = tier off
   real(kind=8), parameter :: K_ENTROPY_BUDGET_GB_DEFAULT = 2.0d0
-  interface
-     !> database units per micron of a GDSII/OASIS file; nonzero result: cannot tell
-     integer(c_int32_t) function fdef_layout_dbu( path, dbu ) bind(C, name='fdef_layout_dbu')
-       use, intrinsic :: iso_c_binding, only: c_int32_t, c_char, c_double
-       character(kind=c_char), intent(in) :: path(*)
-       real(c_double), intent(out) :: dbu
-     end function fdef_layout_dbu
-  end interface
 
 contains
 
@@ -277,6 +272,7 @@ contains
        any_angle = any_angle .or. B%n_traps > 0     ! also when B has no boxes at all
     end if
     if( any_angle ) then
+       ctr_errors = ctr_errors + 1
        write(*,'(A,I0,A)') 'ERROR: line ', line_no, ': '//trim(op)//' needs rectilinear (box) layers'
        error stop "POLY_ selector on any-angle layer"
     end if
@@ -304,6 +300,7 @@ contains
     end if
     nullify( hook_collect_layer )
     if( rc /= 0 ) then
+       ctr_errors = ctr_errors + 1
        write(*,'(A,I0,A,I0)') 'ERROR: line ', line_no, ': '//trim(op)//' failed, rc=', rc
        error stop "POLY_ selector failed"
     end if
@@ -339,12 +336,14 @@ contains
     integer(c_int) :: rc
     if( .not. associated(A) .or. .not. associated(C) ) error stop "DIM_ check: missing layer"
     if( d < 1 ) then
+       ctr_errors = ctr_errors + 1
        write(*,'(A,I0,A)') 'ERROR: line ', line_no, ': '//trim(op)//' needs a threshold >= 1 dbu'
        error stop "DIM_ check threshold"
     end if
     na = A%n_used; nb = 0
     if( associated(B) .and. trim(op) == 'DIM_ENCLOSURE' ) nb = B%n_used
     if( A%n_traps > 0 .or. ( nb > 0 .and. B%n_traps > 0 ) ) then
+       ctr_errors = ctr_errors + 1
        write(*,'(A,I0,A)') 'ERROR: line ', line_no, ': '//trim(op)//' needs rectilinear (box) layers'
        error stop "DIM_ check on any-angle layer"
     end if
@@ -368,6 +367,7 @@ contains
     nullify( hook_collect_layer )
     hook_collect_layer_id = -1
     if( rc /= 0 ) then
+       ctr_errors = ctr_errors + 1
        write(*,'(A,I0,A,I0)') 'ERROR: line ', line_no, ': '//trim(op)//' failed, rc=', rc
        error stop "DIM_ check failed"
     end if
@@ -594,7 +594,9 @@ contains
     integer, intent(in) :: idx
     type(Layer), allocatable :: tmp_layers(:)
     character(len=1024), allocatable :: tmp_names(:)
-    integer :: oldn, oldn_names, newn
+    type(Box), allocatable :: boxes(:)
+    type(RTreeNode), allocatable :: nodes(:)
+    integer :: oldn, oldn_names, newn, k
 
     if (allocated(d%layers)) then
        oldn = size(d%layers)
@@ -614,7 +616,14 @@ contains
 
     if (.not. allocated(d%layers) .or. oldn < newn) then
        allocate(tmp_layers(newn))
-       if (allocated(d%layers) .and. oldn > 0) tmp_layers(1:oldn) = d%layers(1:oldn)
+       do k = 1, oldn                               ! move the big arrays, copy the rest. The array
+          ! section selects intrinsic assignment: `=` of two scalar layers is CopyLayer
+          call move_alloc( d%layers(k)%layer_boxes, boxes )
+          call move_alloc( d%layers(k)%tree%tree_nodes, nodes )
+          tmp_layers(k:k) = d%layers(k:k)
+          call move_alloc( boxes, tmp_layers(k)%layer_boxes )
+          call move_alloc( nodes, tmp_layers(k)%tree%tree_nodes )
+       end do
        call move_alloc(tmp_layers, d%layers)
     end if
 
@@ -784,11 +793,13 @@ contains
     real(kind=real64) :: t0, t1
     c = index(ref, ':')
     if( c == 0 ) then
+       ctr_errors = ctr_errors + 1
        write(*,'(A,A)') 'ERROR: exec measure: expected db:layer, got ', ref
        return
     end if
     call hash_get( ht, ref(1:c-1), dbi, found )
     if( .not. found ) then
+       ctr_errors = ctr_errors + 1
        write(*,'(A,A)') 'ERROR: exec measure: unknown design ', ref(1:c-1)
        return
     end if
@@ -837,17 +848,20 @@ contains
     c = index( ref, ':' )
     if( c == 0 ) then
        call WaferWarpUsage()
+       ctr_errors = ctr_errors + 1
        write(*,'(A,A)') 'ERROR: exec waferwarp: expected db:layer, got ', ref
        return
     end if
     call WaferWarpParseArgs( args(min(sp, len(args)+1):), p, status, msg )
     if( status /= 0 ) then
        call WaferWarpUsage()
+       ctr_errors = ctr_errors + 1
        write(*,'(A,A)') 'ERROR: ', msg
        error stop 'exec waferwarp: bad arguments'
     end if
     call hash_get( ht, ref(1:c-1), dbi, found )
     if( .not. found ) then
+       ctr_errors = ctr_errors + 1
        write(*,'(A,A)') 'ERROR: exec waferwarp: unknown design ', ref(1:c-1)
        return
     end if
@@ -872,10 +886,12 @@ contains
       if( p%die_w_mm > 0 ) wdie = 1000.0_real64 * p%die_w_mm
       if( p%die_h_mm > 0 ) hdie = 1000.0_real64 * p%die_h_mm
       if( wdie <= 0 .or. hdie <= 0 ) then
+         ctr_errors = ctr_errors + 1
          write(*,'(A)') 'ERROR: exec waferwarp: empty design extent; give die=WxH'
          return
       end if
       if( LayerIsAnyAngle( L ) ) then
+         ctr_errors = ctr_errors + 1
          write(*,'(A)') 'ERROR: exec waferwarp: any-angle TSV layers are not supported'
          return
       end if
@@ -896,6 +912,7 @@ contains
          ' tile_max=', maxval(dm%dens)
     call WaferWarpRun( p, dm, r, status, msg )
     if( status == 1 ) then
+       ctr_errors = ctr_errors + 1
        write(*,'(A,A)') 'ERROR: ', msg
        error stop 'exec waferwarp failed'
     end if
@@ -917,6 +934,7 @@ contains
          'WARNING: waferwarp: |bow| = ', abs( r%bow ) / p%thick_um, &
          ' x thickness: the linear (small-deflection) answer overestimates a large-deflection wafer'
     if( status == 2 ) then
+       ctr_errors = ctr_errors + 1
        write(*,'(A,A)') 'ERROR: ', msg
        error stop 'exec waferwarp: assert_rtol failed'
     end if
@@ -945,11 +963,13 @@ contains
     call AntennaParseArgs( args(min(sp, len(args)+1):), p, gds, status, msg )
     if( status /= 0 ) then
        call AntennaUsage()
+       ctr_errors = ctr_errors + 1
        write(*,'(A,A)') 'ERROR: ', msg
        error stop 'exec antenna: bad arguments'
     end if
     call hash_get( ht, db, dbi, found )
     if( .not. found ) then
+       ctr_errors = ctr_errors + 1
        write(*,'(A,A)') 'ERROR: exec antenna: unknown design ', db
        return
     end if
@@ -967,6 +987,7 @@ contains
        if( .not. found ) cycle
        associate( LY => design_dbs(dbi)%layers(li) )
          if( LayerIsAnyAngle( LY ) ) then
+            ctr_errors = ctr_errors + 1
             write(*,'(A,A)') 'ERROR: exec antenna: any-angle layers are not supported: ', trim(gds(l))
             return
          end if
@@ -981,6 +1002,7 @@ contains
     write(*,'(A,I0,A,A,A,ES12.5)') 'ANTENNA line=', line_no, ' design=', db, ' unit_um=', u
     call AntennaRun( lay, p, status, msg )
     if( status /= 0 ) then
+       ctr_errors = ctr_errors + 1
        write(*,'(A,A)') 'ERROR: ', msg
        error stop 'exec antenna: assert_violations failed'
     end if
@@ -1039,11 +1061,13 @@ contains
     call DrcParseArgs( args(min(sp, len(args)+1):), p, gds, status, msg )
     if( status /= 0 ) then
        call DrcUsage()
+       ctr_errors = ctr_errors + 1
        write(*,'(A,A)') 'ERROR: ', msg
        error stop 'exec drc: bad arguments'
     end if
     call hash_get( ht, db, dbi, found )
     if( .not. found ) then
+       ctr_errors = ctr_errors + 1
        write(*,'(A,A)') 'ERROR: exec drc: unknown design ', db
        return
     end if
@@ -1068,6 +1092,7 @@ contains
     h = fdrc_create( real( u, c_double ) )
     if( src == 'file' ) then
        if( .not. allocated( design_dbs(dbi)%fileName ) ) then
+          ctr_errors = ctr_errors + 1
           write(*,'(A)') 'ERROR: exec drc: source=file needs a design read from GDSII/OASIS'
           call fdrc_destroy( h )
           return
@@ -1084,6 +1109,7 @@ contains
           if( .not. found ) cycle
           associate( LY => design_dbs(dbi)%layers(li) )
             if( LayerIsAnyAngle( LY ) ) then
+               ctr_errors = ctr_errors + 1
                write(*,'(A,A)') 'ERROR: exec drc: any-angle layers are not supported: ', trim(gds(l))
                call fdrc_destroy( h )
                return
@@ -1113,6 +1139,7 @@ contains
     call fdrc_destroy( h )
     if( p%assert_violations >= 0 ) then
        if( total /= p%assert_violations ) then
+          ctr_errors = ctr_errors + 1
           write(*,'(A,I0,A,I0)') 'ERROR: exec drc: assert_violations=', p%assert_violations, ' but found ', total
           error stop 'exec drc: assert_violations failed'
        end if
@@ -1150,10 +1177,12 @@ contains
     abort_fail = index( ' '//opts//' ', ' fail=1 ' ) > 0
     call hash_get( ht, db, dbi, found )
     if( .not. found ) then
+       ctr_errors = ctr_errors + 1
        write(*,'(A,A)') 'ERROR: exec metalfill: unknown design ', db
        return
     end if
     if( .not. allocated( design_dbs(dbi)%fileName ) ) then
+       ctr_errors = ctr_errors + 1
        write(*,'(A)') 'ERROR: exec metalfill: the design must be read from a GDSII/OASIS file'
        return
     end if
@@ -1224,6 +1253,7 @@ contains
        end if
     end do
     if( ntok < 1 ) then
+       ctr_errors = ctr_errors + 1
        write(*,'(A)') 'ERROR: exec density: expected db:layer'; return
     end if
     ref = trim(tok(1))
@@ -1251,31 +1281,37 @@ contains
           end select
        end if
        if( ios /= 0 ) then
+          ctr_errors = ctr_errors + 1
           write(*,'(A,A)') 'ERROR: exec density: bad argument ', trim(tok(k)); return
        end if
     end do
     if( step_um <= 0.0_real64 ) step_um = win_um
     if( .not. ( win_um > 0.0_real64 .and. step_um > 0.0_real64 .and. dbu_um > 0.0_real64 .and. &
          dmin >= 0.0_real64 .and. dmax <= 1.0_real64 .and. dmin <= dmax ) ) then
+       ctr_errors = ctr_errors + 1
        write(*,'(A)') 'ERROR: exec density: need window>0, step>0, dbu>0, 0<=min<=max<=1'; return
     end if
     s = nint( step_um / dbu_um, int64 ); w = nint( win_um / dbu_um, int64 )
     if( s <= 0 .or. mod( w, s ) /= 0 ) then
+       ctr_errors = ctr_errors + 1
        write(*,'(A)') 'ERROR: exec density: window must be a positive multiple of step'; return
     end if
     m = w / s
     c = index(ref, ':')
     if( c == 0 ) then
+       ctr_errors = ctr_errors + 1
        write(*,'(A,A)') 'ERROR: exec density: expected db:layer, got ', trim(ref); return
     end if
     call hash_get( ht, ref(1:c-1), dbi, found )
     if( found ) call hash_get( design_dbs(dbi)%ht, trim(ref(c+1:)), li, found )
     if( .not. found ) then
+       ctr_errors = ctr_errors + 1
        write(*,'(A,A)') 'ERROR: exec density: unknown layer ', trim(ref); return
     end if
     associate( L => design_dbs(dbi)%layers(li) )
       call RestoreIfSpilled( L )
       if( LayerIsAnyAngle( L ) ) then
+         ctr_errors = ctr_errors + 1
          write(*,'(A)') 'ERROR: exec density: any-angle layer not supported (fracture first)'; return
       end if
       if( L%is_compact ) call LayerExpand( L )
@@ -1285,6 +1321,7 @@ contains
          ex1 = nint(ext(3)/dbu_um, int64); ey1 = nint(ext(4)/dbu_um, int64)
       else
          if( L%n_used <= 0 ) then
+            ctr_errors = ctr_errors + 1
             write(*,'(A,A)') 'ERROR: exec density: empty layer and no extent= ', trim(ref); return
          end if
          ex0 = huge(ex0); ey0 = huge(ey0); ex1 = -huge(ex1); ey1 = -huge(ey1)
@@ -1295,10 +1332,12 @@ contains
          write(*,'(A)') 'WARNING: exec density: extent defaults to the layer bbox; pass extent= (die) for sign-off'
       end if
       if( ex1 <= ex0 .or. ey1 <= ey0 ) then
+         ctr_errors = ctr_errors + 1
          write(*,'(A)') 'ERROR: exec density: empty extent'; return
       end if
       nx = (ex1 - ex0 + s - 1) / s; ny = (ey1 - ey0 + s - 1) / s
       if( nx * ny > 100000000_int64 ) then
+         ctr_errors = ctr_errors + 1
          write(*,'(A)') 'ERROR: exec density: step too small for the extent (> 1e8 cells)'; return
       end if
       allocate( cellA(0:nx-1, 0:ny-1) ); cellA = 0
@@ -1331,6 +1370,7 @@ contains
     if( len_trim(csvpath) > 0 ) then
        open( newunit=u, file=trim(csvpath), status='replace', action='write', iostat=ios )
        if( ios /= 0 ) then
+          ctr_errors = ctr_errors + 1
           write(*,'(A,A)') 'ERROR: exec density: cannot write ', trim(csvpath)
        else
           have_csv = .true.
@@ -1383,11 +1423,13 @@ contains
     integer(kind=int64) :: cnt
     c = index(ref, ':')
     if( c == 0 ) then
+       ctr_errors = ctr_errors + 1
        write(*,'(A,A)') 'ERROR: exec count: expected db:layer, got ', ref
        return
     end if
     call hash_get( ht, ref(1:c-1), dbi, found )
     if( .not. found ) then
+       ctr_errors = ctr_errors + 1
        write(*,'(A,A)') 'ERROR: exec count: unknown design ', ref(1:c-1)
        return
     end if
@@ -1424,11 +1466,13 @@ contains
     real(kind=real64) :: t0, t1
     c = index(ref, ':')
     if( c == 0 ) then
+       ctr_errors = ctr_errors + 1
        write(*,'(A,A)') 'ERROR: exec area: expected db:layer, got ', ref
        return
     end if
     call hash_get( ht, ref(1:c-1), dbi, found )
     if( .not. found ) then
+       ctr_errors = ctr_errors + 1
        write(*,'(A,A)') 'ERROR: exec area: unknown design ', ref(1:c-1)
        return
     end if
@@ -1464,11 +1508,13 @@ contains
     logical :: have
     c = index(ref, ':')
     if( c == 0 ) then
+       ctr_errors = ctr_errors + 1
        write(*,'(A,A)') 'ERROR: exec bbox: expected db:layer, got ', ref
        return
     end if
     call hash_get( ht, ref(1:c-1), dbi, found )
     if( .not. found ) then
+       ctr_errors = ctr_errors + 1
        write(*,'(A,A)') 'ERROR: exec bbox: unknown design ', ref(1:c-1)
        return
     end if
@@ -1628,10 +1674,12 @@ contains
        if (ios < 0) exit read_loop ! End of file
        line_number = line_number+1
        if (ios > 0) then
+          ctr_errors = ctr_errors + 1
           write(*,'(A,I0)') 'ERROR: cannot read control file line ', line_number-1
           error stop "control file read error"
        end if
        if (too_long) then
+          ctr_errors = ctr_errors + 1
           write(*,'(A,I0,A,I0,A)') 'ERROR: line ', line_number-1, ': longer than ', len(line), &
                ' characters (it would be truncated); split it'
           error stop "CTR line too long"
@@ -1745,11 +1793,13 @@ contains
       end if
       call TempFileUnlink( trim(helper_name) )
       if (m4_stat /= 0) then
+         ctr_errors = ctr_errors + 1
          write(*,*) 'ERROR: m4 preprocessing failed for control file: ', trim(fileName)
          write(*,*) '       m4 exit status: ', m4_stat
          error stop "m4 preprocessing failed"
       end if
       if (len_trim(expanded_file) == 0) then
+         ctr_errors = ctr_errors + 1
          write(*,*) 'ERROR: Could not determine expanded control file name for: ', trim(fileName)
          error stop "m4 preprocessing failed"
       end if
@@ -1757,6 +1807,7 @@ contains
       write(*,'(A)') '--- BEGIN M4-EXPANDED CONTROL FILE: ' // trim(fileName) // ' ---'
       open(newunit=echo_unit, file=trim(expanded_file), status='old', action='read', iostat=echo_ios)
       if (echo_ios /= 0) then
+         ctr_errors = ctr_errors + 1
          write(*,*) 'ERROR: Could not open m4-expanded control file: ', trim(expanded_file)
          error stop "m4 preprocessing failed"
       end if
@@ -1838,6 +1889,7 @@ contains
       case( 'tech' )             !> layer-name aliases for designs loaded from now on
          current_tech = TechCanon( trim(value) )
          if( len_trim(current_tech) == 0 ) then
+            ctr_errors = ctr_errors + 1
             write(*,'(A,I0,A,A,A)') 'ERROR: line ', line_number-1, ': unknown technology "', &
                  trim(value), '" (SKY130, ASAP7, GT2N, GT2N_BS, GT2N_FULL)'
             error stop "var tech failed"
@@ -1962,6 +2014,7 @@ contains
       if( found ) call ctr_syntax_error( line_number-1, 'decl: db "'//trim(name)// &
            '" is already declared (use another name, or delete it first)' )
       if( db_count > K_MAX_DBS ) then
+         ctr_errors = ctr_errors + 1
          write(*,'(A,I0,A,I0,A)') 'ERROR: line ', line_number-1, ': more than ', K_MAX_DBS, ' design dbs declared'
          error stop "too many design dbs"
       end if
@@ -2025,6 +2078,7 @@ contains
            call MarkHierDirty( db_count, 0 )     !> a cell view: the hook would run on the whole file
         end select
         if( kind_ == 'design' .or. kind_ == 'hierdesign' .or. kind_ == 'celldesign' ) then
+           if( .not. allocated( db%layers ) ) call ctr_syntax_error( line_number-1, 'decl: cannot load "'//trim(db%fileName)//'"' )
            if( len_trim(current_tech) > 0 ) call ApplyTechAliases( db, current_tech )
            call dag_build_eff( db, db_count, K_MAX_DBS )   !> one layer may have several names
         end if
@@ -2104,6 +2158,7 @@ contains
          if( .not. precision_from_var ) error stop "designs with different database units (rescale one, or give var precision)"
          write(*,'(A)') 'WARNING: var precision overrides the unit of the file'
       else if( .not. whole ) then
+         ctr_errors = ctr_errors + 1
          write(*,'(A,I0,A,F0.6,A)') 'ERROR: line ', line_number-1, ': "'//path//'" has ', units, &
               ' database units per micron; a whole number 1..1000000 is needed (or give var precision)'
          error stop "unsupported database unit"
@@ -2127,6 +2182,7 @@ contains
             if( oas_blk_ios /= 0 ) exit
             line_number = line_number + 1
             if( too_long ) then
+               ctr_errors = ctr_errors + 1
                write(*,'(A,I0,A,I0,A)') 'ERROR: line ', line_number-1, ': oasout mapping line longer than ', &
                     len(oas_blk_line), ' characters'
                error stop "CTR line too long"
@@ -2170,11 +2226,13 @@ contains
         hb_rest = adjustl(rest(pos+1:))
         read(hb_rest,*,iostat=ios) hb_op, hb_in, hb_a, hb_b, hb_out, hb_ol
         if(ios /= 0) then
+           ctr_errors = ctr_errors + 1
            write(*,*) 'ERROR: exec hierbool syntax: exec hierbool <op> <in.oas> <A.layer:dt> <B.layer:dt> <out.oas> <out.layer:dt>'
            error stop 'hierbool syntax'
         end if
         i1=index(hb_a,':'); i2=index(hb_b,':'); rc_hb=index(hb_ol,':')
         if(i1<=0 .or. i2<=0 .or. rc_hb<=0) then
+           ctr_errors = ctr_errors + 1
            write(*,*) 'ERROR: exec hierbool layer specs must be layer:datatype'
            error stop 'hierbool layer spec'
         end if
@@ -2187,6 +2245,7 @@ contains
         c_err = ''//c_null_char
         rc_hb = ldb_hierbool_file_c(c_in, c_out, c_op, int(la1,c_int), int(da1,c_int), int(lb1,c_int), int(db1,c_int), int(lo1,c_int), int(do1,c_int), c_err, int(len(c_err),c_size_t))
         if(rc_hb /= 0) then
+           ctr_errors = ctr_errors + 1
            write(*,*) 'ERROR: exec hierbool failed rc=', rc_hb, ' op=', trim(hb_op), ' in=', trim(hb_in)
            error stop 'hierbool failed'
         end if
@@ -2206,6 +2265,7 @@ contains
                  design_dbs(lhs_db_index)%DESIGN_EXTENT%x1, design_dbs(lhs_db_index)%DESIGN_EXTENT%y1, &
                  design_dbs(lhs_db_index)%DESIGN_EXTENT%x2, design_dbs(lhs_db_index)%DESIGN_EXTENT%y2
          else
+            ctr_errors = ctr_errors + 1
             write(*,*) 'ERROR: hierextent unknown db: ', trim(rest)
          end if
       end if
@@ -2224,6 +2284,7 @@ contains
                  ' extent=', design_dbs(lhs_db_index)%DESIGN_EXTENT%x1, design_dbs(lhs_db_index)%DESIGN_EXTENT%y1, &
                  design_dbs(lhs_db_index)%DESIGN_EXTENT%x2, design_dbs(lhs_db_index)%DESIGN_EXTENT%y2
          else
+            ctr_errors = ctr_errors + 1
             write(*,*) 'ERROR: hierinfo unknown db: ', trim(rest)
          end if
       end if
@@ -2247,12 +2308,14 @@ contains
         rest = adjustl(rest(pos+1:))
         p1 = index(rest, ' ')
         if (p1 <= 0) then
+           ctr_errors = ctr_errors + 1
            write(*,*) 'ERROR: hiertopo usage: exec hiertopo dbA:layer OP dbB:layer'
         else
            a_ref = trim(rest(1:p1-1))
            rest = adjustl(rest(p1+1:))
            p2 = index(rest, ' ')
            if (p2 <= 0) then
+              ctr_errors = ctr_errors + 1
               write(*,*) 'ERROR: hiertopo usage: exec hiertopo dbA:layer OP dbB:layer'
            else
               op_name_s = to_upper_f(trim(rest(1:p2-1)))
@@ -2330,6 +2393,7 @@ contains
         rest = adjustl(rest(pos+1:))
         p1 = index(rest, ' ')
         if (p1 <= 0) then
+           ctr_errors = ctr_errors + 1
            write(*,*) 'ERROR: hierplan usage: exec hierplan dbA:layer dbB:layer'
         else
            a_ref = trim(rest(1:p1-1))
@@ -2508,6 +2572,7 @@ contains
       call hash_put( design_dbs( lhs_db_index )%ht, trim(rest(1:pos-1)), lhs_layer_index, ins )
       call ensure_layer_capacity( design_dbs(lhs_db_index), lhs_layer_index )
       if( .not. ins ) then
+         ctr_errors = ctr_errors + 1
          write(*,*) 'ERROR: Unable to INIT layer: ', trim(rest(1:pos-1)), ' at index: ', lhs_layer_index
       else
          design_dbs( lhs_db_index )%layerNames( lhs_layer_index ) = trim(TEMPORARY_LAYER_PREFIX)//trim(rest(1:pos-1))
@@ -2592,6 +2657,7 @@ contains
       pos = index( rest, ':' )
       call hash_get( ht, trim(rest(1:pos-1)), rhs1_db_index, ins )
       if( .not. ins ) then
+         ctr_errors = ctr_errors + 1
          write(*,*) 'ERROR: RHS1 DB Index not found: ', trim(rest(1:pos-1)), ' line: ', line_number-1
          error stop
       else
@@ -2604,11 +2670,13 @@ contains
 
       call hash_get( design_dbs( rhs1_db_index )%ht, trim(rest(1:pos-1)), rhs1_layer_index, ins )
       if( .not. ins ) then
+         ctr_errors = ctr_errors + 1
          write(*,*) 'ERROR: RHS1 layer not found: ', trim(rest(1:pos-1)), &
               ' check spelling or existence of layer in db. Line: ', line_number-1
          error stop "ERROR: layer not found"
       end if
       if( rhs1_layer_index > size( design_dbs( rhs1_db_index )%layers ) ) then
+         ctr_errors = ctr_errors + 1
          write(*,*) 'ERROR: RHS1 layer index ', rhs1_layer_index, ' was skipped at load (raise max_layers). Line: ', line_number-1
          error stop "ERROR: layer beyond max_layers"
       end if
@@ -2625,6 +2693,7 @@ contains
       pos = index( rest, ':' )
       call hash_get( ht, trim(rest(1:pos-1)), rhs2_db_index, ins )
       if( .not. ins ) then
+         ctr_errors = ctr_errors + 1
          write(*,*) 'ERROR RHS2 DB Indes for db: ', trim(rest(1:pos-1)), ' not located on line ', line_number-1
          error stop "RHS2 DB INDEX not located"
       end if
@@ -2633,11 +2702,13 @@ contains
       rhs2_ctr_key = trim(design_dbs(rhs2_db_index)%designName)//':'//trim(rest(1:pos-1))
       call hash_get( design_dbs( rhs2_db_index )%ht, trim(rest(1:pos-1)), rhs2_layer_index, ins )
       if( .not. ins ) then
+         ctr_errors = ctr_errors + 1
          write(*,*) 'ERROR: RHS2 layer not found: ', trim(rest(1:pos-1)), &
               ' check spelling or existence of layer in db: line: ', line_number-1
          error stop "ERROR: layer not found"
       end if
       if( rhs2_layer_index > size( design_dbs( rhs2_db_index )%layers ) ) then
+         ctr_errors = ctr_errors + 1
          write(*,*) 'ERROR: RHS2 layer index ', rhs2_layer_index, ' was skipped at load (raise max_layers). Line: ', line_number-1
          error stop "ERROR: layer beyond max_layers"
       end if
@@ -2678,6 +2749,7 @@ contains
             call StopMarkTime("ANYANGLE")
             banded_done = .true.
          else if( aa_any ) then
+            ctr_errors = ctr_errors + 1
             write(*,'(A,A,A,I0)') 'ERROR: operator ', operator_char, &
                  ' is not supported on any-angle layers; result cleared. Line: ', line_number-1
             ! A cleared result would make a later ASSERT_ZERO pass vacuously: in a
@@ -2778,6 +2850,7 @@ contains
          !write(*,'(A,I12,A,I12,A,I12)') '|R1| = ', rhs1_layer%n_used, ' |R2| = ', rhs2_layer%n_used, ' |O1| = ', lhs_layer%n_used
       case('%')
          !> reserved, never implemented: it used to leave the LHS unchanged silently
+         ctr_errors = ctr_errors + 1
          write(*,'(A,I0,A)') 'ERROR: line ', line_number-1, ': operator % is not implemented'
          error stop "unimplemented operator %"
       end select
@@ -2792,6 +2865,7 @@ contains
          aa_op = AnyAnglePredCode( primary_operator )
          call AnyAngleParsePredArgs( rest, aa_op, aa_cmp, aa_v1, aa_v2, aa_status )
          if( aa_status /= 0 ) then
+            ctr_errors = ctr_errors + 1
             write(*,'(A,A,A,I0)') 'ERROR: invalid predicate arguments for ', trim(primary_operator), &
                  ' at line ', line_number - 1
             error stop "CTR syntax error"
@@ -2799,6 +2873,7 @@ contains
             call AnyAnglePredicate( rhs1_layer, lhs_layer, aa_op, aa_cmp, aa_v1, aa_v2, &
                  real( used_precision, real64 ), aa_status )
             if( aa_status /= 0 ) then
+               ctr_errors = ctr_errors + 1
                write(*,'(A,A,A,I0,A,I0)') 'ERROR: predicate ', trim(primary_operator), &
                     ' failed status=', aa_status, ' at line ', line_number - 1
             end if
@@ -2896,6 +2971,7 @@ contains
             end if
             banded_done = .true.
          else if( aa_any ) then
+            ctr_errors = ctr_errors + 1
             write(*,'(A,A,A,I0)') 'ERROR: operator ', primary_operator, &
                  ' is not supported on any-angle layers; result cleared. Line: ', line_number-1
             if( abort_on_assert_zero > 0 ) error stop "ERROR: unsupported any-angle operator in self-checking run"
@@ -3240,10 +3316,12 @@ contains
          rhs2_ctr_key = trim(design_dbs(rhs2_db_index)%designName)//':'//trim(buf2(1:pos-1))
          call hash_get( design_dbs( rhs2_db_index )%ht, trim(buf2(1:pos-1)), rhs2_layer_index, ins )
          if( .not. ins ) then
+            ctr_errors = ctr_errors + 1
             write(*,*) 'ERROR: TEXT RHS2 ', rhs2_source_name, ' layer not found.', ' ', trim(buf2(1:pos-1))
             error stop "ERROR"
          end if
          if( rhs2_layer_index > size( design_dbs( rhs2_db_index )%layers ) ) then
+            ctr_errors = ctr_errors + 1
             write(*,*) 'ERROR: RHS2 layer index ', rhs2_layer_index, ' was skipped at load (raise max_layers). Line: ', line_number-1
             error stop "ERROR: layer beyond max_layers"
          end if
@@ -3302,6 +3380,7 @@ contains
       !> the same contract for ^ and XOR on every path (flat, banded, any-angle, hierarchical)
       if( abort_on_xor > 0 .and. ( trim(run_op) == '^' .or. trim(run_op) == 'XOR' ) ) then
          if( LayerBoxCount( lhs_layer ) > 0 .or. lhs_layer%n_traps > 0 ) then
+            ctr_errors = ctr_errors + 1
             write(*,*) 'ERROR: Aborting RUN since abort_on_xor set > 0, and ', trim(run_op), &
                  ' layer has non-zero shapes.'
             error stop
@@ -3460,6 +3539,7 @@ contains
            !> per-layer delete: delete db:layer
            call hash_get( ht, del_tok(1:colon_pos-1), lhs_db_index, ins )
            if( .not. ins ) then
+              ctr_errors = ctr_errors + 1
               write(*,*) 'ERROR: DELETE db-index not found: ', line_number-1
               error stop "ERROR: DELETE db-index not found."
            end if
@@ -3473,6 +3553,7 @@ contains
         else
            call hash_get( ht, del_tok, lhs_db_index, ins )
            if( .not. ins ) then
+              ctr_errors = ctr_errors + 1
               write(*,*) 'ERROR: DELETE db-index not found: ', line_number-1
               error stop "ERROR: DELETE db-index not found."
            end if
@@ -3587,16 +3668,19 @@ contains
       if( cmd == 'shapes' ) then
          q = index(r, ' ')
          if( q == 0 ) then
+            ctr_errors = ctr_errors + 1
             write(*,'(A,I0)') 'ERROR: exec shapes needs: L geometry, line ', lineno
             error stop 'exec shapes syntax'
          end if
          call ResolveOrCreateLayer( r(1:q-1), ht, dbs, A, status, msg )
          if( status /= 0 ) then
+            ctr_errors = ctr_errors + 1
             write(*,'(A,A,A,I0)') 'ERROR: exec shapes: ', msg, ' line ', lineno
             error stop 'exec shapes'
          end if
          call PicShapesToLayer( A, r(q+1:), prec, status )
          if( status /= 0 ) then
+            ctr_errors = ctr_errors + 1
             write(*,'(A,I0)') 'ERROR: exec shapes: bad geometry, line ', lineno
             error stop 'exec shapes geometry'
          end if
@@ -3619,6 +3703,7 @@ contains
           call ResolveLayerSpec( t(2), ht, dbs, B, status, msg )
        end if
        if( status /= 0 .or. .not. associated(A) ) then
+          ctr_errors = ctr_errors + 1
           write(*,'(A,A,A,A,A,I0)') 'ERROR: exec ', cmd, ': ', msg, ' line ', lineno
           error stop 'exec check'
        end if
@@ -3644,6 +3729,7 @@ contains
     case ('xsect')
        call ResolveLayerSpec( t(1), ht, dbs, A, status, msg )
        if( status /= 0 .or. .not. associated(A) ) then
+          ctr_errors = ctr_errors + 1
           write(*,'(A,A,A,I0)') 'ERROR: exec xsect: ', msg, ' line ', lineno
           error stop 'exec xsect'
        end if
@@ -3684,6 +3770,7 @@ contains
          call EnsureNetsFresh( A, ht, dbs, status, msg )
     if( status == 0 ) call FASCLExecute( names, A, opA, B, lam, status, msg )
     if( status /= 0 ) then
+       ctr_errors = ctr_errors + 1
        write(*,'(A,I0,A,A)') 'ERROR: line ', line_no, ': ', msg
        error stop "FASCL statement failed"
     end if
@@ -3775,6 +3862,7 @@ contains
        end do
     end if
     if( status /= 0 ) then
+       ctr_errors = ctr_errors + 1
        write(*,'(A,I0,A,A)') 'ERROR: line ', line_no, ': ', msg
        error stop "CONNECT statement failed"
     end if
@@ -3786,6 +3874,7 @@ contains
           if( allocated( dbs(idb)%fileName ) ) then
              call NetXCheckAfterConnect( rec, Ls, specs(1)%s(1:k-1), trim(dbs(idb)%fileName), status, msg )
              if( status /= 0 ) then
+                ctr_errors = ctr_errors + 1
                 write(*,'(A,I0,A,A)') 'ERROR: line ', line_no, ': ', msg
                 error stop "CONNECT netxcheck strict failed"
              end if
@@ -4188,6 +4277,7 @@ contains
        end if
     end select
     if( status /= 0 ) then
+       ctr_errors = ctr_errors + 1
        write(*,'(A,I0,A,A)') 'ERROR: line ', line_no, ': ', msg
        error stop "property command failed"
     end if
@@ -5210,6 +5300,7 @@ contains
   subroutine ctr_syntax_error( line_no, msg )
     integer, intent(in) :: line_no
     character(len=*), intent(in) :: msg
+    ctr_errors = ctr_errors + 1
     write(*,'(A,I0,A,A)') 'ERROR: line ', line_no, ': ', msg
     error stop "CTR syntax error"
   end subroutine ctr_syntax_error
@@ -5344,6 +5435,7 @@ contains
           call ctr_syntax_error( line_no, 'exec run: unexpected "'//trim(toks(3+k))//'" after '// &
                trim(op)//' '//trim(rhs2)//' (operator takes no arguments)' )
        else
+          ctr_errors = ctr_errors + 1
           write(*,'(A,I0,A,A,A,I0,A,I0,A,I0)') 'ERROR: line ', line_no, ': exec run: ', trim(op), &
                ' takes ', nmin, ' to ', nmax, ' argument(s), got ', nargs
           error stop "CTR syntax error"
@@ -5375,6 +5467,7 @@ contains
     n = len_trim( L%fileName )
     if( n >= 4 ) then
        if( L%fileName(n-3:n) == '.oas' ) then
+          ctr_errors = ctr_errors + 1
           write(*,'(A,A,A)') 'ERROR: layer was flushed to the OASIS file ', trim(L%fileName), &
                ' and cannot be read back; use it before the flush or write it to .bin/.snap'
           error stop "flushed OASIS layer used as an operand"
@@ -5382,6 +5475,7 @@ contains
     end if
     inquire( file=L%fileName, exist=have_file )
     if( .not. have_file ) then
+       ctr_errors = ctr_errors + 1
        write(*,'(3A)') 'ERROR: layer was flushed into the file of its design and cannot be read back: ', trim(L%fileName), &
             '; use it before the flush'
        error stop "flushed layer used as an operand"

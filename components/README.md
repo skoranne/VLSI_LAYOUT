@@ -79,7 +79,7 @@ blocks), so it is useful as a reference solution, not as a source of modules.
 | Offload | `target teams distribute parallel do collapse(3)`, `declare target` | the same constructs: 144 `target` and 60 `declare target` lines, plus CUDA sorts |
 | Checking | Codee static analysis; `diffwrf`, 3 to 6 digits | exact integer geometry; digests, KLayout XOR = 0, Lean proofs of rewrite rules |
 | Speed-up | 10.3x for the routine, about 2.1x for the program | 1.13x for a full Boolean run on a GB10 (275 s to 243 s, earlier measurement); GPU kernels busy about 2.5 % of the time |
-| Structure | not discussed | weak point: `controlparser.f90` has 5,700 lines and `ParseControlFile` alone about 2,100 |
+| Structure | not discussed | weak point: `controlparser.f90` has 5,600 lines; `ParseControlFile` is a short loop over internal procedures (the longest has 177 lines) that share its variables |
 
 The paper is a good source for an offload procedure: profile, remove shared state, replace automatic
 arrays, collapse, compare digits. It is not a model for idiomatic Fortran or module design; it does

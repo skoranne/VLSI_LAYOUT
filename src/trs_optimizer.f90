@@ -630,6 +630,13 @@ contains
                       i = k + 1; cycle
                    end if
                 end if
+                if (s(1:5) == 'exec ' .and. .not. any(s(j+1:j+1) == [':', '='])) then
+                   ! a db name alone (`exec oasout m file.oas`): the command may read every layer of it
+                   do nid = 1, G%nnodes
+                      if (dbof(trim(G%nodes(nid)%lhs)) /= s(i:j)) cycle
+                      if (sm_get(cur, trim(G%nodes(nid)%lhs), 0) == nid) call add_ref(G, li, nid)
+                   end do
+                end if
                 i = j + 1
              else
                 i = i + 1

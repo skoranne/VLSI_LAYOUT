@@ -1648,30 +1648,43 @@ contains
     type(TrapDedup), intent(in) :: S
     character(len=*), intent(in) :: path
     integer, intent(out) :: status
+    interface
+       integer(c_int) function c_rename(from, to) bind(c, name='rename')
+         import :: c_int, c_char
+         character(kind=c_char), intent(in) :: from(*), to(*)
+       end function c_rename
+    end interface
     integer :: u, ios
     integer(int64) :: i
     status = 0
-    open(newunit=u, file=path, access='stream', form='unformatted', status='replace', action='write', iostat=ios)
+    open(newunit=u, file=path//'.tmp', access='stream', form='unformatted', status='replace', action='write', iostat=ios)
     if (ios /= 0) then
        status = 1; return
     end if
     !> 'TDDS' = TDDP layout preceded by the int32 block scheme of the dictionary geometry
     !> (GeomBackendModule: 0 plain, FHE ids reserved); readers also accept the older 'TDDP'.
     write(u, iostat=ios) 'TDDS', S%scheme
+    if (ios /= 0) status = 1
     write(u, iostat=ios) S%ver, S%n, S%nclu, S%nu, S%nut, S%npat, S%nrec, S%cm, S%rawsz, S%rawpat, &
          S%rawrec, S%nrec_pat, S%nrec_run, S%nrec_one, S%nmiss, S%npl_pat, S%npl_run, S%nu_single, S%nut_single
+    if (ios /= 0) status = 1
     call wcold(S%dict)
     call wbytes(S%zsz); call wbytes(S%zpat); call wbytes(S%zrec)
     write(u, iostat=ios) S%ndch, S%nrch
+    if (ios /= 0) status = 1
     do i = 1, S%ndch
        call wcold(S%dch(i))
     end do
     do i = 1, S%nrch
        write(u, iostat=ios) S%rch(i)%nrec, S%rch(i)%raw
+       if (ios /= 0) status = 1
        call wbytes(S%rch(i)%z)
     end do
+    close(u, iostat=ios)
     if (ios /= 0) status = 1
-    close(u)
+    if (status == 0) then                            ! a reader never sees a partial file
+       if (c_rename(path//'.tmp'//c_null_char, path//c_null_char) /= 0) status = 1
+    end if
   contains
     subroutine wbytes(b)
       integer(int8), allocatable, intent(in) :: b(:)
@@ -1679,6 +1692,7 @@ contains
       m = -1
       if (allocated(b)) m = size(b, kind=int64)
       write(u, iostat=ios) m
+      if (ios /= 0) status = 1
       if (m > 0) write(u, iostat=ios) b
       if (ios /= 0) status = 1
     end subroutine wbytes
@@ -1689,7 +1703,9 @@ contains
       if (allocated(C%off)) mo = size(C%off, kind=int64)
       if (allocated(C%buf)) mb = size(C%buf, kind=int64)
       write(u, iostat=ios) C%n, C%nch, mo, mb
+      if (ios /= 0) status = 1
       if (mo > 0) write(u, iostat=ios) C%off
+      if (ios /= 0) status = 1
       if (mb > 0) write(u, iostat=ios) C%buf
       if (ios /= 0) status = 1
     end subroutine wcold
@@ -1715,6 +1731,7 @@ contains
     end if
     S%scheme = K_SCHEME_PLAIN
     if (mg == 'TDDS') read(u, iostat=ios) S%scheme
+    if (ios /= 0) status = 1
     read(u, iostat=ios) S%ver, S%n, S%nclu, S%nu, S%nut, S%npat, S%nrec, S%cm, S%rawsz, S%rawpat, &
          S%rawrec, S%nrec_pat, S%nrec_run, S%nrec_one, S%nmiss, S%npl_pat, S%npl_run, S%nu_single, S%nut_single
     if (ios /= 0) then
@@ -1732,6 +1749,7 @@ contains
     end do
     do i = 1, S%nrch
        read(u, iostat=ios) S%rch(i)%nrec, S%rch(i)%raw
+       if (ios /= 0) status = 1
        call rbytes(S%rch(i)%z)
     end do
     if (ios /= 0) status = 1
@@ -1747,6 +1765,7 @@ contains
       if (m >= 0) then
          allocate(b(m))
          if (m > 0) read(u, iostat=ios) b
+         if (ios /= 0) status = 1
       end if
       if (ios /= 0) status = 1
     end subroutine rbytes
@@ -1760,10 +1779,12 @@ contains
       if (mo >= 0) then
          allocate(C%off(mo))
          if (mo > 0) read(u, iostat=ios) C%off
+         if (ios /= 0) status = 1
       end if
       if (mb >= 0) then
          allocate(C%buf(mb))
          if (mb > 0) read(u, iostat=ios) C%buf
+         if (ios /= 0) status = 1
       end if
       if (ios /= 0) status = 1
     end subroutine rcold

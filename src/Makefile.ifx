@@ -245,6 +245,10 @@ test_measure.exe: test_measure.o $(LIBRARY)
 W3_DIR = regress/review/w3
 test_box_predicates.exe: $(W3_DIR)/test_box_predicates.f90 $(LIBRARY)
 	$(FORTRAN_COMPILER) $(FCFLAGS) $^ -o $@ $(LDFLAGS) $(LDLIBS)
+test_edge_select.exe: regress/review/w7/test_edge_select.f90 $(LIBRARY) db/liblayoutdb.a omp_target_stubs.o
+	$(FORTRAN_COMPILER) $(FCFLAGS) regress/review/w7/test_edge_select.f90 $(LIBRARY) omp_target_stubs.o -o $@ $(LDFLAGS) $(LDLIBS)
+test_crowded.exe: regress/review/w7/test_crowded.f90 $(LIBRARY) db/liblayoutdb.a omp_target_stubs.o
+	$(FORTRAN_COMPILER) $(FCFLAGS) regress/review/w7/test_crowded.f90 $(LIBRARY) omp_target_stubs.o -o $@ $(LDFLAGS) $(LDLIBS)
 test_w3_units.exe: $(W3_DIR)/test_w3_units.f90 $(LIBRARY) db/liblayoutdb.a omp_target_stubs.o
 	$(FORTRAN_COMPILER) $(FCFLAGS) $(W3_DIR)/test_w3_units.f90 $(LIBRARY) omp_target_stubs.o -o $@ $(LDFLAGS) $(LDLIBS)
 
@@ -305,7 +309,7 @@ test_replmemo.exe: test_replmemo.o repl_trap.o trap_dedup.o $(LIBRARY) db/liblay
 	$(FORTRAN_COMPILER) $(FCFLAGS) test_replmemo.o repl_trap.o trap_dedup.o $(LIBRARY) -o $@ $(LDFLAGS) $(LDLIBS)
 
 # December 2026 review regressions (src/regress/review, docs/review)
-REVIEW_UNIT = test_compact_roundtrip.exe test_spill_format.exe test_clw_fuzz.exe test_box_predicates.exe test_w3_units.exe test_trapmorph.exe test_trappred.exe test_trapscan.exe test_traptopo.exe test_replmemo.exe
+REVIEW_UNIT = test_compact_roundtrip.exe test_spill_format.exe test_clw_fuzz.exe test_box_predicates.exe test_w3_units.exe test_trapmorph.exe test_trappred.exe test_trapscan.exe test_traptopo.exe test_replmemo.exe test_crowded.exe test_edge_select.exe
 CHECK_UNIT_EXTRA ?= $(REVIEW_UNIT)
 # test_qsortgpu.f90 uses CUDA Fortran, which ifx does not accept (test_qsortgpu2 covers the sort)
 CHECK_UNIT_SKIP ?= test_qsortgpu.exe

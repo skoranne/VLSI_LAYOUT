@@ -12,7 +12,7 @@ static void usage(const char* a){
       "Usage: %s <input.oas|input.gds> <out.lef> <out.def> [options]\n"
       "Options:\n"
       "  --design NAME           DEF design name (default: TOP)\n"
-      "  --dbu N                 UNITS DISTANCE MICRONS (default: 1000)\n"
+      "  --dbu N                 UNITS DISTANCE MICRONS (default: the unit of the input)\n"
       "  --connect \"LIST\"        CONNECT stack names (default: LI1 VIA MET1 VIA1 MET2 VIA2 MET3 VIA3 MET4 VIA4 MET5)\n"
       "  --map NAME=L:D[:TYPE]   map GDS layer:datatype to NAME with TYPE ROUTING|CUT (repeatable)\n"
       "                          default maps use Sky130-like CONNECT stack\n"

@@ -100,6 +100,7 @@ extern "C" __attribute__((weak)) void plc_decode_boxes_ccompat(const int8_t* inp
 static std::vector<LdbBoxElem> decode_fortran(const std::vector<uint8_t>& in){
     std::vector<LdbBoxElem> out;
     if(in.empty()) return out;
+    if(in.size() > (size_t)INT32_MAX) return compact::decode_boxes(in);   // the Fortran decoder counts in int32
     size_t cap = std::max<size_t>(16, in.size());
     std::vector<int32_t> layer(cap),dt(cap),kind(cap),x1(cap),y1(cap),x2(cap),y2(cap);
     int32_t n=0;

@@ -42,6 +42,7 @@ def program(rnd, nops):
     if zone: body.append('END CONNECT ZONE')
     for i, o in enumerate(rnd.sample(defined, min(5, len(defined)))):
         body.append(f'exec run m:out{i} = {o} COPY nothing')
+    if rnd.random() < 0.3: body.append('exec oasout m all.oas')
     body.append(f'exec output o1:la = {rnd.choice(defined)}')
     return body + ['end']
 

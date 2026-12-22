@@ -1,0 +1,10 @@
+program units
+var temporary_layers memory
+decl design d = ${W7_GDS}
+decl memory m = nothing
+exec run m:s = d:L1_D0 SIZE nothing 0.5
+exec area m:s
+exec area d:L2_D0
+exec run m:n = d:L1_D0 INSIDE d:L2_D0
+exec count m:n
+end

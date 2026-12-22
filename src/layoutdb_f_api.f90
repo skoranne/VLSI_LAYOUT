@@ -254,4 +254,13 @@ module layoutdb_f_api
      end function ldb_hierbool_file_c
   end interface
 
+  interface
+     !> database units per micron of a GDSII/OASIS file; nonzero result: cannot tell
+     integer(c_int32_t) function fdef_layout_dbu( path, dbu ) bind(C, name='fdef_layout_dbu')
+       use, intrinsic :: iso_c_binding, only: c_int32_t, c_char, c_double
+       character(kind=c_char), intent(in) :: path(*)
+       real(c_double), intent(out) :: dbu
+     end function fdef_layout_dbu
+  end interface
+
 end module layoutdb_f_api

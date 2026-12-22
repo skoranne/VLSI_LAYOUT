@@ -1,3 +1,4 @@
+#include "box_pairs.hpp"
 #include "lefdef_export.h"
 #include <cstdio>
 #include <fstream>
@@ -46,12 +47,6 @@ static std::string qname(const std::string& s){
     return s.empty() ? "NONAME" : s;
 }
 
-static inline bool boxes_touch(const BoxRec& a, const BoxRec& b){
-    // touch or overlap (inclusive edges) for connectivity
-    if(a.x2 < b.x1 || b.x2 < a.x1) return false;
-    if(a.y2 < b.y1 || b.y2 < a.y1) return false;
-    return true;
-}
 static inline bool boxes_overlap(const BoxRec& a, const BoxRec& b){
     if(a.x2 <= b.x1 || b.x2 <= a.x1) return false;
     if(a.y2 <= b.y1 || b.y2 <= a.y1) return false;
@@ -70,6 +65,7 @@ int export_lefdef(ldb_file_t* f, const std::string& lef_path, const std::string&
                   const LefDefOptions& opt, std::string& err){
     if(!f){ err="null file"; return -1; }
     LefDefOptions o = opt;
+    if(o.dbu_per_micron <= 0) { double u = ldb_dbu_per_micron(f); o.dbu_per_micron = u > 0 ? u : 1000.0; }
     if(o.layer_map.empty()) o.layer_map = default_sky130_connect_map();
     if(o.connect_stack.empty()){
         o.connect_stack = {"LI1","VIA","MET1","VIA1","MET2","VIA2","MET3","VIA3","MET4","VIA4","MET5"};
@@ -110,15 +106,23 @@ int export_lefdef(ldb_file_t* f, const std::string& lef_path, const std::string&
     // 1) Union routing shapes on same layer that touch/overlap.
     // 2) For each CUT layer in CONNECT stack, if a cut overlaps/touches a routing shape on layer below and above, union them.
     DSU dsu((int)shapes.size());
+    auto box_list = [&](const std::vector<int>& ids){
+        std::vector<boxpairs::B> v; v.reserve(ids.size());
+        for(int id: ids){ const BoxRec& r = *shapes[id].b;
+            v.push_back({std::min(r.x1,r.x2), std::min(r.y1,r.y2), std::max(r.x1,r.x2), std::max(r.y1,r.y2), id}); }
+        return v;
+    };
+    // first shape (lowest id) of `metal` that each cut touches, -1 if none
+    auto first_touching = [&](const std::vector<int>& cuts, const std::vector<int>* metal){
+        std::vector<int> first(shapes.size(), -1);
+        if(metal) boxpairs::for_each_touching(box_list(cuts), box_list(*metal), [&](int c, int m){
+            if(first[c] < 0 || m < first[c]) first[c] = m; });
+        return first;
+    };
     auto connect_layer_intralayer = [&](const std::string& lname){
         auto it = routing_shapes.find(lname); if(it==routing_shapes.end()) return;
-        auto& ids = it->second;
-        // naive O(n^2); acceptable for moderate layouts, can be improved with sweep
-        for(size_t i=0;i<ids.size();++i){
-            for(size_t j=i+1;j<ids.size();++j){
-                if(boxes_touch(*shapes[ids[i]].b, *shapes[ids[j]].b)) dsu.u(ids[i], ids[j]);
-            }
-        }
+        const auto bs = box_list(it->second);
+        boxpairs::for_each_touching(bs, bs, [&](int a, int b){ if(a < b) dsu.u(a, b); });
     };
     for(auto& kv: routing_shapes) connect_layer_intralayer(kv.first);
 
@@ -133,15 +137,11 @@ int export_lefdef(ldb_file_t* f, const std::string& lef_path, const std::string&
         auto cit = cut_shapes.find(ncut); if(cit==cut_shapes.end()) continue;
         auto bit = routing_shapes.find(nbot);
         auto tit = routing_shapes.find(ntop);
+        const auto bfirst = first_touching(cit->second, bit==routing_shapes.end() ? nullptr : &bit->second);
+        const auto tfirst = first_touching(cit->second, tit==routing_shapes.end() ? nullptr : &tit->second);
         for(int csid : cit->second){
             const BoxRec& cbox = *shapes[csid].b;
-            int bconn=-1, tconn=-1;
-            if(bit!=routing_shapes.end()){
-                for(int bsid: bit->second){ if(boxes_touch(cbox,*shapes[bsid].b)){ bconn=bsid; break; } }
-            }
-            if(tit!=routing_shapes.end()){
-                for(int tsid: tit->second){ if(boxes_touch(cbox,*shapes[tsid].b)){ tconn=tsid; break; } }
-            }
+            const int bconn=bfirst[csid], tconn=tfirst[csid];
             if(bconn>=0 && tconn>=0){
                 dsu.u(bconn,tconn);
                 dsu.u(bconn,csid);

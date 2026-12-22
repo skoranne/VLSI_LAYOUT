@@ -16,7 +16,7 @@ struct LayerMapEntry {
 
 struct LefDefOptions {
     std::string design_name = "TOP";
-    double dbu_per_micron = 1000.0; // DEF UNITS DISTANCE MICRONS
+    double dbu_per_micron = 0; // DEF UNITS DISTANCE MICRONS; 0: the unit of the layout file
     // CONNECT stack in order: e.g. LI1 VIA MET1 VIA1 MET2 VIA2 MET3 VIA3 MET4 VIA4 MET5
     std::vector<std::string> connect_stack;
     std::vector<LayerMapEntry> layer_map;

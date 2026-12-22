@@ -174,8 +174,11 @@ contains
           return
        end if
        if (ctx%compact .and. ctx%part_boxes > 0_int64) then
-          if (ctx%last_layer_idx > 0 .and. ctx%last_layer_idx /= layer_idx) &
+          !> Finish a layer when the stream leaves it, until one comes back (interleaved file): then
+          !> keep the open parts and finish them at the end, not one tiny part per switch.
+          if (.not. ctx%interleaved .and. ctx%last_layer_idx > 0 .and. ctx%last_layer_idx /= layer_idx) &
                call LayerFinishParts(ctx%design%layers(ctx%last_layer_idx))
+          if (ctx%design%layers(layer_idx)%is_compact) ctx%interleaved = .true.
        else if (ctx%compact) then
           !> Compact a layer when the stream leaves it; once a compacted layer comes back
           !> (layers interleaved, e.g. shapes written per net) stop doing that: expanding and
@@ -958,7 +961,9 @@ contains
        end do
     end if
     call trim_design_layers(load_design, ctx%num_unique_layers)
-    if (ctx%compact .and. ctx%interleaved) then
+    if (ctx%compact .and. ctx%part_boxes > 0_int64) then
+       continue                                              ! finished above
+    else if (ctx%compact .and. ctx%interleaved) then
        do i = 1, ctx%num_unique_layers
           call LayerCompact(load_design%layers(i))
        end do
@@ -1026,6 +1031,7 @@ contains
             lib_fhs(ilib) = ldb_open_opts_c(cpath, opts, errbuf, esz)
             if (.not. c_associated(lib_fhs(ilib))) then
                write(*,'(A,A)') 'ERROR: failed to open library file: ', trim(lib_files(ilib))
+               error stop "library file not loaded"
             else
                rc = ldb_attach_library_c(fh, lib_fhs(ilib))
                write(*,'(A,A,A,I0)') 'INFO: Attached library ', trim(lib_files(ilib)), ' rc=', rc

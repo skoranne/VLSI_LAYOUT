@@ -43,6 +43,8 @@ module TrapMergeModule
   use TrapezoidModule
   use TrapArenaModule
   use CompactLayerModule, only: CompactSortPairs
+  use RegionSplitModule
+  use SlabPairsModule
   implicit none
   private
 
@@ -53,6 +55,7 @@ module TrapMergeModule
   integer(int32), parameter, public :: TOP_NONZERO = 0, TOP_OR = 1, TOP_AND = 2, TOP_NOT = 3, &
        TOP_XOR = 4, TOP_BNOTA = 5, TOP_SELF2 = 6, TOP_A = 7, TOP_B = 8, TOP_POSITIVE = 9
   integer(int64), parameter :: K32 = 4294967296_int64       ! 2**32, operand B weight
+  integer(int64), parameter :: K_CROWDED = 256                !< edges in one cell: look for overlaps
   integer, parameter :: MAXOPS = 8                            !< ops per multi-op sweep
   !> Element counts of one call that int32 ids (edges, hot pixels, fragments, raw trapezoids)
   !> can index; larger calls are refused with an anomaly instead of wrapping silently.
@@ -82,11 +85,6 @@ module TrapMergeModule
      real(real64) :: t_sweep = 0, t_stitch = 0
      integer(int64) :: traps_raw = 0, boxes = 0, anomalies = 0
   end type TrapList
-
-  type :: I64Buf
-     integer(int64) :: n = 0
-     integer(int64), allocatable :: v(:)
-  end type I64Buf
 
   type :: CellGrid
      integer(int64) :: s = 1, gx0 = 0, gy0 = 0, ncx = 1, ncy = 1
@@ -750,20 +748,6 @@ contains
     S%n = n
   end subroutine alloc_set
 
-  subroutine buf_push(b, v)
-    type(I64Buf), intent(inout) :: b
-    integer(int64), intent(in) :: v
-    integer(int64), allocatable :: t(:)
-    if (.not. allocated(b%v)) allocate(b%v(4096))
-    if (b%n >= size(b%v, kind=int64)) then
-       allocate(t(2*size(b%v, kind=int64)))
-       t(1:b%n) = b%v(1:b%n)
-       call move_alloc(t, b%v)
-    end if
-    b%n = b%n + 1
-    b%v(b%n) = v
-  end subroutine buf_push
-
   ! ======================================================================= 1. edges
 
   !> Directed edges of npoly polygons. By default every polygon is normalised to ccw (each one
@@ -893,11 +877,12 @@ contains
 
   !> Does the polygon touch itself? .true. when two non-adjacent edges have a common point, or
   !> two adjacent edges overlap (a fold back). Exact. m = number of non-degenerate edges.
-  !> Small polygons test all pairs; large ones sweep the edges in y with an active list.
+  !> Small polygons test all pairs; large ones refine their bounding box (contact_region).
   logical function poly_contact(px, py, a, b, m) result(touch)
     integer(int64), intent(in) :: px(:), py(:), a, b, m
-    integer(int64), allocatable :: vx(:), vy(:), key(:), ord(:), act(:)
-    integer(int64) :: j, k, nv, na, p, e, nk
+    integer(int64), allocatable :: vx(:), vy(:)
+    integer(int64) :: j, k, nv, p, budget
+    type(Region) :: r
     touch = .false.
     allocate(vx(m + 1), vy(m + 1))
     nv = 0
@@ -934,34 +919,67 @@ contains
        end do
        return
     end if
-    ! y sweep: edges by min y, active list of edges whose max y is not below the current min y
-    allocate(key(nv), ord(nv), act(nv))
-    do j = 1, nv
-       key(j) = min(vy(j), vy(j + 1)) + KB; ord(j) = j
-    end do
-    call radix_sort_pairs(key, ord, nv)
-    na = 0
-    do p = 1, nv
-       e = ord(p)
-       nk = 0
-       do k = 1, na                                  ! drop edges that end below this one
-          if (max(vy(act(k)), vy(act(k) + 1)) >= min(vy(e), vy(e + 1))) then
-             nk = nk + 1; act(nk) = act(k)
-          end if
-       end do
-       na = nk
-       do k = 1, na
-          j = act(k)
-          if (abs(j - e) == 1 .or. abs(j - e) == nv - 1) cycle     ! adjacent (folds done above)
-          if (max(vx(j), vx(j + 1)) < min(vx(e), vx(e + 1))) cycle
-          if (min(vx(j), vx(j + 1)) > max(vx(e), vx(e + 1))) cycle
-          if (edges_meet(vx, vy, min(j, e), max(j, e))) then
-             touch = .true.; return
-          end if
-       end do
-       na = na + 1; act(na) = e
-    end do
+    ! larger ones: k-d refinement of the bounding box
+    r = Region(minval(vx), maxval(vx), minval(vy), maxval(vy))
+    budget = 200*nv                                 ! item visits
+    touch = contact_region(vx, vy, nv, [(j, j = 1, nv)], nv, r, budget)
   end function poly_contact
+
+  !> May two non-adjacent edges among list(1:n) of the closed polygon vx, vy (nv edges) meet? Exact
+  !> until the budget is used up, then .true.: poly_resolve finds out and leaves a simple polygon
+  !> as it is.
+  recursive logical function contact_region(vx, vy, nv, list, n, r, budget) result(touch)
+    integer(int64), intent(in) :: vx(:), vy(:), nv, list(:), n
+    type(Region), intent(in) :: r
+    integer(int64), intent(inout) :: budget
+    integer(int64), allocatable :: ext(:, :), sub(:)
+    integer(int64) :: at, m, p, q, i, j
+    integer :: axis, k
+    type(Region) :: half(2)
+    touch = .false.
+    if (n < 2) return
+    touch = budget < 0
+    if (touch) return
+    if (n > K_REGION_LEAF) then
+       allocate(ext(4, n))
+       do p = 1, n
+          i = list(p)
+          if (vy(i) <= vy(i + 1)) then
+             ext(:, p) = SegmentExtent(vx(i), vy(i), vx(i + 1), vy(i + 1), r)
+          else
+             ext(:, p) = SegmentExtent(vx(i + 1), vy(i + 1), vx(i), vy(i), r)
+          end if
+       end do
+       call RegionPlan(ext, n, r, axis, at)
+       budget = budget - n
+       if (axis /= 0) then
+          call RegionHalves(r, axis, at, half(1), half(2))
+          do k = 1, 2
+             call RegionPack(ext, list, n, half(k), sub, m)
+             touch = contact_region(vx, vy, nv, sub, m, half(k), budget)
+             if (touch) return
+             deallocate(sub)
+          end do
+          return
+       end if
+    end if
+    do p = 1, n - 1
+       i = list(p)
+       do q = p + 1, n
+          j = list(q)
+          if (abs(j - i) == 1 .or. abs(j - i) == nv - 1) cycle     ! adjacent (folds done by the caller)
+          if (max(vx(j), vx(j + 1)) < min(vx(i), vx(i + 1))) cycle
+          if (min(vx(j), vx(j + 1)) > max(vx(i), vx(i + 1))) cycle
+          if (max(vy(j), vy(j + 1)) < min(vy(i), vy(i + 1))) cycle
+          if (min(vy(j), vy(j + 1)) > max(vy(i), vy(i + 1))) cycle
+          touch = edges_meet(vx, vy, min(j, i), max(j, i))
+          if (touch) return
+       end do
+       budget = budget - n/4
+       if (budget < 0) exit
+    end do
+    if (budget < 0) touch = .true.
+  end function contact_region
 
   !> Do the closed polygon edges i1 and i2 (vertex arrays closed by vx(nv+1) = vx(1)) meet?
   logical function edges_meet(vx, vy, i1, i2)
@@ -982,23 +1000,14 @@ contains
     type(FragSet) :: E1, F1
     type(TrapMergeStats) :: st1
     integer(int64), allocatable :: wl(:), nw(:)
-    integer(int64) :: i, j, ym2, n
+    integer(int64) :: i, j, n
     call alloc_set(E1, m)
     call poly_emit(px, py, a, b, 1_int32, 0_int64, E1)    ! natural orientation
     call TrapSnapRound(E1, F1, st1, cpu_only=.true.)
     call free_set(E1)
     n = F1%n
     allocate(wl(max(n, 1_int64)), nw(max(n, 1_int64)))
-    wl = 0
-    do i = 1, n
-       if (F1%y1(i) == F1%y2(i)) cycle
-       ym2 = F1%y1(i) + F1%y2(i)                    ! twice the mid row of fragment i
-       do j = 1, n
-          if (j == i .or. F1%y1(j) == F1%y2(j)) cycle
-          if (2*F1%y1(j) > ym2 .or. 2*F1%y2(j) <= ym2) cycle
-          if (frag_left_at(F1, j, i, ym2)) wl(i) = wl(i) + F1%w(j)
-       end do
-    end do
+    call left_windings(F1, wl)
     consistent = .true.
     do i = 1, n                                     ! every winding value in {0, s}?
        if (F1%y1(i) == F1%y2(i)) cycle
@@ -1027,18 +1036,115 @@ contains
     call free_set(F1)
   end subroutine poly_resolve
 
-  !> Is fragment j strictly left of fragment i at the row ym2 / 2 (both non-horizontal, j
-  !> spanning that row)? Exact: x(y) dy = x1 dy + (y - y1) dx, compared in i128.
-  logical function frag_left_at(F, j, i, ym2) result(lt)
+  !> wl(i) = sum of the windings of the fragments left of fragment i at its middle row (0 for a
+  !> horizontal one). The fragments meet only at their ends (snap rounded), so their left-to-right
+  !> order never changes: a sweep in y keeps the ones that span the row in a treap with subtree
+  !> sums. O(n log n).
+  subroutine left_windings(F, wl)
     type(FragSet), intent(in) :: F
-    integer(int64), intent(in) :: j, i, ym2
-    type(i128) :: xj, xi
-    integer(int64) :: dyj, dyi
-    dyj = F%y2(j) - F%y1(j); dyi = F%y2(i) - F%y1(i)
-    xj = i128_add(i128_mul64(2*F%x1(j), dyj), i128_mul64(ym2 - 2*F%y1(j), F%x2(j) - F%x1(j)))
-    xi = i128_add(i128_mul64(2*F%x1(i), dyi), i128_mul64(ym2 - 2*F%y1(i), F%x2(i) - F%x1(i)))
-    lt = i128_cmp(i128_mul_i64(xj, dyi), i128_mul_i64(xi, dyj)) < 0
-  end function frag_left_at
+    integer(int64), intent(out) :: wl(:)
+    integer(int64), allocatable :: key(:), ev(:), prio(:), tot(:), up(:), child(:, :)
+    integer(int64) :: i, j, k, m, n, root, node
+    integer :: side
+    n = F%n
+    wl = 0
+    allocate(key(3*n), ev(3*n), prio(n), tot(0:n), up(n), child(2, n))
+    m = 0
+    do i = 1, n
+       if (F%y1(i) == F%y2(i)) cycle
+       ! order at one row: leave (0), enter (1), ask (2); a fragment spans [y1, y2)
+       key(m + 1) = 3*(2*F%y2(i) + 2*KB); ev(m + 1) = 3*i
+       key(m + 2) = 3*(2*F%y1(i) + 2*KB) + 1; ev(m + 2) = 3*i + 1
+       key(m + 3) = 3*(F%y1(i) + F%y2(i) + 2*KB) + 2; ev(m + 3) = 3*i + 2
+       m = m + 3
+       prio(i) = mix64(i)
+    end do
+    call radix_sort_pairs(key, ev, m)
+    root = 0; tot(0) = 0
+    do k = 1, m
+       i = ev(k) / 3
+       select case (mod(ev(k), 3_int64))
+       case (0)                                         ! leave: rotate down to a leaf, cut it off
+          do
+             if (child(1, i) == 0 .and. child(2, i) == 0) exit
+             if (child(1, i) == 0) then
+                call rotate_up(child(2, i))
+             else if (child(2, i) == 0) then
+                call rotate_up(child(1, i))
+             else
+                call rotate_up(merge(child(1, i), child(2, i), prio(child(1, i)) > prio(child(2, i))))
+             end if
+          end do
+          node = up(i)
+          if (node == 0) then
+             root = 0
+          else
+             where (child(:, node) == i) child(:, node) = 0
+             do while (node /= 0)
+                tot(node) = tot(node) - F%w(i); node = up(node)
+             end do
+          end if
+       case (1)                                         ! enter
+          child(:, i) = 0; tot(i) = F%w(i); up(i) = 0
+          if (root == 0) then
+             root = i; cycle
+          end if
+          node = root
+          do
+             tot(node) = tot(node) + F%w(i)
+             side = merge(1, 2, enters_left_of(F, i, node))
+             if (child(side, node) == 0) exit
+             node = child(side, node)
+          end do
+          child(side, node) = i; up(i) = node
+          do
+             if (up(i) == 0) exit
+             if (prio(up(i)) >= prio(i)) exit
+             call rotate_up(i)
+          end do
+       case (2)                                         ! ask: sum of everything before i
+          wl(i) = tot(child(1, i)); j = i; node = up(i)
+          do while (node /= 0)
+             if (child(2, node) == j) wl(i) = wl(i) + F%w(node) + tot(child(1, node))
+             j = node; node = up(node)
+          end do
+       end select
+    end do
+  contains
+    !> Rotate c above its parent.
+    subroutine rotate_up(c)
+      integer(int64), value :: c
+      integer(int64) :: p, gp, t
+      integer :: s
+      p = up(c); gp = up(p)
+      s = merge(1, 2, child(1, p) == c)
+      t = child(3 - s, c)
+      child(s, p) = t
+      if (t /= 0) up(t) = p
+      child(3 - s, c) = p; up(p) = c; up(c) = gp
+      if (gp == 0) then
+         root = c
+      else
+         where (child(:, gp) == p) child(:, gp) = c
+      end if
+      tot(c) = tot(p)
+      tot(p) = F%w(p) + tot(child(1, p)) + tot(child(2, p))
+    end subroutine rotate_up
+  end subroutine left_windings
+
+  !> Is fragment i, which starts at its row y1, left of fragment j, which spans that row? When it
+  !> starts on j the directions decide.
+  pure logical function enters_left_of(F, i, j) result(left)
+    type(FragSet), intent(in) :: F
+    integer(int64), intent(in) :: i, j
+    integer(int64) :: dxi, dyi, dxj, dyj
+    integer(int32) :: c
+    dxi = F%x2(i) - F%x1(i); dyi = F%y2(i) - F%y1(i)
+    dxj = F%x2(j) - F%x1(j); dyj = F%y2(j) - F%y1(j)
+    c = i128_cmp_prod(F%x1(i) - F%x1(j), dyj, F%y1(i) - F%y1(j), dxj)
+    if (c == 0) c = i128_cmp_prod(dxi, dyj, dxj, dyi)
+    left = c < 0
+  end function enters_left_of
 
   subroutine poly_emit(px, py, a, b, ori, off, E)
     integer(int64), intent(in) :: px(:), py(:), a, b, off
@@ -1151,29 +1257,98 @@ contains
     integer(int64), intent(in) :: gs, gx0, gy0, ncx, ncy, own
     integer, intent(out) :: r
     integer(int64), intent(out) :: key
-    type(i128) :: xn, yn
-    integer(int64) :: den, fx, fy, rx, ry, hx, hy, cx, cy
-    logical :: ok
-    r = 0; key = 0
-    if (max(ax1, ax2) < min(bx1, bx2)) return
-    if (min(ax1, ax2) > max(bx1, bx2)) return
-    if (ay2 < by1 .or. ay1 > by2) return
-    r = 1
-    if (seg_intersect_kind(ax1, ay1, ax2, ay2, bx1, by1, bx2, by2) /= K_SEG_PROPER) return
-    call seg_intersection_rational(ax1, ay1, ax2, ay2, bx1, by1, bx2, by2, xn, yn, den, ok)
-    if (.not. ok) return
-    call i128_divmod(xn, den, fx, rx)
-    call i128_divmod(yn, den, fy, ry)
+    integer(int64) :: fx, fy, cx, cy, row
+    call cross_point(ax1, ay1, ax2, ay2, bx1, by1, bx2, by2, r, fx, fy, row, key)
+    if (r < 2) return
     cx = min(max((fx - gx0) / gs, 0_int64), ncx - 1)        ! cell_x / cell_y
     cy = min(max((fy - gy0) / gs, 0_int64), ncy - 1)
-    if (cy*ncx + cx /= own) return
-    r = 2
-    if (rx /= 0 .or. ry /= 0) r = 3
-    hx = fx; hy = fy
-    if (rx >= den - rx) hx = hx + 1
-    if (ry >= den - ry) hy = hy + 1
-    key = (hy + KB)*K31 + (hx + KB)
+    if (cy*ncx + cx /= own) then
+       r = 1; key = 0
+    end if
   end subroutine cross_pair
+
+  !> Edges that overlap on one line, cut at each other's ends into pieces that are disjoint or
+  !> identical, identical pieces merged (windings added; pieces with winding 0 are kept, their ends
+  !> and crossings still make hot pixels). The ends are hot pixels of the line anyway, so the snap
+  !> rounded fragments do not change, but each is made once. cut = .false. (C empty): no overlap.
+  subroutine cut_collinear(E, C, cut)
+    type(FragSet), intent(in) :: E
+    type(FragSet), intent(inout) :: C
+    logical, intent(out) :: cut
+    integer(int64), allocatable :: lk(:, :), key(:), wt(:), id(:), ukey(:), ustart(:)
+    integer(int32), allocatable :: ord(:)
+    integer(int64) :: i, j, m, a, b, n, w, u, nu
+    integer :: pass
+    n = E%n; cut = .false.
+    if (2*n >= I32LIM) return
+    allocate(lk(6, 2*n), key(2*n), ord(2*n), wt(2*n), id(2*n))
+    !$omp parallel do schedule(static)
+    do i = 1, n                                                 ! i: start of edge i, n + i: its end
+       call line_key(E, i, lk(1, i), lk(2, i), lk(3, i))
+       lk(1:3, n + i) = lk(1:3, i)
+       if (E%y1(i) == E%y2(i)) then                             ! 4: position along the line
+          lk(4, i) = min(E%x1(i), E%x2(i)); lk(4, n + i) = max(E%x1(i), E%x2(i))
+       else
+          lk(4, i) = E%y1(i); lk(4, n + i) = E%y2(i)
+       end if
+       lk(5, i) = 1; lk(5, n + i) = 0; lk(6, i) = 0; lk(6, n + i) = 0      ! 5: ends before starts
+       wt(i) = E%w(i); wt(n + i) = -E%w(i)
+       key(i) = shiftr(mix64(mix64(mix64(lk(1, i)) + lk(2, i)) + lk(3, i)), 1); key(n + i) = key(i)
+       ord(i) = int(i, int32); ord(n + i) = int(n + i, int32)
+       id(i) = i; id(n + i) = n + i
+    end do
+    !$omp end parallel do
+    call CompactSortPairs(key, ord, 2*n)
+    call run_starts(key, 2*n, ukey, ustart, nu)
+    !$omp parallel do schedule(dynamic, 1024)
+    do u = 1, nu
+       if (ustart(u + 1) - ustart(u) > 2) call sort_group(lk, id, id, ord(ustart(u):ustart(u + 1) - 1))
+    end do
+    !$omp end parallel do
+    do pass = 1, 2                                              ! count, then write
+       m = 0; b = 0; w = 0                                      ! pieces, open edges, their winding
+       a = ord(1)
+       do i = 1, 2*n
+          j = ord(i)
+          if (b > 0 .and. lk(4, j) > lk(4, a)) then             ! an open edge: j is on the line of a
+             m = m + 1
+             if (pass == 2) call put_piece(m, merge(a, a - n, a <= n), lk(4, a), lk(4, j), w)
+          end if
+          b = b + merge(1, -1, j <= n); w = w + wt(j)
+          if (b > 1) cut = .true.
+          a = j
+       end do
+       if (.not. cut) return
+       if (pass == 1) call alloc_set(C, m)
+    end do
+  contains
+    !> Piece m = the part [ta, tb] of the line of edge k.
+    subroutine put_piece(m, k, ta, tb, w)
+      integer(int64), intent(in) :: m, k, ta, tb, w
+      C%w(m) = w
+      if (lk(2, k) == 0) then
+         C%x1(m) = ta; C%x2(m) = tb; C%y1(m) = E%y1(k); C%y2(m) = E%y1(k)
+      else
+         C%y1(m) = ta; C%x1(m) = x_at(k, ta)
+         C%y2(m) = tb; C%x2(m) = x_at(k, tb)
+      end if
+    end subroutine put_piece
+
+    !> x of the lattice point of edge k's line on row y (an end of an edge on it).
+    integer(int64) function x_at(k, y)
+      integer(int64), intent(in) :: k, y
+      x_at = E%x1(k) + ((y - E%y1(k))/lk(2, k))*lk(1, k)
+    end function x_at
+  end subroutine cut_collinear
+
+  subroutine crowded_cell(E, g, u, reg, cell)
+    type(FragSet), intent(in) :: E
+    type(CellGrid), intent(in) :: g
+    integer(int64), intent(in) :: u
+    integer(int32), intent(in) :: reg(:)
+    type(SlabCell), intent(inout) :: cell
+    call SlabInit(cell, E%x1, E%y1, E%x2, E%y2, reg, g%gx0 + mod(u, g%ncx)*g%s, g%gy0 + (u/g%ncx)*g%s, g%s)
+  end subroutine crowded_cell
 
   !> Where TrapSnapRound runs: 0 CPU, 1 GPU chain, 2 both (check mode, every phase compared).
   !> MAGPARSER_TRAP_GPU=0 forces the CPU, =1 forces the GPU (any size, also inside a host
@@ -2378,7 +2553,7 @@ contains
   !> host arrays are allocated but not written, ident_compact_gpu); needs gmode 1. On a chain
   !> failure snap_core returns at once with devrc = the chain's rc (F empty); the caller copies
   !> E home (dev_home5) and calls again on the CPU.
-  subroutine snap_core(E, F, st, sg, wlo, whi, windowed, gmode, bb, dev, devrc)
+  recursive subroutine snap_core(E, F, st, sg, wlo, whi, windowed, gmode, bb, dev, devrc)
     type(FragSet), intent(in) :: E
     type(FragSet), intent(inout) :: F
     type(TrapMergeStats), intent(inout) :: st
@@ -2399,9 +2574,12 @@ contains
     integer :: skind, gpu_mode, grc
     type(I64Buf), allocatable :: tb(:)
     integer :: nt, tid
-    integer(int64) :: hx, k1, k2, lo, hi, mid
+    integer(int64) :: hx, lo, hi, mid, m
     logical :: capt
     type(SnapCapture) :: cc
+    type(FragSet) :: Ec
+    type(SlabCell) :: cell
+    logical :: cut
     real(real64) :: t0, tg(3)
 
     t0 = omp_get_wtime()
@@ -2491,6 +2669,15 @@ contains
     do u = 1, nu
        maxc = max(maxc, ustart(u + 1) - ustart(u))
     end do
+    if (maxc > K_CROWDED .and. .not. capt) then
+       ! n edges overlapping on one line would each be cut at all ends on it: n**2 fragments
+       call cut_collinear(E, Ec, cut)
+       if (cut) then
+          deallocate(roff, rval, ucell, ustart)
+          call snap_core(Ec, F, st, sg, wlo, whi, windowed, 0)
+          return
+       end if
+    end if
     st%max_cell = maxc
     st%t_grid = omp_get_wtime() - t0
     if (trap_gpu_profile()) write(*, '(a,i0,a,i0,a,4(f0.4,a))') 'TRAP_PROFILE grid: edges=', E%n, &
@@ -2501,10 +2688,15 @@ contains
     ! ---- proper crossings: each found in the cell containing the exact crossing point
     allocate(tb(0:nt - 1))
     ncross = 0; ninexact = 0; npairs = 0
-    !$omp parallel default(shared) private(tid, u, p, q, ea, eb, skind, hx)
+    !$omp parallel default(shared) private(tid, u, p, q, ea, eb, skind, hx, cell)
     tid = omp_get_thread_num()
     !$omp do schedule(dynamic, 64) reduction(+:ncross, ninexact, npairs)
     do u = 1, nu
+       if (ustart(u + 1) - ustart(u) > K_CROWDED .and. .not. capt) then
+          call crowded_cell(E, g, ucell(u), rval(ustart(u):ustart(u + 1) - 1), cell)
+          call SlabCrossings(cell, tb(tid), ncross, ninexact, npairs)
+          cycle
+       end if
        do p = ustart(u), ustart(u + 1) - 2
           ea = rval(p)
           do q = p + 1, ustart(u + 1) - 1
@@ -2622,7 +2814,7 @@ contains
     st%t_hot = omp_get_wtime() - t0; t0 = omp_get_wtime()
 
     ! ---- hits: (edge, hot pixel) for pixels met by the edge other than its own endpoints
-    !$omp parallel default(shared) private(tid, u, lo, hi, mid, p, q, ea, h, k1, k2)
+    !$omp parallel default(shared) private(tid, u, lo, hi, mid, p, q, ea, h, cnt, m, cell)
     tid = omp_get_thread_num()
     !$omp do schedule(dynamic, 64)
     do u = 1, nu
@@ -2637,16 +2829,17 @@ contains
        end do
        if (nhu < 1) cycle
        if (hcell(lo) /= ucell(u)) cycle
+       cnt = ustart(u + 1) - ustart(u); m = hstart(lo + 1) - hstart(lo)
+       if (min(cnt, m) > 8 .and. cnt*m > K_CROWDED**2/2 .and. .not. capt) then
+          call crowded_cell(E, g, ucell(u), rval(ustart(u):ustart(u + 1) - 1), cell)
+          call SlabHits(cell, hpx, hpy, hval(hstart(lo):hstart(lo + 1) - 1), tb(tid))
+          cycle
+       end if
        do q = hstart(lo), hstart(lo + 1) - 1
           h = hval(q)
           do p = ustart(u), ustart(u + 1) - 1
              ea = rval(p)
-             if (hpx(h) < min(E%x1(ea), E%x2(ea)) - 1 .or. hpx(h) > max(E%x1(ea), E%x2(ea)) + 1) cycle
-             if (hpy(h) < E%y1(ea) - 1 .or. hpy(h) > E%y2(ea) + 1) cycle
-             if (hpx(h) == E%x1(ea) .and. hpy(h) == E%y1(ea)) cycle
-             if (hpx(h) == E%x2(ea) .and. hpy(h) == E%y2(ea)) cycle
-             if (.not. pixel_hits_segment(hpx(h), hpy(h), E%x1(ea), E%y1(ea), E%x2(ea), E%y2(ea))) cycle
-             call buf_push(tb(tid), ea*K31 + h)
+             if (edge_hits_pixel(E%x1(ea), E%y1(ea), E%x2(ea), E%y2(ea), hpx(h), hpy(h))) call buf_push(tb(tid), ea*K31 + h)
           end do
        end do
     end do
@@ -4124,19 +4317,11 @@ contains
     if (nc > 1) call CompactSortPairs(key, idx, nc)
     tp(3) = omp_get_wtime()
     call run_starts(key, nc, ukey, ustart, nu)
-    !$omp parallel do schedule(dynamic, 1024) private(p, q, a, b, j, t, nb)
+    !$omp parallel do schedule(dynamic, 1024) private(p, q, a, b, nb)
     do u = 1, nu
        nb = ustart(u + 1) - ustart(u)
        if (nb < 2) cycle
-       ! insertion sort of the group by (line keys, y1)
-       do p = ustart(u) + 1, ustart(u + 1) - 1
-          t = idx(p); q = p - 1
-          do while (q >= ustart(u))
-             if (.not. raw_less(lk, ry1, cid, t, int(idx(q), int64))) exit
-             idx(q + 1) = idx(q); q = q - 1
-          end do
-          idx(q + 1) = int(t, int32)
-       end do
+       call sort_group(lk, ry1, cid, idx(ustart(u):ustart(u + 1) - 1))
        p = ustart(u)
        do while (p < ustart(u + 1))
           a = idx(p); q = p + 1
@@ -4185,6 +4370,32 @@ contains
 
   !> stitch: raw trapezoid x before y in the (line keys, y1) order. Module procedure with
   !> explicit arguments (no host association of the caller's arrays inside its OpenMP loop).
+  !> Heap sort of the raw trapezoids idx by (line keys, y1).
+  subroutine sort_group(lk, ry1, cid, idx)
+    integer(int64), intent(in) :: lk(:, :), ry1(:), cid(:)
+    integer(int32), intent(inout) :: idx(:)
+    integer(int64) :: n, k, last, i, c
+    integer(int32) :: t
+    n = size(idx, kind=int64)
+    do k = n/2 + n - 1, 1, -1
+       if (k >= n) then                       ! build the heap
+          i = k - n + 1; last = n; t = idx(i)
+       else                                   ! take the largest off it
+          i = 1; last = k; t = idx(k + 1); idx(k + 1) = idx(1)
+       end if
+       do
+          c = 2*i
+          if (c > last) exit
+          if (c < last) then
+             if (raw_less(lk, ry1, cid, int(idx(c), int64), int(idx(c + 1), int64))) c = c + 1
+          end if
+          if (.not. raw_less(lk, ry1, cid, int(t, int64), int(idx(c), int64))) exit
+          idx(i) = idx(c); i = c
+       end do
+       idx(i) = t
+    end do
+  end subroutine sort_group
+
   logical function raw_less(lk, ry1, cid, x, y)
     integer(int64), intent(in) :: lk(:, :), ry1(:), cid(:), x, y
     integer :: k

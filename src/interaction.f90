@@ -12,6 +12,7 @@ module RTreeBuilderGPU
   !use DesignModule
   use DataStructuresModule
   use RTreeBuilder
+  use EdgeCoverModule, only: classify_edge
   use MortonSortOMT, only: thrust_exclusive_scan_i64
   use DeviceRegistryModule, only: DevicePrepare
   use ProfilerModule, only: PhaseBegin, PhaseEnd
@@ -1071,63 +1072,6 @@ contains
     !$omp end target data
   end subroutine ComputeTopoSelectGPU
 
-  !> Device-callable helper: classify point (px, py) against R-tree B (inside / boundary / outside).
-  subroutine gpu_classify_point_B(px, py, TreeNodesB, NumNodesB, SortedBoxesB, NumBoxesB, &
-       RootIndexB, is_in, is_b, is_out, OverflowFlag)
-    !$omp declare target
-    integer(kind=K_COORDINATE_KIND), intent(in) :: px, py
-    integer(kind=int64), intent(in) :: NumNodesB, NumBoxesB, RootIndexB
-    type(RTreeNode), intent(in)     :: TreeNodesB(NumNodesB)
-    type(Box), intent(in)           :: SortedBoxesB(NumBoxesB)
-    logical, intent(out)            :: is_in, is_b, is_out
-    integer(kind=int32), intent(inout) :: OverflowFlag
-    integer(kind=int32), parameter :: K_PT_STACK = 64_int32
-    integer(kind=int32) :: pstack(K_PT_STACK), psp
-    integer(kind=int64) :: cnode, cidx, k, j
-    type(Box) :: nmbr, tbox
-    logical :: fin, fb
-    fin = .false.; fb = .false.
-    nmbr = TreeNodesB(RootIndexB)%Mbr
-    if (px >= nmbr%X1 .and. px <= nmbr%X2 .and. py >= nmbr%Y1 .and. py <= nmbr%Y2) then
-       psp = 1_int32
-       pstack(1) = int(RootIndexB, kind=int32)
-       do while (psp > 0_int32 .and. .not. fin)
-          cnode = int(pstack(psp), kind=int64)
-          psp = psp - 1_int32
-          if (TreeNodesB(cnode)%IsLeaf) then
-             do k = 0_int64, int(TreeNodesB(cnode)%NumChildren, kind=int64) - 1_int64
-                j = TreeNodesB(cnode)%ChildStart + k
-                if (j > NumBoxesB) exit
-                tbox = SortedBoxesB(j)
-                if (px > tbox%X1 .and. px < tbox%X2 .and. py > tbox%Y1 .and. py < tbox%Y2) then
-                   fin = .true.; exit
-                else if (px >= tbox%X1 .and. px <= tbox%X2 .and. py >= tbox%Y1 .and. py <= tbox%Y2) then
-                   fb = .true.
-                end if
-             end do
-          else
-             do k = 0_int64, int(TreeNodesB(cnode)%NumChildren, kind=int64) - 1_int64
-                cidx = TreeNodesB(cnode)%ChildStart + k
-                nmbr = TreeNodesB(cidx)%Mbr
-                if (px >= nmbr%X1 .and. px <= nmbr%X2 .and. py >= nmbr%Y1 .and. py <= nmbr%Y2) then
-                   if (psp < K_PT_STACK) then
-                      psp = psp + 1_int32
-                      pstack(psp) = int(cidx, kind=int32)
-                   else
-                      !$omp atomic write
-                      OverflowFlag = 1_int32
-                      fin = .true.; exit
-                   end if
-                end if
-             end do
-          end if
-       end do
-    end if
-    is_in  = fin
-    is_b   = (.not. fin) .and. fb
-    is_out = (.not. fin) .and. (.not. fb)
-  end subroutine gpu_classify_point_B
-
   !> Single-pass GPU edge-topological selection for all 8 K_TOPO_*_EDGE predicates.
   !> Evaluates all 4 edges of each A box in parallel; writes int8 KeepMask(4, NumBoxesA).
   subroutine ComputeEdgeSelectGPU(TreeNodesB, NumNodesB, SortedBoxesB, NumBoxesB, RootIndexB, &
@@ -1139,15 +1083,9 @@ contains
     integer(kind=int8), intent(out) :: KeepMask(4, NumBoxesA)
     integer(kind=int32), intent(out):: OverflowFlag
 
-    integer(kind=int64) :: I, J, K, ChildIdx, CurrNode, nmask
-    integer(kind=int32), parameter :: K_ESTACK = 64_int32
-    integer(kind=int32) :: Stack(K_ESTACK), StackPtr
+    integer(kind=int64) :: I, nmask
     integer :: e
-    type(Box) :: abox, ibox, nmbr
-    integer(kind=K_COORDINATE_KIND) :: ex1, ey1, ex2, ey2, mx, my, px1, py1, px2, py2, ox1, ox2, oy1, oy2, qx, qy
-    logical :: e1_in, e1_b, e1_out, e2_in, e2_b, e2_out, em_in, em_b, em_out
-    logical :: l_in, l_b, l_out, r_in, r_b, r_out, q_in, q_b, q_out
-    logical :: purely_inside, purely_outside, coinc_in, coinc_out, lci, lco, found_coinc, select_it
+    logical :: purely_inside, purely_outside, coinc_in, coinc_out, select_it
 
     OverflowFlag = 0_int32
     if (NumBoxesA <= 0_int64 .or. NumBoxesB <= 0_int64 .or. NumNodesB <= 0_int64) return
@@ -1161,130 +1099,11 @@ contains
     !$omp map(from: KeepMask(1:4, 1:NumBoxesA)) map(tofrom: OverflowFlag)
 
     !$omp target teams distribute parallel do map(tofrom: OverflowFlag) &
-    !$omp private(I,e,J,K,ChildIdx,CurrNode,Stack,StackPtr,abox,ibox,nmbr, &
-    !$omp         ex1,ey1,ex2,ey2,mx,my,px1,py1,px2,py2,ox1,ox2,oy1,oy2,qx,qy, &
-    !$omp         e1_in,e1_b,e1_out,e2_in,e2_b,e2_out,em_in,em_b,em_out, &
-    !$omp         l_in,l_b,l_out,r_in,r_b,r_out,q_in,q_b,q_out, &
-    !$omp         purely_inside,purely_outside,coinc_in,coinc_out,lci,lco,found_coinc,select_it)
+    !$omp collapse(2) private(I,e,purely_inside,purely_outside,coinc_in,coinc_out,select_it)
     do I = 1, NumBoxesA
-       abox = BoxesA(I)
        do e = 1, 4
-          if (e == 1) then
-             ex1 = abox%X1; ey1 = abox%Y1; ex2 = abox%X2; ey2 = abox%Y1
-          else if (e == 2) then
-             ex1 = abox%X1; ey1 = abox%Y2; ex2 = abox%X2; ey2 = abox%Y2
-          else if (e == 3) then
-             ex1 = abox%X1; ey1 = abox%Y1; ex2 = abox%X1; ey2 = abox%Y2
-          else
-             ex1 = abox%X2; ey1 = abox%Y1; ex2 = abox%X2; ey2 = abox%Y2
-          end if
-          mx = (ex1 + ex2) / 2; my = (ey1 + ey2) / 2
-
-          call gpu_classify_point_B(ex1, ey1, TreeNodesB, NumNodesB, SortedBoxesB, NumBoxesB, RootIndexB, &
-               e1_in, e1_b, e1_out, OverflowFlag)
-          call gpu_classify_point_B(ex2, ey2, TreeNodesB, NumNodesB, SortedBoxesB, NumBoxesB, RootIndexB, &
-               e2_in, e2_b, e2_out, OverflowFlag)
-          call gpu_classify_point_B(mx, my, TreeNodesB, NumNodesB, SortedBoxesB, NumBoxesB, RootIndexB, &
-               em_in, em_b, em_out, OverflowFlag)
-
-          if (em_b) then
-             if (ey1 == ey2) then; px1 = mx; py1 = my + 1; px2 = mx; py2 = my - 1
-             else;                 px1 = mx + 1; py1 = my; px2 = mx - 1; py2 = my; end if
-             call gpu_classify_point_B(px1, py1, TreeNodesB, NumNodesB, SortedBoxesB, NumBoxesB, RootIndexB, &
-                  l_in, l_b, l_out, OverflowFlag)
-             call gpu_classify_point_B(px2, py2, TreeNodesB, NumNodesB, SortedBoxesB, NumBoxesB, RootIndexB, &
-                  r_in, r_b, r_out, OverflowFlag)
-             if ((l_in .or. l_b) .and. (r_in .or. r_b)) then; em_in = .true.; em_b = .false.; em_out = .false.; end if
-          end if
-          if (e1_b) then
-             if (ey1 == ey2) then; px1 = ex1; py1 = ey1 + 1; px2 = ex1; py2 = ey1 - 1
-             else;                 px1 = ex1 + 1; py1 = ey1; px2 = ex1 - 1; py2 = ey1; end if
-             call gpu_classify_point_B(px1, py1, TreeNodesB, NumNodesB, SortedBoxesB, NumBoxesB, RootIndexB, &
-                  l_in, l_b, l_out, OverflowFlag)
-             call gpu_classify_point_B(px2, py2, TreeNodesB, NumNodesB, SortedBoxesB, NumBoxesB, RootIndexB, &
-                  r_in, r_b, r_out, OverflowFlag)
-             if ((l_in .or. l_b) .and. (r_in .or. r_b)) then; e1_in = .true.; e1_b = .false.; e1_out = .false.; end if
-          end if
-          if (e2_b) then
-             if (ey1 == ey2) then; px1 = ex2; py1 = ey2 + 1; px2 = ex2; py2 = ey2 - 1
-             else;                 px1 = ex2 + 1; py1 = ey2; px2 = ex2 - 1; py2 = ey2; end if
-             call gpu_classify_point_B(px1, py1, TreeNodesB, NumNodesB, SortedBoxesB, NumBoxesB, RootIndexB, &
-                  l_in, l_b, l_out, OverflowFlag)
-             call gpu_classify_point_B(px2, py2, TreeNodesB, NumNodesB, SortedBoxesB, NumBoxesB, RootIndexB, &
-                  r_in, r_b, r_out, OverflowFlag)
-             if ((l_in .or. l_b) .and. (r_in .or. r_b)) then; e2_in = .true.; e2_b = .false.; e2_out = .false.; end if
-          end if
-
-          purely_inside  = em_in .and. .not. em_b .and. .not. em_out .and. &
-                           e1_in .and. .not. e1_out .and. e2_in .and. .not. e2_out
-          purely_outside = em_out .and. .not. em_in .and. .not. em_b .and. &
-                           e1_out .and. .not. e1_in .and. e2_out .and. .not. e2_in
-          coinc_in = .false.; coinc_out = .false.
-
-          if (.not. purely_outside .and. (TopoOp >= K_TOPO_COINCIDENT_INSIDE_EDGE)) then
-             found_coinc = .false.
-             ox1 = min(ex1, ex2); ox2 = max(ex1, ex2); oy1 = min(ey1, ey2); oy2 = max(ey1, ey2)
-             nmbr = TreeNodesB(RootIndexB)%Mbr
-             if (ox1 <= nmbr%X2 .and. ox2 >= nmbr%X1 .and. oy1 <= nmbr%Y2 .and. oy2 >= nmbr%Y1) then
-                StackPtr = 1_int32
-                Stack(1) = int(RootIndexB, kind=int32)
-                do while (StackPtr > 0_int32 .and. .not. found_coinc)
-                   CurrNode = int(Stack(StackPtr), kind=int64)
-                   StackPtr = StackPtr - 1_int32
-                   if (TreeNodesB(CurrNode)%IsLeaf) then
-                      do K = 0_int64, int(TreeNodesB(CurrNode)%NumChildren, kind=int64) - 1_int64
-                         J = TreeNodesB(CurrNode)%ChildStart + K
-                         if (J > NumBoxesB) exit
-                         ibox = SortedBoxesB(J)
-                         lci = .false.; lco = .false.
-                         if (ey1 == ey2) then
-                            if (ey1 == ibox%Y1 .and. max(ex1, ibox%X1) < min(ex2, ibox%X2)) then
-                               if (e == 1) then; lci = .true.; else if (e == 2) then; lco = .true.; end if
-                            end if
-                            if (ey1 == ibox%Y2 .and. max(ex1, ibox%X1) < min(ex2, ibox%X2)) then
-                               if (e == 2) then; lci = .true.; else if (e == 1) then; lco = .true.; end if
-                            end if
-                         else
-                            if (ex1 == ibox%X1 .and. max(ey1, ibox%Y1) < min(ey2, ibox%Y2)) then
-                               if (e == 3) then; lci = .true.; else if (e == 4) then; lco = .true.; end if
-                            end if
-                            if (ex1 == ibox%X2 .and. max(ey1, ibox%Y1) < min(ey2, ibox%Y2)) then
-                               if (e == 4) then; lci = .true.; else if (e == 3) then; lco = .true.; end if
-                            end if
-                         end if
-                         if (.not. (lci .or. lco)) cycle
-                         if (ey1 == ey2) then
-                            qx = (max(ex1, ibox%X1) + min(ex2, ibox%X2)) / 2
-                            if (ey1 == ibox%Y1) then; qy = ey1 - 1; else; qy = ey1 + 1; end if
-                         else
-                            qy = (max(ey1, ibox%Y1) + min(ey2, ibox%Y2)) / 2
-                            if (ex1 == ibox%X1) then; qx = ex1 - 1; else; qx = ex1 + 1; end if
-                         end if
-                         call gpu_classify_point_B(qx, qy, TreeNodesB, NumNodesB, SortedBoxesB, NumBoxesB, RootIndexB, &
-                              q_in, q_b, q_out, OverflowFlag)
-                         if (.not. q_out) cycle
-                         coinc_in = lci; coinc_out = lco
-                         found_coinc = .true.; exit
-                      end do
-                   else
-                      do K = 0_int64, int(TreeNodesB(CurrNode)%NumChildren, kind=int64) - 1_int64
-                         ChildIdx = TreeNodesB(CurrNode)%ChildStart + K
-                         nmbr = TreeNodesB(ChildIdx)%Mbr
-                         if (ox1 <= nmbr%X2 .and. ox2 >= nmbr%X1 .and. oy1 <= nmbr%Y2 .and. oy2 >= nmbr%Y1) then
-                            if (StackPtr < K_ESTACK) then
-                               StackPtr = StackPtr + 1_int32
-                               Stack(StackPtr) = int(ChildIdx, kind=int32)
-                            else
-                               !$omp atomic write
-                               OverflowFlag = 1_int32
-                               found_coinc = .true.; exit
-                            end if
-                         end if
-                      end do
-                   end if
-                end do
-             end if
-          end if
+          call classify_edge(BoxesA(I), e, TreeNodesB, NumNodesB, SortedBoxesB, NumBoxesB, RootIndexB, &
+               purely_inside, purely_outside, coinc_in, coinc_out, OverflowFlag)
 
           if (TopoOp == K_TOPO_INSIDE_EDGE) then
              select_it = purely_inside

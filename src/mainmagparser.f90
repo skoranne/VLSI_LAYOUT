@@ -164,5 +164,9 @@ program mag_parser
   !-----------------------------------------------------------------
   !  Normal program termination
   !-----------------------------------------------------------------
+  if (ctr_errors > 0) then
+     write (*, '(A,I0,A)') 'MAGPARSER: ', ctr_errors, ' error(s), see the ERROR lines above'
+     stop 1
+  end if
   stop
 end program mag_parser

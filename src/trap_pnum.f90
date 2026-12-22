@@ -28,11 +28,13 @@ module TrapPNumModule
   use TrapezoidModule
   use TrapOutCapiModule
   use CompactLayerModule, only: CompactSortPairs
+  use SlabPairsModule, only: sort_by_key
   implicit none
   private
 
   integer(int64), parameter :: KB = 1073741824_int64        ! 2**30
   integer(int64), parameter :: K31 = 2147483648_int64       ! 2**31
+  integer(int64), parameter :: K_CROWDED = 256              !< pieces in a grid cell: refine it
 
   !> PNUM result. lab(i) = ordinal (1..np) of piece i.
   type, public :: TrapPolys
@@ -147,6 +149,8 @@ contains
     allocate(pb(0:nt - 1))
     !$omp parallel default(shared)
     call contacts_worker(t, n, s, gx0, gy0, ncx, bx1, ukey, nu, cstart, rval, pb)
+    !$omp barrier
+    call crowded_worker(t, s, gy0, ncx, ukey, nu, cstart, rval, pb)
     !$omp end parallel
     deallocate(rkey, rval, ukey, cstart, bx1, bx2)
     P%t_contacts = omp_get_wtime() - t0; t0 = omp_get_wtime()
@@ -388,6 +392,7 @@ contains
     type(PairBuf) :: lb
     integer(int64) :: i, j, k, cy, cx1, cx2, cx, a, b, r
     integer :: tid
+    logical :: skipped
     tid = omp_get_thread_num()
     allocate(lb%a(4096), lb%b(4096)); lb%n = 0
     !$omp do schedule(dynamic, 4096)
@@ -401,16 +406,20 @@ contains
           cy = (r - gy0) / s
           cx1 = (side_x_floor(t(i)%l, int(t(i)%y1, int64), r) - gx0) / s
           cx2 = (side_x_ceil(t(i)%r, int(t(i)%y1, int64), r) - gx0) / s
+          skipped = .false.
           do cx = cx1, cx2
              a = find_cell(ukey, nu, cy*ncx + cx)
              if (a == 0) cycle
+             if (cstart(a + 1) - cstart(a) > K_CROWDED) then        ! left to crowded_worker
+                skipped = .true.; cycle
+             end if
              do b = cstart(a), cstart(a + 1) - 1
                 j = rval(b)
                 if (j == i) cycle
                 if (r < t(j)%y1 .or. r > t(j)%y2) cycle
                 ! report each contact once: in the first query cell holding j, and from the
                 ! lower-indexed piece when the row is a bottom/top row of both
-                if (max(cx1, (bx1(j) - gx0) / s) /= cx) cycle
+                if (max(cx1, (bx1(j) - gx0) / s) /= cx .and. .not. skipped) cycle
                 if ((r == t(j)%y1 .or. r == t(j)%y2) .and. j < i) cycle
                 if (traps_touch(t(i), t(j), r)) call pb_push(lb, i, j)
              end do
@@ -422,6 +431,158 @@ contains
     call move_alloc(lb%a, pb(tid)%a)
     call move_alloc(lb%b, pb(tid)%b)
   end subroutine contacts_worker
+
+  !> The contacts in the cells contacts_worker leaves out: cells with many pieces (a cluster in a
+  !> large layout). A contact may be listed twice, and a chain of contacts on one row by its links.
+  subroutine crowded_worker(t, s, gy0, ncx, ukey, nu, cstart, rval, pb)
+    type(Trapezoid), intent(in) :: t(:)
+    integer(int64), intent(in) :: s, gy0, ncx, nu, ukey(:), cstart(:)
+    integer(int32), intent(in) :: rval(:)
+    type(PairBuf), intent(inout) :: pb(0:)
+    integer(int64), allocatable :: list(:)
+    integer(int64) :: u, k, n, y0
+    !$omp do schedule(dynamic, 1)
+    do u = 1, nu
+       n = cstart(u + 1) - cstart(u)
+       if (n <= K_CROWDED) cycle
+       allocate(list(n))
+       do k = 1, n
+          list(k) = rval(cstart(u) + k - 1)
+       end do
+       y0 = gy0 + (ukey(u)/ncx)*s
+       call contacts_slab(t, list, n, y0 - 1, y0 + s - 1, pb(omp_get_thread_num()))
+       deallocate(list)
+    end do
+    !$omp end do
+  end subroutine crowded_worker
+
+  !> Contacts on the rows a+1 .. b between the pieces list(1:n). O(n log**2 n): the pieces that span
+  !> all these rows are ordered left to right (pieces are interior-disjoint) and only the others end
+  !> here, so their contacts with the spanning ones are found by binary search on their end rows. The
+  !> others go on to the two halves of the slab (compare SlabPairsModule).
+  recursive subroutine contacts_slab(t, list, n, a, b, pb)
+    type(Trapezoid), intent(in) :: t(:)
+    integer(int64), intent(in) :: list(:), n, a, b
+    type(PairBuf), intent(inout) :: pb
+    integer(int64), allocatable :: span(:), rest(:), sub(:), ends(:), dum(:)
+    integer(int64) :: ns, nr, ne, m, p, q, i, j, k, y, top
+    integer :: e
+    if (n < 2 .or. b <= a) return
+    if (n <= 24) then
+       do p = 1, n - 1
+          i = list(p)
+          do q = p + 1, n
+             j = list(q)
+             ya: do e = 1, 2                      ! a contact is on the top or the bottom common row
+                y = merge(max(t(i)%y1, t(j)%y1), min(t(i)%y2, t(j)%y2), e == 1)
+                if (y < max(t(i)%y1, t(j)%y1) .or. y > min(t(i)%y2, t(j)%y2)) cycle
+                if (traps_touch(t(i), t(j), y)) then
+                   call pb_push(pb, i, j); exit ya
+                end if
+             end do ya
+          end do
+       end do
+       return
+    end if
+    allocate(span(n), rest(n))
+    ns = 0; nr = 0
+    do k = 1, n
+       i = list(k)
+       if (t(i)%y1 <= a .and. t(i)%y2 > b) then
+          ns = ns + 1; span(ns) = i
+       else if (t(i)%y1 <= b .and. t(i)%y2 > a) then
+          nr = nr + 1; rest(nr) = i
+       end if
+    end do
+    call sort_pieces(t, span, ns, a + 1)
+    allocate(ends(2*nr), dum(2*nr))
+    ne = 0
+    do k = 1, nr
+       i = rest(k)
+       do e = 1, 2
+          y = merge(t(i)%y1, t(i)%y2, e == 1)
+          if (y <= a .or. y > b) cycle
+          ne = ne + 1; ends(ne) = y + KB; dum(ne) = 0
+          p = 0; q = ns                           ! span(1:p): right side left of i
+          do while (p < q)
+             m = (p + q + 1)/2
+             if (side_x_cmp(t(span(m))%r, int(t(span(m))%y1, int64), t(i)%l, int(t(i)%y1, int64), y) < 0) then
+                p = m
+             else
+                q = m - 1
+             end if
+          end do
+          do j = p + 1, ns
+             if (.not. traps_touch(t(i), t(span(j)), y)) exit
+             call pb_push(pb, i, span(j))
+          end do
+       end do
+    end do
+    deallocate(span)
+    if (nr < 2) return
+    if (b - a > 1) then
+       call sort_by_key(ends, dum, ne)
+       m = min(max(ends((ne + 1)/2) - KB, a + 1), b - 1)
+       allocate(sub(nr))
+       p = 0
+       do k = 1, nr
+          if (t(rest(k))%y1 <= m) then
+             p = p + 1; sub(p) = rest(k)
+          end if
+       end do
+       call contacts_slab(t, sub, p, a, m, pb)
+       p = 0
+       do k = 1, nr
+          if (t(rest(k))%y2 > m) then
+             p = p + 1; sub(p) = rest(k)
+          end if
+       end do
+       call contacts_slab(t, sub, p, m, b, pb)
+    else                                          ! one row, on which every piece has an end
+       call sort_pieces(t, rest, nr, b)
+       top = rest(1)                              ! the piece that reaches furthest right so far
+       do k = 2, nr
+          i = rest(k)
+          if (traps_touch(t(top), t(i), b)) call pb_push(pb, top, i)
+          if (side_x_cmp(t(i)%r, int(t(i)%y1, int64), t(top)%r, int(t(top)%y1, int64), b) > 0) top = i
+       end do
+    end if
+  end subroutine contacts_slab
+
+  !> Merge sort of the pieces s(1:n) by their left end on row y.
+  subroutine sort_pieces(t, s, n, y)
+    type(Trapezoid), intent(in) :: t(:)
+    integer(int64), intent(inout) :: s(:)
+    integer(int64), intent(in) :: n, y
+    integer(int64), allocatable :: w(:)
+    integer(int64) :: width, lo, mid, hi, i, j, k
+    logical :: right
+    if (n < 2) return
+    allocate(w(n))
+    width = 1
+    do while (width < n)
+       do lo = 1, n, 2*width
+          mid = min(lo + width - 1, n); hi = min(lo + 2*width - 1, n)
+          i = lo; j = mid + 1
+          do k = lo, hi
+             if (i > mid) then
+                right = .true.
+             else if (j > hi) then
+                right = .false.
+             else
+                right = side_x_cmp(t(s(i))%l, int(t(s(i))%y1, int64), t(s(j))%l, int(t(s(j))%y1, int64), y) > 0
+             end if
+             if (right) then
+                w(k) = s(j); j = j + 1
+             else
+                w(k) = s(i); i = i + 1
+             end if
+          end do
+       end do
+       s(1:n) = w(1:n)
+       width = 2*width
+    end do
+  end subroutine sort_pieces
 
   subroutine pb_push(p, a, b)
     type(PairBuf), intent(inout) :: p

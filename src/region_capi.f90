@@ -108,11 +108,18 @@ contains
     end if
     st = 0
     h = ldb_trapset_polys(r%n, r%t, st)
+    call report_anomalies('polygons', st(7))
     np = ldb_trapset_polys_count(h, nv)
     allocate(poff(np + 1), px(max(nv, 1_int64)), py(max(nv, 1_int64)))
     call ldb_trapset_polys_get(h, poff, px, py)
     call ldb_trapset_polys_free(h)
   end subroutine RegionPolys
+
+  subroutine report_anomalies(what, n)
+    character(len=*), intent(in) :: what
+    integer(int64), intent(in) :: n
+    if (n /= 0) write(*, '(3a,i0)') 'ERROR: region ', what, ': anomalies=', n
+  end subroutine report_anomalies
 
   !> oriented unbridged loops (outer CCW, holes CW) grouped per polygon (cached in r)
   subroutine RegionLoops(r)
@@ -131,6 +138,7 @@ contains
     call TrapPNum(r%t, r%n, P)
     st = 0
     h = ldb_trapset_loops(r%n, r%t, P%lab, P%np, st)
+    call report_anomalies('loops', st(7) + P%anomalies)
     r%nloop = ldb_trapset_polys_count(h, r%nvert)
     allocate(r%loff(r%nloop + 1), r%lx(max(r%nvert, 1_int64)), r%ly(max(r%nvert, 1_int64)))
     call ldb_trapset_polys_get(h, r%loff, r%lx, r%ly)
@@ -366,7 +374,11 @@ contains
     call c_f_pointer(r, rr)
     if (rr%n == 0) return
     call trap_area2(rr%t, rr%n, v, isint)
-    a2 = nint(i128_to_real64(v), int64)
+    if (v%hi == 0 .or. v%hi == 1) then           ! 0 .. 2**63 - 1: exact
+       a2 = v%hi*4611686018427387904_int64 + v%lo
+    else
+       a2 = huge(a2)                             ! does not fit
+    end if
   end function mpr_area2
 
   function mpr_ntraps(r) result(n) bind(c, name='mpr_ntraps')
