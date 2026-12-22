@@ -1,0 +1,48 @@
+model: EUV(TaBN/Ru/MoSi/LTEM) 50 keV, 100000 electrons (12.8 s); PSF sf 0.18 nm, ss 558 nm (eta_s 0.106), sl 6975 nm (eta_l 0.381); eta_BSE 0.173
+       kernels: short 601^2 at 10 nm, long 199^2 at 320 nm, resist blur 17.2 nm (beam 8.5 + acid 15), threshold 0.50
+rules: calibrated on synthetic gratings + L/line-end/T shapes in 50.2 s; corner factors b_cvx 0.15 b_ccv 0.20 b_le 0.20
+fog constant 0.0090 (eta_fog 0.030 x plate density 0.30); 624 electrons per 10 nm pixel at 100 uC/cm2
+
+surrogate data: 30 windows of 768 px (7.68 um), split by window: 20 train / 5 val / 5 test; tiles 128 px from the central 512 px
+  tiles: 320 train / 80 val / 80 test; label generation 170.1 s (iterative PEC)
+  U-Net 437461 parameters, 40 epochs in 1235 s; weighted log-dose rms: train 0.0557 val 0.0961 test 0.0578 (rules alone: test 0.0603)
+  test windows (held out), EPE rms of non-corner edges: iterative 0.025 nm, U-Net 0.599 nm, rules 0.680 nm (11116 samples)
+
+PEC comparison, 1024 px windows (10.24 um) at 10 nm, edges farther than 192 px from the window border; EPE > 0 = printed larger:
+  frame     method     EPE_mean  EPE_rms  EPE_max   CD_rms   corner    PVB5%    LER3s    slope  clamped    time_s
+  dense     none         -1.014    1.053     2.26    2.022    10.85     3.32     0.60   0.0151        0      0.00
+  dense     rules        -0.128    0.294     4.09    0.473     5.26     3.21     0.59   0.0156        0      0.52
+  dense     iterative    -0.000    0.043     0.87    0.066     4.02     3.20     0.59   0.0157       35      3.06
+  dense     unet          0.108    0.284     3.82    0.464     5.16     3.18     0.59   0.0158        0      1.66
+  edge      none         -9.062    9.065    10.66   18.093    13.18     3.91     0.89   0.0128        0      0.00
+  edge      rules        -0.243    0.517     4.21    1.001     5.54     2.47     0.52   0.0203        0      0.48
+  edge      iterative     0.001    0.018     0.27    0.033     5.84     2.45     0.52   0.0205      400     13.78
+  edge      unet         -0.042    0.453     3.98    0.870     5.40     2.45     0.52   0.0204        0      1.91
+  isolated  none         -9.122    9.125    10.70   18.214    13.21     3.91     0.89   0.0128        0      0.00
+  isolated  rules        -0.233    0.536     4.21    1.039     5.54     2.47     0.52   0.0203        0      0.75
+  isolated  iterative     0.001    0.019     0.27    0.036     5.84     2.44     0.52   0.0205      400     11.59
+  isolated  unet         -0.032    0.478     3.98    0.921     5.40     2.45     0.52   0.0205        0      1.70
+  sparse    none         -1.983    2.015     3.12    3.726    12.75     3.32     0.57   0.0151        0      0.00
+  sparse    rules        -0.283    0.444     4.26    0.784     5.71     3.11     0.55   0.0161        0      0.54
+  sparse    iterative    -0.000    0.037     0.47    0.062     4.54     3.08     0.55   0.0163      293      7.39
+  sparse    unet         -0.051    0.342     4.00    0.574     5.56     3.08     0.55   0.0163        0      1.85
+
+  all frames (sample-weighted rms over the four frames):
+    none       EPE rms 4.673 nm  EPE max 10.70 nm  CD rms (frame mean) 13.010 nm  PVB 3.62 nm  runtime 0.00 s
+    rules      EPE rms 0.403 nm  EPE max 4.26 nm  CD rms (frame mean) 0.854 nm  PVB 2.82 nm  runtime 2.29 s
+    iterative  EPE rms 0.037 nm  EPE max 0.87 nm  CD rms (frame mean) 0.051 nm  PVB 2.79 nm  runtime 35.82 s
+    unet       EPE rms 0.351 nm  EPE max 4.00 nm  CD rms (frame mean) 0.733 nm  PVB 2.79 nm  runtime 7.11 s
+    U-Net runtime 5.0x faster than the iterative MC-table correction (training 1235 s once, labels 170 s)
+
+independent check: direct-transport MC of the corrected dose maps (2 electrons / pixel, beam blur at launch, acid blur after;
+  context beyond the window from the long-range model).  dEPE = EPE(MC) - EPE(model) per edge sample; noise floor from two MC seeds.
+  dense   none       MC EPE mean -1.313 rms 3.938 nm | model rms 1.053 | dEPE mean -0.299 rms 3.686 (noise 2.570, excess 2.643) nm  [112 s]
+  dense   rules      MC EPE mean -0.382 rms 3.676 nm | model rms 0.294 | dEPE mean -0.254 rms 3.648 (noise 2.570, excess 2.590) nm  [163 s]
+  dense   iterative  MC EPE mean -0.247 rms 3.649 nm | model rms 0.043 | dEPE mean -0.247 rms 3.650 (noise 2.570, excess 2.592) nm  [92 s]
+  dense   unet       MC EPE mean -0.134 rms 3.654 nm | model rms 0.284 | dEPE mean -0.242 rms 3.641 (noise 2.570, excess 2.580) nm  [81 s]
+  sparse  none       MC EPE mean -1.497 rms 3.662 nm | model rms 2.015 | dEPE mean +0.486 rms 3.477 (noise 2.500, excess 2.417) nm  [74 s]
+  sparse  rules      MC EPE mean +0.275 rms 3.399 nm | model rms 0.444 | dEPE mean +0.558 rms 3.439 (noise 2.500, excess 2.361) nm  [75 s]
+  sparse  iterative  MC EPE mean +0.577 rms 3.451 nm | model rms 0.037 | dEPE mean +0.577 rms 3.452 (noise 2.500, excess 2.380) nm  [79 s]
+  sparse  unet       MC EPE mean +0.517 rms 3.423 nm | model rms 0.342 | dEPE mean +0.568 rms 3.436 (noise 2.500, excess 2.357) nm  [94 s]
+
+run_pec runtime 2525 s

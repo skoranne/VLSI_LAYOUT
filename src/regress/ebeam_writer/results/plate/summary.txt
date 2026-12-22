@@ -1,0 +1,66 @@
+design: 7302289 disjoint met1 rectangles, die 2500.6 x 2502.4 um (wafer) = 10.00 x 10.01 mm at 4x
+die maps: 3908 x 3910 bins of 2.56 um, mean density 0.3438, vertical edge 4.464 m, rects 7302289
+plate: 6025 (152.4 mm, 6.35 mm thick), quality area 132 x 104 mm; 12 x 10 = 120 dies (scribe 0.32 mm), array 123.55 x 102.98 mm
+plate maps: 489^2 at 20.48 um (one die), 1861^2 frames of 81.92 um, 117^2 at 1.31 mm; plate mean density in the QA 0.3011
+  density 2.56 um (die)   : max 0.773  p99 0.758  p50(nonzero) 0.375  std(nonzero) 0.201
+  density 20.48 um (die)  : max 0.494  p99 0.452  p50(nonzero) 0.350  std(nonzero) 0.060
+  density 81.92 um frame  : max 0.422  p99 0.391  p50(nonzero) 0.349  std(nonzero) 0.053
+  density 1.31 mm         : max 0.360  p99 0.357  p50(nonzero) 0.347  std(nonzero) 0.062
+
+machines (hypothetical; presets in machine.jl):
+  preset              keV    beams   cols field_um    I_uA  v_mm/s     limit     Gbps Gbps_max       t_h      tQ_h   frames TB/plate
+  MBMW-50kV-262k       50   262144     16    81.92   1.000   3.500     stage     11.5    120.0      2.51     0.072  2047240    137.3
+  MBMW-50kV-590k       50   589824     16   122.88   1.000   3.500     stage     17.2    300.0      1.68     0.072   910525    137.3
+  MAPPER-5kV-13k        5    13260      1 26520.00 148.512  11.667   current  25257.1  46410.0      0.01     0.002       20    140.1
+  MAPPER-5kV-65k        5    65000      1 130000.00 145.600   2.333   current  24761.9 227500.0      0.02     0.002        2    140.1
+  pattern share of the quality area 0.3009, nominal charge 4.131 mC (MBMW dose)
+
+frames (MBMW-50kV-262k): 1612 x 1270 = 2047240 frames of 81.92 um, 16 columns (pitch 37.72 mm); each frame assigned to exactly one column: true
+  per frame: 6.71e+07 pixels, raw 5.37e+08 bit (4 bit x 2 passes), frame time 46.8 ms, raw rate 11.5 Gb/s per column
+  run-length coded: mean 2.18e+06 bit/frame (x246 compression), max 4.17e+06 bit/frame -> peak 0.09 Gb/s
+  blanking: beam-on fraction mean 0.301 max 0.422; on/off toggles per frame and pass mean 2.62e+04 max 5.39e+04 (vertical edge length / pixel)
+
+representative frames (mask level, die origin):
+  dense     frame (2785.3, 1966.1) um  density 0.4166  window (2860.80, 1998.72) um
+  edge      frame (9961.5, 6062.1) um  density 0.0311  window (9999.28, 6099.84) um
+  isolated  frame (9994.2, 1392.6) um  density 0.0010  window (9994.24, 1417.32) um
+  sparse    frame (9912.3, 9584.6) um  density 0.1745  window (9912.32, 9625.60) um
+
+VSB comparison (db_multibeam_writer fracture=circle: vsb_rect_shots of the 10 nm bitmap, frame in 2x2 quadrants):
+  dense     VSB shots      691 (slabs      657)  VSB write 0.000 s/frame  multibeam frame 0.047 s (pattern independent)
+  edge      VSB shots       46 (slabs       45)  VSB write 0.000 s/frame  multibeam frame 0.047 s (pattern independent)
+  isolated  VSB shots        6 (slabs        6)  VSB write 0.000 s/frame  multibeam frame 0.047 s (pattern independent)
+  sparse    VSB shots      181 (slabs      174)  VSB write 0.000 s/frame  multibeam frame 0.047 s (pattern independent)
+  plate: 8.76e+08 union slabs; 2.97e+09 shots with a 2 um maximum shot x 1.029 (writer shots/slab) = 3.05e+09 VSB shots
+  VSB time 0.15 h per pass (50 ns settle + 125 ns exposure per shot: 800 A/cm2, 100 uC/cm2), 0.30 h at 2 passes; shot-rate only (no stage, subfield or calibration overhead)
+  multibeam MBMW-50kV-262k plate: 2.51 h on 16 columns (40.1 h on one column), independent of the shot count; VSB breaks even at 5.2e+10 shots (16 columns) / 8.3e+11 shots (one column)
+column fog MBMW-50kV-262k: eta_fog 0.030 sigma 5.0 mm -> fog exposure (fraction of a large pad) mean 0.0089 max 0.0097, range over the QA 0.0075
+column fog MAPPER-5kV-13k: eta_fog 0.020 sigma 0.5 mm -> fog exposure (fraction of a large pad) mean 0.0063 max 0.0072, range over the QA 0.0069
+
+thermal:
+  MBMW-50kV-262k  LTEM (ULE-type)  I(100%) 143.4 nA  P_abs 6.30 mW (eta_E 0.121)  dT max 26.54 K  field mean 21.80 K  in-field placement range 0.041 nm
+      diffusion length: pixel dwell 3 um, frame dwell 269 um, 0.1 s 556 um, 10 s 5.56 mm, 1 h 105.5 mm
+  MBMW-50kV-262k  fused silica     I(100%) 143.4 nA  P_abs 6.61 mW (eta_E 0.078)  dT max 26.00 K  field mean 21.38 K  in-field placement range 0.681 nm
+      diffusion length: pixel dwell 3.1 um, frame dwell 282 um, 0.1 s 582 um, 10 s 5.82 mm, 1 h 110.5 mm
+  MAPPER-5kV-13k  LTEM (ULE-type)  I(100%) 92820.0 nA  P_abs 293.92 mW (eta_E 0.367)  dT max 0.78 K  field mean 0.51 K  in-field placement range 0.044 nm
+      diffusion length: pixel dwell 0.96 um, frame dwell 2651 um, 0.1 s 556 um, 10 s 5.56 mm, 1 h 105.5 mm
+  MAPPER-5kV-13k  fused silica     I(100%) 92820.0 nA  P_abs 384.78 mW (eta_E 0.171)  dT max 1.01 K  field mean 0.67 K  in-field placement range 1.008 nm
+      diffusion length: pixel dwell 1 um, frame dwell 2776 um, 0.1 s 582 um, 10 s 5.82 mm, 1 h 110.5 mm
+  resist heating: assumed sensitivity 0.3 %/K -> dCD/dT = 0.29 nm/K (dose latitude 0.95 nm/% CD)
+  field-mean dT at the densest frame (density 0.422): 9.21 K (absolute shift 2.62 nm, absorbed by the dose-to-size calibration); frame-to-frame (p99 0.391 vs mean) 0.32 nm
+  plate transient ltem   (16 columns, 2.50 h, dx 1 mm, dt 0.26 s): energy in 181.2 J, radiated 161.8 J, stored 19.4 J; dT at the writing point mean 0.1068 max 0.2067 K; final max 0.1478 K
+      placement at write time: raw 3s 0.170 nm; after translation+rotation+magnification 3s 0.048 nm; after affine 0.048 nm (4802 samples, 44 s)
+      crosstalk at column 7: own heating 0.0535 K mean; the other 15 columns add 0.0745 K mean / 0.0989 K max (global plate heating; direct neighbour field at one pitch, steady point source: 0.0064 K)
+  plate transient quartz (16 columns, 2.50 h, dx 1 mm, dt 0.24 s): energy in 190.1 J, radiated 170.6 J, stored 19.5 J; dT at the writing point mean 0.1163 max 0.2091 K; final max 0.1551 K
+      placement at write time: raw 3s 2.968 nm; after translation+rotation+magnification 3s 0.833 nm; after affine 0.833 nm (4779 samples, 38 s)
+  frame dT (field mean, LTEM, MBMW-50kV-262k): mean 7.28 K  p99 8.34 K  max 8.86 K; calibration reference (median of patterned frames) 7.61 K
+  CD error from heating about the reference, no correction: rms 0.230 nm, p99 1.208 nm, hottest frame +0.357 nm, coldest patterned frame -1.886 nm
+  with a predictive per-frame dose correction (dT known from the frame density map; 80 % effective assumed): p99 0.242 nm, max 0.377 nm
+  throttle, nominal, no dose correction                                   : dT_lim 9.37 K, frames throttled 0 of 1843940, extra write time shared-stage 0.0 % / disable-and-revisit 0.0 %; max |CD error| before throttling 1.89 nm, frames too cold to fix by throttling 57060
+  throttle, nominal, 80 % dose correction                                 : dT_lim 16.38 K, frames throttled 0 of 1843940, extra write time shared-stage 0.0 % / disable-and-revisit 0.0 %; max |CD error| before throttling 0.38 nm, frames too cold to fix by throttling 0
+  throttle, stage at the current limit (x4.36 power), 80 % correction     : dT_lim 41.95 K, frames throttled 0 of 1843940, extra write time shared-stage 0.0 % / disable-and-revisit 0.0 %; max |CD error| before throttling 1.64 nm, frames too cold to fix by throttling 50460
+  throttle, same, band-limited (reference set by the coldest patterned frame): dT_lim 21.88 K, frames throttled 1745868 of 1843940, extra write time shared-stage 61.4 % / disable-and-revisit 139.8 %; max |CD error| before throttling 1.64 nm, frames too cold to fix by throttling 0
+  with the 80 % correction a throttle is needed only when (dT_frame - dT_ref) > 8.8 K: at the nominal 143 nA per 100 % density that is a frame density > 0.75 (the densest frame is 0.42); at this pattern it is a delivered column current > 1003 nA per 100 % density (x7.0, i.e. stage > 24.5 mm/s at 2 passes; column maximum 1000 nA)
+  placement: in-field thermal distortion 0.041 nm (LTEM) / 0.681 nm (fused silica) per 100 % density at 143 nA; fused silica reaches 1 nm at 211 nA
+
+run_plate runtime 252.0 s

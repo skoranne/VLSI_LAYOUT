@@ -89,9 +89,14 @@ function main()
             T = readtsv(p)
             f = Figure(size = (1300, 360))
             for (k, (meth, lab)) in enumerate((("rules", "(a) rules"), ("iterative", "(b) iterative MC"), ("unet", "(c) U-Net")))
-                D = readtsv(joinpath(Q, "dose_$(fr)_$(meth)_crop256.tsv"))
-                D[T .<= 0] .= NaN
-                ax = Axis(f[1, k], title = "$lab dose, $fr frame", aspect = DataAspect()); hidedecorations!(ax)
+                fl = joinpath(R, "large", "dose_$(fr)_$(meth).f32")
+                if isfile(fl)      # full 1024^2 window (dose x coverage): show the 640 px inside the guard
+                    W = reshape(reinterpret(Float32, read(fl)), 1024, 1024)
+                    D = Float64.(W[193:832, 193:832]); D[D .<= 0] .= NaN
+                else
+                    D = readtsv(joinpath(Q, "dose_$(fr)_$(meth)_crop256.tsv")); D[T .<= 0] .= NaN
+                end
+                ax = Axis(f[1, k], title = "$lab dose, $fr frame (6.4 µm)", aspect = DataAspect()); hidedecorations!(ax)
                 hm = heatmap!(ax, D; colormap = SEQ, colorrange = (0.4, 1.6), nan_color = SURF)
                 k == 3 && Colorbar(f[1, 4], hm, label = "relative dose")
             end
