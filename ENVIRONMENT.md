@@ -53,7 +53,9 @@ Large DEFs (tiled_35m: 35.7M components, 35.6M nets, 7.2 GB of text, 678 MB gz):
 - MAGPARSER loads that lake in under a minute and runs eight Booleans on the two 35M-box wire
   layers in 83 s, 15 GB peak: `decl design lk = lake.oas`, layers `lk:L68_D20` (met1), `lk:L69_D20`
   (met2), `lk:L67_D20` (li1 rails). It flattens the design cell only (the file's `S_TOP_CELL`),
-  not the unplaced `<macro>$LEF` abstracts.
+  not the unplaced `<macro>$LEF` abstracts. The eight areas equal, to the last unit, a scanline
+  reference computed straight from the DEF text (2026-12-21), and KLayout on two slices; a
+  KLayout merge of the whole design stalls where the design stacks thousands of identical wires.
 - Without `--cells` the placed masters are empty, so the design is geometry-flat and the
   hierarchical operations fall back to the flat path by themselves (an `INFO` line says so).
 - Set `var netxcheck 0` before `CONNECT` on a lake of this size: the automatic property
