@@ -221,4 +221,5 @@ PSFs (EUV and Cr/quartz, checked against GEANT4 11.2.2), shot / beamlet / placem
 resist and plate heating with a thermal throttle verdict, in-column sensor feed-forward limits,
 and PEC by rules, iterative MC forward imaging and a U-Net surrogate.  `db_multibeam_writer` is
 not modified (byte identity checked by `src/regress/ebeam_writer/legacy/check_legacy_tools.sh`).
-See `src/regress/ebeam_writer/README.md`.
+Full write-up (design, physics, thermal verdict, sensors, PEC comparison, assumptions, how to run):
+[`VIRTUAL_WRITER.md`](VIRTUAL_WRITER.md). Code-level detail: `src/regress/ebeam_writer/README.md`.
