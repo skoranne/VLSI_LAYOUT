@@ -309,12 +309,40 @@ int main(int argc, char** argv) {
     // pins, the components without a location, and what the components and nets refer to; the
     // records themselves are visited again when they are written.  The output is byte-identical
     // to the in-memory conversion (DEF2OASIS_INMEM=1 forces that one).
+    // What the DEF holds, tallied as the records go by, so that a DEF which is not a routed design
+    // (no pin connections, layers never joined by a via, routing points instead of wires, fewer
+    // supply rails than rows) is called out before anybody trusts the geometry made from it.
+    struct Tally {
+        size_t nets = 0, special = 0, no_conn = 0, vias = 0;
+        struct LW { size_t wires = 0, zero = 0, rails = 0; long double len = 0; };
+        std::map<std::string, LW> reg, sp;
+        void net(const Net& n) {
+            if (n.special) ++special; else { ++nets; if (n.conns.empty()) ++no_conn; }
+            auto& M = n.special ? sp : reg;
+            for (auto& sg : n.segs) {
+                if (sg.geo == 3) { vias += sg.gpts.size(); continue; }
+                if (sg.geo) { ++M[sg.layer].wires; continue; }
+                bool have = false; int64_t lx = 0, ly = 0;
+                for (auto& e : sg.el) {
+                    if (e.k == EK::VIA) { ++vias; continue; }
+                    if (e.k == EK::RECT) continue;
+                    if (e.k == EK::POINT && have) {
+                        LW& w = M[sg.layer]; ++w.wires;
+                        if (e.x == lx && e.y == ly) ++w.zero;
+                        else { w.len += (long double)(std::llabs(e.x - lx) + std::llabs(e.y - ly)); if (e.y == ly) ++w.rails; }
+                    }
+                    lx = e.x; ly = e.y; have = true;
+                }
+            }
+        }
+    } tally;
     const bool stream = rewrite_def.empty() && !check_conn && !getenv("DEF2OASIS_INMEM");
     std::vector<std::string> macro_order;                 // component masters, in order of first use
     std::set<std::string> used_vias;
     std::vector<std::pair<size_t, Comp>> unplaced;        // streaming: components without a location
     if (!stream) {
         if (!parse_def(pos[0], cx.def, err)) { fprintf(stderr, "ERROR %s\n", err.c_str()); return 2; }
+        for (auto& n : cx.def.nets) tally.net(n);
     } else {
         std::unordered_set<std::string> seen;
         DefScan sc;
@@ -324,6 +352,7 @@ int main(int argc, char** argv) {
         };
         sc.pin = [&](Pin& p, size_t) { cx.def.pins.push_back(std::move(p)); };
         sc.net = [&](Net& n, size_t) {
+            tally.net(n);
             for (auto& s : n.segs) { if (s.geo == 3) used_vias.insert(s.gvia); for (auto& e : s.el) if (e.k == EK::VIA) used_vias.insert(e.via); }
         };
         if (!scan_def(pos[0], cx.def, sc, err)) { fprintf(stderr, "ERROR %s\n", err.c_str()); return 2; }
@@ -349,6 +378,31 @@ int main(int argc, char** argv) {
     printf("DEF %s: design %s, units %" PRId64 ", %zu components, %zu pins, %zu nets; LEF: %zu layers, %zu vias, %zu macros (%.2fs)\n",
            pos[0].c_str(), cx.def.design.c_str(), cx.units, n_comps_all, cx.def.pins.size(), n_nets_all,
            cx.lef.layers.size(), cx.lef.vias.size(), cx.lef.macros.size(), t_parse - t0);
+    {   // ---- DEF content summary
+        size_t rows = 0;
+        for (auto& it : cx.def.items) if (it.kind == DefItem::STMT && it.text.compare(0, 4, "ROW ") == 0) ++rows;
+        const double upm = cx.units > 0 ? (double)cx.units : 1000.0;
+        printf("DEF content: %zu rows; %zu nets, %zu without pin connections; %zu vias\n", rows, tally.nets, tally.no_conn, tally.vias);
+        size_t reg_layers = 0, rails = 0;
+        for (auto& kv : tally.reg) {
+            if (kv.second.wires) ++reg_layers;
+            printf("  net wires on %-6s %zu (%zu of zero length), total %.1Lf um\n", kv.first.c_str(), kv.second.wires, kv.second.zero, kv.second.len / upm);
+        }
+        for (auto& kv : tally.sp) {
+            rails += kv.second.rails;
+            printf("  special-net wires on %-6s %zu (%zu horizontal), total %.1Lf um\n", kv.first.c_str(), kv.second.wires, kv.second.rails, kv.second.len / upm);
+        }
+        if (tally.nets && tally.no_conn * 10 >= tally.nets * 9)
+            cx.w(std::to_string(tally.no_conn) + " of " + std::to_string(tally.nets) + " nets have no pin connections: the wires are not tied to a netlist (CONNECT / netxcheck cannot confirm them)");
+        if (reg_layers >= 2 && tally.vias == 0)
+            cx.w("net wires on " + std::to_string(reg_layers) + " layers but no via in the DEF: the layers are not connected");
+        for (auto& kv : tally.reg)
+            if (kv.second.wires >= 100 && kv.second.zero * 2 >= kv.second.wires)
+                cx.w(std::to_string(kv.second.zero) + " of " + std::to_string(kv.second.wires) + " net wires on " + kv.first + " have zero length (routing points, not wires)");
+        if (rows >= 4 && tally.special && rails < rows)
+            cx.w("special nets hold " + std::to_string(rails) + " horizontal rail segments for " + std::to_string(rows) +
+                 " rows (a row-following supply needs " + std::to_string(rows + 1) + "), on " + std::to_string(tally.sp.size()) + " layer(s)");
+    }
     if (!rewrite_def.empty()) { if (!write_def(cx.def, rewrite_def, err)) { fprintf(stderr, "ERROR %s\n", err.c_str()); return 2; } }
     if (!rewrite_lef.empty())
         for (auto& f : cx.lef.files) if (!write_lef(f, rewrite_lef + "/" + basename_of(f.path), err)) { fprintf(stderr, "ERROR %s\n", err.c_str()); return 2; }

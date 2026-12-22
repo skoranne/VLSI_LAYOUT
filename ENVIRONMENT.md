@@ -61,6 +61,14 @@ Large DEFs (tiled_35m: 35.7M components, 35.6M nets, 7.2 GB of text, 678 MB gz):
 - Set `var netxcheck 0` before `CONNECT` on a lake of this size: the automatic property
   cross-check (and `db_netxcheck`, `db_oasis2def`) reads every property and needs about 9 GB per
   million components + nets. Check those on a slice of the DEF.
+- `db_def2oasis` prints a `DEF content:` summary and warns when the DEF is not a routed design.
+  `tiled_35m_60util_wxw_monolithic_filled.def.gz` is such a proxy (2026-12-21): none of its
+  35,644,130 nets has a pin connection; every net is one horizontal met1 wire plus a met2 piece,
+  35,600,773 of which have zero length; there is no via; the supply is 2 x 1,030 li1 stripes
+  0.48 um wide at 27.2 um pitch for 10,295 rows (a row-following supply needs 10,296 met1 rails,
+  and `sky130hd.pdn.tcl` adds met4 / met5 straps with via stacks). The routes come from
+  `bsc_julia/scripts/wxw_partition_route.py` (neighbouring cells joined, no vias written); the
+  lake reproduces the DEF exactly.
 - Lakes written before schema 3 (db_def2oasis 2.0) lose zero-length wires `( x y ) ( x y )` and
   are rejected by KLayout ("Invalid point list: length is zero"): convert again.
 
