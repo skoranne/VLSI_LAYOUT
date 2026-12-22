@@ -524,6 +524,99 @@ macro definition. Avoid the characters \texttt{\textasciigrave} and \texttt{\tex
 and lower-case m4 built-in names (\texttt{len}, \texttt{index}, \texttt{eval}, \texttt{substr},
 \dots) in ordinary CTR text.
 
+\subsection{The macro library \texttt{ctr\_macros.m4}}\label{sec:ug-m4-lib}
+
+\texttt{src/\allowbreak{}ctr\_\allowbreak{}macros.m4} shortens control files and annotates the output. Include it by name
+with \texttt{M4PATH} set to the \texttt{src} directory (GNU m4 searches it), or by path:
+
+\begin{lstlisting}[style=ctrstyle]
+include(`ctr_macros.m4')dnl
+PROGRAM(drc_demo, ./)
+INPUT(d1, INV.mag)
+WORK(t1)
+RULE_WIDTH(m1_w, d1:metal1, 0.020)
+RULE_SPACE(m1_s, d1:metal1, 0.030)
+RULE_AREA(m1_a, d1:metal1, 0.003, `metal 1 area, minimum 0.003')
+RULES_REPORT()
+RULES_OUT(./viol_, 1000)
+SELECT(t1:sel, d1:metal1, INTERACT, d1:ndiff)
+OUT_NOTED(t1:sel, ./sel.oas, 68, 20, `metal 1 over n diffusion')
+FINISH()
+\end{lstlisting}
+
+A macro expands only when its name is followed by \texttt{(}; the bare word is left alone. No
+macro has the name of a CTR keyword, operator or FASCL function. Layers are written
+\texttt{\textit{db}:\textit{layer}}. Macros that need intermediate layers
+(\texttt{\textit{work}:ctr\_tmp\textit{N}}) and the \texttt{RULE\_*} macros use the database of the
+last \texttt{WORK(\textit{db})} (default \texttt{t1}). Text arguments are given without double
+quotes, and in m4 quotes when they hold a comma. \texttt{CTR\_DBU} (default 1000) is the number of
+database units per micron used by the \texttt{*\_UM} properties; redefine it after the include
+for another unit.
+
+\begin{center}
+\small
+\begin{longtable}{@{}>{\raggedright\arraybackslash}p{6.4cm}>{\raggedright\arraybackslash}p{8.4cm}@{}}
+\toprule
+\textbf{Macro} & \textbf{Expands to} \\
+\midrule
+\endhead
+\multicolumn{2}{@{}l}{\textit{Set-up and loops}} \\
+\texttt{PROGRAM(name [, temp\_folder])} & \texttt{program}, and \texttt{var temp\_folder} when given. \\
+\texttt{OPTIONS(name, value, \dots)} & One \texttt{var} line per pair. \\
+\texttt{INPUT(db, file [, tech])} & \texttt{decl design}, after \texttt{var tech} when given. \\
+\texttt{WORK(db)}, \texttt{MEMORY(db)} & \texttt{decl memory} and \texttt{exec init db:nothing}; \texttt{WORK} also selects the work database. \\
+\texttt{FINISH()} & \texttt{flush} and \texttt{end}. \\
+\texttt{ENV(NAME, default)} & The environment variable at expansion time, or the default. \\
+\texttt{FOREACH(`M', a, b, \dots)}, \texttt{FORPAIRS}, \texttt{FORTRIPLES} & \texttt{M(a)} \texttt{M(b)} \dots; by pairs; by triples. \\
+\texttt{LAYERS\_INIT(db, l1, \dots)}, \texttt{LAYERS\_COPY(dst, src, l1, \dots)} & \texttt{exec init} / \texttt{COPY} per layer. \\
+\multicolumn{2}{@{}l}{\textit{Layer algebra (one statement unless noted)}} \\
+\texttt{UNION}, \texttt{INTERSECT}, \texttt{SUBTRACT}, \texttt{SYMDIFF} \texttt{(dst, a, b)} & \texttt{+}, \texttt{*}, \texttt{@}, \texttt{\^{}}. \\
+\texttt{UNION\_ALL}, \texttt{INTERSECT\_ALL} \texttt{(dst, a, b, c, \dots)} & The $n$-ary forms, through intermediate layers. \\
+\texttt{DUP}, \texttt{HEAL}, \texttt{BOUNDS} \texttt{(dst, a)} & \texttt{COPY}, \texttt{MERGE}, \texttt{EXTENT}. \\
+\texttt{BLOAT}, \texttt{ERODE}, \texttt{RESIZE}, \texttt{CLOSE\_GAPS}, \texttt{OPEN\_NECKS} \texttt{(dst, a, d)} & \texttt{GROW}, \texttt{SHRINK}, \texttt{SIZE}, \texttt{OVERUNDER}, \texttt{UNDEROVER}. \\
+\texttt{SELECT(dst, a, SELECTOR, b)} & A topological selector. \\
+\texttt{FILTER(dst, a, PREDICATE, comparison)} & A polygon predicate, e.g.\ \texttt{FILTER(t1:big, d1:met1, AREA, > 0.5)}. \\
+\texttt{RING\_OUT}, \texttt{RING\_IN} \texttt{(dst, a, d)} & The band of width $d$ outside / inside $a$ (2 statements). \\
+\texttt{DEVICE\_LAYERS(prefix, poly, diff)} & \texttt{prefix\_gate}, \texttt{prefix\_sd}, \texttt{prefix\_field} (3 statements). \\
+\multicolumn{2}{@{}l}{\textit{Self-checks and reports}} \\
+\texttt{CHECK\_EMPTY(a)}, \texttt{CHECK\_THIN(a, k)} & \texttt{ASSERT\_ZERO}, \texttt{ASSERT\_THIN}. \\
+\texttt{CHECK\_SAME(a, b)}, \texttt{CHECK\_INSIDE(a, b)}, \texttt{CHECK\_APART(a, b)} & $a\oplus b$, $a\setminus b$, $a\cap b$ into an intermediate layer, then \texttt{ASSERT\_ZERO}. \\
+\texttt{REPORT(a, b, \dots)}, \texttt{COUNTS(a, b, \dots)}, \texttt{PROPS\_CSV(a, file)} & \texttt{exec measure}, \texttt{exec count}, \texttt{exec propdump}. \\
+\multicolumn{2}{@{}l}{\textit{Annotation: per-polygon properties, written by \texttt{exec oasout} and \texttt{propdump}}} \\
+\texttt{NOTE(a, text [, NAME])} & String property \texttt{NOTE} (or \texttt{NAME}) with the same text on every polygon. \\
+\texttt{TAG(a, NAME, number)} & Numeric property with the same value on every polygon. \\
+\texttt{PROPS(a, N1, expr1, N2, expr2, \dots)} & One \texttt{PROPERTY} statement with any FASCL expressions. \\
+\texttt{PROP\_GEOMETRY(a)} & \texttt{A\_UM2}, \texttt{P\_UM}, \texttt{W\_UM}, \texttt{H\_UM}, \texttt{NVERT}. \\
+\texttt{PROP\_BBOX(a)}, \texttt{PROP\_ID(a)} & \texttt{X1 Y1 X2 Y2} (dbu); \texttt{PNUM}. \\
+\texttt{PROP\_NET(a)}, \texttt{PROP\_NETNAME(a)} & \texttt{NET} after \texttt{CONNECT}; \texttt{NET}, \texttt{NAME} after \texttt{exec defcheck}. \\
+\texttt{PROP\_LINE\_END(a)} & \texttt{LE\_DIR}, \texttt{LE\_W\_UM}, \texttt{LE\_L\_UM}. \\
+\texttt{CLASSIFY(a, NAME, expr, limit1, label1, \dots, label\_else)} & String property: the label of the first limit that \textit{expr} is under. \\
+\texttt{STAMP(a [, text])} & STRUCT property \texttt{STAMP}: user, host, date and git revision at expansion time, and the text. \\
+\multicolumn{2}{@{}l}{\textit{Output}} \\
+\texttt{OUT(a, file, L, D)} & \texttt{exec oasout} of one layer. \\
+\texttt{OUT\_DB(db, file, name1, L1, D1, \dots)} & The block form of \texttt{exec oasout} (every named layer must be non-empty). \\
+\texttt{OUT\_NOTED(a, file, L, D, text)} & \texttt{NOTE}, \texttt{PROP\_GEOMETRY}, \texttt{STAMP}, then \texttt{OUT}. \\
+\multicolumn{2}{@{}l}{\textit{Design rules: the violations go to \texttt{\textit{work}:\textit{name}}}} \\
+\texttt{RULE\_WIDTH(name, a, w [, text])} & $a$ minus its opening by $w/2$: parts narrower than $w$. \\
+\texttt{RULE\_SPACE(name, a, s [, text])} & The closing of $a$ by $s/2$ minus $a$: gaps and notches narrower than $s$. \\
+\texttt{RULE\_AREA(name, a, area [, text])} & Polygons with area under the value ($\mu$m$^2$). \\
+\texttt{RULE\_ENCLOSURE(name, inner, outer, e [, text])} & \textit{inner} grown by $e$, minus \textit{outer}. \\
+\texttt{RULE\_SEPARATION(name, a, b, s [, text])} & $a$ grown by $s$, intersected with $b$. \\
+\texttt{RULE\_NO\_OVERLAP(name, a, b [, text])}, \texttt{RULE\_COVERED(name, a, b [, text])} & $a\cap b$; $a\setminus b$. \\
+\texttt{RULE(name, src, text, limit, A op B \dots)} & Any one-statement check. \\
+\texttt{RULES\_REPORT()}, \texttt{RULES\_OUT(prefix, L0)}, \texttt{RULES\_CSV(prefix)}, \texttt{RULES\_CLEAN()} & For every rule so far: \texttt{exec measure}; \texttt{\textit{prefix}\textit{name}.oas} on layer $L0, L0{+}1, \dots$; \texttt{\textit{prefix}\textit{name}.csv}; \texttt{ASSERT\_ZERO}. \\
+\bottomrule
+\end{longtable}
+\end{center}
+
+Every \texttt{RULE\_*} macro also emits \texttt{exec count} and one \texttt{PROPERTY} statement that
+puts \texttt{RULE} (the name), \texttt{DESC} (the text), \texttt{SRC} (the checked layers),
+\texttt{LIMIT}, \texttt{A\_UM2} and the bounding box \texttt{X1 Y1 X2 Y2} on each violation polygon, so
+the OASIS and CSV files written by \texttt{RULES\_OUT} and \texttt{RULES\_CSV} describe themselves.
+The width and space checks are morphological (rectangular structuring element), so a corner-to-corner
+gap is measured along the axes. \texttt{src/\allowbreak{}regress/\allowbreak{}ctr\_m4/\allowbreak{}demo.ctr} uses most of the macros (41 lines
+for 89 lines of CTR); \texttt{run\_\allowbreak{}ctr\_\allowbreak{}m4\_\allowbreak{}regression.sh} there checks the expansion and a run.
+
 \section{The TRS optimizer}\label{sec:ug-trs}
 
 The term-rewriting optimizer (\texttt{src/\allowbreak{}trs\_\allowbreak{}optimizer.f90}) analyzes the CTR as a DAG of

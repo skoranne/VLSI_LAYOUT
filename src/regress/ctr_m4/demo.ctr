@@ -1,0 +1,41 @@
+# ctr_macros.m4 on INV.mag: layer algebra, self-checks, annotated rule checks, annotated output.
+# Bare words such as UNION, OUT and RULE are not expanded; only NAME( is.
+include(`ctr_macros.m4')dnl
+PROGRAM(ctr_m4_demo, ENV(CTR_M4_OUT, ./))
+OPTIONS(abort_on_assert_zero, 2, dag_gc, 0)
+INPUT(d1, INV.mag)
+WORK(t1)
+# --- algebra
+UNION(t1:pm, d1:poly, d1:metal1)
+UNION_ALL(t1:all, d1:poly, d1:ndiff, d1:pdiff, d1:metal1)
+DEVICE_LAYERS(t1:n, d1:poly, d1:ndiff)
+RING_OUT(t1:ring, d1:metal1, 0.05)
+FILTER(t1:big, d1:metal1, AREA, > 0.003)
+SELECT(t1:sel, d1:metal1, INTERACT, d1:ndiff)
+# --- identities that must hold
+CHECK_APART(t1:ring, d1:metal1)
+CHECK_INSIDE(d1:poly, t1:all)
+CHECK_INSIDE(t1:n_gate, d1:ndiff)
+CHECK_APART(t1:n_sd, t1:n_gate)
+# --- design rules: violations with RULE / DESC / SRC / LIMIT / area / bounding box on each polygon
+RULE_WIDTH(m1_w, d1:metal1, 0.020)
+RULE_SPACE(m1_s, d1:metal1, 0.030)
+RULE_AREA(m1_a, d1:metal1, 0.003, `metal 1 area, minimum 0.003')
+RULE_ENCLOSURE(nd_enc, d1:ndiff, d1:metal1, 0.003)
+RULE_NO_OVERLAP(np, d1:ndiff, d1:pdiff)
+RULE(gate_m1, d1:poly d1:ndiff d1:metal1, gate under metal 1, 0, t1:n_gate * d1:metal1)
+RULES_REPORT()
+RULES_OUT(ENV(CTR_M4_OUT, ./)viol_, 1000)
+RULES_CSV(ENV(CTR_M4_OUT, ./)viol_)
+# --- annotated output
+PROP_GEOMETRY(t1:sel)
+PROP_ID(t1:sel)
+CLASSIFY(t1:sel, SIZE_CLASS, AREA(id), 2000, small, 4000, medium, large)
+NOTE(t1:sel, `metal 1 over n diffusion, selected')
+TAG(t1:sel, STEP, 3)
+PROPS(t1:big, W, BBOX_WIDTH(id), TALL, IF(BBOX_HEIGHT(id) > BBOX_WIDTH(id), 1, 0))
+PROPS_CSV(t1:sel, ENV(CTR_M4_OUT, ./)sel.csv)
+OUT(t1:sel, ENV(CTR_M4_OUT, ./)sel.oas, 68, 20)
+OUT_DB(t1, ENV(CTR_M4_OUT, ./)work.oas, pm, 1, 0, big, 2, 0, ring, 3, 0)
+REPORT(t1:pm, t1:big)
+FINISH()
