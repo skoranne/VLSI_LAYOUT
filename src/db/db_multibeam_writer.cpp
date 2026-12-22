@@ -17,9 +17,20 @@
 //    out_layer with datatype = top 8 bits of the code (dose class); the CSV carries full codes.
 //  * Schedule: frame (field) major, then row, serpentine in meander mode; beam = row mod beams
 //    (a beam column spans `beams` rows of a stripe).  dwell per pass = Q / (I_beam * passes).
+//  * fracture=circle (opt-in; the default fracture=pixel path above is unchanged): CircleRule of
+//    Zhang et al., "Fracturing-aware Curvilinear ILT via Circular E-beam Mask Writer", DAC'24,
+//    doi:10.1145/3649329.3655926 (Algorithm 1) on the binarised coverage (>= 0.5): 8-connected
+//    regions -> Zhang-Suen skeleton -> DFS over the skeleton, a centre every m steps -> radius by
+//    cover rate |C n A|/|C|, taking the largest radius whose cover rate is >= I (circle_rule=paper:
+//    the first radius below I, as printed).  circles_in=file.csv writes a given shot list instead
+//    (e.g. CircleOpt from src/regress/ebeam_circle).  Output: CIRCLE records (datatype = dose class
+//    round(255 q)), a circles CSV, MRC (min radius, min space, necks), shot counts and write-time
+//    estimates for circles vs a VSB Manhattan fracture of the same bitmap.  Mirrors circle_rule in
+//    src/regress/ebeam_circle/CircleFrac.jl shot for shot (same neighbour order and tie rules).
 #include "layoutdb.h"
 #include "oasis_writer.hpp"
 #include <algorithm>
+#include <array>
 #include <climits>
 #include <cmath>
 #include <cstdint>
@@ -27,6 +38,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <map>
 #include <set>
 #include <string>
 #include <vector>
@@ -35,7 +47,10 @@ static void usage() {
     std::fprintf(stderr,
         "db_multibeam_writer in.oas|gds out.oas [layer=L[/D]] [pixel_nm=20] [field_um=200] [dac_bits=16]\n"
         "  [beams=256] [current_nA=1.0] [dwell_ns=100] [dose_uC_cm2=100] [sigma_short_nm=10] [fog_sigma_um=10]\n"
-        "  [eta=0.5] [passes=1] [iters=12] [tol=0.02] [mode=meander|raster] [out_layer=9000] [report=file]\n");
+        "  [eta=0.5] [passes=1] [iters=12] [tol=0.02] [mode=meander|raster] [out_layer=9000] [report=file]\n"
+        "  [fracture=pixel|circle] circle mode: [circle_m_nm=48] [circle_rmin_nm=16] [circle_rmax_nm=200]\n"
+        "  [circle_cover=0.9] [circle_rule=largest|paper] [circles_in=shots.csv] [mrc_space_nm=20] [mrc_neck_nm=20]\n"
+        "  [shot_settle_ns=50] [current_density_A_cm2=800] [target_tsv=bitmap.tsv]\n");
 }
 
 struct Cfg {
@@ -49,6 +64,10 @@ struct Cfg {
     double tol = 0.02;
     int beams = 256, dac_bits = 16, passes = 1, iters = 12, out_layer = 9000;
     std::string mode = "meander";
+    // fracture=circle (CircleRule); none of these are used by the default fracture=pixel path
+    std::string fracture = "pixel", circle_rule = "largest", circles_in, target_tsv;
+    double circle_m_nm = 48, circle_rmin_nm = 16, circle_rmax_nm = 200, circle_cover = 0.9;
+    double mrc_space_nm = 20, mrc_neck_nm = 20, shot_settle_ns = 50, current_density_A_cm2 = 800;
 };
 
 static bool parse_layer(const std::string& s, int32_t& l, int32_t& d) {   // L or L/D, nothing else
@@ -91,6 +110,18 @@ static bool parse_args(int argc, char** argv, Cfg& c) {
         else if (k == "out_layer") ok = inum(v, c.out_layer);
         else if (k == "mode") { c.mode = v; ok = (v == "meander" || v == "raster"); }
         else if (k == "report") c.report = v;
+        else if (k == "fracture") { c.fracture = v; ok = (v == "pixel" || v == "circle"); }
+        else if (k == "circle_rule") { c.circle_rule = v; ok = (v == "largest" || v == "paper"); }
+        else if (k == "circles_in") { c.circles_in = v; ok = !v.empty(); }
+        else if (k == "target_tsv") { c.target_tsv = v; ok = !v.empty(); }
+        else if (k == "circle_m_nm") ok = num(v, c.circle_m_nm) && c.circle_m_nm > 0;
+        else if (k == "circle_rmin_nm") ok = num(v, c.circle_rmin_nm) && c.circle_rmin_nm > 0;
+        else if (k == "circle_rmax_nm") ok = num(v, c.circle_rmax_nm) && c.circle_rmax_nm > 0;
+        else if (k == "circle_cover") ok = num(v, c.circle_cover) && c.circle_cover > 0 && c.circle_cover <= 1;
+        else if (k == "mrc_space_nm") ok = num(v, c.mrc_space_nm) && c.mrc_space_nm >= 0;
+        else if (k == "mrc_neck_nm") ok = num(v, c.mrc_neck_nm) && c.mrc_neck_nm >= 0;
+        else if (k == "shot_settle_ns") ok = num(v, c.shot_settle_ns) && c.shot_settle_ns >= 0;
+        else if (k == "current_density_A_cm2") ok = num(v, c.current_density_A_cm2) && c.current_density_A_cm2 > 0;
         else ok = false;
         if (!ok) { std::fprintf(stderr, "bad argument %s\n", a.c_str()); return false; }
     }
@@ -207,6 +238,336 @@ static void rasterize(const Poly& p, Grid& g, double ox, double oy, double px) {
 
 struct Shot { int64_t x, y, w, h; double dose; uint32_t q; int frame; int beam; int64_t row; };
 
+// ---- fracture=circle: CircleRule (Algorithm 1, Zhang et al. DAC'24) ------------------------------
+// Grid index k = j*nx + i (0-based); scans run j outer, i inner, which is the column-major order of
+// the Julia reference (CircleFrac.jl), so labels, skeleton start points and DFS order agree.
+static const int NB8[8][2] = { {1, 0}, {1, 1}, {0, 1}, {-1, 1}, {-1, 0}, {-1, -1}, {0, -1}, {1, -1} };
+struct CShot { double x, y, r, q; };     // circle rule: pixel units (0-based centres); output: dbu
+
+static int32_t label8(const std::vector<uint8_t>& A, int64_t nx, int64_t ny, std::vector<int32_t>& lab) {
+    lab.assign(A.size(), 0); int32_t n = 0; std::vector<int64_t> st;
+    for (int64_t j = 0; j < ny; j++) for (int64_t i = 0; i < nx; i++) {
+        size_t k0 = (size_t)(j * nx + i);
+        if (!A[k0] || lab[k0]) continue;
+        lab[k0] = ++n; st.push_back((int64_t)k0);
+        while (!st.empty()) {
+            int64_t c = st.back(); st.pop_back();
+            int64_t a = c % nx, b = c / nx;
+            for (const auto& d : NB8) {
+                int64_t u = a + d[0], v = b + d[1];
+                if (u < 0 || v < 0 || u >= nx || v >= ny) continue;
+                size_t k = (size_t)(v * nx + u);
+                if (A[k] && !lab[k]) { lab[k] = n; st.push_back((int64_t)k); }
+            }
+        }
+    }
+    return n;
+}
+
+// Zhang-Suen thinning; P2..P9 clockwise from north with y up (P2=(i,j+1), P4=(i+1,j), ...).
+static std::vector<uint8_t> zhang_suen(const std::vector<uint8_t>& A, int64_t sx, int64_t sy) {
+    const int64_t W = sx + 2, H = sy + 2;
+    std::vector<uint8_t> S((size_t)(W * H), 0);
+    for (int64_t j = 0; j < sy; j++) for (int64_t i = 0; i < sx; i++) S[(size_t)((j + 1) * W + i + 1)] = A[(size_t)(j * sx + i)];
+    auto at = [&](int64_t i, int64_t j) { return (int)S[(size_t)(j * W + i)]; };
+    std::vector<size_t> del;
+    for (;;) {
+        bool changed = false;
+        for (int step = 0; step < 2; step++) {
+            del.clear();
+            for (int64_t j = 1; j <= sy; j++) for (int64_t i = 1; i <= sx; i++) {
+                if (!at(i, j)) continue;
+                int p2 = at(i, j + 1), p3 = at(i + 1, j + 1), p4 = at(i + 1, j), p5 = at(i + 1, j - 1);
+                int p6 = at(i, j - 1), p7 = at(i - 1, j - 1), p8 = at(i - 1, j), p9 = at(i - 1, j + 1);
+                int B = p2 + p3 + p4 + p5 + p6 + p7 + p8 + p9;
+                if (B < 2 || B > 6) continue;
+                int seq[9] = { p2, p3, p4, p5, p6, p7, p8, p9, p2 }, tr = 0;
+                for (int k = 0; k < 8; k++) if (!seq[k] && seq[k + 1]) tr++;
+                if (tr != 1) continue;
+                if (step == 0) { if ((p2 && p4 && p6) || (p4 && p6 && p8)) continue; }
+                else { if ((p2 && p4 && p8) || (p2 && p6 && p8)) continue; }
+                del.push_back((size_t)(j * W + i));
+            }
+            for (size_t d : del) S[d] = 0;
+            if (!del.empty()) changed = true;
+        }
+        if (!changed) break;
+    }
+    std::vector<uint8_t> out((size_t)(sx * sy));
+    for (int64_t j = 0; j < sy; j++) for (int64_t i = 0; i < sx; i++) out[(size_t)(j * sx + i)] = S[(size_t)((j + 1) * W + i + 1)];
+    return out;
+}
+
+// |C(u,r) n A_id| / |C(u,r)|, lattice disc; pixels off the grid count in |C| only
+static double cover_rate(const std::vector<int32_t>& lab, int64_t nx, int64_t ny, int32_t id, int64_t ux, int64_t uy, int64_t r) {
+    int64_t tot = 0, in = 0;
+    for (int64_t b = -r; b <= r; b++) for (int64_t a = -r; a <= r; a++) {
+        if (a * a + b * b > r * r) continue;
+        tot++;
+        int64_t u = ux + a, v = uy + b;
+        if (u >= 0 && v >= 0 && u < nx && v < ny && lab[(size_t)(v * nx + u)] == id) in++;
+    }
+    return (double)in / (double)tot;
+}
+// Algorithm 1 lines 19-23; rule "largest": largest r of the leading run with cover >= I (rmax if none
+// fails, rmin if rmin already fails); rule "paper": the first r with cover < I, none if no r fails.
+static int64_t pick_radius(const std::vector<int32_t>& lab, int64_t nx, int64_t ny, int32_t id, int64_t ux, int64_t uy,
+                           int64_t rmin, int64_t rmax, double I, bool paper) {
+    for (int64_t r = rmin; r <= rmax; r++)
+        if (cover_rate(lab, nx, ny, id, ux, uy, r) < I) return paper ? r : std::max(rmin, r - 1);
+    return paper ? 0 : rmax;
+}
+
+static std::vector<CShot> circle_rule(const std::vector<uint8_t>& T, int64_t nx, int64_t ny, int64_t m, int64_t rmin,
+                                      int64_t rmax, double I, bool paper) {
+    std::vector<int32_t> lab; int32_t n = label8(T, nx, ny, lab);
+    std::vector<std::array<int64_t, 4>> bb((size_t)n, { INT64_MAX, INT64_MAX, -1, -1 });
+    for (int64_t j = 0; j < ny; j++) for (int64_t i = 0; i < nx; i++) {
+        int32_t id = lab[(size_t)(j * nx + i)]; if (!id) continue;
+        auto& b = bb[(size_t)id - 1];
+        b[0] = std::min(b[0], i); b[1] = std::min(b[1], j); b[2] = std::max(b[2], i); b[3] = std::max(b[3], j);
+    }
+    std::vector<CShot> out;
+    struct Item { int64_t a, b, c; };
+    std::vector<Item> st;
+    for (int32_t id = 1; id <= n; id++) {
+        const auto& b = bb[(size_t)id - 1];
+        const int64_t i0 = b[0], j0 = b[1], sx = b[2] - b[0] + 1, sy = b[3] - b[1] + 1;
+        std::vector<uint8_t> A((size_t)(sx * sy));
+        for (int64_t j = 0; j < sy; j++) for (int64_t i = 0; i < sx; i++) A[(size_t)(j * sx + i)] = lab[(size_t)((j + j0) * nx + i + i0)] == id;
+        std::vector<uint8_t> S = zhang_suen(A, sx, sy);
+        if (std::find(S.begin(), S.end(), 1) == S.end()) {      // thinned away: pixel nearest the centroid
+            double ci = 0, cj = 0; int64_t cnt = 0;
+            for (int64_t j = 0; j < sy; j++) for (int64_t i = 0; i < sx; i++) if (A[(size_t)(j * sx + i)]) { ci += (double)(i + 1); cj += (double)(j + 1); cnt++; }
+            ci /= (double)cnt; cj /= (double)cnt;
+            double best = 1e300; size_t bk = 0;
+            for (int64_t j = 0; j < sy; j++) for (int64_t i = 0; i < sx; i++) if (A[(size_t)(j * sx + i)]) {
+                double d = ((double)(i + 1) - ci) * ((double)(i + 1) - ci) + ((double)(j + 1) - cj) * ((double)(j + 1) - cj);
+                if (d < best) { best = d; bk = (size_t)(j * sx + i); }
+            }
+            S[bk] = 1;
+        }
+        std::vector<uint8_t> V(S.size(), 0);
+        for (;;) {
+            int64_t start = -1;
+            for (int64_t j = 0; j < sy && start < 0; j++) for (int64_t i = 0; i < sx; i++) {
+                if (!S[(size_t)(j * sx + i)] || V[(size_t)(j * sx + i)]) continue;
+                int deg = 0;
+                for (const auto& d : NB8) {
+                    int64_t u = i + d[0], v = j + d[1];
+                    if (u >= 0 && v >= 0 && u < sx && v < sy && S[(size_t)(v * sx + u)]) deg++;
+                }
+                if (deg <= 1) { start = j * sx + i; break; }
+            }
+            if (start < 0)
+                for (size_t k = 0; k < S.size(); k++) if (S[k] && !V[k]) { start = (int64_t)k; break; }
+            if (start < 0) break;
+            st.push_back({ start % sx, start / sx, 0 });
+            while (!st.empty()) {
+                Item it = st.back(); st.pop_back();
+                size_t k = (size_t)(it.b * sx + it.a);
+                if (V[k]) continue;
+                V[k] = 1;
+                for (const auto& d : NB8) {
+                    int64_t u = it.a + d[0], v = it.b + d[1];
+                    if (u >= 0 && v >= 0 && u < sx && v < sy && S[(size_t)(v * sx + u)] && !V[(size_t)(v * sx + u)]) st.push_back({ u, v, it.c + 1 });
+                }
+                if (it.c % m == 0) {
+                    int64_t gx = it.a + i0, gy = it.b + j0;
+                    int64_t r = pick_radius(lab, nx, ny, id, gx, gy, rmin, rmax, I, paper);
+                    if (r > 0) out.push_back({ (double)gx, (double)gy, (double)r, 1.0 });
+                }
+            }
+        }
+    }
+    return out;
+}
+
+// VSB Manhattan fracture count: maximal row runs merged with the identical run of the next row
+static uint64_t rect_fracture_count(const std::vector<uint8_t>& T, int64_t nx, int64_t ny, uint64_t& row_runs) {
+    std::map<std::pair<int64_t, int64_t>, int64_t> open;
+    uint64_t rects = 0; row_runs = 0;
+    for (int64_t j = 0; j <= ny; j++) {
+        std::set<std::pair<int64_t, int64_t>> runs;
+        if (j < ny) for (int64_t i = 0; i < nx;) {
+            if (T[(size_t)(j * nx + i)]) { int64_t a = i; while (i < nx && T[(size_t)(j * nx + i)]) i++; runs.insert({ a, i - 1 }); row_runs++; }
+            else i++;
+        }
+        for (auto it = open.begin(); it != open.end();) {
+            if (!runs.count(it->first)) { rects++; it = open.erase(it); } else ++it;
+        }
+        for (const auto& r : runs) open.emplace(r, j);
+    }
+    return rects;
+}
+
+struct MrcResult { uint64_t radius = 0, space = 0, neck = 0; double min_gap = 1e300, min_r = 1e300; };
+// nm.  Space: disjoint pair closer than `space`, unless other shots bridge the gap (5 points along the
+// gap segment all covered).  Neck (informational): overlapping non-nested pair with chord < `neck`,
+// unless other shots cover both points +/- neck/2 across the centre line at the chord.
+static MrcResult mrc_circles(const std::vector<CShot>& c, double rmin, double space, double neck) {
+    MrcResult m;
+    std::vector<size_t> o(c.size());
+    for (size_t k = 0; k < c.size(); k++) { o[k] = k; m.min_r = std::min(m.min_r, c[k].r); if (c[k].r < rmin - 1e-9) m.radius++; }
+    std::sort(o.begin(), o.end(), [&](size_t a, size_t b) { return c[a].x < c[b].x; });
+    std::vector<double> xs(o.size()); for (size_t k = 0; k < o.size(); k++) xs[k] = c[o[k]].x;
+    double rmax = 0; for (const auto& s : c) rmax = std::max(rmax, s.r);
+    auto covered = [&](double x, double y, size_t a, size_t b) {
+        for (size_t k = (size_t)(std::lower_bound(xs.begin(), xs.end(), x - rmax) - xs.begin()); k < xs.size() && xs[k] <= x + rmax; k++) {
+            size_t q = o[k]; if (q == a || q == b) continue;
+            if ((x - c[q].x) * (x - c[q].x) + (y - c[q].y) * (y - c[q].y) <= c[q].r * c[q].r + 1e-9) return true;
+        }
+        return false;
+    };
+    for (size_t a = 0; a < o.size(); a++) for (size_t b = a + 1; b < o.size(); b++) {
+        const size_t ia = o[a], ib = o[b];
+        const CShot &A = c[ia], &B = c[ib];
+        if (B.x - A.x > A.r + rmax + space) break;
+        double d = std::hypot(A.x - B.x, A.y - B.y), gap = d - A.r - B.r;
+        double ux = d > 0 ? (B.x - A.x) / d : 1.0, uy = d > 0 ? (B.y - A.y) / d : 0.0;
+        if (gap > 0) {
+            m.min_gap = std::min(m.min_gap, gap);
+            if (gap < space) {
+                bool bridged = true;
+                for (double t : { 0.0, 0.25, 0.5, 0.75, 1.0 })
+                    if (!covered(A.x + (A.r + t * gap) * ux, A.y + (A.r + t * gap) * uy, ia, ib)) { bridged = false; break; }
+                if (!bridged) m.space++;
+            }
+        } else if (d > std::fabs(A.r - B.r)) {
+            double x = (d * d + A.r * A.r - B.r * B.r) / (2 * d);
+            if (2 * std::sqrt(std::max(0.0, A.r * A.r - x * x)) < neck) {
+                double cx = A.x + x * ux, cy = A.y + x * uy, h = neck / 2;
+                if (!(covered(cx - h * uy, cy + h * ux, ia, ib) && covered(cx + h * uy, cy - h * ux, ia, ib))) m.neck++;
+            }
+        }
+    }
+    return m;
+}
+
+static bool read_circles_csv(const std::string& path, std::vector<CShot>& out) {   // id,x_nm,y_nm,r_nm[,dose_rel]
+    std::ifstream in(path); if (!in) return false;
+    std::string line;
+    while (std::getline(in, line)) {
+        if (line.empty() || line[0] == '#') continue;
+        double v[5] = { 0, 0, 0, 0, 1.0 }; int nf = 0; size_t p = 0;
+        bool numeric = true;
+        while (nf < 5 && p <= line.size()) {
+            size_t e = line.find(',', p); if (e == std::string::npos) e = line.size();
+            std::string f = line.substr(p, e - p);
+            if (!num(f, v[nf])) { numeric = false; break; }
+            nf++; p = e + 1;
+        }
+        if (!numeric) { if (nf == 0) continue; return false; }    // header line, or a malformed row
+        if (nf < 4 || !(v[3] > 0) || v[4] < 0) return false;
+        out.push_back({ v[1], v[2], v[3], v[4] });
+    }
+    return true;
+}
+
+static int run_circle_mode(const Cfg& cfg, const Collector& col, const Grid& P, double ox, double oy, double px,
+                           double dbu_nm, double dbu_per_um) {
+    const int64_t nx = P.nx, ny = P.ny;
+    std::vector<uint8_t> T((size_t)(nx * ny));
+    for (size_t k = 0; k < T.size(); k++) T[k] = P.v[k] >= 0.5;
+    const int64_t m = std::max<int64_t>(1, std::llround(cfg.circle_m_nm / cfg.pixel_nm));
+    const int64_t rmin = std::max<int64_t>(1, std::llround(cfg.circle_rmin_nm / cfg.pixel_nm));
+    const int64_t rmax = std::max<int64_t>(rmin, std::llround(cfg.circle_rmax_nm / cfg.pixel_nm));
+    if (!cfg.target_tsv.empty()) {    // binarised layer for CircleOpt (CircleFrac.read_target_tsv)
+        std::ofstream ot(cfg.target_tsv);
+        char hb[256];
+        std::snprintf(hb, sizeof hb, "# nx=%lld ny=%lld pixel_nm=%.6g ox_nm=%.6g oy_nm=%.6g\n", (long long)nx, (long long)ny,
+                      cfg.pixel_nm, ox * dbu_nm, oy * dbu_nm);
+        ot << hb;
+        for (int64_t j = 0; j < ny; j++) {
+            std::string row((size_t)(2 * nx - 1), ' ');
+            for (int64_t i = 0; i < nx; i++) row[(size_t)(2 * i)] = T[(size_t)(j * nx + i)] ? '1' : '0';
+            ot << row << "\n";
+        }
+        if (!ot) { std::fprintf(stderr, "cannot write target_tsv=%s\n", cfg.target_tsv.c_str()); return 2; }
+    }
+    std::vector<CShot> nm;     // shots in nm, absolute
+    std::string source;
+    if (!cfg.circles_in.empty()) {
+        if (!read_circles_csv(cfg.circles_in, nm)) { std::fprintf(stderr, "cannot read circles_in=%s\n", cfg.circles_in.c_str()); return 2; }
+        source = cfg.circles_in;
+    } else {
+        for (const auto& c : circle_rule(T, nx, ny, m, rmin, rmax, cfg.circle_cover, cfg.circle_rule == "paper"))
+            nm.push_back({ (ox + (c.x + 0.5) * px) * dbu_nm, (oy + (c.y + 0.5) * px) * dbu_nm, c.r * px * dbu_nm, 1.0 });
+        source = "circle_rule";
+    }
+    // union of the shots at pixel centres vs the binarised layer
+    std::vector<uint8_t> U(T.size(), 0);
+    for (const auto& c : nm) {
+        double cx = (c.x / dbu_nm - ox) / px - 0.5, cy = (c.y / dbu_nm - oy) / px - 0.5, r = c.r / dbu_nm / px;
+        for (int64_t j = std::max<int64_t>(0, (int64_t)std::floor(cy - r)); j <= std::min<int64_t>(ny - 1, (int64_t)std::ceil(cy + r)); j++)
+            for (int64_t i = std::max<int64_t>(0, (int64_t)std::floor(cx - r)); i <= std::min<int64_t>(nx - 1, (int64_t)std::ceil(cx + r)); i++)
+                if ((i - cx) * (i - cx) + (j - cy) * (j - cy) <= r * r) U[(size_t)(j * nx + i)] = 1;
+    }
+    uint64_t tpx = 0, upx = 0, xpx = 0;
+    for (size_t k = 0; k < T.size(); k++) { tpx += T[k]; upx += U[k]; xpx += T[k] != U[k]; }
+    uint64_t runs = 0, rects = rect_fracture_count(T, nx, ny, runs);
+    MrcResult mr = mrc_circles(nm, cfg.circle_rmin_nm, cfg.mrc_space_nm, cfg.mrc_neck_nm);
+    double qsum = 0; for (const auto& c : nm) qsum += c.q;
+    const double texp = cfg.base_dose_uC_cm2 / cfg.current_density_A_cm2 * 1e-6;    // s per shot at dose 1
+    const double t_circ = (double)nm.size() * cfg.shot_settle_ns * 1e-9 + qsum * texp;
+    const double t_vsb = (double)rects * (cfg.shot_settle_ns * 1e-9 + texp);
+    std::string csv = cfg.out + ".circles.csv";
+    {
+        std::ofstream oc(csv);
+        oc << "id,x_nm,y_nm,r_nm,dose_rel,x_dbu,y_dbu,r_dbu\n";
+        char buf[256];
+        for (size_t k = 0; k < nm.size(); k++) {
+            const auto& c = nm[k];
+            std::snprintf(buf, sizeof buf, "%zu,%.3f,%.3f,%.3f,%.6f,%lld,%lld,%lld\n", k, c.x, c.y, c.r, c.q,
+                          (long long)std::llround(c.x / dbu_nm), (long long)std::llround(c.y / dbu_nm), (long long)std::llround(c.r / dbu_nm));
+            oc << buf;
+        }
+    }
+    bool oas_ok;
+    {
+        oasis_writer::Writer w; oasis_writer::Options wo; wo.unit = dbu_per_um;
+        oas_ok = w.open(cfg.out, wo);
+        if (oas_ok) {
+            w.begin_cell("MBW_CIRCLES");
+            for (const auto& c : nm)
+                w.circle((uint64_t)cfg.out_layer, (uint64_t)std::min(255L, std::lround(c.q * 255.0)),
+                         std::llround(c.x / dbu_nm), std::llround(c.y / dbu_nm), std::max<int64_t>(1, std::llround(c.r / dbu_nm)));
+            w.end_cell();
+            oas_ok = w.close();
+        }
+        if (!oas_ok) std::fprintf(stderr, "failed to write %s\n", cfg.out.c_str());
+    }
+    const bool mrc_ok = mr.radius == 0 && mr.space == 0;
+    const bool pass = oas_ok && mrc_ok && !nm.empty();
+    std::ofstream r(cfg.report);
+    r << "multibeam_writer_report\n";
+    r << "mode=circle\ninput=" << cfg.in << "\noutput=" << cfg.out << "\n";
+    r << "dbu_nm=" << dbu_nm << "\n";
+    r << "layer=" << (cfg.has_layer ? std::to_string(cfg.layer) + "/" + std::to_string(cfg.dtype) : std::string("(single)")) << "\n";
+    r << "bbox_dbu=" << col.xmin << "," << col.ymin << "," << col.xmax << "," << col.ymax << "\n";
+    r << "input_polygons=" << col.polys.size() << "\n";
+    r << "grid_nx=" << nx << " grid_ny=" << ny << " pixel_nm=" << cfg.pixel_nm << "\n";
+    r << "circle_source=" << source << " circle_rule=" << cfg.circle_rule << " m_px=" << m << " rmin_px=" << rmin
+      << " rmax_px=" << rmax << " cover=" << cfg.circle_cover << "\n";
+    r << "circles=" << nm.size() << " dose_sum=" << qsum << "\n";
+    r << "target_px=" << tpx << " union_px=" << upx << " xor_px=" << xpx << "\n";
+    r << "vsb_rect_shots=" << rects << " pixel_row_runs=" << runs << "\n";
+    r << "shot_settle_ns=" << cfg.shot_settle_ns << " current_density_A_cm2=" << cfg.current_density_A_cm2
+      << " dose_uC_cm2=" << cfg.base_dose_uC_cm2 << "\n";
+    r << "write_time_circle_s=" << t_circ << " write_time_vsb_s=" << t_vsb << "\n";
+    r << "mrc_rmin_nm=" << cfg.circle_rmin_nm << " mrc_space_nm=" << cfg.mrc_space_nm << " mrc_neck_nm=" << cfg.mrc_neck_nm << "\n";
+    r << "mrc_radius_viol=" << mr.radius << " mrc_space_viol=" << mr.space << " mrc_neck_viol=" << mr.neck
+      << " mrc_min_gap_nm=" << (mr.min_gap < 1e299 ? mr.min_gap : -1) << " mrc_min_r_nm=" << (mr.min_r < 1e299 ? mr.min_r : -1) << "\n";
+    r << "circles_csv=" << csv << "\n";
+    r << "pass=" << (pass ? "true" : "false") << "\n";
+    r.close();
+    std::printf("multibeam_writer: mode=circle in=%s out=%s circles=%zu vsb_rects=%llu xor_px=%llu mrc_space=%llu mrc_radius=%llu "
+                "t_circle_s=%.3g t_vsb_s=%.3g pass=%s report=%s\n", cfg.in.c_str(), cfg.out.c_str(), nm.size(),
+                (unsigned long long)rects, (unsigned long long)xpx, (unsigned long long)mr.space, (unsigned long long)mr.radius,
+                t_circ, t_vsb, pass ? "true" : "false", cfg.report.c_str());
+    return pass ? 0 : 1;
+}
+
 int main(int argc, char** argv) {
     Cfg cfg; if (!parse_args(argc, argv, cfg)) return 2;
     char errbuf[512] = { 0 };
@@ -238,6 +599,7 @@ int main(int argc, char** argv) {
     P.v.assign((size_t)(P.nx * P.ny), 0.0);
     for (const auto& p : col.polys) rasterize(p, P, ox, oy, px);
     for (auto& v : P.v) v = std::min(1.0, v);
+    if (cfg.fracture == "circle") return run_circle_mode(cfg, col, P, ox, oy, px, dbu_nm, dbu_per_um);
 
     // ---- proximity correction ----------------------------------------------------------------
     const double ss = cfg.sigma_short_nm / cfg.pixel_nm, sl = cfg.sigma_long_um * 1000.0 / cfg.pixel_nm;
