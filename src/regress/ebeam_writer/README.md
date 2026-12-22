@@ -63,7 +63,7 @@ julia --project=. make_plots.jl
 ```
 
 `results/{plate,physics,pec,plots}` hold the summaries, small TSVs and PNGs, and are tracked.
-`results/large/` holds the blanking schedule CSV (2.0M frames x 2 passes), throttle schedules,
+The per-frame maps `results/plate/frame_dT_K.tsv` and `throttle_factor_frames*.tsv` (4–14 MB) are gitignored too.  `results/large/` holds the blanking schedule CSV (2.0M frames x 2 passes), throttle schedules,
 full dose maps and plate snapshots.  It is gitignored.
 
 ## Machine model
@@ -92,7 +92,7 @@ The write time is the slowest column's sum of `passes × (stripe length + W run-
 | MAPPER-5kV-65k | 5 | 65,000 × 8 × 0.28 nA = 146 µA | 25 nm | 146 µA | 30 | 3.5 / 1 / 1 | 65,000 × 3.5 Gb/s | ≤ 30 mm/s | 130 mm |
 
 Plate: 152.4 × 152.4 × 6.35 mm, quality area 132 × 104 mm, 4x.  At 4x the die is 10.00 × 10.01 mm,
-so 12 × 10 = 120 dies fit with 0.32 mm scribes.  MBMW runs with 16 columns (pitch 37.7 mm); MAPPER
+so 12 × 10 = 120 dies fit with 0.32 mm scribes.  MBMW runs with 16 columns (pitch 37.72 mm); MAPPER
 with one column, like the real tool.
 
 ### Assumed numbers (not from public specifications)
@@ -203,7 +203,7 @@ Shot-noise LER scales as dose^-1/2: 0.94 / 0.73 / 0.51 / 0.36 nm at 30 / 50 / 10
   3. LTEM placement is 0.05 nm 3σ against a 1 nm budget.
   4. On fused silica the plate-scale placement (0.83 nm 3σ residual) is the problem, not local heat.  Disabling one column does not change the total energy; the remedies are a predictive placement correction or a lower plate-average power.
 - **Where it would become needed.** With the 80 % correction, the residual reaches the budget when a frame runs 8.8 K hotter than the reference.  On this pattern that means a frame density above 0.75 at the nominal current, or a delivered column current above 1.0 µA per 100 % density, i.e. a stage above 24.5 mm/s (x7).  On fused silica, the in-field distortion alone reaches 1 nm at 211 nA.
-- **Precomputed schedule.** If the stage ran at the current limit (x4.36 power), the residual after correction would reach 1.6 nm.  The band-limited throttle schedule (per frame, from the density map; `results/large/throttle_schedule_mbmw_band.csv`, `plots/throttle_schedule.png`) costs the write time listed in the summary.
+- **Precomputed schedule.** If the stage ran at the current limit (x4.36 power), the residual after correction would reach 1.6 nm.  The band-limited throttle schedule (per frame, from the density map; `results/large/throttle_schedule_mbmw_band.csv`, `plots/throttle_schedule.png`) throttles 1.75M of 1.84M patterned frames (the cold die-edge ring sets the reference, so everything else must be slowed toward it) and adds 61 % to the write time with a shared stage, or 140 % if hot columns are disabled and revisited.  Removing the cold-frame error by *adding* dose at the edge ring (already part of the 80 % correction) is far cheaper than throttling, which is why the nominal answer is no throttle.  (Slowing a shared stage slows all 16 columns; disable-and-revisit costs more because the revisits are serial.)
 
 ### Sensors (`results/physics/summary.txt`)
 
@@ -225,7 +225,40 @@ Shot-noise LER scales as dose^-1/2: 0.94 / 0.73 / 0.51 / 0.36 nm at 30 / 50 / 10
 
 ### PEC comparison (`results/pec/summary.txt`)
 
-PEC_RESULTS_PLACEHOLDER
+Same exposure model for all three (EUV blank, 50 keV, 1e5-electron PSF; short kernel at 10 nm,
+long kernel at 320 nm, 17.2 nm resist blur).  Four 10.24 µm windows cut from the real plate
+(dense, sparse, die edge, isolated lines), edges more than 1.92 µm from the window border.
+EPE in nm (> 0 printed larger), PV band for ±5 % dose, runtime per window on the Mac.
+
+| method | EPE rms | EPE max | CD rms | PVB | runtime (4 windows) |
+|---|---|---|---|---|---|
+| none (constant dose) | 4.67 | 10.7 | 13.0 | 3.62 | – |
+| (a) rules (A(w,s) + mid/long density + corner factors) | 0.40 | 4.3 | 0.85 | 2.82 | 2.3 s |
+| (b) iterative MC-table forward imaging | **0.037** | 0.87 | 0.05 | 2.79 | 35.8 s |
+| (c) U-Net surrogate (Flux, 437k parameters) | 0.35 | 4.0 | 0.73 | 2.79 | 7.1 s |
+
+Per frame (EPE rms none / rules / iterative / U-Net): dense 1.05 / 0.29 / 0.043 / 0.28, sparse
+2.02 / 0.44 / 0.037 / 0.34, edge 9.07 / 0.52 / 0.018 / 0.45, isolated 9.13 / 0.54 / 0.019 / 0.48.
+The die-edge and isolated windows behave alike because both sit in the low-density outer ring.
+Without PEC the long-range backscatter (η_l 0.38 at σ_l 7 µm) shrinks sparse lines by 9 nm.
+The worst EPE of every method is at corners and line ends (the column `corner` in the summary).
+
+**Surrogate.** 30 training windows of 7.68 µm, split **by window** 20 / 5 / 5 (320 / 80 / 80 tiles
+of 128 px); labels from (b) in 170 s, training 40 epochs in 1235 s.  It predicts the log-ratio
+of the iterative dose to the rule dose.  Held-out test windows: weighted log-dose rms 0.058 vs
+0.060 for rules alone; EPE rms 0.60 nm vs 0.68 (rules) and 0.025 (iterative).  **The U-Net only
+modestly improves on the rules** and is 10x less accurate than the iterative correction it
+learned from; it is 5x faster than (b).  More data and a larger receptive field (the model sees
+1.28 µm tiles, the short-range backscatter σ is 0.56 µm) are the obvious next steps.  Since
+(b) costs 3–14 s per 10 µm window on 10 threads, it is the method to use here.
+
+**Independent MC check.** The corrected dose maps of the dense and sparse windows were
+re-imaged by direct-transport MC (2 electrons per pixel, 2 seeds for the noise floor).  The
+MC-vs-model EPE difference is −0.25 nm mean (dense) and +0.56 nm (sparse), the same for all
+methods, with 2.4–2.6 nm rms excess over the 2.5 nm seed noise floor.  At this electron count
+the check confirms the mean behaviour to about 0.5 nm but cannot rank the methods: the 0.04 vs
+0.35 nm differences are far below its noise.  A converged MC check needs about 100x more
+electrons (about 3 h per window on the Mac), which was not run.
 
 ## Tests
 
@@ -241,7 +274,7 @@ PEC_RESULTS_PLACEHOLDER
   - throttle schedule arithmetic, and exact removal of a similarity placement field;
   - sensor limit g/(1+g), and the feed-forward variance ratio against theory;
   - sub-pixel edge position.
-- `mutations.jl`: MUTATION_PLACEHOLDER deliberate bugs, one per physics or arithmetic rule, each applied to a copy of the sources.
+- `mutations.jl`: 28 deliberate bugs, one per physics or arithmetic rule, each applied to a copy of the sources; all 28 are killed.  The first run left three survivors (multi-stratum kernel quadrature, the overhanging-frame clamp, the rule engine ignoring backscatter density); a test was added for each.
 - `regress_ebeamwriter.jl`: 44 pinned metrics (rtol 1e-6) on a 12 × 12 µm clip of the real met1 (`fixtures/rubik_met1_clip.rects`, 219 rectangles).  The metrics cover MC, PSF, model, PEC (none/rules/iterative EPE, PVB and LER), machine, thermal, throttle and sensor.  Update the goldens with `--update-golden`, and only on purpose.
 - `legacy/check_legacy_tools.sh`: checks that `db_multibeam_writer`'s default mode (4 configurations on 2 inputs) and `ebeam_mc.jl --synthetic-sky130` (every output file) are byte-identical between master, built from `git archive`, and this branch.  Neither tool is modified; the VSB count only reads the writer's existing circle-mode report.
 

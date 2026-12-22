@@ -1,0 +1,40 @@
+# representative frames (die-local mask-level nm; the die lower-left is the origin)
+[dense]
+density = 0.4165663719177246
+frame_ox_nm = 2.78528e6
+frame_oy_nm = 1.96608e6
+frame_um = 81.92
+pixel_nm = 10.0
+window_ox_nm = 2.8608e6
+window_oy_nm = 1.99872e6
+window_px = 640
+
+[edge]
+density = 0.031139373779296875
+frame_ox_nm = 9.96152e6
+frame_oy_nm = 6.06208e6
+frame_um = 81.92
+pixel_nm = 10.0
+window_ox_nm = 9.99928e6
+window_oy_nm = 6.09984e6
+window_px = 640
+
+[isolated]
+density = 0.0010309219360351562
+frame_ox_nm = 9.99424e6
+frame_oy_nm = 1.39264e6
+frame_um = 81.92
+pixel_nm = 10.0
+window_ox_nm = 9.99424e6
+window_oy_nm = 1.41732e6
+window_px = 640
+
+[sparse]
+density = 0.17448770999908447
+frame_ox_nm = 9.91232e6
+frame_oy_nm = 9.58464e6
+frame_um = 81.92
+pixel_nm = 10.0
+window_ox_nm = 9.91232e6
+window_oy_nm = 9.6256e6
+window_px = 640

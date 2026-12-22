@@ -1,0 +1,65 @@
+PSF terms (Joy-Luo single-scattering MC; 3-Gaussian fit f = K[G(sf) + eta_s G(ss) + eta_l G(sl)] on the cumulative resist energy):
+  stack                        keV resist eta_BSE   eta_E   sf_nm    ss_nm   eta_s     sl_nm   eta_l eres_keV KO_sub_um    z90_um
+  EUV(TaBN/Ru/MoSi/LTEM)        50    100   0.174   0.124    0.18    573.7   0.111      6877   0.377   0.0943     22.75    14.125
+  EUV(TaBN/Ru/MoSi/LTEM)         5     50   0.529   0.368    1.04     50.3   1.551      1000   0.000   0.5674      0.49     0.089
+  Cr/quartz                     50    100   0.128   0.076    0.18    366.5   0.010      7388   0.413   0.0901     22.51    15.849
+  Cr/quartz                      5     50   0.283   0.170    1.05     64.2   1.025      1000   0.000   0.4515      0.48     0.126
+  5 keV: the electrons stop within ~0.5 um (z90), so the long-range (substrate) backscatter term vanishes (eta_l ~ 0);
+  what backscatters comes from the absorber / multilayer within tens of nm, i.e. a strong short-range term instead.
+  column fog (assumed, re-backscatter from the column bottom): 50 keV eta_fog 0.03 sigma 5 mm; 5 keV eta_fog 0.02 sigma 0.5 mm (see run_plate)
+
+GEANT4 11.2.2 comparison (g4/g4_ebeam_psf.cc; same stacks and bins; BSE E > 50 eV):
+  case                          eta_G4  eta_jl etaE_G4 etaE_jl  eres_G4  eres_jl | cumulative resist energy within r = 10 nm, 100 nm, 1 um, 10 um: G4 / Julia
+  g4_cr50_5keV_opt4              0.241   0.283   0.142   0.170   0.4457   0.4515 | 0.417/0.442  0.825/0.824  1.000/1.000  1.000/1.000
+      energy beyond 1 um / within 1 um: G4 -0.000, Julia 0.000
+  g4_cr_50keV_opt4               0.124   0.128   0.071   0.076   0.0963   0.0901 | 0.560/0.698  0.682/0.703  0.718/0.713  0.901/0.881
+      energy beyond 1 um / within 1 um: G4 0.392, Julia 0.403
+  g4_euv50_5keV_opt4             0.363   0.529   0.232   0.368   0.5266   0.5674 | 0.365/0.374  0.835/0.815  1.000/1.000  1.000/1.000
+      energy beyond 1 um / within 1 um: G4 0.000, Julia 0.000
+  g4_euv_50keV_livermore         0.180   0.174   0.123   0.124   0.1022   0.0943 | 0.544/0.667  0.632/0.675  0.712/0.724  0.902/0.910
+      energy beyond 1 um / within 1 um: G4 0.404, Julia 0.381
+  g4_euv_50keV_opt4              0.168   0.174   0.114   0.124   0.1038   0.0943 | 0.522/0.667  0.646/0.675  0.731/0.724  0.922/0.910
+      energy beyond 1 um / within 1 um: G4 0.369, Julia 0.381
+
+stochastic exposure on a PEC-corrected line/space grating (lines 560 nm, spaces 640 nm, 10 nm grid; realisations vs analytic):
+  MBMW 50 keV, 100 uC/cm2, 2 passes: 624 electrons per 10 nm pixel; analytic shot-noise LER 3s 0.513 nm (edge slope 0.0203 /nm)
+    shot noise                               LER 3s 0.506 nm   CD 3s 0.730 nm   CD mean -0.009 nm   (6 edges x 24 realisations)
+    + beamlet 2 % (static)                   LER 3s 1.053 nm   CD 3s 1.543 nm   CD mean -0.144 nm   (6 edges x 24 realisations)
+    + placement per pass                     LER 3s 1.053 nm   CD 3s 1.532 nm   CD mean -0.145 nm   (6 edges x 24 realisations)
+    beamlet 0.5 % (calibrated) + placement   LER 3s 0.561 nm   CD 3s 0.800 nm   CD mean -0.029 nm   (6 edges x 24 realisations)
+    analytic LER 3s vs dose: 30 uC/cm2: 0.937 nm, 50 uC/cm2: 0.726 nm, 100 uC/cm2: 0.513 nm, 200 uC/cm2: 0.363 nm
+  MAPPER 5 keV, 30 uC/cm2, 1 pass: 187 electrons per 10 nm pixel; analytic shot-noise LER 3s 0.990 nm (edge slope 0.0151 /nm)
+    shot noise                               LER 3s 0.962 nm   CD 3s 1.385 nm   CD mean -0.021 nm   (6 edges x 24 realisations)
+    + beamlet 2 % (static)                   LER 3s 1.794 nm   CD 3s 3.466 nm   CD mean -1.858 nm   (6 edges x 24 realisations)
+    + placement per pass                     LER 3s 1.810 nm   CD 3s 3.522 nm   CD mean -1.852 nm   (6 edges x 24 realisations)
+    beamlet 0.5 % (calibrated) + placement   LER 3s 1.046 nm   CD 3s 1.593 nm   CD mean -0.450 nm   (6 edges x 24 realisations)
+
+sensors (MBMW, 50 keV; EUV blank):
+  BSE: eta 0.174, rms exit radius 7.29 um (median 5.76 um) at 50 keV -> a BSE signal cannot be attributed to a 10 nm pixel or a 160 nm beam pitch
+  SE (Lin-Joy, polymer): SE1 0.075 / primary at 50 keV (SE2 from BSE 0.033, spread like the BSE), SE1 0.350 at 5 keV
+  per beam: 1.09e+04 pixels/s (dwell 91.4 us), 312 primaries per pixel per pass; a per-beam detector needs ~22 kHz bandwidth; passes of a stripe are 10.8 s apart (feed-forward latency budget)
+  SE1 per beam (hypothetical array)    g = 0.0224 detected/primary; detected per pixel per pass 7.0; correctable share of a measured pass's shot-noise variance: pixel 0.0219, at the resist blur (17 nm) 2.19e-02
+  BSE column detector                  g = 0.0872 detected/primary; detected per pixel per pass 27.2; correctable share of a measured pass's shot-noise variance: pixel 0.0802, at the resist blur (17 nm) 4.47e-07
+  multi-pass feed-forward (passes 1..P-1 deliver 75 % of the dose and are measured; the last pass delivers target - estimate):
+  g          passes  LER3s_nm   CD3s_nm LER_ratio theory_ratio
+  none       2          0.506     0.717     1.000        1.000
+  0.0224     2          0.499     0.709     0.987        0.992
+  0.1000     2          0.486     0.697     0.962        0.965
+  0.3000     2          0.460     0.653     0.909        0.909
+  1.0000     2          0.401     0.572     0.794        0.791
+  3.0000     2          0.337     0.481     0.666        0.661
+  10.0000    2          0.288     0.411     0.569        0.564
+  none       4          0.509     0.735     1.000        1.000
+  0.0224     4          0.495     0.706     0.972        0.992
+  0.1000     4          0.488     0.688     0.958        0.965
+  0.3000     4          0.458     0.640     0.900        0.909
+  1.0000     4          0.403     0.584     0.792        0.791
+  3.0000     4          0.337     0.487     0.662        0.661
+  10.0000    4          0.287     0.415     0.564        0.564
+  limit: with every measured pass known exactly the residual is the last pass's own shot noise, LER ratio -> sqrt(trim) = 0.50; the realistic SE1 gain (g = 0.022) gives 0.8 %
+  BSE column detector in the same loop (footprint 7.3 um): LER 3s 0.504 nm vs 0.506 nm without sensor
+  charging: a 5 % unknown sensor gain error per pass (g = 1) gives LER 3s 0.402 nm, CD mean -0.085 nm (vs +0.401 nm with a perfect gain)
+  column current drift (assumed random walk 1 %/sqrt(h)): uncorrected dose error over the 2 passes of a stripe 0.077 % -> CD 0.074 nm; measured by the BSE column current (1.6e+11 detected/s: 7.8e-05 relative in 1 ms) and fed forward to pass 2: 0.039 % -> CD 0.037 nm
+  beamlet current map by lock-in on the column BSE detector: 27.2 detected per beam per pixel slot -> 7.7e+08 slots for 0.5 % per beam = 19.6 h at 1.09e+04 slots/s (offline Faraday-array calibration instead)
+
+run_physics runtime 193 s
