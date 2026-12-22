@@ -18,6 +18,24 @@ The chapter covers the pixel model, minimal promotion and its conflict table, th
 occurrence classes of the earlier engine and the induction over placement coordinate space. It maps every step to its Lean proof in `lean/HierBoolean/` and to its
 tests, and explains how to use these operations.
 
+Section "Pattern grouping, cosets and quantization" (HPLAN H11) is an analysis, not an
+implemented stage. It asks whether the top cell's own shapes (rails, straps, routes) can be held
+as new cells and arrays, and what quantizing the placement buys:
+
+- the variants of a cell against a periodic pattern are the cosets of the pattern's period
+  lattice that its placements meet (`lean/HierBoolean/CosetQuant.lean`, `ctx_coset_iff`);
+- pdngen's SKY130HD grid is one 27.14 x 27.2 um unit cell and an array, and a Boolean of two
+  patterns on a common lattice is evaluated once (`recut`, `bool_unit`);
+- placed cells have at most 59 x 10 = 590 contexts per master; on the 35M DEF, 35.7M placements
+  fall in 26,616 classes (9,596 once the +-1 nm placement errors are rounded away);
+- sharing a larger group (cells with their piece of the grid) needs tile origins on the grid
+  lattice: the 372 tile copies of that DEF land in 266 to 297 of the 590 cosets.
+
+`src/db/regressions/defpdn/coset_census.cpp` takes these counts from a placed DEF:
+
+    g++ -O2 -std=c++17 src/db/regressions/defpdn/coset_census.cpp -o coset_census
+    zcat design.def.gz | ./coset_census sky130_fd_sc_hd_merged.lef
+
 Build the PDF from the repository root:
 
     pdflatex -output-directory=docs/hierarchical docs/hierarchical/hierarchical_standalone.tex
