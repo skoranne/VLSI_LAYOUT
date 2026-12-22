@@ -195,6 +195,16 @@ static inline void ldb_extent_merge(ldb_extent_t& dst, const ldb_extent_t& src) 
 bool ldb_geometry_is_flat(struct LdbFile* f);
 void ldb_note_geometry_flat(const std::string& path, bool flat);
 int ldb_known_geometry_flat(const std::string& path);
+// Per-layer statistics of a file's hierarchy, taken when the loader reads it, so that the
+// hierarchical hook can decide for the flat path without opening the file a second time:
+// boxes of every layer in the top cells and in the flat design, and how much of each layer
+// below the top lies under the top's own boxes (sampled).  See ldb_hier_stats_decide.
+// geometry_flat (if given) receives what ldb_geometry_is_flat would return.
+bool ldb_note_hier_stats(struct LdbFile* f, bool* geometry_flat = nullptr);
+// op_class: 0 AND, 1 OR, 2 NOT, 3 XOR, 4 polygon / edge / dimension operation, 5 anything else.
+// 1: run flat (why says so), 0: run hierarchically, -1: no statistics for this file.
+int ldb_hier_stats_decide(const std::string& path, int la, int da, int lb, int db, int op_class,
+                          double min_boxes, std::string& why);
 
 // The cells a flatten / iteration / hierarchical operation starts from when the caller names no
 // top: the tops the file declares (S_TOP_CELL) if it declares any that exist, else every cell no

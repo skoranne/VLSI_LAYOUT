@@ -445,7 +445,7 @@ extern "C" ldb_flat_plan_t* ldb_flat_plan_create(ldb_file_t* fh, const char* top
     std::unique_ptr<ldb_flat_plan> P(new ldb_flat_plan());
     try {
         const std::vector<LdbCell*> tops = plan_tops(f, top_cell);
-        if (!(top_cell && top_cell[0])) ldb_note_geometry_flat(f->path, ldb_geometry_is_flat(f));
+        if (!(top_cell && top_cell[0])) { bool gf = true; if (!ldb_note_hier_stats(f, &gf)) gf = ldb_geometry_is_flat(f); ldb_note_geometry_flat(f->path, gf); }
         Validator V{ f, {}, {}, {} };
         for (LdbCell* t : tops) V.visit(t, 0);
         Builder B{ f, P.get(), {}, {}, {} };

@@ -139,6 +139,7 @@ private:
     std::unique_ptr<Window> decode(size_t first) {
         std::unique_ptr<Window> w(new Window);
         w->first = first;
+        bool big_block = false;
         const db::CblockBackend be = choose_backend(refs_.size() - first);
         size_t align = 8;
         if (be == db::CblockBackend::Gpu) {
@@ -158,11 +159,28 @@ private:
             w->jobs.push_back(j);
         }
         w->last = i;
-        w->buf.reserve(off, be == db::CblockBackend::Gpu);
+        // The GPU inflates the blocks of a window side by side, one block per thread; a single
+        // block is decoded serially at about 40 MB/s, a tenth of one CPU core.  A window made of
+        // one oversized block (the 768 MB string table of a 35M-component lake: 18.7 s on the
+        // GPU, 1.7 s on the CPU) therefore goes to the CPU.  LDB_CBLOCK_GPU_MAX_BLOCK_MB sets
+        // the size (default 32).
+        if (be == db::CblockBackend::Gpu) {
+            static const size_t max_gpu = [] { const char* e = std::getenv("LDB_CBLOCK_GPU_MAX_BLOCK_MB");
+                                               return (e && *e ? (size_t)std::strtoull(e, nullptr, 10) : (size_t)32) * 1024 * 1024; }();
+            for (auto& j : w->jobs) if (j.uncomp_len > max_gpu) { big_block = true; break; }
+        }
+        const db::CblockBackend be_run = big_block ? db::CblockBackend::Cpu : be;
+        w->buf.reserve(off, be_run == db::CblockBackend::Gpu);
         const auto t0 = std::chrono::steady_clock::now();
-        db::decompress_cblock_batch(w->jobs, w->buf.p, be, st_, stats_);
+        db::decompress_cblock_batch(w->jobs, w->buf.p, be_run, st_, stats_);
         const double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-        if (be_ == db::CblockBackend::Auto && st_.available) {
+        if (const char* v = std::getenv("LDB_CBLOCK_VERBOSE")) if (v[0] >= '2') {
+            size_t comp = 0; double maxr = 0;
+            for (auto& j : w->jobs) { comp += j.comp_len; maxr = std::max(maxr, (double)j.uncomp_len / (double)std::max<size_t>(j.comp_len, 1)); }
+            std::fprintf(stderr, "LDB_CBLOCK_WINDOW %zu..%zu %s out=%.1fMB in=%.1fMB ratio=%.1f maxratio=%.1f %.3fs %.0fMB/s\n", first, i,
+                         db::cblock_backend_name(be_run), off / 1048576.0, comp / 1048576.0, (double)off / std::max<size_t>(comp, 1), maxr, s, off / 1048576.0 / std::max(s, 1e-9));
+        }
+        if (be_ == db::CblockBackend::Auto && st_.available && !big_block) {
             double& rate = (be == db::CblockBackend::Gpu) ? gpu_rate_ : cpu_rate_;
             rate = (double)off / std::max(s, 1e-9);           // bytes/s of decompressed output
         }

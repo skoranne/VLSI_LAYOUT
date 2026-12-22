@@ -16,8 +16,10 @@
 #      own output changes nothing.
 #   3  (with MAGPARSER.exe) MAGPARSER's merged area of every layer of the array lake (--flat) is
 #      KLayout's; in the default hierarchical execution (the vias are placed cells) no cut lies
-#      outside either of its metals.  An operation whose operands lie mostly in the top cell goes
-#      back to the flat path (HIERBOOL_ROOT_FLAT), the others stay hierarchical.
+#      outside either of its metals.  An operation whose operands lie mostly in the top cell, or
+#      whose owner layer's top-level boxes (the straps) lie over the other layer's boxes below
+#      (the via pads), goes back to the flat path (HIERBOOL_ROOT_FLAT, decided from the statistics
+#      taken at load, without opening the file again); the others stay hierarchical.
 # Overrides: KLAYOUT (default: klayout on PATH), OPENROAD_PDN_TEST.
 set -u
 HERE=$(cd "$(dirname "$0")" && pwd); DB=$(cd "$HERE/../.." && pwd); RT=$HERE/../def2oas_rt
@@ -121,12 +123,13 @@ if [ -n "$MP" ]; then
     [ "$(/usr/bin/grep -c "LAYER_DIGEST.* n=0 area=0 " "$w/encl.log")" = 8 ] && /usr/bin/grep -q "hierarchical boolean applied" "$w/encl.log" \
         && ok "MAGPARSER (hierarchical): every cut inside both of its metals (8 NOTs empty)" || fail "MAGPARSER cut enclosure ($w/encl.log)"
     # a top-heavy operation goes back to the flat path (rule of hierbool_lib.cpp, threshold lowered to 1 box)
-    { hdr; echo "exec run t:o = lk:L235_D4 + lk:L235_D4"; echo "exec run t:e = lk:L71_D44 @ lk:L72_D20"; echo "end"; } > "$w/top.ctr"
+    { hdr; echo "exec run t:o = lk:L235_D4 + lk:L235_D4"; echo "exec run t:n = lk:L71_D20 @ lk:L71_D20"; echo "exec run t:e = lk:L71_D44 @ lk:L72_D20"; echo "end"; } > "$w/top.ctr"
     (cd "$w" && HIERBOOL_ROOT_FLAT=1 MAGPARSER_LAYER_DIGEST=1 "$MP" top.ctr 64 > top.log 2> top.err)
     a=$(/usr/bin/grep "^L235_D4 " "$w/kl.txt" | cut -d' ' -f2)
     /usr/bin/grep -q "the top cell itself holds 2 of 2 operand boxes" "$w/top.log" && /usr/bin/grep -q "layer=t:MTL_o .*area=$a " "$w/top.log" \
+        && /usr/bin/grep -q "own 71/20 boxes lie over 240 of the 240 boxes of 71/20 in the cells below" "$w/top.log" && /usr/bin/grep -q "layer=t:MTL_n n=0 area=0 " "$w/top.log" \
         && [ "$(/usr/bin/grep -c "hierarchical boolean applied" "$w/top.log")" = 1 ] && /usr/bin/grep -q "layer=t:MTL_e n=0 area=0 " "$w/top.log" \
-        && ok "MAGPARSER: top-heavy operation handed to the flat path, the other stays hierarchical" || fail "top-heavy fallback ($w/top.log)"
+        && ok "MAGPARSER: top-heavy and strap-over-pads operations handed to the flat path from the load statistics, the cut check stays hierarchical" || fail "flat fallback ($w/top.log)"
 fi
 echo "defpdn regression: $([ $nfail = 0 ] && echo PASSED || echo "FAILED ($nfail)")"
 exit $nfail

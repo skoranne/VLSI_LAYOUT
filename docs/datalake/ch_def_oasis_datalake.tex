@@ -553,7 +553,17 @@ the patches are drawn inside fixed vias, so the grid of the 35M design (10.6 mil
 wire it would be 55 million statements, which the DEF reader holds a whole special net at a time
 (about 12\,GB for 21 million wires). MAGPARSER's merged area of each of the nine grid layers equals
 a scanline reference from the DEF text exactly. The vias are placed cells with geometry, so
-MAGPARSER executes hierarchically on such a lake unless \texttt{--flat} is given.
+MAGPARSER executes hierarchically on such a lake unless \texttt{--flat} is given, or unless the
+operation is one the hierarchy cannot help (Chapter on hierarchical execution: the wire layers are
+drawn in the top cell, and the straps lie over all the via pads).
+
+\paragraph{Reading.} The CBLOCKs of a lake are inflated in windows of 256\,MB, on the GPU (nvCOMP)
+when that is faster: 4\,GB/s against 1.5\,GB/s on twenty cores for the 4\,MB blocks of this lake.
+The GPU decodes one block per thread, so a single large block is slow there: the 768\,MB string
+table of the 35M lake took 18.7\,s on the GPU and 1.7\,s on one core.  A window holding a block
+above 32\,MB (\texttt{LDB\_CBLOCK\_GPU\_MAX\_BLOCK\_MB}) is therefore inflated on the CPU;
+\texttt{LDB\_CBLOCK\_VERBOSE=2} prints every window.  What remains of the 35\,s read is the serial
+decoding of the records.
 
 % ----------------------------------------------------------------------------
 \section{Limitations}

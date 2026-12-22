@@ -87,6 +87,23 @@ Large DEFs (tiled_35m: 35.7M components, 35.6M nets, 7.2 GB of text, 678 MB gz):
   placements, one evaluation) and is empty; both in one run: 299 s, 18.5 GB. The proxy routes are
   still not a routed design, and with real rails every proxy met1 wire lies inside a rail (met1
   merged = rails + 0.00004%).
+- Profiling with Nsight Systems (`/usr/local/cuda/bin/nsys`, 2025.3.2). CPU sampling needs
+  `sudo sysctl kernel.perf_event_paranoid=2` (it was 4); then
+  `nsys profile -o out --sample=process-tree --backtrace=fp --sampling-period=5616000 --cpuctxsw=none
+  --trace=cuda,osrt --osrt-threshold=1000000 -- MAGPARSER.exe deck.ctr 64`, `nsys stats --report
+  cuda_gpu_kern_sum --report cuda_api_sum out.sqlite`, and the samples from the SQLite export
+  (`COMPOSITE_EVENTS`, `SAMPLING_CALLCHAINS`; nvfortran code unwinds by frame pointer about half the
+  time). Runs and reports of 2026-12-21 are in `~/tiled_35m_nsys`: the 1000-relation RELATIONS deck
+  (`trs/relations_stress.py gen --tier full --per-ctr 1000`, A = met1, B = met4 of
+  `tiled_35m_pdn_lake.oas`, `OMP_TARGET_OFFLOAD=MANDATORY`), 412 s before and 112 s after:
+  the hierarchical hook no longer reads the lake again to decline an operation (about -110 s) and
+  declines the strap-over-pads operations (about -120 s), one 768 MB CBLOCK is inflated on the CPU
+  (18.7 s -> 1.7 s per read), and a GPU NOT with nothing to hand back to the CPU skips its host
+  passes (XOR 32 s -> 17 s). All 1000 identities hold and the 5 negative controls fail in both.
+  XOR above 500,000 boxes already ran on the GPU NOT kernel (`xor.via_not`); the small ones use
+  Boost.Polygon and cost 0.1 s in total. `MAGPARSER_XOR_VIA_NOT=1` / `MAGPARSER_OR_VIA_NOT=1` send
+  all of them to the GPU (122 s instead of 112 s), but then the box decomposition of small results
+  differs from the CPU build's, which the digest comparison of `regress.py` does not allow.
 - JuliaXLS+Physical's own grid (`build_pg_mesh`, `tech/sky130_tech.json`) has the same structure
   as `sky130hd.pdn.tcl` (met1 0.48 rails on every row, met4 vertical, met5 horizontal, via1-3
   stacks at rail x met4, via4 at met4 x met5) but not the same numbers: one strap every 27.6 /

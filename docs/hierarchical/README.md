@@ -35,3 +35,16 @@ an operation whose operands are drawn mostly in the top cell itself (the roots h
 sets the box count, 0 switches the rule off, `HIERBOOL_FORCE=1` always runs hierarchically): the
 root has no context, so there is nothing to share, and the flat path works in bands. Placements of
 cells without any geometry of the two operand layers below them are left out of the operation.
+
+A second rule sends an operation to the flat path when the top cell's own boxes of the owner layer
+(A for NOT and the selectors, either layer for XOR and OR, the layer with more top-level boxes for
+AND) lie over at least half, and at least `HIERBOOL_ROOT_FLAT`, of the other layer's boxes in the
+cells below: the top's evaluation then needs the flat geometry anyway. Power straps over ten
+million via pads are the case (`met4 NOT met4` on a lake with a grid: 25 s hierarchical, under a
+second flat on the GPU).
+
+Both rules are decided from statistics taken when the loader reads the file (boxes per layer in
+the tops and in the flat design, and the sampled share of each placement under the tops' boxes of
+each layer), so a declined operation does not open the file a second time; reading a
+35M-component lake takes about a minute. `LDB_HIER_STATS_VERBOSE=1` prints what the statistics
+cost (6 s on that lake).

@@ -29,6 +29,19 @@ cells without geometry of the operand layers below them are left out of the cell
 operation, which a data lake needs: every component is a placement of a master that is empty
 unless a cell library was given.
 
+A second rule covers a top cell that holds little geometry but lies over everything: when the top's
+own boxes of the owner layer lie over at least half (and at least four million) of the other
+layer's boxes in the cells below, the top's evaluation needs the flat geometry anyway, and the
+operation goes to the flat path.  Power straps over ten million via pads are the case:
+\texttt{met4 NOT met4} took 25\,s hierarchically (11\,s to classify 12.7 million placed elements,
+14\,s for one scanline over as many boxes) and is under a second on the flat GPU path.  Both rules
+are decided from statistics the loader takes while it reads the file: the boxes of every layer in
+the tops and in the flat design, and, for a sample of the elements of every placement over
+geometry, the share of the element's hull under the tops' boxes of each layer.  A declined
+operation therefore no longer opens the file a second time.  On a deck of 1000 relations over the
+met1 and met4 layers of the 35-million-component lake this, with the fixes of
+Section~\ref{sec:dl-large}, took the run from 412\,s to 112\,s.
+
 \begin{table}[h]
 \centering
 \small

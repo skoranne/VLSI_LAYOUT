@@ -1082,6 +1082,19 @@ extern "C" int ldb_hierop_file2(const char* in, const char* outp, const char* op
     }
     struct Scope { Scope(){ g_flat_fallback=true; } ~Scope(){ g_flat_fallback=false; } } scope;
     const int tc=hb::topo_code(op_s);
+    // The same decision from the statistics the loader took of this file, before it is opened again
+    // (reading a 35M-component lake takes about a minute): top-heavy operands, or an owner layer
+    // whose top-level boxes lie over most of the other layer below.
+    if(in && !getenv("HIERBOOL_FORCE")){
+        long long minroot=4000000; if(const char* e=getenv("HIERBOOL_ROOT_FLAT")) minroot=atoll(e);
+        const int oc=op_code(op_s);
+        const int cls = (tc>=0 || hb::dim_code(op_s)>=0) ? 4 : (oc>=0 && oc<=3 ? oc : 5);
+        std::string why;
+        if(ldb_hier_stats_decide(in,la,da,lb,db,cls,(double)minroot,why)==1){
+            if(errbuf) snprintf(errbuf,errbuf_sz,"%s",why.c_str());
+            return 3;
+        }
+    }
     if(tc>=0 && hb::topo_is_pred(tc)){
         std::string kv="lo="+std::to_string((long long)lo)+";hi="+std::to_string((long long)hi);
         return ldb_hiertopo_ex(in,outp,op_s,la,da,lb,db,outl,outd,kv.c_str(),errbuf,errbuf_sz);

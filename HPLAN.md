@@ -256,7 +256,10 @@ non-O pixel; length 0 = inner edge on the outer edge, reported as a boundary edg
   hierarchically by default (`hier_bool_run = 1`).  An ineligible operation falls back to flat:
   operands not from the same `.oas`, rewritten since load, any-angle, an engine error, or
   (2026-12-21) operands drawn mostly in the top cell: the roots hold >= 4,000,000 boxes of the two
-  layers and >= half of their flat total (`HIERBOOL_ROOT_FLAT`, `HIERBOOL_FORCE`).
+  layers and >= half of their flat total (`HIERBOOL_ROOT_FLAT`, `HIERBOOL_FORCE`), or the top's own
+  boxes of the owner layer lie over >= half of the other layer's boxes below (straps over via
+  pads).  Both are decided from statistics taken at load (`ldb_note_hier_stats`), before the
+  hierarchical engine opens the file.
 - [x] Flat is opt-in: CTR `var execution flat|hierarchical` (alias `var hier_bool_run 0|1`; it may
   change mid-file); CLI `MAGPARSER.exe f.ctr N --flat|--hier`; env `MAGPARSER_EXECUTION=flat`.
   Precedence: CTR > CLI > env > default.
