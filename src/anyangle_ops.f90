@@ -39,6 +39,7 @@ module AnyAngleOpsModule
   implicit none
   private
 
+  public :: DxfUnitsPerMicron
   public :: AnyAngleEnabled, AnyAngleForce, AnyAngleSetEnabled, LoadAnyAngleLayers, LoadDxfDesign, AnyAngleLayerPolys
   public :: TOP_OR, TOP_AND, TOP_NOT, TOP_XOR, TOP_BNOTA, TOP_SELF2
   public :: AnyAngleTopo, AnyAngleTopoCode, AnyAngleMorph, AnyAngleMorphPair
@@ -328,6 +329,20 @@ contains
     write(*, '(A,F0.3,A)') 'INFO: anyangle load done (', omp_get_wtime() - t0, ' s)'
   end subroutine LoadAnyAngleLayers
 
+  !> Database units per micron a DXF drawing is converted to (MAGPARSER_DXF_DBU in um, default 0.001).
+  real(real64) function DxfUnitsPerMicron() result(u)
+    character(len=64) :: v
+    real(real64) :: dbu
+    integer :: ln, ist
+    u = 1000.0_real64
+    call get_environment_variable('MAGPARSER_DXF_DBU', v, ln, ist)
+    if (ist /= 0 .or. ln == 0) return
+    read(v, *, iostat=ist) dbu
+    if (ist == 0) then
+       if (dbu > 0.0_real64) u = 1.0_real64 / dbu
+    end if
+  end function DxfUnitsPerMicron
+
   !> Load a DXF drawing (db/dxf_reader) as a design of exact any-angle layers.
   !> Curves are flattened to a chord sagitta <= MAGPARSER_DXF_TOL dbu (default 1); the database
   !> unit is MAGPARSER_DXF_DBU um (default 0.001); MAGPARSER_DXF_UNIT overrides $INSUNITS (um per
@@ -354,11 +369,9 @@ contains
     logical :: ins
     real(real64) :: t0
     t0 = omp_get_wtime()
-    tol = 1.0_c_double; dbu = 0.001_c_double; unit = 0.0_c_double; mapf = ''
+    tol = 1.0_c_double; dbu = 1.0_c_double / DxfUnitsPerMicron(); unit = 0.0_c_double; mapf = ''
     call get_environment_variable('MAGPARSER_DXF_TOL', v, ln, ist)
     if (ist == 0 .and. ln > 0) read(v, *, iostat=ist) tol
-    call get_environment_variable('MAGPARSER_DXF_DBU', v, ln, ist)
-    if (ist == 0 .and. ln > 0) read(v, *, iostat=ist) dbu
     call get_environment_variable('MAGPARSER_DXF_UNIT', v, ln, ist)
     if (ist == 0 .and. ln > 0) read(v, *, iostat=ist) unit
     call get_environment_variable('MAGPARSER_DXF_LAYERMAP', mapf, ln, ist)
