@@ -824,7 +824,7 @@ contains
     end do
   end subroutine LoadLayoutDBFile
 
-  subroutine LoadLayoutDBFileHier(load_design, MAX_LAYERS, compact, view_cell, info, filter_ht, filter_prefix, lib_files, n_libs)
+  subroutine LoadLayoutDBFileHier(load_design, MAX_LAYERS, compact, view_cell, info, filter_ht, filter_prefix, lib_files, n_libs, hier_depth)
     type(Design), intent(inout), target :: load_design
     integer, intent(in)                 :: MAX_LAYERS
     logical, intent(in), optional       :: compact
@@ -834,10 +834,11 @@ contains
     character(len=*), intent(in), optional :: filter_prefix
     character(len=*), intent(in), optional :: lib_files(:)
     integer, intent(in), optional :: n_libs
+    integer, intent(in), optional       :: hier_depth
     type(c_ptr)               :: fh
     type(ldb_load_ctx), target :: ctx
     type(c_funptr)            :: cb
-    integer(c_int)            :: rc
+    integer(c_int)            :: rc, depth_c
     character(kind=c_char)    :: topc(1)
     integer                   :: i, ilib, nlibs
     type(c_ptr), allocatable  :: lib_fhs(:)
@@ -885,6 +886,8 @@ contains
 
     cb = c_funloc(box_callback)
     topc(1) = c_null_char
+    depth_c = -1_c_int
+    if (present(hier_depth)) depth_c = int(hier_depth, c_int)
     if (present(info)) then
        info%hierarchical = ldb_is_hierarchical_c(fh) /= 0_c_int
        if (info%hierarchical) then
@@ -907,13 +910,13 @@ contains
                cc(k) = view_cell(k:k)
             end do
             cc(n + 1) = c_null_char
-            rc = ldb_iterate_boxes_hier_c(fh, cc, -1_c_int, cb, c_loc(ctx))
+            rc = ldb_iterate_boxes_hier_c(fh, cc, depth_c, cb, c_loc(ctx))
           end block
        else
-          rc = ldb_iterate_boxes_hier_c(fh, topc, -1_c_int, cb, c_loc(ctx))
+          rc = ldb_iterate_boxes_hier_c(fh, topc, depth_c, cb, c_loc(ctx))
        end if
     else
-       rc = ldb_iterate_boxes_hier_c(fh, topc, -1_c_int, cb, c_loc(ctx))
+       rc = ldb_iterate_boxes_hier_c(fh, topc, depth_c, cb, c_loc(ctx))
     end if
     call ldb_close_c(fh)
     if (allocated(lib_fhs)) then
@@ -950,7 +953,7 @@ contains
   ! ------------------------------------------------------------------
   subroutine LoadLayoutDBToCompressedIndex(filename, max_layers, use_hier, &
                                            indices, layer_names, num_layers, global_mbr, view_cell, info, &
-                                           placements)
+                                           placements, hier_depth)
     character(len=*), intent(in)                            :: filename
     integer, intent(in)                                     :: max_layers
     logical, intent(in)                                     :: use_hier
@@ -961,6 +964,7 @@ contains
     character(len=*), intent(in), optional                  :: view_cell
     type(LayoutViewInfo), intent(inout), optional           :: info
     type(LayoutPlacements), intent(inout), optional         :: placements
+    integer, intent(in), optional                           :: hier_depth
 
     type(Design), target :: tmp_design
     integer              :: i
@@ -979,7 +983,11 @@ contains
     use_compact = viewer_compact_enabled()
     call system_clock(t0, rate)
     if (use_hier) then
-       call LoadLayoutDBFileHier(tmp_design, max_layers, compact=use_compact, view_cell=view_cell, info=info)
+       if (present(hier_depth)) then
+          call LoadLayoutDBFileHier(tmp_design, max_layers, compact=use_compact, view_cell=view_cell, info=info, hier_depth=hier_depth)
+       else
+          call LoadLayoutDBFileHier(tmp_design, max_layers, compact=use_compact, view_cell=view_cell, info=info)
+       end if
     else
        call LoadLayoutDBFile(tmp_design, max_layers, compact=use_compact, &
             part_boxes=merge(env_int64('MAGVIEWER_PART_BOXES', 33554432_int64), 0_int64, use_compact), &

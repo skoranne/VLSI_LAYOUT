@@ -7,12 +7,15 @@ architecture and gotchas, and is imported here so it isn't duplicated:
 
 @AGENTS.md
 
-Machine-specific toolchain notes (ifx/Lmod, Julia, Lean) are in `ENVIRONMENT.md`. The user guide
-for CTR control-file syntax is `user_guide.md`.
+Machine-specific toolchain notes (ifx/Lmod, Julia, Lean) are in `ENVIRONMENT.md`. The user guide for
+CTR control-file syntax and MAGVIEWER is `user_guide.md`. The engine's execution pipeline and CTR
+interpreter are described in `src/CLAUDE.md`; read it before changing anything in `src/`.
+
+A whole-tree `git status` takes minutes here, even with `-uno`; always limit it to paths (`git status -- CLAUDE.md src/foo.f90`).
 
 ## Additional build targets not covered in AGENTS.md
 
-AGENTS.md describes the Linux `Makefile.ifx`/`Makefile.nvf` builds. `src/` has two more makefiles:
+AGENTS.md describes the Linux `Makefile.ifx`/`Makefile.nvf` builds. `src/` has three more makefiles:
 
 - `src/Makefile.mac`: macOS with Intel classic `ifort` 2022.2.1
   (`/opt/intel/oneapi/compiler/2022.2.1/mac/bin/intel64/ifort`). Run `make -f Makefile.mac all` from `src/`.
@@ -30,6 +33,8 @@ AGENTS.md describes the Linux `Makefile.ifx`/`Makefile.nvf` builds. `src/` has t
 - `src/Makefile.gfortran`: CPU-only GNU Fortran build for hosts that can use neither nvfortran nor ifx.
   Build it serially (`make -f Makefile.gfortran MAGPARSER.exe`), because `DEPENDENCIES.txt` does not
   list every `.mod` edge.
+- `src/Makefile.amd`: ROCm (`amdflang` + `hipcc`) build for MI300A/MI350. Syntax-checked only; it has
+  never been compiled with the real toolchain.
 
 ## MAGVIEWER (GLFW + OpenGL 3.3 core + Dear ImGui)
 
@@ -53,7 +58,9 @@ sample `.oas`/`.gds` files are Git LFS pointers, not real layouts.
 
 ### Building
 - MAGPARSER (from `src/`, x86_64/Intel host): `bash -lc 'source ~/LOAD_IFX.sh && cd src && make -f Makefile.ifx all'`
-  (`DEBUG=1` for a debug build). On the aarch64 DGX/GB10 host use `make -f Makefile.nvf all` with the NVIDIA HPC SDK on PATH.
+  (`DEBUG=1` for a debug build). This overwrites `src/MAGPARSER.exe`, which on rhel8-A is deliberately a DEBUG
+  build, so build out of tree there. `all` does not build MAGVIEWER; ask for `MAGVIEWER.exe` explicitly.
+  On the aarch64 DGX/GB10 host use `make -f Makefile.nvf all` with the NVIDIA HPC SDK on PATH.
 - C++ layout DB library and tools (`src/db`, its own `Makefile`, g++ C++17 + zlib, nvCOMP auto-detected, `NVCOMP=0`
   disables): `make -C src/db` builds `liblayoutdb.{a,so}` plus the `db_*` tools and `MPW_MERGE`. The Fortran
   makefiles link against these objects, so rebuild `src/db` after changing its sources.
@@ -67,22 +74,31 @@ sample `.oas`/`.gds` files are Git LFS pointers, not real layouts.
   `^` XOR, and three NOT variants: `@` NOT, `~` FRAMENOT, `!` BOOSTNOT (Boost.Polygon). `GROW`, `SIZE` and
   `ASSERT_ZERO` are also available.
   Write self-checking regressions as `exec run t1:nothing = <layer> ASSERT_ZERO t1:nothing` with
-  `var abort_on_assert_zero 1`.
+  `var abort_on_assert_zero 2`. Level 1 only prints the failure and the run continues. For `^` results,
+  `var abort_on_xor 1` does abort.
 - Main regression harness: `src/regress/regress.py run [--tier quick|full|large] [--only SUBSTR] [--modes gpu,cpu,check]`
   and `regress.py compare BASE.json NEW.json`. It sets `MAGPARSER_LAYER_DIGEST=1`, which prints an order-independent
   digest `(n, area, hsum, hxor)` per output layer. GPU and CPU modes must agree. The exit status is the number of
-  failures. To run a single case, use `--only <substring>`.
+  failures. To run a single case, use `--only <substring>`. On ifx (CPU-only) builds pass `--modes cpu`.
+- Acceptance gate for algorithmic changes: `src/regress/stress/accept.sh [quick|full|rot400|large|all] [exe] [outdir]`,
+  which checks the `RELATIONS.md` identities. `quick` must pass first. Single case:
+  `python3 src/regress/stress/stress_suite.py run --tier quick --only NAME` (`list` shows the names).
 - Topic-specific regressions each have their own README with run instructions:
   - `Regressions/`: Boolean ops on nvf.
   - `src/db/regressions/`: `xor_regression.sh --quick` for DB R/W/R + KLayout XOR, plus OASIS/GDS frontend CTRs,
     `hier_load/`, `nvdla_seq/`, `fascl/` and `defcheck/`.
   - `src/regress/anyangle/`: `TRAPMERGE.exe` any-angle merge checked against KLayout.
   - `src/regress/rotation/`.
+  - `src/regress/dxf/run_dxf_regression.sh` (DXF reader, `--no-klayout` to skip KLayout) and
+    `src/regress/curvi/run_persian.sh --quick` (curvilinear designs through DXF and OASIS).
+  - `src/db/regressions/nurbs/run_nurbs_regression.sh [exe] [workdir]`: NURBS/curvilinear primitives.
+  - `src/regress/waferwarp/run_waferwarp.py`: `exec waferwarp` against closed forms; needs a NASTRAN MODERN
+    executable (`--nastran`) and takes about 10 minutes.
 - Validation means KLayout ground truth: XOR = 0 and matching area against the KLayout Python scripts that sit
   next to each regression.
 
 ### Docs worth reading for specific areas
-- `user_guide.md`: the MAGVIEWER viewer.
+- `user_guide.md`: CTR syntax, MAGPARSER and MAGVIEWER usage.
 - `KLAYOUT_OPERATIONS.md`: how KLayout DRC layer operations map to the CTR parser.
 - `src/FASCL.md`: per-polygon properties.
 - `src/db/README.md`: the DB library and its tools.
@@ -90,3 +106,8 @@ sample `.oas`/`.gds` files are Git LFS pointers, not real layouts.
 - `ANYANGLE_ENGINE_GUIDE.tex`: the any-angle engine; its chapter `docs/datalake/ch_def_oasis_datalake.tex`
   covers the LEF/DEF data lake and the net cross-check (`db_netxcheck`, `CONNECT`, `MAGVIEWER --errors`).
 - `src/db/DEF_OASIS_SCHEMA.md`: the DEF2OASIS data-lake schema.
+- `src/ANYANGLE_PLAN.md`, `src/TRAP_DEDUP.md`, `src/COMPRESSED_GEOMETRY.md`: trapezoid engine, trapezoid dedup
+  store, and computing directly on compressed geometry.
+- `cluster/mp/README.md`: running CTRs across machines (Julia coordinator, `MAGPARSER.exe --rpc-serve` workers,
+  `CLW1` wire format). `src/compact_wire.f90` and `cluster/mp/CompactWire.jl` must stay bit-identical.
+  The rest of `cluster/` is the earlier dummy-worker prototype.

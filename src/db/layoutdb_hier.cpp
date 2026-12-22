@@ -283,6 +283,31 @@ extern "C" const char* ldb_top_cell_name(ldb_file_t* fh, int i){
     return nullptr;
 }
 
+extern "C" int ldb_cell_count(ldb_file_t* fh){
+    auto* f=(LdbFile*)fh; if(!f) return 0;
+    return (int)f->cells.size();
+}
+
+extern "C" const char* ldb_cell_name(ldb_file_t* fh, int i){
+    auto* f=(LdbFile*)fh; if(!f) return nullptr;
+    if(i < 0 || i >= (int)f->cells.size()) return nullptr;
+    return f->cells[i].name.c_str();
+}
+
+extern "C" int ldb_cell_ref_count(ldb_file_t* fh, int cell_index){
+    auto* f=(LdbFile*)fh; if(!f || cell_index < 0 || cell_index >= (int)f->cells.size()) return 0;
+    return (int)f->cells[cell_index].refs.size();
+}
+
+extern "C" const char* ldb_cell_ref_name(ldb_file_t* fh, int cell_index, int ref_index){
+    auto* f=(LdbFile*)fh; if(!f || cell_index < 0 || cell_index >= (int)f->cells.size()) return nullptr;
+    auto& s = f->cells[cell_index].refs;
+    if(ref_index < 0 || ref_index >= (int)s.size()) return nullptr;
+    auto it = s.begin();
+    std::advance(it, ref_index);
+    return it->c_str();
+}
+
 // ---------------------------------------------------------------- cell view / layer summary
 extern "C" int ldb_is_hierarchical(ldb_file_t* fh){
     auto* f=(LdbFile*)fh; if(!f) return 0;

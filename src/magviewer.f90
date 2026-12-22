@@ -90,6 +90,24 @@ module DrawUsingOpenGL
   logical :: err_on = .true.
   character(len=512), public :: err_file = ''
 
+  !> Cell list (hierarchical files): names, current root, depth (-1 = cell view/outlines, >=0 = flatten depth).
+  character(len=256), allocatable, public :: cell_list(:)
+  integer, public :: n_cells_total = 0
+  integer, public :: cur_cell_idx = 0
+  character(len=256), public :: cur_cell = ''
+  integer, public :: view_depth = -1
+  logical, public :: reload_req = .false.
+  logical, public :: have_cell_list = .false.
+  character(len=320), allocatable, public :: cell_disp(:)
+  integer, allocatable, public :: cell_disp_idx(:)   ! index into cell_list, 0 for none
+  integer, allocatable, public :: cell_disp_depth(:)
+  integer, public :: n_cell_disp = 0
+  logical, public :: is_datalake = .false.
+  character(len=256), public :: dl_design = '', dl_writer = ''
+  integer, public :: dl_schema = 0
+  logical, public :: show_props = .false.
+  type(c_ptr), public :: g_window = c_null_ptr
+
   !> Data-lake nets (DEF_NETREC / DEF_NET). flags bit 0 special,1 clock,2 power,3 ground,4 critical.
   integer, public :: n_nets = 0
   character(len=256), allocatable :: net_name(:), net_use(:)
@@ -414,6 +432,8 @@ module DrawUsingOpenGL
   integer(c_int), parameter :: GLFW_MOD_CONTROL       = 2_c_int
   integer(c_int), parameter :: GLFW_KEY_0             = 48_c_int
   integer(c_int), parameter :: GLFW_KEY_9             = 57_c_int
+  integer(c_int), parameter :: GLFW_KEY_COMMA         = 44_c_int
+  integer(c_int), parameter :: GLFW_KEY_PERIOD        = 46_c_int
   integer(c_int), parameter :: GLFW_KEY_MINUS         = 45_c_int
   integer(c_int), parameter :: GLFW_KEY_EQUAL         = 61_c_int
   integer(c_int), parameter :: GLFW_KEY_A             = 65_c_int
@@ -444,8 +464,9 @@ module DrawUsingOpenGL
   integer(c_int), parameter :: K_ROW_H     = 17_c_int
   integer(c_int), parameter :: K_HEADER_H  = 22_c_int
   integer(c_int), parameter :: K_STATUS_H  = 18_c_int
+  integer(c_int), parameter, public :: K_CELL_W    = 240_c_int
 
-  integer, parameter :: K_NHELP = 31
+  integer, parameter :: K_NHELP = 34
   character(len=80), parameter :: HELP_LINES(K_NHELP) = [character(len=80) :: &
        'MAGVIEWER keys', &
        '  arrows                 pan (hold)', &
@@ -467,6 +488,9 @@ module DrawUsingOpenGL
        '  h                      key map overlay on / off', &
        '  n / N                  next / previous error (--errors FILE.oas)', &
        '  e                      error markers on / off', &
+       '  Ctrl+0..9              hierarchy depth 0..9 (hierarchical files)', &
+       '  < / >                  hierarchy depth - / + (Shift+, / Shift+.)', &
+       '  click cell (right)     set root cell (hierarchical files)', &
        '  ?                      print this key map to the terminal', &
        '  q or Esc               quit', &
        '', &
@@ -542,7 +566,7 @@ module DrawUsingOpenGL
   type(ViewerStats), public :: vstats
 
   public :: SimpleWindow, UpdateVisibleLayerCaches, PrintKeyMap, PrintPerfReport, wall_seconds
-  public :: LoadErrorMarkers, fnx_info
+  public :: LoadErrorMarkers, LoadNets, fnx_info
 
 contains
 
@@ -1341,6 +1365,58 @@ contains
     end if
   end subroutine RenderLayerPanel
 
+  !> Right-side cell list / hierarchy panel.
+  subroutine RenderCellPanel(x0, win_h, scroll)
+    integer(c_int), intent(in) :: x0, win_h
+    integer, intent(in) :: scroll
+    integer :: i, row, nrows, ci
+    real :: yt, w
+    character(len=64) :: hdr
+    character(len=320) :: line
+
+    call pixel_projection(x0, 0_c_int, K_CELL_W, win_h)
+    w = real(K_CELL_W)
+    call viewer_gfx_set_color(0.10_c_float, 0.12_c_float, 0.10_c_float, 1.0_c_float)
+    call fill_rect(0.0, 0.0, w, real(win_h))
+
+    yt = real(win_h) - real(K_HEADER_H)
+    call viewer_gfx_set_color(0.20_c_float, 0.32_c_float, 0.20_c_float, 1.0_c_float)
+    call fill_rect(2.0, yt + 2.0, w - 2.0, real(win_h) - 2.0)
+    call viewer_gfx_set_color(1.0_c_float, 1.0_c_float, 1.0_c_float, 1.0_c_float)
+    write(hdr, '(A,I0,A)') 'CELLS (', n_cells_total, ')'
+    call draw_text(6.0, yt + 6.0, trim(hdr))
+
+    yt = real(win_h) - real(2*K_HEADER_H)
+    call viewer_gfx_set_color(0.18_c_float, 0.18_c_float, 0.22_c_float, 1.0_c_float)
+    call fill_rect(2.0, yt + 2.0, w - 2.0, real(win_h - K_HEADER_H) - 2.0)
+    call viewer_gfx_set_color(0.9_c_float, 0.9_c_float, 0.7_c_float, 1.0_c_float)
+    if (view_depth < 0) then
+       line = 'view: cell+outlines'
+    else
+       write(line, '(A,I0)') 'depth: ', view_depth
+    end if
+    call draw_text(6.0, yt + 6.0, trim(line))
+
+    nrows = max(1, int((win_h - 2*K_HEADER_H) / K_ROW_H))
+    do row = 1, nrows
+       i = scroll + row
+       if (i > n_cell_disp) exit
+       yt = real(win_h) - real(2*K_HEADER_H) - real(row * K_ROW_H)
+       ci = cell_disp_idx(i)
+       if (ci == cur_cell_idx .and. cur_cell_idx > 0) then
+          call viewer_gfx_set_color(0.20_c_float, 0.35_c_float, 0.20_c_float, 1.0_c_float)
+          call fill_rect(0.0, yt, w, yt + real(K_ROW_H))
+       end if
+       if (cell_disp_depth(i) == 0) then
+          call viewer_gfx_set_color(1.0_c_float, 0.9_c_float, 0.5_c_float, 1.0_c_float)
+       else
+          call viewer_gfx_set_color(0.85_c_float, 0.85_c_float, 0.85_c_float, 1.0_c_float)
+       end if
+       line = cell_disp(i)
+       call draw_text(4.0, yt + 3.0, line(1:min(len_trim(line), max(1, int(w-8.0)/FONT_W))))
+    end do
+  end subroutine RenderCellPanel
+
   !> Status bar along the bottom of the main view and the optional HUD / key-map overlays.
   subroutine RenderOverlays(n_layers, layers, ui_width, main_width, win_h, cam, mouse_world, in_view, &
                             show_hud, show_help, tree_mode)
@@ -1389,6 +1465,58 @@ contains
        call fill_rect(0.0, real(i * K_STATUS_H), real(main_width), real((i + 1) * K_STATUS_H))
        call err_color(err_kind(k), 1.0_c_float)
        call draw_text(6.0, real(i * K_STATUS_H) + 3.0, trim(err_text(k)))
+    end if
+
+    if (is_datalake) then
+       call viewer_gfx_set_color(0.0_c_float, 0.0_c_float, 0.0_c_float, 0.78_c_float)
+       call fill_rect(4.0, real(win_h) - 74.0, 560.0, real(win_h) - 4.0)
+       call viewer_gfx_set_color(0.30_c_float, 1.00_c_float, 0.50_c_float, 1.0_c_float)
+       write(line,'(A,I0,A,A)') 'DATALAKE  DEF2OASIS schema ', dl_schema, '  design: ', trim(dl_design)
+       call draw_text(10.0, real(win_h) - 20.0, trim(line))
+       call viewer_gfx_set_color(0.90_c_float, 0.90_c_float, 0.90_c_float, 1.0_c_float)
+       write(line,'(A,A)') 'writer: ', trim(dl_writer)
+       call draw_text(10.0, real(win_h) - 36.0, trim(line))
+       write(line,'(A,I0,A,I0,A,I0)') 'cells: ', n_cells_total, '  nets: ', n_nets, '  errors: ', n_err
+       call draw_text(10.0, real(win_h) - 52.0, trim(line))
+       write(line,'(A)') 'file props: DEF2OASIS; top-cell: DEF_*; nets: DEF_NETREC/DEF_NET  (b: browser)'
+       call draw_text(10.0, real(win_h) - 68.0, trim(line))
+    end if
+
+    if (show_props) then
+       block
+         integer :: nc_sig, nc_clk, nc_pwr, nc_gnd, nc_spc, nc_crit, pi
+         real :: py
+         nc_sig=0; nc_clk=0; nc_pwr=0; nc_gnd=0; nc_spc=0; nc_crit=0
+         do pi=1,n_nets
+            if (iand(net_flags(pi),1) /= 0) nc_spc = nc_spc + 1
+            if (iand(net_flags(pi),2) /= 0) nc_clk = nc_clk + 1
+            if (iand(net_flags(pi),4) /= 0) nc_pwr = nc_pwr + 1
+            if (iand(net_flags(pi),8) /= 0) nc_gnd = nc_gnd + 1
+            if (iand(net_flags(pi),16) /= 0) nc_crit = nc_crit + 1
+            if (net_flags(pi) == 0) nc_sig = nc_sig + 1
+         end do
+         call viewer_gfx_set_color(0.0_c_float, 0.0_c_float, 0.0_c_float, 0.85_c_float)
+         call fill_rect(4.0, real(win_h) - 260.0, 620.0, real(win_h) - 80.0)
+         call viewer_gfx_set_color(0.5_c_float, 0.9_c_float, 1.0_c_float, 1.0_c_float)
+         call draw_text(10.0, real(win_h) - 96.0, 'OASIS / DATALAKE PROPERTY BROWSER (b to hide)')
+         call viewer_gfx_set_color(0.9_c_float, 0.9_c_float, 0.9_c_float, 1.0_c_float)
+         py = real(win_h) - 114.0
+         write(line,'(A,L1)') 'is_datalake: ', is_datalake; call draw_text(10.0, py, trim(line)); py=py-16.0
+         write(line,'(A,I0)') 'DEF2OASIS schema: ', dl_schema; call draw_text(10.0, py, trim(line)); py=py-16.0
+         write(line,'(A,A)') 'design: ', trim(dl_design); call draw_text(10.0, py, trim(line)); py=py-16.0
+         write(line,'(A,A)') 'writer: ', trim(dl_writer); call draw_text(10.0, py, trim(line)); py=py-16.0
+         write(line,'(A,A)') 'root cell: ', trim(vstats%view); call draw_text(10.0, py, trim(line)); py=py-16.0
+         write(line,'(A,I0)') 'cells: ', n_cells_total; call draw_text(10.0, py, trim(line)); py=py-16.0
+         write(line,'(A,I0,A,I0,A,I0,A,I0,A,I0,A,I0)') 'nets: ', n_nets, '  sig=', nc_sig, ' clk=', nc_clk, &
+              ' pwr=', nc_pwr, ' gnd=', nc_gnd, ' spec=', nc_spc
+         call draw_text(10.0, py, trim(line)); py=py-16.0
+         write(line,'(A,I0)') 'critical nets: ', nc_crit
+         call draw_text(10.0, py, trim(line)); py=py-16.0
+         if (n_nets == 0) then
+            call draw_text(10.0, py, 'net list: (none found / not a DEF2OASIS net lake)  [INFO only]'); py=py-16.0
+         end if
+         call draw_text(10.0, py, 'breadcrumbs: missing sidecar paths reported as INFO (not error)')
+       end block
     end if
 
     if (show_hud) then
@@ -1499,9 +1627,9 @@ contains
     type(CameraState) :: cam
     type(Point2D)     :: mouse_screen, mouse_world, msv
 
-    integer :: ierr, idx, active_layer, target_depth, scroll, nrows_vis, bench_step, bench_n
+    integer :: ierr, idx, active_layer, target_depth, scroll, nrows_vis, bench_step, bench_n, li, cell_scroll, j
     integer(c_int) :: live_win_x, live_win_y, prev_win_x, prev_win_y
-    integer(c_int) :: ui_width, main_width, list_h, side, etype, code, mods, action
+    integer(c_int) :: ui_width, main_width, list_h, side, etype, code, mods, action, cell_w_eff
     integer(c_int) :: win_w0, win_h0
     real(c_double) :: mbr_span, max_zoom, ex, ey
     real(real64)   :: tf0, tq0, tq, td0, td
@@ -1529,6 +1657,7 @@ contains
     show_hud     = .false.
     show_help    = .false.
     scroll       = 0
+    cell_scroll  = 0
     prev_win_x   = -1_c_int
     prev_win_y   = -1_c_int
     win_w0 = int(win_x_in, c_int); win_h0 = int(win_y_in, c_int)
@@ -1578,20 +1707,21 @@ contains
        call layers(idx)%chunk_cache%init(K_CSI_DEFAULT_CACHE)
     end do
 
-    call viewer_glfw_errors()
-    if (glfwInit() == 0_c_int) error stop 'Error whilst initialising GLFW (is DISPLAY set?)'
-    window = viewer_create_window(win_w0, win_h0, 'MAGVIEWER - ' // trim(vstats%file) // &
-         trim(merge(' - ' // vstats%view, repeat(' ', len(vstats%view) + 3), len_trim(vstats%view) > 0)) // c_null_char)
-    if (.not. c_associated(window)) then
-       call glfwTerminate()
-       error stop 'Error whilst creating GLFW window'
+    if (.not. c_associated(g_window)) then
+       call viewer_glfw_errors()
+       if (glfwInit() == 0_c_int) error stop 'Error whilst initialising GLFW (is DISPLAY set?)'
+       g_window = viewer_create_window(win_w0, win_h0, 'MAGVIEWER - ' // trim(vstats%file) // c_null_char)
+       if (.not. c_associated(g_window)) then
+          call glfwTerminate()
+          error stop 'Error whilst creating GLFW window'
+       end if
+       call viewer_input_install(g_window)
+       call viewer_text_set_font(FONT_BITS)
+       if (bench) call viewer_swap_interval(0_c_int)
+       call viewer_gfx_init()
+       ui_on = viewer_ui_init(g_window)
     end if
-
-    call viewer_input_install(window)
-    call viewer_text_set_font(FONT_BITS)
-    if (bench) call viewer_swap_interval(0_c_int)
-    call viewer_gfx_init()
-    ui_on = viewer_ui_init(window)
+    window = g_window
     call PublishLayoutInfo(n_layers, layers, mbr)
 
     cam%win_w = max(1.0_c_double, real(win_w0, c_double) - real(ui_width, c_double))
@@ -1616,7 +1746,8 @@ contains
     do while (glfwWindowShouldClose(window) == 0_c_int)
        tf0 = wall_seconds()
        call viewer_canvas_size(window, live_win_x, live_win_y)   ! window minus menu and prompt bars
-       main_width  = max(1_c_int, live_win_x - ui_width)
+       cell_w_eff  = merge(K_CELL_W, 0_c_int, have_cell_list)
+       main_width  = max(1_c_int, live_win_x - ui_width - cell_w_eff)
        side        = max(1_c_int, min(ui_width, live_win_y / 3_c_int))
        list_h      = max(K_HEADER_H + K_ROW_H, live_win_y - side)
        nrows_vis   = int((list_h - K_HEADER_H) / K_ROW_H)
@@ -1632,7 +1763,7 @@ contains
        end if
 
        call viewer_cursor_pos(window, mouse_screen%x, mouse_screen%y)
-       in_view = mouse_screen%x >= real(ui_width, c_double) .and. mouse_screen%x < real(live_win_x, c_double) &
+       in_view = mouse_screen%x >= real(ui_width, c_double) .and. mouse_screen%x < real(ui_width + main_width, c_double) &
                  .and. mouse_screen%y >= 0.0_c_double .and. mouse_screen%y < real(live_win_y, c_double)
        msv%x = mouse_screen%x - real(ui_width, c_double)
        msv%y = mouse_screen%y
@@ -1724,14 +1855,39 @@ contains
              case (GLFW_KEY_PAGE_DOWN)
                 scroll = max(0, min(n_layers - nrows_vis, scroll + max(1, nrows_vis - 1)))
              case (GLFW_KEY_0:GLFW_KEY_9)
-                idx = code - GLFW_KEY_0
-                if (idx == 0) idx = 10
-                call toggle_or_solo(layers, n_layers, idx, shift)
-                active_layer = idx; dirty = .true.
+                if (iand(mods, GLFW_MOD_CONTROL) /= 0 .and. have_cell_list) then
+                   view_depth = code - GLFW_KEY_0
+                   reload_req = .true.; should_quit = .true.
+                   write(*,'(A,I0)') 'MAGVIEWER: hierarchy depth = ', view_depth
+                else
+                   idx = code - GLFW_KEY_0
+                   if (idx == 0) idx = 10
+                   call toggle_or_solo(layers, n_layers, idx, shift)
+                   active_layer = idx; dirty = .true.
+                end if
+             case (GLFW_KEY_COMMA)  ! '<'
+                if (shift .and. have_cell_list) then
+                   if (view_depth < 0) view_depth = 1
+                   view_depth = max(0, view_depth - 1)
+                   reload_req = .true.; should_quit = .true.
+                   write(*,'(A,I0)') 'MAGVIEWER: hierarchy depth = ', view_depth
+                end if
+             case (GLFW_KEY_PERIOD) ! '>'
+                if (shift .and. have_cell_list) then
+                   if (view_depth < 0) then
+                      view_depth = 0
+                   else
+                      view_depth = view_depth + 1
+                   end if
+                   reload_req = .true.; should_quit = .true.
+                   write(*,'(A,I0)') 'MAGVIEWER: hierarchy depth = ', view_depth
+                end if
              end select
           case (2)                                   ! character
              if (code == iachar('?')) then
                 call PrintKeyMap()
+             else if (code == iachar('b') .or. code == iachar('B')) then
+                show_props = .not. show_props
              else if (code == iachar('/')) then
                 if (in_view) then
                    call cam%screen_to_world(msv, mouse_world)
@@ -1741,10 +1897,12 @@ contains
                 end if
              end if
           case (3)                                   ! scroll wheel
-             if (ex >= real(ui_width, c_double)) then
+             if (ex >= real(ui_width, c_double) .and. ex < real(ui_width + main_width, c_double)) then
                 call cam%zoom_about(merge(0.8_c_double, 1.25_c_double, code > 0), &
                      ex - real(ui_width, c_double), ey)
                 dirty = .true.; any_input = .true.
+             else if (ex >= real(ui_width + main_width, c_double) .and. have_cell_list) then
+                cell_scroll = max(0, min(max(0, n_cell_disp - 5), cell_scroll - 3 * code))
              else
                 scroll = max(0, min(max(0, n_layers - nrows_vis), scroll - 3 * code))
              end if
@@ -1759,6 +1917,19 @@ contains
                    if (idx <= n_layers) active_layer = idx
                 end if
                 dirty = .true.
+             else if (code == GLFW_MOUSE_BUTTON_LEFT .and. action == 1 .and. have_cell_list &
+                      .and. ex >= real(ui_width + main_width, c_double)) then
+                idx = cell_scroll + int((ey - real(2*K_HEADER_H, c_double)) / real(K_ROW_H, c_double)) + 1
+                if (ey >= real(2*K_HEADER_H, c_double) .and. idx >= 1 .and. idx <= n_cell_disp) then
+                   j = cell_disp_idx(idx)
+                   if (j >= 1 .and. j <= n_cells_total) then
+                      cur_cell = trim(cell_list(j))
+                      cur_cell_idx = j
+                      view_depth = -1
+                      reload_req = .true.; should_quit = .true.
+                      write(*,'(A,A)') 'MAGVIEWER: root cell -> ', trim(cur_cell)
+                   end if
+                end if
              end if
           end select
        end do
@@ -1902,6 +2073,7 @@ contains
        call RenderLayerPanel(n_layers, layers, active_layer, scroll, ui_width, side, list_h)
        call RenderOverlays(n_layers, layers, ui_width, main_width, live_win_y, cam, mouse_world, in_view, &
             show_hud, show_help, tree_mode)
+       if (have_cell_list) call RenderCellPanel(ui_width + main_width, live_win_y, cell_scroll)
        hover_txt = ''
        if (associated(placements) .and. hover > 0_int64) hover_txt = placement_line(hover)
        if (err_hover > 0) hover_txt = trim(err_text(err_hover))
@@ -1954,9 +2126,12 @@ contains
     do idx = 1, n_layers
        call layers(idx)%destroy()
     end do
-    call viewer_ui_shutdown()
-    call glfwDestroyWindow(window)
-    call glfwTerminate()
+    if (.not. reload_req) then
+       call viewer_ui_shutdown()
+       call glfwDestroyWindow(window)
+       call glfwTerminate()
+       g_window = c_null_ptr
+    end if
 
   contains
 
@@ -2107,14 +2282,18 @@ end module DrawUsingOpenGL
 
 program magviewer
   use, intrinsic :: iso_fortran_env, only: int64, real64
-  use, intrinsic :: iso_c_binding,   only: c_int, c_char, c_int32_t, c_null_char
+  use, intrinsic :: iso_c_binding,   only: c_int, c_char, c_int32_t, c_int64_t, c_size_t, c_null_char, c_ptr, c_f_pointer, c_associated, c_null_ptr
   use DrawUsingOpenGL,              only: fnx_info, DrawnLayer, SimpleWindow, UpdateVisibleLayerCaches, K_MAX_OPENGL_CAPACITY, &
-                                          vstats, PrintKeyMap, wall_seconds, tiled, placements, LoadErrorMarkers
+                                          vstats, PrintKeyMap, wall_seconds, tiled, placements, LoadErrorMarkers, LoadNets, &
+                                          cell_list, n_cells_total, cur_cell_idx, cur_cell, view_depth, reload_req, have_cell_list, &
+                                          cell_disp, cell_disp_idx, cell_disp_depth, n_cell_disp, &
+                                          is_datalake, dl_design, dl_writer, dl_schema, show_props, K_CELL_W
   use LayoutFilesModule,            only: OasisTables, SidecarLayer
   use ViewerTileSourceModule,       only: TiledLayout
   use CompressedSpatialIndexModule, only: CompressedSpatialIndex, K_CSI_DEFAULT_CACHE
   use LayoutDBLoaderModule,         only: LoadLayoutDBToCompressedIndex, viewer_last_read_s, viewer_last_index_s, &
                                           LayoutViewInfo, PrintLayoutViewInfo, LayoutPlacements
+  use layoutdb_f_api
   use DesignModule,                 only: Design, Layer, DESIGN_DIRECTION_INPUT, RestoreSnapToLayer, &
                                           ClearLayer, DeleteDesign
   use GeometryModule,               only: Box
@@ -2245,17 +2424,24 @@ program magviewer
   vstats%format = trim(fext)
   ! a DEF2OASIS data lake (db_def2oasis) opens on its design, not on one of the unused LEF
   ! abstract cells that are top cells too
-  if (len_trim(view_cell) == 0 .and. (trim(fext) == 'oas' .or. trim(fext) == 'oasis')) then
+  if (trim(fext) == 'oas' .or. trim(fext) == 'oasis') then
      block
        character(kind=c_char, len=256) :: dn, wn
        integer(c_int32_t) :: sch
        dn = ''; wn = ''
        if (fnx_info(trim(filename) // c_null_char, sch, dn, int(len(dn), c_int32_t), wn, int(len(wn), c_int32_t)) == 1) then
           j = index(dn, c_null_char); if (j > 0) dn(j:) = ' '
-          if (len_trim(dn) > 0) then
-             view_cell = trim(dn)
-             write(*,'(A,I0,A)') 'INFO: DEF2OASIS data lake (schema ', sch, '): viewing its design cell ' &
-                  // trim(view_cell) // ' (--cell to choose another)'
+          j = index(wn, c_null_char); if (j > 0) wn(j:) = ' '
+          is_datalake = (sch > 0_c_int32_t)
+          dl_schema = int(sch); dl_design = trim(dn); dl_writer = trim(wn)
+          if (is_datalake) then
+             write(*,'(A,I0,A)') 'INFO: DEF2OASIS data lake detected (schema ', sch, ')'
+             write(*,'(A,A)') 'INFO:   design : ', trim(dl_design)
+             write(*,'(A,A)') 'INFO:   writer : ', trim(dl_writer)
+             if (len_trim(view_cell) == 0 .and. len_trim(dn) > 0) then
+                view_cell = trim(dn)
+                write(*,'(A)') 'INFO: viewing data-lake design cell (--cell to choose another)'
+             end if
           end if
        end if
      end block
@@ -2276,6 +2462,44 @@ program magviewer
      vstats%format = 'Magic'
   end if
 
+  cur_cell = view_cell
+  if (is_layoutdb .and. .not. use_hier) call BuildCellList(trim(filename))
+  if (n_cells_total > 0 .and. len_trim(cur_cell) > 0) then
+     do i=1,n_cells_total
+        if (trim(cell_list(i)) == trim(cur_cell)) then; cur_cell_idx = i; exit; end if
+     end do
+  end if
+  view_depth = -1
+  reload_req = .false.
+  reload_loop: do
+  view_cell = cur_cell
+  if (n_cells_total > 0 .and. len_trim(cur_cell) > 0) then
+     cur_cell_idx = 0
+     do i=1,n_cells_total
+        if (trim(cell_list(i)) == trim(cur_cell)) then; cur_cell_idx = i; exit; end if
+     end do
+  end if
+  if (allocated(vinfo%layer)) deallocate(vinfo%layer)
+  if (allocated(vinfo%dtype)) deallocate(vinfo%dtype)
+  if (allocated(vinfo%own)) deallocate(vinfo%own)
+  if (allocated(vinfo%flat)) deallocate(vinfo%flat)
+  if (allocated(vinfo%cells)) deallocate(vinfo%cells)
+  vinfo%hierarchical=.false.; vinfo%flattened=.false.; vinfo%cell=''; vinfo%placements=0_int64; vinfo%n_tops=0; vinfo%n=0
+  if (allocated(pls%ox)) deallocate(pls%ox)
+  if (allocated(pls%oy)) deallocate(pls%oy)
+  if (allocated(pls%bx1)) deallocate(pls%bx1)
+  if (allocated(pls%by1)) deallocate(pls%by1)
+  if (allocated(pls%bx2)) deallocate(pls%bx2)
+  if (allocated(pls%by2)) deallocate(pls%by2)
+  if (allocated(pls%tri)) deallocate(pls%tri)
+  if (allocated(pls%cell)) deallocate(pls%cell)
+  if (allocated(pls%orient)) deallocate(pls%orient)
+  if (allocated(pls%inst)) deallocate(pls%inst)
+  if (allocated(pls%cell_names)) deallocate(pls%cell_names)
+  if (allocated(pls%gstart)) deallocate(pls%gstart)
+  if (allocated(pls%gitems)) deallocate(pls%gitems)
+  pls%n = 0_int64; pls%n_cells = 0; pls%n_named = 0_int64
+  placements => null()
   call system_clock(count=t_start)
   call global_mbr%reset_to_infinity()
 
@@ -2326,12 +2550,26 @@ program magviewer
      else
         write(*,'(A,A)') 'INFO: MAGVIEWER loading GDS/OASIS (native compressed index): ', trim(filename)
      end if
-     call LoadLayoutDBToCompressedIndex(trim(filename), max_layers, use_hier, &
-          indices, layer_names, num_layers, global_mbr, view_cell=view_cell, info=vinfo, placements=pls)
+     if (view_depth >= 0) then
+        call LoadLayoutDBToCompressedIndex(trim(filename), max_layers, .true., &
+             indices, layer_names, num_layers, global_mbr, view_cell=view_cell, info=vinfo, hier_depth=view_depth)
+     else
+        call LoadLayoutDBToCompressedIndex(trim(filename), max_layers, use_hier, &
+             indices, layer_names, num_layers, global_mbr, view_cell=view_cell, info=vinfo, placements=pls)
+     end if
      if (pls%n > 0_int64) placements => pls
      call PrintLayoutViewInfo(vinfo)
+     if (len_trim(cur_cell) == 0 .and. len_trim(vinfo%cell) > 0) cur_cell = trim(vinfo%cell)
+     if (n_cells_total > 0 .and. len_trim(cur_cell) > 0) then
+        cur_cell_idx = 0
+        do i=1,n_cells_total
+           if (trim(cell_list(i)) == trim(cur_cell)) then; cur_cell_idx = i; exit; end if
+        end do
+     end if
      if (vinfo%hierarchical) then
-        if (vinfo%flattened) then
+        if (view_depth >= 0) then
+           write(vstats%view, '(A,A,A,I0)') 'CELL ', trim(vinfo%cell), ' depth=', view_depth
+        else if (vinfo%flattened) then
            vstats%view = 'FLAT ' // trim(vinfo%cell)
         else
            vstats%view = 'CELL ' // trim(vinfo%cell) // ' (placements as outlines, --flatten to expand)'
@@ -2514,17 +2752,32 @@ program magviewer
      stop 0
   end if
 
-  call tables%close()
   vstats%load_s = t_load_s
   if (vstats%read_s <= 0.0_real64) vstats%read_s = t_load_s
   vstats%total_boxes = total_boxes
   vstats%index_mb = real(total_comp_b, real64) / 1048576.0_real64
 
   call SimpleWindow(num_layers, drawn_layers, 1600.0, 900.0)
+  if (.not. reload_req) call tables%close()
 
   do i = 1, size(indices)
      call indices(i)%destroy()
   end do
+  if (allocated(indices)) deallocate(indices)
+  if (allocated(layer_names)) deallocate(layer_names)
+  if (allocated(drawn_layers)) deallocate(drawn_layers)
+  if (allocated(order)) deallocate(order)
+  if (allocated(empty_idx)) deallocate(empty_idx)
+  if (allocated(tiled_src)) then
+     call tiled_src%close()
+     deallocate(tiled_src)
+  end if
+  placements => null()
+  tiled => null()
+  if (.not. reload_req) exit reload_loop
+  reload_req = .false.
+  write(*,'(A,A,A,I0)') 'INFO: reloading cell ', trim(cur_cell), ' depth=', view_depth
+  end do reload_loop
 
 contains
 
@@ -2630,5 +2883,123 @@ contains
     parse_ld = (l >= 0 .and. d >= 0)
   end function parse_ld
 
+  subroutine BuildCellList(fname)
+    character(len=*), intent(in) :: fname
+    type(c_ptr) :: fh, pn
+    integer(c_int) :: nc, nt
+    integer :: i, j, k, topi, n
+    character(len=256) :: nm
+    integer, allocatable :: top_idx(:)
+    logical, allocatable :: seen(:)
+    type(ldb_open_opts_c_t) :: opts
+    character(kind=c_char), allocatable :: cpath(:)
+    character(kind=c_char) :: errbuf(512)
+    integer(c_size_t) :: esz
+
+    have_cell_list = .false.; n_cells_total = 0; n_cell_disp = 0
+    if (allocated(cell_list)) deallocate(cell_list)
+    if (allocated(cell_disp)) deallocate(cell_disp)
+    if (allocated(cell_disp_idx)) deallocate(cell_disp_idx)
+    if (allocated(cell_disp_depth)) deallocate(cell_disp_depth)
+
+    n = len_trim(fname)
+    allocate(cpath(n+1))
+    do k=1,n; cpath(k)=fname(k:k); end do
+    cpath(n+1)=c_null_char
+    errbuf=c_null_char; esz=512_c_size_t
+    opts%flags = LDB_OPEN_PROPERTY_F + LDB_OPEN_LOW_MEMORY_F
+    opts%large_cell_box_threshold = 100000_c_int64_t
+    fh = ldb_open_opts_c(cpath, opts, errbuf, esz)
+    if (.not. c_associated(fh)) then
+       write(*,'(A,A)') 'INFO: cannot open for cell list: ', trim(fname)
+       return
+    end if
+    if (ldb_is_hierarchical_c(fh) == 0_c_int) then
+       call ldb_close_c(fh); return
+    end if
+    nc = ldb_cell_count_c(fh)
+    nt = ldb_top_cell_count_c(fh)
+    if (nc <= 0) then
+       call ldb_close_c(fh); return
+    end if
+    allocate(cell_list(nc))
+    do i=1,nc
+       pn = ldb_cell_name_c(fh, int(i-1,c_int))
+       cell_list(i) = cstr_ptr(pn)
+    end do
+    n_cells_total = nc
+    allocate(top_idx(max(1,nt))); top_idx=0
+    do i=1,nt
+       pn = ldb_top_cell_name_c(fh, int(i-1,c_int))
+       nm = cstr_ptr(pn)
+       do j=1,nc
+          if (trim(cell_list(j)) == trim(nm)) then; top_idx(i)=j; exit; end if
+       end do
+    end do
+    allocate(cell_disp(max(1,nc*4)), cell_disp_idx(max(1,nc*4)), cell_disp_depth(max(1,nc*4)))
+    allocate(seen(nc)); seen=.false.
+    n_cell_disp = 0
+    do i=1,max(1,nt)
+       topi = top_idx(i); if (topi <= 0) cycle
+       call dfs_cell(topi, 0, fh, nc, seen)
+    end do
+    do i=1,nc
+       if (.not. seen(i)) call dfs_cell(i, 0, fh, nc, seen)
+    end do
+    have_cell_list = n_cell_disp > 0
+    call ldb_close_c(fh)
+  end subroutine BuildCellList
+
+  recursive subroutine dfs_cell(ci, depth, fh, nc, seen)
+    integer, intent(in) :: ci, depth, nc
+    type(c_ptr), intent(in) :: fh
+    logical, intent(inout) :: seen(:)
+    integer :: r, nr2, c2, jj
+    character(len=256) :: rn
+    type(c_ptr) :: pr2
+    if (ci < 1 .or. ci > nc) return
+    if (n_cell_disp >= size(cell_disp_idx)) return
+    n_cell_disp = n_cell_disp + 1
+    cell_disp_idx(n_cell_disp) = ci
+    cell_disp_depth(n_cell_disp) = depth
+    if (seen(ci)) then
+       cell_disp(n_cell_disp) = repeat('  ', min(depth,20))//'+ '//trim(cell_list(ci))//'  (*)'
+       return
+    end if
+    seen(ci) = .true.
+    if (depth == 0) then
+       cell_disp(n_cell_disp) = trim(cell_list(ci))//'  [TOP]'
+    else
+       cell_disp(n_cell_disp) = repeat('  ', min(depth,20))//'+ '//trim(cell_list(ci))
+    end if
+    nr2 = int(ldb_cell_ref_count_c(fh, int(ci-1,c_int)))
+    do r=0,nr2-1
+       pr2 = ldb_cell_ref_name_c(fh, int(ci-1,c_int), int(r,c_int))
+       rn = cstr_ptr(pr2)
+       c2 = 0
+       do jj=1,nc
+          if (trim(cell_list(jj)) == trim(rn)) then; c2=jj; exit; end if
+       end do
+       if (c2 > 0) call dfs_cell(c2, depth+1, fh, nc, seen)
+    end do
+  end subroutine dfs_cell
+
+  function cstr_ptr(p) result(s)
+    type(c_ptr), intent(in) :: p
+    character(len=256) :: s
+    character(kind=c_char), pointer :: ca(:)
+    integer :: i,n
+    s = ''
+    if (.not. c_associated(p)) return
+    call c_f_pointer(p, ca, [256])
+    n = 0
+    do i=1,256
+       if (ca(i) == c_null_char) exit
+       n = i
+    end do
+    do i=1,n
+       s(i:i) = ca(i)
+    end do
+  end function cstr_ptr
 
 end program magviewer
