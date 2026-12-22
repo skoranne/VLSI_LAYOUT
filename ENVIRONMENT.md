@@ -50,7 +50,8 @@ Large DEFs (tiled_35m: 35.7M components, 35.6M nets, 7.2 GB of text, 678 MB gz):
   `--check-connectivity` or `DEF2OASIS_INMEM=1` is given): 530 s, 11.6 GB peak, 1.19 GB OASIS
   (CBLOCK + strict). In memory the same conversion needs about 70 GB. `DEF2OASIS_MEM=1` prints the
   resident size per stage.
-- MAGPARSER loads that lake in under a minute and runs eight Booleans on the two 35M-box wire
+- MAGPARSER loaded the first lake (the DEF as delivered, li1 stripes; since deleted) in under a
+  minute and ran eight Booleans on the two 35M-box wire
   layers in 83 s, 15 GB peak: `decl design lk = lake.oas`, layers `lk:L68_D20` (met1), `lk:L69_D20`
   (met2), `lk:L67_D20` (li1 rails). It flattens the design cell only (the file's `S_TOP_CELL`),
   not the unplaced `<macro>$LEF` abstracts. The eight areas equal, to the last unit, a scanline
@@ -62,7 +63,9 @@ Large DEFs (tiled_35m: 35.7M components, 35.6M nets, 7.2 GB of text, 678 MB gz):
   cross-check (and `db_netxcheck`, `db_oasis2def`) reads every property and needs about 9 GB per
   million components + nets. Check those on a slice of the DEF.
 - `db_def2oasis` prints a `DEF content:` summary and warns when the DEF is not a routed design.
-  `tiled_35m_60util_wxw_monolithic_filled.def.gz` is such a proxy (2026-12-21): none of its
+  The DEF as delivered, `tiled_35m_60util_wxw_monolithic_filled.def.gz`, was such a proxy
+  (2026-12-21; deleted the same day with its lake `tiled_35m_lake.oas`, replaced by the `_pdn`
+  files below, which keep its components, rows and nets unchanged): none of its
   35,644,130 nets has a pin connection; every net is one horizontal met1 wire plus a met2 piece,
   35,600,773 of which have zero length; no net has a via; the supply was 2 x 1,030 li1 stripes
   0.48 um wide at 27.2 um pitch for 10,295 rows, with power drawn over the ground pins (VPWR at
