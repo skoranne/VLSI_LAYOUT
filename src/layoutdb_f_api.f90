@@ -131,6 +131,33 @@ module layoutdb_f_api
        integer(c_int), value :: i
      end function ldb_top_cell_name_c
 
+     function ldb_cell_count_c(f) bind(C, name="ldb_cell_count")
+       import :: c_ptr, c_int
+       integer(c_int) :: ldb_cell_count_c
+       type(c_ptr), value :: f
+     end function ldb_cell_count_c
+
+     function ldb_cell_name_c(f, i) bind(C, name="ldb_cell_name")
+       import :: c_ptr, c_int
+       type(c_ptr) :: ldb_cell_name_c
+       type(c_ptr), value :: f
+       integer(c_int), value :: i
+     end function ldb_cell_name_c
+
+     function ldb_cell_ref_count_c(f, i) bind(C, name="ldb_cell_ref_count")
+       import :: c_ptr, c_int
+       integer(c_int) :: ldb_cell_ref_count_c
+       type(c_ptr), value :: f
+       integer(c_int), value :: i
+     end function ldb_cell_ref_count_c
+
+     function ldb_cell_ref_name_c(f, i, j) bind(C, name="ldb_cell_ref_name")
+       import :: c_ptr, c_int
+       type(c_ptr) :: ldb_cell_ref_name_c
+       type(c_ptr), value :: f
+       integer(c_int), value :: i, j
+     end function ldb_cell_ref_name_c
+
      function ldb_is_hierarchical_c(f) bind(C, name="ldb_is_hierarchical")
        import :: c_ptr, c_int
        integer(c_int) :: ldb_is_hierarchical_c

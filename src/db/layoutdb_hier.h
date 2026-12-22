@@ -59,6 +59,14 @@ int ldb_extent_whole_hier(ldb_file_t* f, const char* top_cell, ldb_extent_t* out
 int ldb_top_cell_count(ldb_file_t* f);
 /* Get i-th top cell name (0-based). Returns pointer valid while file open. */
 const char* ldb_top_cell_name(ldb_file_t* f, int i);
+/* Total number of cells in the file (all, not only top). */
+int ldb_cell_count(ldb_file_t* f);
+/* i-th cell name (0-based, file order). Returns pointer valid while file open. */
+const char* ldb_cell_name(ldb_file_t* f, int i);
+/* Number of unique child cell refs of cell cell_index (file order). */
+int ldb_cell_ref_count(ldb_file_t* f, int cell_index);
+/* ref_index-th child cell ref name (sorted by std::set order). */
+const char* ldb_cell_ref_name(ldb_file_t* f, int cell_index, int ref_index);
 
 
 /* 1 when any cell places another cell (SREF/AREF/PLACEMENT), else 0. */
