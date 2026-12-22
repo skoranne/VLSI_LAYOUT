@@ -306,7 +306,7 @@ void parse_routing(const Tokens& r, size_t& i, Net& net, int clause, DefFile& d)
             seg.el.push_back(e);
             continue;
         }
-        if (t == "DO" && i + 7 < r.size()) {   // DO n BY m STEP dx dy: on the last via
+        if (t == "DO" && i + 6 < r.size()) {   // DO n BY m STEP dx dy: on the last via (seven tokens, which may end the statement)
             if (!seg.el.empty() && seg.el.back().k == EK::VIA) {
                 RElem& e = seg.el.back();
                 e.has_do = true; e.do_x = to_i(r[i + 1]); e.do_y = to_i(r[i + 3]); e.step_x = to_i(r[i + 5]); e.step_y = to_i(r[i + 6]);

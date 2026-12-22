@@ -19,7 +19,7 @@ LDFLAGS += $(NVCOMP_LDLIBS) $(NVCOMP_CUDART) -pthread
 CORE_SRCS = layoutdb.cpp layoutdb_hier.cpp layoutdb_flatplan.cpp anyangle_capi.cpp array_synth.cpp trap_out.cpp gdsii.cpp oasis.cpp oasis_writer.cpp oasis_model_writer.cpp db_stats.cpp nvcomp_support.cpp lefdef_export.cpp oasis_tables.cpp oasis_sidecar.cpp prop_oasis_writer.cpp def_probe.cpp net_xcheck.cpp hier_engine.cpp hier_topo.cpp hier_min.cpp hierbool_lib.cpp dxf_reader.cpp keyhole.cpp dxf_model.cpp pic_geom.cpp pic_route.cpp drc_engine.cpp drc_checks.cpp metal_fill.cpp
 CORE_OBJS = $(CORE_SRCS:.cpp=.o)
 
-TESTS = MPW_MERGE db_extent db_extent_by_cell_layer db_hierarchy db_propnames db_roundtrip db_oasis2lefdef db_hier_extent bin2oas db_oasinfo db_oas_stats db_mvi db_defcheck db_def2oas db_oasis_selftest db_rotcheck db_def2oasis db_oasis2def db_netxcheck db_hierbool test_hier_engine test_hier_topo test_hier_dim test_hier_min db_dxf2oas db_keyhole_test db_dxf2oasis db_oasis2dxf db_picroute db_drc db_multibeam_writer db_metalfill
+TESTS = MPW_MERGE db_extent db_extent_by_cell_layer db_hierarchy db_propnames db_roundtrip db_oasis2lefdef db_hier_extent bin2oas db_oasinfo db_oas_stats db_mvi db_defcheck db_def2oas db_oasis_selftest db_rotcheck db_def2oasis db_oasis2def db_netxcheck db_hierbool test_hier_engine test_hier_topo test_hier_dim test_hier_min db_dxf2oas db_keyhole_test db_dxf2oasis db_oasis2dxf db_picroute db_drc db_multibeam_writer db_metalfill db_defpdn
 
 all: $(TESTS) liblayoutdb.a liblayoutdb.so
 
@@ -81,6 +81,10 @@ test_hier_dim: test_hier_dim.cpp hier_topo.o hier_min.o hier_engine.o hier_topo.
 # variant sharing, determinism: ./test_hier_min [n_random] [seed]
 test_hier_min: test_hier_min.cpp hier_topo.o hier_min.o hier_engine.o hier_topo.hpp hier_engine.hpp
 	$(CXX) $(CXXFLAGS) test_hier_min.cpp hier_topo.o hier_min.o hier_engine.o -o $@ -lpthread
+
+# SKY130HD power grid (pdngen's sky130hd.pdn.tcl) written into a DEF; regressions/defpdn
+db_defpdn: db_defpdn.cpp
+	$(CXX) $(CXXFLAGS) $< -o $@ -lz
 
 db_oasis2def: db_oasis2def.cpp lefdef_model.o lefdef_model.hpp def_oasis_schema.hpp $(CORE_OBJS)
 	$(CXX) $(CXXFLAGS) $(filter %.cpp %.o %.a,$^) -o $@ $(LDFLAGS)

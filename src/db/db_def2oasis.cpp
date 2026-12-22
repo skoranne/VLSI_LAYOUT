@@ -313,18 +313,18 @@ int main(int argc, char** argv) {
     // (no pin connections, layers never joined by a via, routing points instead of wires, fewer
     // supply rails than rows) is called out before anybody trusts the geometry made from it.
     struct Tally {
-        size_t nets = 0, special = 0, no_conn = 0, vias = 0;
+        size_t nets = 0, special = 0, no_conn = 0, vias = 0, net_vias = 0;
         struct LW { size_t wires = 0, zero = 0, rails = 0; long double len = 0; };
         std::map<std::string, LW> reg, sp;
         void net(const Net& n) {
             if (n.special) ++special; else { ++nets; if (n.conns.empty()) ++no_conn; }
             auto& M = n.special ? sp : reg;
             for (auto& sg : n.segs) {
-                if (sg.geo == 3) { vias += sg.gpts.size(); continue; }
+                if (sg.geo == 3) { vias += sg.gpts.size(); if (!n.special) net_vias += sg.gpts.size(); continue; }
                 if (sg.geo) { ++M[sg.layer].wires; continue; }
                 bool have = false; int64_t lx = 0, ly = 0;
                 for (auto& e : sg.el) {
-                    if (e.k == EK::VIA) { ++vias; continue; }
+                    if (e.k == EK::VIA) { const size_t k = e.has_do ? (size_t)(e.do_x * e.do_y) : 1; vias += k; if (!n.special) net_vias += k; continue; }
                     if (e.k == EK::RECT) continue;
                     if (e.k == EK::POINT && have) {
                         LW& w = M[sg.layer]; ++w.wires;
@@ -382,7 +382,8 @@ int main(int argc, char** argv) {
         size_t rows = 0;
         for (auto& it : cx.def.items) if (it.kind == DefItem::STMT && it.text.compare(0, 4, "ROW ") == 0) ++rows;
         const double upm = cx.units > 0 ? (double)cx.units : 1000.0;
-        printf("DEF content: %zu rows; %zu nets, %zu without pin connections; %zu vias\n", rows, tally.nets, tally.no_conn, tally.vias);
+        printf("DEF content: %zu rows; %zu nets, %zu without pin connections; %zu vias (%zu on nets, %zu on special nets)\n", rows, tally.nets, tally.no_conn,
+               tally.vias, tally.net_vias, tally.vias - tally.net_vias);
         size_t reg_layers = 0, rails = 0;
         for (auto& kv : tally.reg) {
             if (kv.second.wires) ++reg_layers;
@@ -394,8 +395,8 @@ int main(int argc, char** argv) {
         }
         if (tally.nets && tally.no_conn * 10 >= tally.nets * 9)
             cx.w(std::to_string(tally.no_conn) + " of " + std::to_string(tally.nets) + " nets have no pin connections: the wires are not tied to a netlist (CONNECT / netxcheck cannot confirm them)");
-        if (reg_layers >= 2 && tally.vias == 0)
-            cx.w("net wires on " + std::to_string(reg_layers) + " layers but no via in the DEF: the layers are not connected");
+        if (reg_layers >= 2 && tally.net_vias == 0)
+            cx.w("net wires on " + std::to_string(reg_layers) + " layers but no via on any net: the layers are not connected");
         for (auto& kv : tally.reg)
             if (kv.second.wires >= 100 && kv.second.zero * 2 >= kv.second.wires)
                 cx.w(std::to_string(kv.second.zero) + " of " + std::to_string(kv.second.wires) + " net wires on " + kv.first + " have zero length (routing points, not wires)");

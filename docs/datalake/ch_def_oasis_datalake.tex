@@ -535,6 +535,26 @@ Booleans on its two 35-million-box wire layers in 83\,s at 15\,GB.
 cross-check after \texttt{CONNECT} read every property: about 9\,GB per million components and
 nets. Run them on a slice of the DEF, and set \texttt{var netxcheck 0} for the full design.
 
+\paragraph{A DEF that is not a routed design.} \texttt{db\_def2oasis} prints what the DEF holds
+(rows, nets without pin connections, wires and zero-length wires per layer, vias on nets and on
+special nets, supply rails) and warns when the wiring cannot be a routed design: nets without any
+pin connection, net wires on several layers without a via, layers whose wires are mostly points,
+fewer supply rails than rows. The 35M design is such a proxy: its nets join neighbouring cells with
+one met1 wire and a met2 point, and its supply was 2{,}060 li1 stripes with the polarity reversed.
+
+\paragraph{Power grid.} \texttt{db\_defpdn in.def out.def [--arrays]} replaces the supply wiring by
+the grid that OpenROAD's \texttt{pdngen} builds from \texttt{sky130hd.pdn.tcl}: met1 follow-pin
+rails on every row boundary, met4 and met5 straps, a via1--via3 stack with its met2 and met3
+patches where a rail crosses a met4 strap of its net, and via4 where the straps cross. For
+\texttt{pdngen}'s own test floorplan the result is its golden DEF wire for wire. With
+\texttt{--arrays} every regular block of vias is one \texttt{DO nx BY ny STEP dx dy} statement and
+the patches are drawn inside fixed vias, so the grid of the 35M design (10.6 million stacks and
+2.1 million via4) is 14{,}426 statements and the lake keeps its size (1.19\,GB); written wire by
+wire it would be 55 million statements, which the DEF reader holds a whole special net at a time
+(about 12\,GB for 21 million wires). MAGPARSER's merged area of each of the nine grid layers equals
+a scanline reference from the DEF text exactly. The vias are placed cells with geometry, so
+MAGPARSER executes hierarchically on such a lake unless \texttt{--flat} is given.
+
 % ----------------------------------------------------------------------------
 \section{Limitations}
 \label{sec:dl-limits}

@@ -338,6 +338,31 @@ OASIS file and back.
   design, units, #nets, #components, #pins]`. `ldb_oas_info_fileprop` reads file properties
   (following CBLOCKs) without loading the layout.
 
+## db_defpdn: SKY130HD power grid written into a DEF
+
+`db_defpdn in.def[.gz] out.def[.gz] [--arrays] [--no-drcfill] [--power NAME[:PIN,...]] [--ground NAME[:PIN,...]]
+[--vpitch um] [--voffset um] [--hpitch um] [--hoffset um]` replaces the wiring of the DEF's power and
+ground special nets by the grid OpenROAD's pdngen builds from `test/sky130hd/sky130hd.pdn.tcl`, and
+copies everything else byte for byte (one pass, constant memory, 86 s for the 7 GB / 35M-component
+design):
+
+- met1 follow-pin rails, 0.48 um, on every row boundary; the net comes from the row orientation
+  (ground under an N row).
+- met4 vertical straps (1.6 um, 27.14 um apart per net, the first 13.57 um into the core) and met5
+  horizontal straps (1.6 um, 27.2 um, 13.6 um); the two nets alternate half a pitch apart.
+- A via1 + via2 + via3 stack where a rail crosses a met4 strap of its net, with the met2 / met3
+  patches pdngen draws under it (`SHAPE DRCFILL`), and via4 where a met4 strap crosses a met5
+  strap of its net. The four via definitions are added to `VIAS`.
+
+The placement rules are pdngen's (`Straps::makeStraps`, the follow-pin allowance of the core grid,
+straps lengthened over the shapes they cross), and the result for pdngen's own test floorplan is its
+golden DEF wire for wire. `--arrays` writes each regular block of vias as one DEF 5.8
+`DO nx BY ny STEP dx dy`; a wire cannot be repeated, so the patches are then drawn inside fixed vias
+`<name>_fill` (same rectangles). The grid of the 35M design, 10.6M stacks and 2.1M via4, is 14,426
+statements that way. Limits: SKY130HD only (`UNITS 1000`, site `unithd`, strap and rail widths fixed
+because the via definitions belong to them); no macro grids, rings or pins; rows must be flipped
+alternately. Regression: `regressions/defpdn/run_defpdn_regression.sh [MAGPARSER.exe] [workdir]`.
+
 ## db_dxf2oasis / db_oasis2dxf: lossless DXF <-> OASIS data lake
 
 DXF → OASIS → DXF gives back the DXF byte for byte, and OASIS → DXF → OASIS gives a byte-identical

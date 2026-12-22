@@ -75,6 +75,22 @@ src/db/db_defcheck --lef tech.tlef --lef cells.lef design.def.gz layout.oas   # 
 bash src/db/regressions/def2oas_mkALU.sh
 ```
 
+## Power grid in a DEF (`db_defpdn`, `defpdn/`)
+
+`bash defpdn/run_defpdn_regression.sh [MAGPARSER.exe] [workdir]` (KLayout from `KLAYOUT` or PATH).
+
+- Against OpenROAD (needs its source tree, `OPENROAD_PDN_TEST`, default `~/OpenROAD/src/pdn/test`;
+  skipped without): the grid for `sky130_gcd/floorplan.def` with the parameters of
+  `core_grid_offset_strap.tcl` equals pdngen's `core_grid_offset_strap.defok` wire for wire and via
+  for via (`specialnets_cmp.py`), the rest of the DEF is untouched, and the `--arrays` form read
+  into a lake XORs to zero against the golden DEF read by KLayout's LEF/DEF reader.
+- A floorplan made by the script, with an old li1 supply and a clock special net: old supply wires
+  removed, the other net kept, one rail per row boundary with ground under the N rows, both forms
+  round-trip through the lake, XOR to zero against each other and against KLayout's reading of the
+  plain DEF, and a second run changes nothing.
+- With MAGPARSER: `--flat` merged area of every layer equals KLayout's; in the default hierarchical
+  execution (the vias are placed cells) the eight `cut NOT metal` results are empty.
+
 ## MPW_MERGE (shuttle assembly)
 - `mpw_merge_check.rb`: KLayout batch script that compares one slot of an `MPW_MERGE`
   output with its original file. It walks the hierarchy cell by cell and compares

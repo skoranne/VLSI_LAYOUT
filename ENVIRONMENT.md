@@ -56,19 +56,40 @@ Large DEFs (tiled_35m: 35.7M components, 35.6M nets, 7.2 GB of text, 678 MB gz):
   not the unplaced `<macro>$LEF` abstracts. The eight areas equal, to the last unit, a scanline
   reference computed straight from the DEF text (2026-12-21), and KLayout on two slices; a
   KLayout merge of the whole design stalls where the design stacks thousands of identical wires.
-- Without `--cells` the placed masters are empty, so the design is geometry-flat and the
-  hierarchical operations fall back to the flat path by themselves (an `INFO` line says so).
+- Without `--cells` and without vias the placed masters are empty, so the design is geometry-flat
+  and the hierarchical operations fall back to the flat path by themselves (an `INFO` line says so).
 - Set `var netxcheck 0` before `CONNECT` on a lake of this size: the automatic property
   cross-check (and `db_netxcheck`, `db_oasis2def`) reads every property and needs about 9 GB per
   million components + nets. Check those on a slice of the DEF.
 - `db_def2oasis` prints a `DEF content:` summary and warns when the DEF is not a routed design.
   `tiled_35m_60util_wxw_monolithic_filled.def.gz` is such a proxy (2026-12-21): none of its
   35,644,130 nets has a pin connection; every net is one horizontal met1 wire plus a met2 piece,
-  35,600,773 of which have zero length; there is no via; the supply is 2 x 1,030 li1 stripes
-  0.48 um wide at 27.2 um pitch for 10,295 rows (a row-following supply needs 10,296 met1 rails,
-  and `sky130hd.pdn.tcl` adds met4 / met5 straps with via stacks). The routes come from
-  `bsc_julia/scripts/wxw_partition_route.py` (neighbouring cells joined, no vias written); the
-  lake reproduces the DEF exactly.
+  35,600,773 of which have zero length; no net has a via; the supply was 2 x 1,030 li1 stripes
+  0.48 um wide at 27.2 um pitch for 10,295 rows, with power drawn over the ground pins (VPWR at
+  y = 0 under an N row). The routes come from `bsc_julia/scripts/wxw_partition_route.py`
+  (neighbouring cells joined, no vias written); `compact_csr_flat_flow.jl` only counts a PG mesh
+  and never calls `PhysicalImplementation.build_pg_mesh`. The lake reproduces the DEF exactly.
+- `db_defpdn in.def.gz out.def.gz --arrays` puts pdngen's SKY130HD grid into such a DEF (86 s,
+  87 MB): `~/tiled_35m_60util_wxw_monolithic_pdn.def.gz` has 10,296 met1 rails, 2,063 met4 and
+  2,059 met5 straps, 10,620,324 rail-to-met4 via stacks and 2,123,859 via4, as 14,426 statements;
+  its lake is `~/tiled_35m_pdn_lake.oas` (1.19 GB, 540 s, 11.6 GB peak; `--verify-strict` OK,
+  KLayout reads it). MAGPARSER `--flat`, one layer per run (only the layers a CTR names are
+  loaded; about 16 GB and 2 min each): the merged areas of met1..met5 and via..via4 equal a
+  scanline reference from the DEF text to the last unit, `via4 NOT met4` and `via4 NOT met5` are
+  empty. The vias are placed cells, so the default execution is hierarchical on this lake, and
+  hierarchical result boxes may overlap (compare by XOR, not by the digest's box-sum area):
+  `met4 * met5` hierarchical XOR flat is empty. An operation on the wire layers goes back to the
+  flat path by itself (`met1 * met2`: "the top cell itself holds 71298556 of 113779852 operand
+  boxes (63%)", area equal to the reference), `via NOT met1` runs hierarchically in 35 s (10.6M
+  placements, one evaluation) and is empty; both in one run: 299 s, 18.5 GB. The proxy routes are
+  still not a routed design, and with real rails every proxy met1 wire lies inside a rail (met1
+  merged = rails + 0.00004%).
+- JuliaXLS+Physical's own grid (`build_pg_mesh`, `tech/sky130_tech.json`) has the same structure
+  as `sky130hd.pdn.tcl` (met1 0.48 rails on every row, met4 vertical, met5 horizontal, via1-3
+  stacks at rail x met4, via4 at met4 x met5) but not the same numbers: one strap every 27.6 /
+  27.2 um with the nets alternating (55.2 / 54.4 um per net; pdngen 27.14 / 27.2 um per net), met5
+  3.2 um wide (pdngen 1.6), offsets 4.6 / 6.8 um (pdngen 13.57 / 13.6), plus a met4 / met5 core
+  ring. `write_pg_def` alone writes the straps as `+ RECT` and only the via4, not the stacks.
 - Lakes written before schema 3 (db_def2oasis 2.0) lose zero-length wires `( x y ) ( x y )` and
   are rejected by KLayout ("Invalid point list: length is zero"): convert again.
 
