@@ -1,0 +1,29 @@
+# E-beam proximity-effect correction (exec ebeampec, src/ebeam_pec.f90 + src/ebeampec/ebeampec.py).
+# run_ebeampec.py fills @OAS@ (gen_pec_patterns.py), @TMP@ (work directory) and @GPU@ (the GPU
+# cases: host=<ssh host> backend=gpu, or a comment line when no GPU host is given), runs
+# MAGPARSER and checks the EBEAMPEC lines and the .dose files against closed forms.
+# PSF: 100 kV on Si, alpha = 0.03 um, beta = 30 um, eta = 0.7; threshold 1/2 (half-plane edge).
+program EBEAMPEC_REGRESSION
+var temp_folder @TMP@/
+var temporary_layers 2
+decl design d1 = @OAS@
+decl memory t1 = nothing
+exec init t1:nothing
+# --- closed forms
+exec ebeampec d1:10:0 out=@TMP@/L10 assert_resid=1e-8
+exec ebeampec d1:11:0 out=@TMP@/P11 assert_resid=1e-8
+exec ebeampec d1:12:0 out=@TMP@/G12 assert_resid=1e-8
+# --- pad + fine line: grid backscatter vs all-exact (erf for every Gaussian), and dose classes
+exec ebeampec d1:13:0 out=@TMP@/F13 assert_resid=1e-8
+exec ebeampec d1:13:0 exact=1 out=@TMP@/F13X assert_resid=1e-8
+exec ebeampec d1:13:0 grid=1.5 out=@TMP@/F13H assert_resid=1e-8
+exec ebeampec d1:13:0 classes=64 out=@TMP@/F13Q
+# --- healed L-shaped polygon + notch line
+exec ebeampec d1:14:0 out=@TMP@/H14 assert_resid=1e-8
+# --- uniform dose only (no correction): before == after
+exec ebeampec d1:12:0 correct=0 out=@TMP@/G12N
+# --- synthetic chip: CPU on this host, then the GPU host
+exec ebeampec d1:15:0 classes=256 out=@TMP@/C15 assert_resid=1e-8
+@GPU@exec ebeampec d1:15:0 classes=256 backend=gpu host=@HOST@ out=@TMP@/C15G assert_resid=1e-8
+@GPU@exec ebeampec d1:12:0 backend=gpu host=@HOST@ out=@TMP@/G12G assert_resid=1e-8
+end
