@@ -254,19 +254,46 @@ Not converted to geometry: SUBNET and VPIN wiring, which is kept as text with a 
 
 ## Large designs
 
-`db_def2oasis` holds the DEF model in memory only when an option needs it (`--rewrite-def`,
-`--check-connectivity`, or `DEF2OASIS_INMEM=1`). Otherwise it scans the file several times through
-a sliding window (`ldm::scan_def`): one scan collects the statements, generic sections, pins,
-unplaced components, used masters and vias; the net headers, the placements and the wires are
-each written from another scan. The output is byte-identical to the in-memory conversion. The
-model costs about 1.6 kB per component + net, the scans nothing; what remains is the writer's
-property-string table in strict mode (about 0.3 kB per component + net). `DEF2OASIS_MEM=1` prints
-the resident size at the stage boundaries.
+`db_def2oasis` holds the DEF model in memory only for `--rewrite-def` (or `DEF2OASIS_INMEM=1`).
+Otherwise it scans the file several times through a sliding window (`ldm::scan_def`): one scan
+collects the statements, generic sections, pins, unplaced components, used masters and vias; the
+net headers, the placements and the wires are each written from another scan, and
+`--check-connectivity` takes one more. The output is byte-identical to the in-memory conversion.
+`DEF2OASIS_MEM=1` prints the resident size at the stage boundaries. What stays in memory:
+
+- the generic sections and the pins;
+- the writer's PROPSTRING table (`str_table.hpp`): the strings in an arena, 4 bytes + the text
+  each, de-duplicated exactly through a 12-byte-per-slot index. The first `--spill-mb` MiB of the
+  arena (default 4096) are memory, the rest is mapped from an unlinked temporary file in `--tmp`
+  (default: the output directory), so the kernel can write it out;
+- with `--check-connectivity`, the name and 24 bytes of every component;
+- one net at a time (a power net of 10^7 segments is a few GiB for the moment it is parsed).
+
+The writer keeps no record per placement of a finished cell (its bounding box is folded into the
+parent when the placement is written). The PROPSTRING table is written in CBLOCKs of `--table-mb`
+MiB uncompressed (default 256), because one CBLOCK holds at most 4 GiB; `oasis_tables.cpp` reads
+a table that continues over consecutive CBLOCKs. A special net written as `+ RECT` / `+ VIA`
+clauses parses in linear time (it was quadratic in the number of clauses).
 
 | design | DEF | in memory (estimate) | streaming (measured) |
 |--------|-----|----------------------|----------------------|
 | 500,000 components, 500,002 nets (slice) | 94 MB | 0.99 GB, 4.4 s | 0.21 GB, 5.4 s |
 | tiled_35m: 35,748,788 components, 35,644,132 nets | 7.2 GB (678 MB gz) | about 70 GB | 11.6 GB, 530 s, 1.19 GB OASIS |
+
+With the string arena, the linear special-net parse and the streaming connectivity check (2 x 2
+`sparc_exu` windows, 576 MB DEF, 1,390,432 components, 419,466 nets, power nets as `+ RECT`;
+the bytes written are the same before and after):
+
+| run | before | after |
+|-----|--------|-------|
+| conversion | 1.3 GB, 358 s | 0.47 GB, 98 s |
+| with `--check-connectivity` | 7.1 GB, 201 s (in memory) | 0.61 GB, 111 s |
+
+`db_oascheck in.oas` reads a lake of any size with the record scanner (`oasis_rec`, independent
+of the writer; the file is mapped, nothing else is held): the END signature against the bytes,
+every record and CBLOCK decodes, no reference number beyond its name table, and the net /
+component / pin counts of the `DEF2OASIS` property against the `DEF_NETREC`, `DEF_COMP` +
+`DEF_COMPREC` and `DEF_PINREC` records. Exit 0 / 1 / 2.
 
 Readers: a geometry-only open (`LDB_OPEN_GEOMETRY_ONLY`: the MAGPARSER loader, the hierarchical
 operations on `.oas` inputs) keeps no properties and no property-string table (70 million

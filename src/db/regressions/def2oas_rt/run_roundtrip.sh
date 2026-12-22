@@ -10,6 +10,11 @@
 #   B  data/bubblesort.def.gz (small routed SKY130 design: 1094 components, 1130 nets): the same
 #      checks; with --klayout, KLayout's LEF/DEF reader reads the DEF and def2.def, and both
 #      XOR to 0 against oas1.oas
+#   M  the streaming / low-memory paths of db_def2oasis on bubblesort (db_oascheck, when built, reads
+#      every lake record by record: signature, decode, reference ranges, lake counts):
+#      --spill-mb 0 (the property-string arena mapped from a temporary file) gives oas1.oas byte for
+#      byte; --table-mb 0.001 (the PROPSTRING table cut into many CBLOCKs) reads back to the same DEF;
+#      the DEF with NETS before COMPONENTS (two write scans) round-trips EQUAL
 #   O  data/negorg: a macro with LEF ORIGIN -1 -2 placed in all 8 orientations: round trip, the
 #      macro's lower-left corner on the DEF point (KLayout), and an XOR against KLayout's LEF/DEF
 #      reader (kl_def2gds.py adds the ORIGIN that reader leaves out)
@@ -81,6 +86,34 @@ roundtrip bubblesort "$HERE/data/bubblesort.def.gz" --check-connectivity
 # its DEF connects VDD/VSS only to the VPB/VNB pins (no LEF geometry), so those two show as open
 [ "$(/usr/bin/grep "  open: net" "$WORK/bubblesort/d2o_1.log" | awk '{print $3}' | tr '\n' ' ')" = "VDD VSS " ] \
     && pass "bubblesort every routed signal net connected" || fail "bubblesort connectivity ($WORK/bubblesort/d2o_1.log)"
+# ---- M: streaming / low-memory paths ----
+w=$WORK/bubblesort; BS=$HERE/data/bubblesort.def.gz
+d2o() { "$DB/db_def2oasis" "$1" "$2" $(lefs "$MINI") --cells "$MINI/sky130_fd_sc_hd.gds" --map "$MAP" "${@:3}"; }
+if [ -x "$DB/db_oascheck" ]; then
+  "$DB/db_oascheck" "$w/oas1.oas" > "$w/oascheck.log" 2>&1 && /usr/bin/grep -q "^PASS  DEF2OASIS property: 1132 nets, 1094 components, 70 pins = the records found" "$w/oascheck.log" \
+      && pass "bubblesort db_oascheck: signature, records, references, 1132 nets, 1094 components, 70 pins" || fail "bubblesort db_oascheck ($w/oascheck.log)"
+fi
+d2o "$BS" "$w/spill.oas" --spill-mb 0 > "$w/spill.log" 2>&1 && cmp -s "$w/oas1.oas" "$w/spill.oas" \
+    && pass "bubblesort --spill-mb 0 (file-mapped string arena) byte-identical" || fail "bubblesort --spill-mb 0 ($w/spill.log)"
+d2o "$BS" "$w/split.oas" --spill-mb 0 --table-mb 0.001 > "$w/split.log" 2>&1 \
+    && "$DB/db_oasis2def" "$w/split.oas" "$w/split.def" > "$w/split.o2d.log" 2>&1 && cmp -s "$w/def2.def" "$w/split.def" \
+    && { [ ! -x "$DB/db_oascheck" ] || "$DB/db_oascheck" "$w/split.oas" > "$w/split.oascheck.log" 2>&1; } \
+    && pass "bubblesort PROPSTRING table in many CBLOCKs reads back to the same DEF" || fail "bubblesort --table-mb ($w/split.log)"
+python3 - "$BS" "$w/netsfirst.def" <<'PYEOF'
+import gzip, re, sys
+t = gzip.open(sys.argv[1], 'rt').read()
+def cut(t, name):
+    a = re.search(r'^%s \d+ ;' % name, t, re.M).start(); e = t.index('END %s' % name, a) + len('END %s\n' % name)
+    return t[:a] + t[e:], t[a:e]
+t, nets = cut(t, 'NETS'); t, comps = cut(t, 'COMPONENTS')
+i = t.rindex('END DESIGN')
+open(sys.argv[2], 'w').write(t[:i] + nets + comps + t[i:])
+PYEOF
+d2o "$w/netsfirst.def" "$w/netsfirst.oas" > "$w/netsfirst.log" 2>&1 \
+    && "$DB/db_oasis2def" "$w/netsfirst.oas" "$w/netsfirst2.def" > "$w/netsfirst.o2d.log" 2>&1 \
+    && python3 "$HERE/defdiff.py" "$w/netsfirst.def" "$w/netsfirst2.def" > "$w/netsfirst.diff" \
+    && pass "bubblesort with NETS before COMPONENTS round trip EQUAL" || fail "bubblesort NETS before COMPONENTS ($w/netsfirst.log)"
+
 if [ $KL = 1 ] && [ -x "$K" ]; then
   w=$WORK/bubblesort
   kl_xor_def "bubblesort KLayout XOR: DEF (KLayout LEF/DEF reader) vs oas1 = 0" "$HERE/data/bubblesort.def.gz" "$MINI" "$w/oas1.oas" mkBubblesort "$w/xor_def.log"
@@ -123,8 +156,8 @@ nxrow() {     # name csv-row-prefix description
 B1=$WORK/bubblesort/oas1.oas
 if [ -f "$B1" ]; then
   "$DB/db_netxcheck" "$B1" > "$WORK/netx_info.log" 2>&1
-  /usr/bin/grep -q "^DEF2OASIS schema 2, written by db_def2oasis" "$WORK/netx_info.log" \
-      && pass "bubblesort oas1 carries the DEF2OASIS file property (schema 2)" || fail "DEF2OASIS file property ($WORK/netx_info.log)"
+  /usr/bin/grep -q "^DEF2OASIS schema 3, written by db_def2oasis" "$WORK/netx_info.log" \
+      && pass "bubblesort oas1 carries the DEF2OASIS file property (schema 3)" || fail "DEF2OASIS file property ($WORK/netx_info.log)"
   nxcheck bubblesort "$B1" shorts=11 opens=2 pin_conflicts=0 unconnected_pins=34
   nxrow bubblesort ",SHORT,_0799_,VSS,met1,met1,pin shape,cell _3114_ (sky130_fd_sc_hd__dfxtp_1),0.0000,38.1800,0.5950,38.3200," \
       "pin _0799_ over the VGND rail of _3114_ at (0, 38.18)-(0.595, 38.32)"

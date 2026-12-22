@@ -99,64 +99,95 @@ void read_property(Reader& s, ldb_oas_info* I, PropModal& m) {
 
 int64_t as_int(const PropVal& v) { return v.type == 9 ? v.i : (int64_t)v.u; }
 
-// Bytes of the table starting at file offset off: the file itself, or the inflated CBLOCK
-// that starts there. Returns false on error.
-bool table_bytes(const uint8_t* data, uint64_t size, uint64_t off, std::vector<uint8_t>& buf,
-                 const uint8_t*& p, uint64_t& n) {
-    if (off >= size) return false;
-    if (data[off] != 34) { p = data + off; n = size - off; return true; }
-    Reader s(data + off + 1, size - off - 1, "table CBLOCK");
-    uint64_t comp_type = s.uint_(), ulen = s.uint_(), clen = s.uint_();
-    if (comp_type != 0) return false;
-    s.need(clen);
-    if (!oasis_codec::cblock_sizes_ok(ulen, clen)) return false;
-    buf.resize((size_t)ulen);
+// Raw DEFLATE of any size (zlib counts are 32 bits: fed in pieces).
+bool inflate_all(const uint8_t* in, uint64_t clen, uint8_t* out, uint64_t ulen) {
     z_stream zs{};
     if (inflateInit2(&zs, -15) != Z_OK) return false;
-    zs.next_in = const_cast<uint8_t*>(s.p + s.off); zs.avail_in = (uInt)clen;
-    zs.next_out = buf.data(); zs.avail_out = (uInt)ulen;
-    int rc = inflate(&zs, Z_FINISH);
+    uint64_t ip = 0, op = 0;
+    int rc = Z_OK;
+    while (rc != Z_STREAM_END) {
+        if (zs.avail_in == 0 && ip < clen) { const uint64_t k = std::min<uint64_t>(clen - ip, 1u << 30); zs.next_in = const_cast<uint8_t*>(in + ip); zs.avail_in = (uInt)k; ip += k; }
+        if (zs.avail_out == 0 && op < ulen) { const uint64_t k = std::min<uint64_t>(ulen - op, 1u << 30); zs.next_out = out + op; zs.avail_out = (uInt)k; op += k; }
+        rc = inflate(&zs, Z_NO_FLUSH);
+        if (rc != Z_OK && rc != Z_STREAM_END) break;
+        if (rc == Z_OK && zs.avail_in == 0 && ip >= clen && zs.avail_out == 0 && op >= ulen) break;
+    }
+    const bool ok = rc == Z_STREAM_END && zs.total_out == ulen;
     inflateEnd(&zs);
-    if (rc != Z_STREAM_END) return false;
-    p = buf.data(); n = buf.size();
+    return ok;
+}
+
+// First byte of the data in the CBLOCK whose header ends at in (clen compressed bytes); -1 on error.
+int cblock_first_byte(const uint8_t* in, uint64_t clen) {
+    z_stream zs{};
+    if (inflateInit2(&zs, -15) != Z_OK) return -1;
+    uint8_t one = 0;
+    zs.next_in = const_cast<uint8_t*>(in); zs.avail_in = (uInt)std::min<uint64_t>(clen, 1u << 20);
+    zs.next_out = &one; zs.avail_out = 1;
+    const int rc = inflate(&zs, Z_NO_FLUSH);
+    const bool got = zs.avail_out == 0 && (rc == Z_OK || rc == Z_STREAM_END);
+    inflateEnd(&zs);
+    return got ? (int)one : -1;
+}
+
+// The records of the name table at file offset off. rec(s, id) reads one record after its id byte
+// and returns false at a record that does not belong to the table. The table is in the file itself
+// or in one or more consecutive CBLOCKs (a writer cuts a table of several GiB into CBLOCKs): a
+// following CBLOCK is read only if its first record is of the table (mine(id)).
+template <class Mine, class Rec>
+bool for_table(const uint8_t* data, uint64_t size, uint64_t off, const char* what, Mine mine, Rec rec) {
+    if (off >= size) return false;
+    if (data[off] != 34) {
+        Reader s(data + off, size - off, what);
+        while (!s.eof()) { const uint8_t id = s.u8(); if (id == 0) continue; if (!rec(s, id)) break; }
+        return true;
+    }
+    std::vector<uint8_t> buf;
+    bool first = true;
+    while (off < size && data[off] == 34) {
+        Reader h(data + off + 1, size - off - 1, "table CBLOCK");
+        const uint64_t comp_type = h.uint_(), ulen = h.uint_(), clen = h.uint_();
+        if (comp_type != 0) return !first;
+        h.need(clen);
+        if (!oasis_codec::cblock_sizes_ok(ulen, clen)) return !first;
+        const uint8_t* in = h.p + h.off;
+        if (!first) { const int id = cblock_first_byte(in, clen); if (id < 0 || !mine((uint8_t)id)) break; }
+        buf.resize((size_t)ulen);
+        if (!inflate_all(in, clen, buf.data(), ulen)) return !first;
+        Reader s(buf.data(), buf.size(), what);
+        bool more = true;
+        while (more && !s.eof()) { const uint8_t id = s.u8(); if (id == 0) continue; more = rec(s, id); }
+        if (!more) break;
+        off += 1 + h.off + clen;
+        first = false;
+    }
     return true;
 }
 
 void parse_propname_table(ldb_oas_info* I, const uint8_t* data, uint64_t size) {
     if (!I->table_off[2]) return;
-    std::vector<uint8_t> buf; const uint8_t* p; uint64_t n;
-    if (!table_bytes(data, size, I->table_off[2], buf, p, n)) return;
-    Reader s(p, n, "PROPNAME table");
     uint64_t implicit = 0;
-    while (!s.eof()) {
-        uint8_t id = s.u8();
-        if (id == 0) continue;
+    for_table(data, size, I->table_off[2], "PROPNAME table", [](uint8_t id) { return id == 7 || id == 8; }, [&](Reader& s, uint8_t id) {
         if (id == 7) I->propnames.push_back({ implicit++, s.str() });
         else if (id == 8) { std::string nm = s.str(); I->propnames.push_back({ s.uint_(), nm }); }
-        else break;
-    }
+        else return false;
+        return true;
+    });
 }
 
 void parse_propstring_table(ldb_oas_info* I, const uint8_t* data, uint64_t size) {
     if (!I->table_off[3]) return;
-    std::vector<uint8_t> buf; const uint8_t* p; uint64_t n;
-    if (!table_bytes(data, size, I->table_off[3], buf, p, n)) return;
-    Reader s(p, n, "PROPSTRING table");
     uint64_t implicit = 0;
-    while (!s.eof()) {
-        uint8_t id = s.u8();
-        if (id == 0) continue;
+    for_table(data, size, I->table_off[3], "PROPSTRING table", [](uint8_t id) { return id == 9 || id == 10; }, [&](Reader& s, uint8_t id) {
         if (id == 9) I->propstrings.push_back({ implicit++, s.str() });
         else if (id == 10) { std::string v = s.str(); I->propstrings.push_back({ s.uint_(), v }); }
-        else break;
-    }
+        else return false;
+        return true;
+    });
 }
 
 void parse_cellname_table(ldb_oas_info* I, const uint8_t* data, uint64_t size) {
     if (!I->table_off[0]) return;
-    std::vector<uint8_t> buf; const uint8_t* p; uint64_t n;
-    if (!table_bytes(data, size, I->table_off[0], buf, p, n)) { I->error = "cannot read CELLNAME table"; return; }
-    Reader s(p, n, "CELLNAME table");
     uint64_t implicit = 0;
     PropModal pm;
     auto apply = [&](CellInfo& c) {
@@ -167,34 +198,30 @@ void parse_cellname_table(ldb_oas_info* I, const uint8_t* data, uint64_t size) {
             c.w = as_int(pm.vals[3]); c.h = as_int(pm.vals[4]);
         }
     };
-    while (!s.eof()) {
-        uint8_t id = s.u8();
-        if (id == 0) continue;
+    const bool ok = for_table(data, size, I->table_off[0], "CELLNAME table", [](uint8_t id) { return id == 3 || id == 4 || id == 28 || id == 29; }, [&](Reader& s, uint8_t id) {
         if (id == 3) { CellInfo c; c.name = s.str(); c.refnum = implicit++; I->cells.push_back(c); }
         else if (id == 4) { CellInfo c; c.name = s.str(); c.refnum = s.uint_(); I->cells.push_back(c); }
         else if (id == 28) { read_property(s, I, pm); if (!I->cells.empty()) apply(I->cells.back()); }
         else if (id == 29) { if (!I->cells.empty()) apply(I->cells.back()); }
-        else break;
-    }
+        else return false;
+        return true;
+    });
+    if (!ok) I->error = "cannot read CELLNAME table";
 }
 
 void parse_layername_table(ldb_oas_info* I, const uint8_t* data, uint64_t size) {
     if (!I->table_off[4]) return;
-    std::vector<uint8_t> buf; const uint8_t* p; uint64_t n;
-    if (!table_bytes(data, size, I->table_off[4], buf, p, n)) return;
-    Reader s(p, n, "LAYERNAME table");
     PropModal pm;
-    while (!s.eof()) {
-        uint8_t id = s.u8();
-        if (id == 0) continue;
+    for_table(data, size, I->table_off[4], "LAYERNAME table", [](uint8_t id) { return id == 11 || id == 12 || id == 28 || id == 29; }, [&](Reader& s, uint8_t id) {
         if (id == 11 || id == 12) {
             LayerName l; l.name = s.str(); l.text = (id == 12);
             read_interval(s, l.l_lo, l.l_hi); read_interval(s, l.d_lo, l.d_hi);
             I->layers.push_back(l);
         } else if (id == 28) read_property(s, I, pm);        // properties of a LAYERNAME: ignored
         else if (id == 29) {}
-        else break;
-    }
+        else return false;
+        return true;
+    });
 }
 
 } // namespace

@@ -2,6 +2,7 @@
 // Author : Sandeep Koranne (C) 2026. All rights reserved.
 // Purpose: Lossless LEF/DEF 5.8 parser and writer (see lefdef_model.hpp).
 #include "lefdef_model.hpp"
+#include <malloc.h>
 #include <zlib.h>
 #include <algorithm>
 #include <cctype>
@@ -220,10 +221,11 @@ bool is_route_status(const std::string& k, bool special) {
 
 // Routing clause at r[i] = status keyword (after '+'). Appends segments; i ends at the next
 // '+' that is not part of the clause, or at r.size().
-void parse_routing(const Tokens& r, size_t& i, Net& net, int clause, DefFile& d) {
+// no_status: r[i] is the '+' of a special-net geometry form written without a status keyword.
+void parse_routing(const Tokens& r, size_t& i, Net& net, int clause, DefFile& d, bool no_status = false) {
     const bool special = net.special;
     WireSeg seg;
-    seg.status = r[i++];
+    if (!no_status) seg.status = r[i++];
     seg.clause = clause;
     if (seg.status == "SHIELD" && i < r.size()) seg.shield_net = r[i++];
     // geometry forms (special nets): + SHAPE / + MASK / + POLYGON / + RECT / + VIA
@@ -346,12 +348,9 @@ void parse_net(const Tokens& r, Net& n, DefFile& d) {
             continue;
         }
         if (n.special && (k == "SHAPE" || k == "MASK" || k == "POLYGON" || k == "RECT" || k == "VIA")) {
-            // geometry form without a status keyword: same parser, empty status
-            Tokens rr; rr.push_back("");
-            size_t j = i; while (j < r.size()) rr.push_back(r[j++]);
-            size_t ii = 0;
-            parse_routing(rr, ii, n, clause++, d);
-            i += ii - 1;
+            // geometry form without a status keyword: same parser, empty status. (A copy of the rest of the
+            // record per clause made a power net of n clauses cost n^2.)
+            parse_routing(r, i, n, clause++, d, true);
             n.items.push_back("@R");
             continue;
         }
@@ -465,6 +464,12 @@ bool scan_def(const std::string& path, DefFile& d, const DefScan& sc, std::strin
                     if (kind == 0) { Comp c; parse_comp(r, c, d); sc.comp(c, n_comp); }
                     else if (kind == 1) { Pin p; parse_pin(r, p, d); sc.pin(p, n_pin); }
                     else { Net n; n.special = special; parse_net(r, n, d); sc.net(n, n_net); }
+                    if (r.size() > ((size_t)1 << 22)) {      // a power net of millions of tokens: give its memory back
+                        Tokens().swap(r);
+#ifdef __GLIBC__
+                        malloc_trim(0);
+#endif
+                    }
                 }
                 ++(kind == 0 ? n_comp : kind == 1 ? n_pin : n_net);
                 ++it.count;

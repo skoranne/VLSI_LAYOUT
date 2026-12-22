@@ -2,8 +2,9 @@
 // Streaming OASIS (SEMI P39-1105) writer.
 //
 // Records go to the file as they are produced: the writer holds one CBLOCK buffer, the
-// name tables (names only) and a few words per cell and per placement, never the
-// geometry. Everything it writes is standard OASIS 1.0:
+// name tables (names only; the property strings in a compact arena that spills to a
+// temporary file, str_table.hpp), a few words per cell and one record per placement of a
+// cell that is not complete yet, never the geometry. Everything it writes is standard OASIS 1.0:
 //
 //   * compaction through the modal variables (layer, datatype, geometry-w/h, positions
 //     in XYRELATIVE mode, placement-cell, text-string, repetition, point lists, path
@@ -48,6 +49,12 @@ struct Options {
     bool independent_cblocks = false;  // reset the modal state at every CBLOCK start
     int validation = 1;                // 0 none, 1 CRC32, 2 CHECKSUM32
     bool cell_bboxes = true;           // S_BOUNDING_BOX per cell (strict mode)
+    size_t string_ram_bytes = (size_t)4 << 30;   // property-string arena kept in anonymous memory; what
+                                       // goes beyond is mapped from a temporary file in spill_dir
+                                       // (~(size_t)0: never spill)
+    std::string spill_dir;             // "" = the directory of the output file
+    size_t table_block_bytes = (size_t)256 << 20;   // a name table larger than this is cut into
+                                       // consecutive CBLOCKs of this uncompressed size
     size_t header_reserve = 1024;      // bytes reserved after START for S_TOP_CELL when the top
                                        // cells are only known at close (0 = do not write it)
 };
