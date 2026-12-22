@@ -2681,6 +2681,8 @@ contains
          error stop "ERROR: layer beyond max_layers"
       end if
       rhs1_layer => design_dbs( rhs1_db_index )%layers( rhs1_layer_index )
+      !> the DAG may not name this operand as written (e.g. db:66:20): thaw it regardless
+      if( compact_on ) call layer_thaw( rhs1_layer )
       rest = adjustl(rest(pos+1:))      !> "OP RHS2 [args]" (canonical, single-spaced)
       !> the operator is the token after RHS1 (NormalizeRunLine): scanning the tail for
       !> + @ * ... misread `1e+2` or `!=` in arguments as a Boolean operator
@@ -2713,6 +2715,7 @@ contains
          error stop "ERROR: layer beyond max_layers"
       end if
       rhs2_layer => design_dbs( rhs2_db_index )%layers( rhs2_layer_index )
+      if( compact_on ) call layer_thaw( rhs2_layer )
       pos  = index( rest, ' ')
       if( debug_verbosity > 1 ) then
          write(*,'(A,I3,A,I3,A,I3,A,I3,A4,I3,A,I3)') 'Getting ready to execute: ', &
@@ -3326,6 +3329,7 @@ contains
             error stop "ERROR: layer beyond max_layers"
          end if
          rhs2_layer => design_dbs( rhs2_db_index )%layers( rhs2_layer_index )
+         if( compact_on ) call layer_thaw( rhs2_layer )
       else
          rhs2_db_index = 0; rhs2_layer_index = 0; rhs2_ctr_key = ''
          nullify( rhs2_layer )
@@ -4645,7 +4649,9 @@ contains
           end if
        end do
     end do
-    if( budget < 0 ) return
+    !> A line the DAG does not track (flush, oasout, propdump, ...) may read any layer: leave
+    !> everything thawed for it. Freezing again here would refreeze what was just thawed.
+    if( budget < 0 .or. thaw_all ) return
     do
        total = 0; oldest = huge(oldest); bd = 0; bl = 0; far = -1
        do d = 1, min( ndb, size(dbs) )

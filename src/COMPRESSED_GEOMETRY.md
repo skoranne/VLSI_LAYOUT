@@ -42,7 +42,7 @@ Three exactness classes:
 | `INTERACT` (A healed) | `BandedRun`, whole A boxes, de-duplicated at merge | E1 | before |
 | every selector, when A and B are unions of translated copies (arrayed dies, repeated macros) | `OrbitSelect`: cells cut at empty gaps, copies proven to be exact translates, the kernel runs on one copy, the result is replicated | E1 | this branch |
 | every other selector: `NOT_INTERACT CUT NOT_CUT TOUCH NOT_TOUCH INSIDE NOT_INSIDE OUTSIDE NOT_OUTSIDE EQUAL NOT_EQUAL DISJOINT NOT_DISJOINT MEET NOT_MEET OVERLAPS NOT_OVERLAPS COVERS NOT_COVERS COVEREDBY NOT_COVEREDBY CONTAINS NOT_CONTAINS` | `BandedSelect`: A boxes partitioned by owner band (band holding y1), each decided once against the B boxes within 2 units | E1 | this branch |
-| the 8 edge selectors `INSIDE_EDGE ... NOT_COINCIDENT_OUTSIDE_EDGE` | `BandedSelect`, output assembled as one `Box` array (the shared edge of two abutting boxes is emitted once per box, so the result is a multiset the de-duplicating code cannot hold; the unbanded op leaves the same multiset) | E1 | this branch |
+| the 8 edge selectors `INSIDE_EDGE ... NOT_COINCIDENT_OUTSIDE_EDGE` | `BandedSelect`, multiset parts: the shared edge of two abutting boxes is emitted once per box, so the output is a multiset; each band's output is split by multiplicity (`CompactEncodeLevels`: one key computation and one sort, the r-th member of each run of equal keys goes to level r) and every level stays a separate compact part of the layer (`Layer%cextra`), never merged. `MAGPARSER_SELECT_MULTISET=0` restores the `Box`-array output | E1 | `fix/low-memory-2` |
 | `ASSERT_ZERO` | box count of the code | E3 | this branch |
 | `A * B` with an empty operand | count, no decode | E3 | this branch |
 | `LAYER_DIGEST` (n, area, hsum, hxor) | block-streamed decode, nothing materialised | E1 | this branch |
@@ -189,6 +189,34 @@ compact code and destroys the translation-orbit structure that the raw data has 
 orbit execution). A lattice-aligned frame grid (lines at multiples of a pitch that is a multiple
 of the layer grid, anchored at 0) would keep both; it changes decompositions, hence digests, so
 it is left as the first step of the plan rather than done here.
+
+### MW4x4 edge section (`MW_4x4_EDGE.ctr`, spark GB10, CPU mode)
+Header, `g_poly = poly GROW`, the CONTAINS/COVEREDBY selectors and the 8 edge selectors of
+MW_4x4_SELFTEST with their asserts (27 digests, identical to the full-run baseline in every row).
+m1 = master before this work (2a24360), n6 = edge selectors banded with a `Box`-array output,
+n7 = multiset compact parts (e35c783), n8 = n7 with one encode per band (b4f7a85).
+
+| run | threads | section peak | edge-op HWM | 8 edge ops, sum | wall |
+|---|---|---|---|---|---|
+| m1 | 20 | 20.85 GB | 13.6 to 20.85 GB | 880 s | 1139 s |
+| n6 | 20 | 16.91 GB | 9.5 to 16.9 GB | 1225 s | 1606 s |
+| n7 | 20 | 9.26 GB (load) | 3.6 to 8.1 GB | 1510 s | 1835 s |
+| n8 | 20 | 9.34 GB (load) | 3.6 to 6.2 GB | 1255 s | 1482 s |
+| n6 | 1 | 16.76 GB | 9.1 to 16.8 GB | 4544 s | 5480 s |
+| n7 | 1 | 8.88 GB (load) | 3.3 to 7.8 GB | 4958 s | 5935 s |
+
+The edge ops with an empty output (OUTSIDE_EDGE and friends) cost the same in n7 and n8; the
+ones that emit all 486.4M edges cost about 105 s more than an empty one in n7 (a second key pass,
+pair sort and re-encode per multiplicity level) and 20 to 30 s more in n8. The remaining gap to m1
+(62 to 117 s for an empty-output op unbanded, 134 to 159 s banded) is the band extraction of
+13 bands; it buys the drop from 20.85 GB to 6.2 GB. Times on the shared host vary by up to 2x
+between identical ops (n6: 98 to 200 s for the same empty-output work).
+
+Earlier spark MW measurements ran single-threaded: `run_magparser.sh` took
+`sysctl -n hw.ncpu || echo 1`, and Linux has a `sysctl` binary without `hw.ncpu`. Fixed in
+c86d0f2 (nproc first). The 25 to 32 s per edge op of the old x86 2a24360 log is not comparable:
+in that run `g_poly` (GROW) came out empty (84 of its 113 digests are empty), so the edge
+selectors never queried an R-tree.
 
 ## 6. Block backend and FHE readiness
 
