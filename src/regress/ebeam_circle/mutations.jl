@@ -33,6 +33,8 @@ const MUTATIONS = [
      "return max(rmin, r - 1)", "return r"),
     ("MRC gap bridging ignored",
      "bridged || (ns += 1)", "ns += 1"),
+    ("MRC repair grows the wrong way",
+     "cs[k] = Circle(c.x, c.y, c.r + up(gap), c.q)", "cs[k] = Circle(c.x, c.y, c.r - up(gap), c.q)"),
     ("MRC penalty derivative sign flipped",
      "dg = lam * (s - 2gap)", "dg = -lam * (s - 2gap)"),
 ]

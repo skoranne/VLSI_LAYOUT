@@ -241,6 +241,16 @@ end
     @test !mrc_check([to_nm(gb, c) for c in pair]; rmin_nm = 16, space_nm = 20, neck_nm = 20).pass
     cp, _, _ = circle_opt(mb, Tb, pair; rmin = 4, rmax = 30, cfg = OptCfg(iters = 60, polish = 20, mrc_space_nm = 20.0))
     @test mrc_check([to_nm(gb, c) for c in cp]; rmin_nm = 16, space_nm = 20, neck_nm = 20).pass
+    # the hard repair alone (no optimisation steps) also leaves the pair clean
+    cr0, _, inf0 = circle_opt(mb, Tb, pair; rmin = 4, rmax = 30, cfg = OptCfg(iters = 0, polish = 0, mrc_space_nm = 20.0))
+    @test inf0.mrc_repairs >= 1 && mrc_check([to_nm(gb, c) for c in cr0]; rmin_nm = 16, space_nm = 20, neck_nm = 20).pass
+    pr = [Circle(0.0, 0.0, 5.0, 1.0), Circle(12.0, 0.0, 5.0, 1.0)]          # gap 2 px, rule 5 px, rmax 5
+    rr, nrep = mrc_repair(pr, 5.0, 1, 5, 0.25)                                # cannot grow: shrink to clear
+    @test nrep == 1 && rr[1].r == 2.0 && rr[2].r == 5.0
+    rr, nrep = mrc_repair(pr, 5.0, 4, 5, 0.25)                                # shrinking breaks rmin: drop
+    @test nrep == 1 && length(rr) == 1
+    rr, nrep = mrc_repair(pr, 5.0, 1, 10, 0.25)                               # grow until they touch
+    @test nrep == 1 && rr[1].r == 7.0
     _, arg = render_soft(g.nx, g.ny, [64.0, 64.0], [64.0, 64.0], [28.0, 10.0], [1.0, 1.0], trues(2), 8.0, :max, 2)
     @test count(==(2), arg) == 0
 end

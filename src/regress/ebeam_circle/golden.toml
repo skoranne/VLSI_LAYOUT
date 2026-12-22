@@ -1,0 +1,271 @@
+# Golden metrics for regress_circlefrac.jl (written with --update-golden; change only on purpose).
+
+[disc.CircleOpt]
+L2 = 384.0
+PVB = 768.0
+epe_viol = 0.0
+mc_L2 = 512.0
+mc_PVB = 736.0
+shots = 1.0
+
+[disc."CircleOpt (gamma=0)"]
+L2 = 384.0
+PVB = 768.0
+epe_viol = 0.0
+shots = 1.0
+
+[disc."CircleOpt (rule init)"]
+L2 = 384.0
+PVB = 768.0
+epe_viol = 0.0
+shots = 1.0
+
+[disc."CircleOpt (sum)"]
+L2 = 128.0
+PVB = 1152.0
+epe_viol = 0.0
+mc_L2 = 464.0
+mc_PVB = 976.0
+shots = 1.0
+
+[disc.CircleRule]
+L2 = 2704.0
+PVB = 960.0
+epe_viol = 9.0
+mc_L2 = 2704.0
+mc_PVB = 896.0
+shots = 1.0
+
+[disc."CircleRule (paper)"]
+L2 = 5648.0
+PVB = 1344.0
+epe_viol = 31.0
+shots = 1.0
+
+[disc."rect (VSB)"]
+L2 = 0.0
+PVB = 768.0
+epe_viol = 0.0
+shots = 35.0
+
+[disc."rect+PEC (VSB)"]
+L2 = 0.0
+PVB = 768.0
+epe_viol = 0.0
+shots = 35.0
+
+[li1.CircleOpt]
+L2 = 896.0
+PVB = 2560.0
+epe_viol = 1.0
+mc_L2 = 2080.0
+mc_PVB = 4736.0
+shots = 66.0
+
+[li1."CircleOpt (gamma=0)"]
+L2 = 2848.0
+PVB = 2272.0
+epe_viol = 4.0
+shots = 66.0
+
+[li1."CircleOpt (rule init)"]
+L2 = 14912.0
+PVB = 4736.0
+epe_viol = 60.0
+shots = 36.0
+
+[li1."CircleOpt (sum)"]
+L2 = 45360.0
+PVB = 7136.0
+epe_viol = 85.0
+mc_L2 = 46144.0
+mc_PVB = 7824.0
+shots = 40.0
+
+[li1.CircleRule]
+L2 = 85584.0
+PVB = 6448.0
+epe_viol = 241.0
+mc_L2 = 86976.0
+mc_PVB = 7312.0
+shots = 42.0
+
+[li1."CircleRule (paper)"]
+L2 = 99888.0
+PVB = 6192.0
+epe_viol = 246.0
+shots = 42.0
+
+[li1."rect (VSB)"]
+L2 = 1280.0
+PVB = 768.0
+epe_viol = 6.0
+shots = 6.0
+
+[li1."rect+PEC (VSB)"]
+L2 = 256.0
+PVB = 256.0
+epe_viol = 0.0
+shots = 59.0
+
+[ring.CircleOpt]
+L2 = 1440.0
+PVB = 2432.0
+epe_viol = 0.0
+mc_L2 = 1920.0
+mc_PVB = 2752.0
+shots = 23.0
+
+[ring."CircleOpt (gamma=0)"]
+L2 = 1472.0
+PVB = 2480.0
+epe_viol = 0.0
+shots = 23.0
+
+[ring."CircleOpt (rule init)"]
+L2 = 1856.0
+PVB = 2432.0
+epe_viol = 1.0
+shots = 21.0
+
+[ring."CircleOpt (sum)"]
+L2 = 816.0
+PVB = 2096.0
+epe_viol = 0.0
+mc_L2 = 1248.0
+mc_PVB = 2848.0
+shots = 22.0
+
+[ring.CircleRule]
+L2 = 10704.0
+PVB = 2320.0
+epe_viol = 48.0
+mc_L2 = 10544.0
+mc_PVB = 2304.0
+shots = 21.0
+
+[ring."CircleRule (paper)"]
+L2 = 18912.0
+PVB = 2304.0
+epe_viol = 81.0
+shots = 21.0
+
+[ring."rect (VSB)"]
+L2 = 128.0
+PVB = 2304.0
+epe_viol = 0.0
+shots = 118.0
+
+[ring."rect+PEC (VSB)"]
+L2 = 0.0
+PVB = 1920.0
+epe_viol = 0.0
+shots = 138.0
+
+[sbend.CircleOpt]
+L2 = 1376.0
+PVB = 1792.0
+epe_viol = 1.0
+mc_L2 = 1760.0
+mc_PVB = 2176.0
+shots = 14.0
+
+[sbend."CircleOpt (gamma=0)"]
+L2 = 1440.0
+PVB = 1952.0
+epe_viol = 0.0
+shots = 15.0
+
+[sbend."CircleOpt (rule init)"]
+L2 = 1344.0
+PVB = 2080.0
+epe_viol = 0.0
+shots = 14.0
+
+[sbend."CircleOpt (sum)"]
+L2 = 656.0
+PVB = 2096.0
+epe_viol = 0.0
+mc_L2 = 1216.0
+mc_PVB = 2448.0
+shots = 14.0
+
+[sbend.CircleRule]
+L2 = 10096.0
+PVB = 1600.0
+epe_viol = 45.0
+mc_L2 = 10112.0
+mc_PVB = 2288.0
+shots = 14.0
+
+[sbend."CircleRule (paper)"]
+L2 = 15024.0
+PVB = 1984.0
+epe_viol = 66.0
+shots = 14.0
+
+[sbend."rect (VSB)"]
+L2 = 288.0
+PVB = 1728.0
+epe_viol = 0.0
+shots = 80.0
+
+[sbend."rect+PEC (VSB)"]
+L2 = 128.0
+PVB = 1408.0
+epe_viol = 0.0
+shots = 104.0
+
+[sraf.CircleOpt]
+L2 = 1312.0
+PVB = 608.0
+epe_viol = 4.0
+mc_L2 = 1392.0
+mc_PVB = 928.0
+shots = 4.0
+
+[sraf."CircleOpt (gamma=0)"]
+L2 = 1344.0
+PVB = 640.0
+epe_viol = 4.0
+shots = 4.0
+
+[sraf."CircleOpt (rule init)"]
+L2 = 1344.0
+PVB = 544.0
+epe_viol = 4.0
+shots = 4.0
+
+[sraf."CircleOpt (sum)"]
+L2 = 896.0
+PVB = 1152.0
+epe_viol = 4.0
+mc_L2 = 1136.0
+mc_PVB = 1424.0
+shots = 4.0
+
+[sraf.CircleRule]
+L2 = 2624.0
+PVB = 704.0
+epe_viol = 10.0
+mc_L2 = 2608.0
+mc_PVB = 736.0
+shots = 4.0
+
+[sraf."CircleRule (paper)"]
+L2 = 2304.0
+PVB = 576.0
+epe_viol = 11.0
+shots = 4.0
+
+[sraf."rect (VSB)"]
+L2 = 608.0
+PVB = 320.0
+epe_viol = 1.0
+shots = 12.0
+
+[sraf."rect+PEC (VSB)"]
+L2 = 256.0
+PVB = 480.0
+epe_viol = 0.0
+shots = 10.0

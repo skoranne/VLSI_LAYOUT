@@ -20,7 +20,7 @@ module CircleFrac
 
 using LinearAlgebra, Printf, Statistics
 
-export Grid, Circle, mrc_penalty!, EModel, OptCfg, make_target, TARGETS, components, zhang_suen, circle_rule,
+export Grid, Circle, mrc_penalty!, mrc_repair, EModel, OptCfg, make_target, TARGETS, components, zhang_suen, circle_rule,
        cover_rate, pick_radius, rect_fracture, row_runs, exposures, mask_loss_grad, render_soft,
        circle_grads!, circle_opt, render_exact, epe_samples, metrics, evaluate, mrc_check,
        write_time_s, to_nm, to_px, write_shots_csv, read_shots_csv, write_target_tsv,
@@ -510,6 +510,43 @@ function mrc_penalty!(gx, gy, gr, xq, yq, rq, active, s, lam)
     return P
 end
 
+"""
+Hard space-rule repair (after the soft penalty): for each disjoint pair with gap g in (0, s) not
+bridged by other shots, grow the smaller shot so the two touch (r += g, rounded up to `step`);
+if that exceeds rmax, shrink it to clear s; if that falls below rmin, drop it.  Repeats until clean
+(at most 100 passes).  Pixel units; returns (circles, repairs).
+"""
+function mrc_repair(cs::Vector{Circle}, s, rmin, rmax, step)
+    cs = copy(cs); repairs = 0
+    up(v) = step > 0 ? step * ceil(v / step - 1e-9) : v
+    for _ in 1:100
+        n = length(cs); fixed = false
+        for a in 1:n-1, b in a+1:n
+            A, B = cs[a], cs[b]
+            d = hypot(B.x - A.x, B.y - A.y); gap = d - A.r - B.r
+            (0 < gap < s && d > 0) || continue
+            ux, uy = (B.x - A.x) / d, (B.y - A.y) / d
+            bridged = all((0.0, 0.25, 0.5, 0.75, 1.0)) do t
+                px, py = A.x + (A.r + t * gap) * ux, A.y + (A.r + t * gap) * uy
+                any(k -> k != a && k != b && (px - cs[k].x)^2 + (py - cs[k].y)^2 <= cs[k].r^2 + 1e-9, 1:n)
+            end
+            bridged && continue
+            k = A.r <= B.r ? a : b; c = cs[k]
+            if c.r + up(gap) <= rmax
+                cs[k] = Circle(c.x, c.y, c.r + up(gap), c.q)
+            elseif c.r - up(s - gap) >= rmin
+                cs[k] = Circle(c.x, c.y, c.r - up(s - gap), c.q)
+            else
+                deleteat!(cs, k)
+            end
+            repairs += 1; fixed = true
+            break
+        end
+        fixed || break
+    end
+    return cs, repairs
+end
+
 Base.@kwdef struct OptCfg
     alpha::Float64 = 8.0         # window steepness (1/pixel), paper: 8
     gamma_nm2::Float64 = 3.0     # sparsity weight in nm^2 per unit q (paper: 3 with 1 nm pixels)
@@ -615,7 +652,9 @@ function circle_opt(m::EModel, T::AbstractMatrix{Bool}, init::Vector{Circle}; rm
     push!(hist, lossgrad(X, Y, R, Q)[1])
     out = [Circle(ste(X[k], 1, nx, step), ste(Y[k], 1, ny, step), ste(R[k], rmin, rmax, step), Q[k])
            for k in 1:n if active[k]]
-    return out, hist, (n_init = n, n_final = length(out), n_main = n_main)
+    repairs = 0
+    cfg.mrc_space_nm > 0 && ((out, repairs) = mrc_repair(out, cfg.mrc_space_nm / g.p, rmin, rmax, step))
+    return out, hist, (n_init = n, n_final = length(out), n_main = n_main, mrc_repairs = repairs)
 end
 
 """
