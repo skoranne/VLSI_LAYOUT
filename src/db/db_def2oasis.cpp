@@ -29,6 +29,7 @@
 #include <sstream>
 #include <unordered_map>
 #include <unordered_set>
+#include "str_table.hpp"
 
 using namespace ldm;
 using dos::LD;
@@ -275,9 +276,9 @@ bool touch(const Box& a, const Box& b) { return a.x1 <= b.x2 && b.x1 <= a.x2 && 
 
 int main(int argc, char** argv) {
     std::vector<std::string> pos, lefs, libs;
-    std::string map_path, rewrite_def, rewrite_lef;
+    std::string map_path, rewrite_def, rewrite_lef, tmp_dir;
     bool abstracts = true, check_conn = false, strict = true;
-    double cblock_mb = 4;
+    double cblock_mb = 4, spill_mb = 4096, table_mb = 256;
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
         auto val = [&]() -> std::string { if (i + 1 >= argc) { fprintf(stderr, "ERROR %s needs a value\n", a.c_str()); exit(2); } return argv[++i]; };
@@ -288,6 +289,9 @@ int main(int argc, char** argv) {
         else if (a == "--check-connectivity") check_conn = true;
         else if (a == "--no-strict") strict = false;
         else if (a == "--cblock-mb") cblock_mb = atof(val().c_str());
+        else if (a == "--spill-mb") spill_mb = atof(val().c_str());
+        else if (a == "--table-mb") table_mb = atof(val().c_str());
+        else if (a == "--tmp") tmp_dir = val();
         else if (a == "--rewrite-def") rewrite_def = val();
         else if (a == "--rewrite-lef") rewrite_lef = val();
         else if (a == "-h" || a == "--help") { pos.clear(); break; }
@@ -296,15 +300,20 @@ int main(int argc, char** argv) {
     if (pos.size() != 2) {
         fprintf(stderr, "usage: db_def2oasis in.def[.gz] out.oas --lef tech.lef [--lef cells.lef ...] [--cells lib.gds ...]\n"
                         "       [--map layers.map] [--no-abstracts] [--check-connectivity] [--cblock-mb N] [--no-strict]\n"
-                        "       [--rewrite-def out.def] [--rewrite-lef DIR]\n");
+                        "       [--rewrite-def out.def] [--rewrite-lef DIR] [--spill-mb N] [--table-mb N] [--tmp DIR]\n"
+                        "  --spill-mb N   property-string table kept in memory up to N MiB, the rest mapped from a\n"
+                        "                 temporary file (default 4096)\n"
+                        "  --table-mb N   the PROPSTRING table is cut into CBLOCKs of N MiB uncompressed (default 256)\n"
+                        "  --tmp DIR      directory of the temporary file (default: that of out.oas)\n");
         return 2;
     }
+    if (tmp_dir.empty()) { const size_t sl = pos[1].find_last_of('/'); tmp_dir = sl == std::string::npos ? "." : sl == 0 ? "/" : pos[1].substr(0, sl); }
     const double t0 = now_s();
     Ctx cx;
     std::string err;
     for (auto& l : lefs) if (!parse_lef(l, cx.lef, err)) { fprintf(stderr, "ERROR %s\n", err.c_str()); return 2; }
     // The whole DEF model in memory costs about 1.6 kB per component + net (55 GB for 35M of each).
-    // Unless an option needs the model (--rewrite-def, --check-connectivity), the DEF is therefore
+    // Unless an option needs the model (--rewrite-def), the DEF is therefore
     // converted in several scans: this first one keeps the statements, the generic sections, the
     // pins, the components without a location, and what the components and nets refer to; the
     // records themselves are visited again when they are written.  The output is byte-identical
@@ -336,7 +345,11 @@ int main(int argc, char** argv) {
             }
         }
     } tally;
-    const bool stream = rewrite_def.empty() && !check_conn && !getenv("DEF2OASIS_INMEM");
+    const bool stream = rewrite_def.empty() && !getenv("DEF2OASIS_INMEM");
+    // streaming --check-connectivity: where every component is, 24 bytes and its name each
+    struct CompLoc { int64_t x, y; uint32_t macro; uint8_t orient, has_loc; };
+    ldbstr::StrTable comp_names;
+    std::vector<CompLoc> comp_loc;
     std::vector<std::string> macro_order;                 // component masters, in order of first use
     std::set<std::string> used_vias;
     std::vector<std::pair<size_t, Comp>> unplaced;        // streaming: components without a location
@@ -344,10 +357,16 @@ int main(int argc, char** argv) {
         if (!parse_def(pos[0], cx.def, err)) { fprintf(stderr, "ERROR %s\n", err.c_str()); return 2; }
         for (auto& n : cx.def.nets) tally.net(n);
     } else {
-        std::unordered_set<std::string> seen;
+        std::unordered_map<std::string, uint32_t> seen;
         DefScan sc;
         sc.comp = [&](Comp& c, size_t ci) {
-            if (seen.insert(c.macro).second) macro_order.push_back(c.macro);
+            auto is = seen.insert({c.macro, (uint32_t)macro_order.size()});
+            if (is.second) macro_order.push_back(c.macro);
+            if (check_conn) {
+                const uint64_t r = comp_names.intern(c.name);      // a repeated name: the last record counts
+                if (r >= comp_loc.size()) comp_loc.resize((size_t)r + 1);
+                comp_loc[(size_t)r] = CompLoc{c.at.x, c.at.y, is.first->second, (uint8_t)c.orient, (uint8_t)(c.has_loc ? 1 : 0)};
+            }
             if (!c.has_loc) unplaced.push_back({ci, c});
         };
         sc.pin = [&](Pin& p, size_t) { cx.def.pins.push_back(std::move(p)); };
@@ -484,6 +503,8 @@ int main(int argc, char** argv) {
     oasis_writer::Writer w;
     oasis_writer::Options opt;
     opt.unit = (double)cx.units; opt.strict = strict; opt.cblock_bytes = (size_t)(cblock_mb * (1 << 20));
+    opt.string_ram_bytes = (size_t)(spill_mb * 1048576.0); opt.spill_dir = tmp_dir;
+    opt.table_block_bytes = (size_t)(table_mb * 1048576.0);
     if (!w.open(pos[1], opt)) { fprintf(stderr, "ERROR %s\n", w.error().c_str()); return 2; }
     w.add_top_cell(cx.def.design);
     wfprop(w, dos::P_GLOBAL, {U(dos::kSchemaVersion), S(dos::kWriterName), S(dos::kWriterVersion), S(cx.def.design),
@@ -798,7 +819,8 @@ int main(int argc, char** argv) {
     // ---- connectivity check: per net, union of its wires, vias and pins touching
     if (check_conn) {
         size_t n_open = 0, n_checked = 0;
-        std::unordered_map<std::string, size_t> comp_index;
+        if (comp_names.failed()) { fprintf(stderr, "ERROR %s\n", comp_names.error().c_str()); return 2; }
+        std::unordered_map<std::string, size_t> comp_index;       // in memory; streaming: comp_names / comp_loc
         for (size_t ci = 0; ci < cx.def.comps.size(); ++ci) comp_index[cx.def.comps[ci].name] = ci;
         std::map<std::string, std::vector<std::pair<std::string, Box>>> pin_boxes;   // net -> (layer, box) of DEF pins
         for (auto& p : cx.def.pins)
@@ -810,8 +832,7 @@ int main(int argc, char** argv) {
                     pin_boxes[p.net].push_back({sh.name, {std::min(a.x, b.x), std::min(a.y, b.y), std::max(a.x, b.x), std::max(a.y, b.y)}});
                 }
             }
-        for (size_t ni = 0; ni < cx.def.nets.size(); ++ni) {
-            const Net& n = cx.def.nets[ni];
+        each_net([&](const Net& n, size_t) {
             std::vector<std::pair<std::string, Box>> sh;
             std::vector<std::pair<size_t, size_t>> joins;   // shapes of one via instance
             for (size_t si = 0; si < n.segs.size(); ++si) {
@@ -850,9 +871,19 @@ int main(int argc, char** argv) {
             for (auto& cs : n.conns) {
                 Tokens ct = tokenize(cs);
                 if (ct.size() < 4 || ct[0] != "(") continue;
-                auto ic = comp_index.find(ct[1]);
-                if (ic == comp_index.end()) continue;
-                const Comp& c = cx.def.comps[ic->second];
+                Comp lite; const Comp* cp = nullptr;
+                if (!stream) { auto ic = comp_index.find(ct[1]); if (ic != comp_index.end()) cp = &cx.def.comps[ic->second]; }
+                else {
+                    const uint64_t before = comp_names.size();
+                    const uint64_t r = comp_names.intern(ct[1]);
+                    if (comp_names.size() == before && r < comp_loc.size()) {   // else: not a component (PIN, or unknown)
+                        const CompLoc& l = comp_loc[(size_t)r];
+                        lite.macro = macro_order[l.macro]; lite.at = Pt{l.x, l.y}; lite.orient = l.orient; lite.has_loc = l.has_loc != 0;
+                        cp = &lite;
+                    }
+                }
+                if (!cp) continue;
+                const Comp& c = *cp;
                 auto im = cx.lef.macros.find(c.macro);
                 if (im == cx.lef.macros.end() || !c.has_loc) continue;
                 Transform t; comp_transform(c, t);
@@ -867,7 +898,7 @@ int main(int argc, char** argv) {
                 }
                 for (size_t q = first + 1; q < sh.size(); ++q) joins.push_back({first, q});
             }
-            if (sh.size() < 2) continue;
+            if (sh.size() < 2) return;
             ++n_checked;
             DSU d; for (size_t k = 0; k < sh.size(); ++k) d.add();
             for (auto& j : joins) d.u((int)j.first, (int)j.second);
@@ -886,7 +917,7 @@ int main(int argc, char** argv) {
                 if (n_open < 10) printf("  open: net %s has %zu connected components\n", n.name.c_str(), roots.size());
                 ++n_open;
             }
-        }
+        });
         printf("connectivity: %zu nets checked (wires, vias, DEF pins, LEF pins of the connected instances), %zu not connected\n", n_checked, n_open);
     }
     for (auto* f : lib_fh) ldb_close(f);

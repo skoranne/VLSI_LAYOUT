@@ -46,8 +46,8 @@ cd /home/skoranne/GITHUB/VLSI_LAYOUT/src
 ```
 
 Large DEFs (tiled_35m: 35.7M components, 35.6M nets, 7.2 GB of text, 678 MB gz):
-- `db_def2oasis` scans the DEF several times instead of holding it (unless `--rewrite-def`,
-  `--check-connectivity` or `DEF2OASIS_INMEM=1` is given): 530 s, 11.6 GB peak, 1.19 GB OASIS
+- `db_def2oasis` scans the DEF several times instead of holding it (unless `--rewrite-def`
+  or `DEF2OASIS_INMEM=1` is given): 530 s, 11.6 GB peak, 1.19 GB OASIS
   (CBLOCK + strict). In memory the same conversion needs about 70 GB. `DEF2OASIS_MEM=1` prints the
   resident size per stage.
 - MAGPARSER loaded the first lake (the DEF as delivered, li1 stripes; since deleted) in under a

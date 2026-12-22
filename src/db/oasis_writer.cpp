@@ -4,6 +4,7 @@
 
 #include <cstdlib>
 #include "oasis_writer.hpp"
+#include "str_table.hpp"
 #include <zlib.h>
 #include <algorithm>
 #include <climits>
@@ -117,11 +118,14 @@ struct Writer::Impl {
     bool header_done = false, in_cell = false, closed = false;
     long cur_cell = -1;
     // names
-    std::unordered_map<std::string, uint64_t> cell_ref, text_ref, pname_ref, pstr_ref;
-    std::vector<std::string> cell_names, texts, pnames, pstrs;
+    std::unordered_map<std::string, uint64_t> cell_ref, text_ref, pname_ref;
+    std::vector<std::string> cell_names, texts, pnames;
+    ldbstr::StrTable pstrs;                  // property strings: exact, compact, spills to a file (str_table.hpp)
     struct Inst { uint64_t child; Transform t; int64_t rx1, ry1, rx2, ry2; };
     struct CellInfo {
         bool defined = false, placed = false;
+        bool resolved = false;               // closed with every placement already folded into its box:
+                                             // (has_box, x1..y2) is then its hierarchical bounding box
         uint64_t offset = 0;
         bool has_box = false; int64_t x1 = 0, y1 = 0, x2 = 0, y2 = 0;
         std::vector<Inst> insts;
@@ -186,6 +190,11 @@ bool Writer::open(const std::string& path, const Options& opt) {
     if (!(I.o.unit > 0) || !std::isfinite(I.o.unit)) { err_ = "unit must be a positive number"; return false; }
     I.fp = fopen(path.c_str(), "wb");
     if (!I.fp) { err_ = "cannot open " + path + " for writing"; return false; }
+    {
+        std::string dir = I.o.spill_dir;
+        if (dir.empty()) { const size_t sl = path.find_last_of('/'); dir = sl == std::string::npos ? "." : sl == 0 ? "/" : path.substr(0, sl); }
+        I.pstrs.configure(I.o.string_ram_bytes, I.o.string_ram_bytes == ~(size_t)0 ? std::string() : dir);
+    }
     if (I.o.validation == 1) I.crc = (uint32_t)crc32(0L, Z_NULL, 0);
     if (I.compressing()) {
         if (deflateInit2(&I.zs, I.o.deflate_level, Z_DEFLATED, -15, 8, Z_DEFAULT_STRATEGY) != Z_OK) { err_ = "deflateInit2 failed"; return false; }
@@ -250,6 +259,7 @@ struct Ctx {
         if (I.blk.b.empty()) return;
         if (!I.compressing()) { st.record_bytes += I.blk.b.size(); I.out(I.blk); I.blk.b.clear(); return; }
         const size_t n = I.blk.b.size();
+        if (n > 0xFFFFFFF0u) { if (err.empty()) err = "a CBLOCK of more than 4 GiB (one record that large?)"; I.blk.b.clear(); return; }
         deflateReset(&I.zs);
         I.zbuf.resize(deflateBound(&I.zs, n) + 64);
         I.zs.next_in = I.blk.b.data(); I.zs.avail_in = (uInt)n;
@@ -346,6 +356,33 @@ struct Ctx {
     }
 };
 
+// Box of one placement of a child whose box is (cx1, cy1, cx2, cy2): the transform of the four
+// corners (outward-rounded when it is not a multiple of 90 degrees at magnification 1), translated,
+// with the box of the repetition offsets.
+void inst_box(const Writer::Impl::Inst& in, int64_t cx1, int64_t cy1, int64_t cx2, int64_t cy2,
+              int64_t& ox1, int64_t& oy1, int64_t& ox2, int64_t& oy2) {
+    const double q = in.t.angle / 90.0;
+    const bool ortho = in.t.mag == 1.0 && q == std::floor(q);
+    const int quarter = ortho ? (int)(((long long)q % 4 + 4) % 4) : 0;
+    const double rad = in.t.angle * M_PI / 180.0, ca = std::cos(rad), sa = std::sin(rad);
+    int64_t tx1 = INT64_MAX, ty1 = INT64_MAX, tx2 = INT64_MIN, ty2 = INT64_MIN;
+    const int64_t xs[2] = { cx1, cx2 }, ys[2] = { cy1, cy2 };
+    for (int a = 0; a < 2; ++a) for (int bq = 0; bq < 2; ++bq) {
+        const int64_t px = xs[a], py = in.t.mirror ? -ys[bq] : ys[bq];
+        int64_t lo_x, lo_y, hi_x, hi_y;
+        if (ortho) {
+            int64_t rx = px, ry = py;
+            if (quarter == 1) { rx = -py; ry = px; } else if (quarter == 2) { rx = -px; ry = -py; } else if (quarter == 3) { rx = py; ry = -px; }
+            lo_x = hi_x = rx; lo_y = hi_y = ry;
+        } else {
+            const double fx = in.t.mag * (ca * px - sa * py), fy = in.t.mag * (sa * px + ca * py);
+            lo_x = (int64_t)std::floor(fx); hi_x = (int64_t)std::ceil(fx); lo_y = (int64_t)std::floor(fy); hi_y = (int64_t)std::ceil(fy);
+        }
+        tx1 = std::min(tx1, lo_x); ty1 = std::min(ty1, lo_y); tx2 = std::max(tx2, hi_x); ty2 = std::max(ty2, hi_y);
+    }
+    ox1 = tx1 + in.t.x + in.rx1; oy1 = ty1 + in.t.y + in.ry1; ox2 = tx2 + in.t.x + in.rx2; oy2 = ty2 + in.t.y + in.ry2;
+}
+
 // --- point lists (7.7) -------------------------------------------------------
 inline bool axis(int64_t dx, int64_t dy) { return (dx == 0) != (dy == 0); }
 inline bool octo(int64_t dx, int64_t dy) { return dx == 0 || dy == 0 || umag(dx) == umag(dy); }
@@ -421,7 +458,7 @@ void put_values(Writer::Impl& I, Encoder& E, const std::vector<PropValue>& v) {
         case PropValue::REAL: E.real(pv.r); break;
         case PropValue::STRING: {
             const int cls = is_nstring(pv.s) ? 2 : is_astring(pv.s) ? 0 : 1;   // a / b / n
-            if (I.o.strict) { E.uint_(13 + cls); E.uint_(intern(I.pstr_ref, I.pstrs, pv.s)); }
+            if (I.o.strict) { E.uint_(13 + cls); E.uint_(I.pstrs.intern(pv.s)); }
             else { E.uint_(10 + cls); E.str(pv.s); }
         } break;
         }
@@ -482,6 +519,7 @@ void Writer::end_cell() {
     if (!ok()) return;
     CTX;
     c.flush();
+    if (d_->cur_cell >= 0) { auto& ci = d_->cells[(size_t)d_->cur_cell]; ci.resolved = ci.insts.empty(); }
     d_->in_cell = false; d_->cur_cell = -1;
 }
 
@@ -825,7 +863,19 @@ void Writer::placement(const std::string& cell, const Transform& t, const Repeti
         Impl::Inst in{ ref, t, 0, 0, 0, 0 };
         in.t.x = x; in.t.y = y;
         if (has_rep) rep_box(r, in.rx1, in.ry1, in.rx2, in.ry2);
-        I.cells[(size_t)I.cur_cell].insts.push_back(in);
+        // A child that is closed and fully resolved has its final box: fold this placement into the
+        // parent's box now. Only placements of cells not yet resolved are kept for close() (a flat
+        // design of 10^8 placements would otherwise hold 80 bytes for each of them).
+        const Impl::CellInfo& ch = I.cells[ref];
+        if (ch.resolved && (uint64_t)I.cur_cell != ref) {
+            if (ch.has_box) {
+                int64_t ix1, iy1, ix2, iy2;
+                inst_box(in, ch.x1, ch.y1, ch.x2, ch.y2, ix1, iy1, ix2, iy2);
+                auto& ci = I.cells[(size_t)I.cur_cell];
+                if (!ci.has_box) { ci.x1 = ix1; ci.y1 = iy1; ci.x2 = ix2; ci.y2 = iy2; ci.has_box = true; }
+                else { ci.x1 = std::min(ci.x1, ix1); ci.y1 = std::min(ci.y1, iy1); ci.x2 = std::max(ci.x2, ix2); ci.y2 = std::max(ci.y2, iy2); }
+            }
+        } else I.cells[(size_t)I.cur_cell].insts.push_back(in);
     }
     st_.placements++;
     c.end();
@@ -882,7 +932,7 @@ bool Writer::close() {
             Encoder one;
             one.u8(R_PROPERTY);
             one.u8((uint8_t)(0x10 | 0x04 | 0x01 | (I.o.strict ? 0x02 : 0)));
-            if (I.o.strict) { one.uint_(intern(I.pname_ref, I.pnames, "S_TOP_CELL")); one.uint_(15); one.uint_(intern(I.pstr_ref, I.pstrs, t)); }
+            if (I.o.strict) { one.uint_(intern(I.pname_ref, I.pnames, "S_TOP_CELL")); one.uint_(15); one.uint_(I.pstrs.intern(t)); }
             else { one.str("S_TOP_CELL"); one.uint_(12); one.str(t); }
             if (p.b.size() + one.b.size() > I.reserve_len) break;
             p.bytes(one.b.data(), one.b.size());
@@ -930,26 +980,9 @@ bool Writer::close() {
                 if (cb.ext) b.ext = true;
                 if (!cb.known || cb.state != 2) { b.known = false; continue; }
                 if (cb.empty) continue;
-                const double q = in.t.angle / 90.0;
-                const bool ortho = in.t.mag == 1.0 && q == std::floor(q);
-                const int quarter = ortho ? (int)(((long long)q % 4 + 4) % 4) : 0;
-                const double rad = in.t.angle * M_PI / 180.0, ca = std::cos(rad), sa = std::sin(rad);
-                int64_t tx1 = INT64_MAX, ty1 = INT64_MAX, tx2 = INT64_MIN, ty2 = INT64_MIN;
-                const int64_t xs[2] = { cb.x1, cb.x2 }, ys[2] = { cb.y1, cb.y2 };
-                for (int a = 0; a < 2; ++a) for (int bq = 0; bq < 2; ++bq) {
-                    const int64_t px = xs[a], py = in.t.mirror ? -ys[bq] : ys[bq];
-                    int64_t lo_x, lo_y, hi_x, hi_y;
-                    if (ortho) {
-                        int64_t rx = px, ry = py;
-                        if (quarter == 1) { rx = -py; ry = px; } else if (quarter == 2) { rx = -px; ry = -py; } else if (quarter == 3) { rx = py; ry = -px; }
-                        lo_x = hi_x = rx; lo_y = hi_y = ry;
-                    } else {
-                        const double fx = in.t.mag * (ca * px - sa * py), fy = in.t.mag * (sa * px + ca * py);
-                        lo_x = (int64_t)std::floor(fx); hi_x = (int64_t)std::ceil(fx); lo_y = (int64_t)std::floor(fy); hi_y = (int64_t)std::ceil(fy);
-                    }
-                    tx1 = std::min(tx1, lo_x); ty1 = std::min(ty1, lo_y); tx2 = std::max(tx2, hi_x); ty2 = std::max(ty2, hi_y);
-                }
-                add(tx1 + in.t.x + in.rx1, ty1 + in.t.y + in.ry1, tx2 + in.t.x + in.rx2, ty2 + in.t.y + in.ry2);
+                int64_t ix1, iy1, ix2, iy2;
+                inst_box(in, cb.x1, cb.y1, cb.x2, cb.y2, ix1, iy1, ix2, iy2);
+                add(ix1, iy1, ix2, iy2);
             }
             b.state = 2;
         };
@@ -971,7 +1004,20 @@ bool Writer::close() {
         });
         table(1, [&](Encoder& E) { for (auto& s : I.texts) { E.u8(R_TEXTSTRING); E.str(s); } });
         table(2, [&](Encoder& E) { for (auto& s : I.pnames) { E.u8(R_PROPNAME); E.str(s); } });
-        table(3, [&](Encoder& E) { for (auto& s : I.pstrs) { E.u8(R_PROPSTRING); E.str(s); } });
+        // PROPSTRING: straight from the string arena, a new CBLOCK every table_block bytes (a table of
+        // 10^8 strings is several GiB: one CBLOCK could not carry it, 32-bit zlib counts)
+        if (I.pstrs.failed()) { err_ = I.pstrs.error(); return false; }
+        {
+            Encoder& E = I.blk;
+            bool first = true;
+            const size_t lim = I.compressing() ? std::max<size_t>(I.o.table_block_bytes, 1) : (size_t)(1u << 20);
+            auto cut = [&]() { if (E.b.empty()) return; if (first) { toff[3] = I.pos; first = false; } c.flush(); };
+            I.pstrs.for_each([&](const char* p, size_t n) {
+                E.u8(R_PROPSTRING); E.uint_(n); E.bytes(p, n);
+                if (E.b.size() >= lim) cut();
+            });
+            cut();
+        }
     }
     table(4, [&](Encoder& E) {
         for (auto& l : I.layers) {
