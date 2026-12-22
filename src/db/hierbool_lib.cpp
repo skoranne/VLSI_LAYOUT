@@ -605,7 +605,6 @@ static std::string build_dag(LdbFile* f,int la,int da,int lb,int db, hb::Dag& g)
             return "operand layer "+std::to_string(ld.first)+":"+std::to_string(ld.second)+
                    " has any-angle or round shapes that the box view approximates (accuracy guard)";
     g.cells.resize(f->cells.size());
-    std::vector<std::vector<std::pair<int,bool>>> bad(f->cells.size());   // non-orthogonal placements
     for(size_t i=0;i<f->cells.size();++i){
         LdbCell& c=f->cells[i]; hb::Cell& h=g.cells[i]; h.name=c.name;
         const std::vector<LdbBoxElem>* boxes=&c.boxes; std::vector<LdbBoxElem> dec;
@@ -629,30 +628,83 @@ static std::string build_dag(LdbFile* f,int la,int da,int lb,int db, hb::Dag& g)
             if(p.kind==1 && p.pathtype==1) exact=false;                  // round ends
             if(!exact) return "any-angle polygon/path on an operand layer in cell '"+c.name+"' (accuracy guard)";
         }
+    }
+    // Placements.  A cell whose subtree has no operand geometry contributes nothing to the operation,
+    // so its placements are left out: a data lake places every component (35 million of them in one
+    // top cell) on masters that are empty unless a cell library was given, and the grid's via cells
+    // may be the only ones that carry boxes.  The roots are those of the full cell graph.
+    const size_t nc=f->cells.size();
+    std::vector<std::vector<int>> cid(nc);
+    std::vector<char> ref(nc,0);
+    for(size_t i=0;i<nc;++i){
+        LdbCell& c=f->cells[i]; cid[i].reserve(c.instances.size());
+        const std::string* last=nullptr; int last_id=-1;
         for(auto& in:c.instances){
-            auto it=id.find(in.ref_name);
-            if(it==id.end()) return "placement of undefined cell '"+in.ref_name+"' in '"+c.name+"' (library not loaded)";
-            bool ok=false; hb::Place p; p.child=it->second;
+            if(!last || *last!=in.ref_name){
+                auto it=id.find(in.ref_name);
+                if(it==id.end()) return "placement of undefined cell '"+in.ref_name+"' in '"+c.name+"' (library not loaded)";
+                last=&in.ref_name; last_id=it->second;
+            }
+            cid[i].push_back(last_id); ref[(size_t)last_id]=1;
+        }
+    }
+    std::vector<int> has(nc,-1);
+    std::function<bool(int)> geo=[&](int c)->bool{ if(has[c]>=0) return has[c]; has[c]=0; bool r=!g.cells[c].a.empty()||!g.cells[c].b.empty();
+        for(int ch:cid[c]){ if(r) break; r = geo(ch); } return has[c]=r; };
+    for(size_t i=0;i<nc;++i) geo((int)i);
+    for(size_t i=0;i<nc;++i){
+        LdbCell& c=f->cells[i]; hb::Cell& h=g.cells[i];
+        for(size_t k=0;k<c.instances.size();++k){
+            const int ch=cid[i][k];
+            if(!has[ch]) continue;
+            auto& in=c.instances[k];
+            bool ok=false; hb::Place p; p.child=ch;
             p.t=hb::Xf::from_ldb(in.tr.angle_deg,in.tr.mirror_x,in.tr.mag,in.tr.ox,in.tr.oy,ok);
             p.cols=std::max<int64_t>(1,in.tr.cols); p.rows=std::max<int64_t>(1,in.tr.rows);
             p.ux=in.tr.dx; p.uy=in.tr.dy; p.vx=in.tr.row_dx; p.vy=in.tr.row_dy;
-            if(!ok){ bad[i].push_back({p.child,true}); continue; }
+            // accuracy guard: a non-orthogonal / non-integer-magnification placement over operand geometry
+            if(!ok) return "non-orthogonal or non-integer-magnification placement of '"+g.cells[(size_t)ch].name+"' in '"+c.name+"' carries operand geometry (accuracy guard)";
             h.pl.push_back(p);
         }
+        std::vector<int>().swap(cid[i]);
     }
-    // a non-orthogonal / non-integer-mag placement is only an error if its subtree has operand geometry
-    std::vector<int> has(g.cells.size(),-1);
-    std::function<bool(int)> geo=[&](int c)->bool{ if(has[c]>=0) return has[c]; has[c]=0; bool r=!g.cells[c].a.empty()||!g.cells[c].b.empty();
-        for(auto& p:g.cells[c].pl) r = geo(p.child) || r; for(auto& b:bad[c]) r = geo(b.first) || r; return has[c]=r; };
-    for(size_t i=0;i<bad.size();++i) for(auto& b:bad[i]) if(geo(b.first))
-        return "non-orthogonal or non-integer-magnification placement of '"+g.cells[b.first].name+"' in '"+g.cells[i].name+"' carries operand geometry (accuracy guard)";
-    g.compute_roots();
+    for(size_t i=0;i<nc;++i) if(!ref[i]) g.roots.push_back((int)i);
     // the file's own tops when it declares them (S_TOP_CELL): a data lake also holds unplaced
     // library views (<macro>$LEF), which are roots of the cell graph but not of the design
     { std::vector<int> r;
       for(auto& t: ldb_default_tops(f)){ auto it=id.find(t); if(it!=id.end()) r.push_back(it->second); }
       if(!r.empty()) g.roots = r; }
     return "";
+}
+// MAGPARSER's hook may hand an operation back to the flat path (rc 3).  A design whose top cell
+// itself draws most of the operand geometry has nothing to share there: the root has no context,
+// so the engine would evaluate those boxes flat and in memory, where the flat path works in bands.
+// Rule: the roots hold at least HIERBOOL_ROOT_FLAT boxes (default 4,000,000; 0: never) of the two
+// operand layers and at least half of their flat total.  The stand-alone tools (no flat path)
+// and HIERBOOL_FORCE always run hierarchically.
+static thread_local bool g_flat_fallback=false;
+static bool dag_root_heavy(const hb::Dag& g, std::string& why){
+    if(!g_flat_fallback || getenv("HIERBOOL_FORCE")) return false;
+    long long minroot=4000000; if(const char* e=getenv("HIERBOOL_ROOT_FLAT")) minroot=atoll(e);
+    if(minroot<=0) return false;
+    const size_t n=g.cells.size();
+    long double root=0;
+    for(int r: g.roots) root += (long double)(g.cells[(size_t)r].a.size()+g.cells[(size_t)r].b.size());
+    if(root < (long double)minroot) return false;
+    std::vector<int> order; std::vector<char> seen(n,0);           // post-order: children first
+    std::function<void(int)> dfs=[&](int c){ if(seen[(size_t)c]) return; seen[(size_t)c]=1; for(auto& p:g.cells[(size_t)c].pl) dfs(p.child); order.push_back(c); };
+    for(int r: g.roots) dfs(r);
+    std::vector<long double> mult(n,0);
+    for(int r: g.roots) mult[(size_t)r]=1;
+    long double total=0;
+    for(size_t k=order.size(); k-- > 0;){
+        const int c=order[k]; const hb::Cell& h=g.cells[(size_t)c];
+        total += mult[(size_t)c]*(long double)(h.a.size()+h.b.size());
+        for(auto& p:h.pl) mult[(size_t)p.child] += mult[(size_t)c]*(long double)p.cols*(long double)p.rows;
+    }
+    if(2*root < total) return false;
+    char b[200]; snprintf(b,sizeof b,"the top cell itself holds %.0Lf of %.0Lf operand boxes (%.0Lf%%), nothing to share: flat path",root,total,total>0?100*root/total:100.0L);
+    why=b; return true;
 }
 // The input file of the hierarchical operations, kept open between calls.  A MAGPARSER deck runs
 // hundreds of operations on the layers of one design; reading and decoding the file each time
@@ -758,6 +810,7 @@ extern "C" int ldb_hierbool_ex(const char* in, const char* outp, const char* op_
     auto* f=(LdbFile*)fh;
     hb::Dag g; std::string e=build_dag(f,la,da,lb,db,g);
     if(!e.empty()){ if(errbuf) snprintf(errbuf,errbuf_sz,"%s",e.c_str()); hier_file_close(fh); return 3; }
+    if(dag_root_heavy(g,e)){ if(errbuf) snprintf(errbuf,errbuf_sz,"%s",e.c_str()); hier_file_close(fh); return 3; }
     if(ho.report) fputs(hb::dag_report(g).c_str(), stderr);
     // Default: minimal promotion (hier_min.cpp), every box evaluated once per cell, variants shared
     // by promoted set.  The context-variant engine (one result cell per distinct context geometry)
@@ -869,6 +922,7 @@ extern "C" int ldb_hiertopo_ex(const char* in, const char* outp, const char* op_
     auto* f=(LdbFile*)fh;
     hb::Dag g; std::string e=build_dag(f,la,da,lb,db,g);
     if(!e.empty()){ if(errbuf) snprintf(errbuf,errbuf_sz,"%s",e.c_str()); hier_file_close(fh); return 3; }
+    if(dag_root_heavy(g,e)){ if(errbuf) snprintf(errbuf,errbuf_sz,"%s",e.c_str()); hier_file_close(fh); return 3; }
     // runtime certificate of the bbox() hulls the pruning relies on (all array elements, up to 1e7)
     if(long nb=hb::bbox_selfcheck(g,10000000)){ if(errbuf) snprintf(errbuf,errbuf_sz,"hier topo: bbox self-check failed (%ld)",nb); hier_file_close(fh); return 5; }
     hb::TopoResult R=hb::hier_topo(g,op,50000000,TP);
@@ -930,6 +984,7 @@ extern "C" int ldb_hierdim_ex(const char* in, const char* outp, const char* op_s
     auto* f=(LdbFile*)fh;
     hb::Dag g; std::string e=build_dag(f,la,da,lb,db,g);
     if(!e.empty()){ if(errbuf) snprintf(errbuf,errbuf_sz,"%s",e.c_str()); hier_file_close(fh); return 3; }
+    if(dag_root_heavy(g,e)){ if(errbuf) snprintf(errbuf,errbuf_sz,"%s",e.c_str()); hier_file_close(fh); return 3; }
     if(long nb=hb::bbox_selfcheck(g,10000000)){ if(errbuf) snprintf(errbuf,errbuf_sz,"hier dim: bbox self-check failed (%ld)",nb); hier_file_close(fh); return 5; }
     hb::DimResult R=hb::hier_dim(g,op,D);
     if(!R.error.empty()){ if(errbuf) snprintf(errbuf,errbuf_sz,"hier dim: %s",R.error.c_str()); hier_file_close(fh); return 5; }
@@ -1025,6 +1080,7 @@ extern "C" int ldb_hierop_file2(const char* in, const char* outp, const char* op
         if(errbuf) snprintf(errbuf,errbuf_sz,"no placed geometry below the top cell (flat design): flat path");
         return 3;
     }
+    struct Scope { Scope(){ g_flat_fallback=true; } ~Scope(){ g_flat_fallback=false; } } scope;
     const int tc=hb::topo_code(op_s);
     if(tc>=0 && hb::topo_is_pred(tc)){
         std::string kv="lo="+std::to_string((long long)lo)+";hi="+std::to_string((long long)hi);

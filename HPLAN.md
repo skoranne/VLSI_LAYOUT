@@ -254,7 +254,9 @@ non-O pixel; length 0 = inner edge on the outer edge, reported as a boundary edg
 ### Stage H9 - Hierarchical execution on by default (done)
 - [x] MAGPARSER runs every eligible Boolean, `POLY_*` selector / predicate and `DIM_*` check
   hierarchically by default (`hier_bool_run = 1`).  An ineligible operation falls back to flat:
-  operands not from the same `.oas`, rewritten since load, any-angle, or an engine error.
+  operands not from the same `.oas`, rewritten since load, any-angle, an engine error, or
+  (2026-12-21) operands drawn mostly in the top cell: the roots hold >= 4,000,000 boxes of the two
+  layers and >= half of their flat total (`HIERBOOL_ROOT_FLAT`, `HIERBOOL_FORCE`).
 - [x] Flat is opt-in: CTR `var execution flat|hierarchical` (alias `var hier_bool_run 0|1`; it may
   change mid-file); CLI `MAGPARSER.exe f.ctr N --flat|--hier`; env `MAGPARSER_EXECUTION=flat`.
   Precedence: CTR > CLI > env > default.

@@ -29,4 +29,9 @@ precedence:
 2. `MAGPARSER.exe file.ctr 64 --flat` on the command line;
 3. `MAGPARSER_EXECUTION=flat` in the environment.
 
-Operations that are not eligible for the hierarchical path fall back to flat automatically.
+Operations that are not eligible for the hierarchical path fall back to flat automatically. So does
+an operation whose operands are drawn mostly in the top cell itself (the roots hold at least
+4,000,000 boxes of the two layers and at least half of their flat total; `HIERBOOL_ROOT_FLAT=<n>`
+sets the box count, 0 switches the rule off, `HIERBOOL_FORCE=1` always runs hierarchically): the
+root has no context, so there is nothing to share, and the flat path works in bands. Placements of
+cells without any geometry of the two operand layers below them are left out of the operation.

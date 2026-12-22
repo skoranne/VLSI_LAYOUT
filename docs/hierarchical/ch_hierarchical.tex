@@ -18,7 +18,16 @@ conflict with foreign geometry leave their cell, and nothing is evaluated twice.
 Since 2026-12-15 hierarchical execution is the \textbf{default} in MAGPARSER.  The flat path is
 opt-in (Section~\ref{sec:hier-usage}).  The hierarchical path falls back to the flat path whenever
 an operation is not eligible, so the default never changes a result; it only changes how it is
-computed.
+computed.  An operation is also handed back when its operands are drawn mostly in the top cell
+itself: the roots hold at least four million boxes of the two layers (\texttt{HIERBOOL\_ROOT\_FLAT})
+and at least half of their flat total.  A root has no context, so the engine would evaluate those
+boxes flat and in memory, where the flat path works in bands.  On a routed data lake of 35 million
+components with a power grid of ten million via stacks, \texttt{met1 * met2} (63\% of 114 million
+boxes in the top cell) goes back to the flat path, and \texttt{via NOT met1} stays hierarchical: the
+ten million placements of the via cell are one evaluation of five cuts (35\,s).  Placements of
+cells without geometry of the operand layers below them are left out of the cell graph of an
+operation, which a data lake needs: every component is a placement of a master that is empty
+unless a cell library was given.
 
 \begin{table}[h]
 \centering
