@@ -10,3 +10,4 @@ import HierBoolean.RuleLawsBoolean
 import HierBoolean.PlacementLambda
 import HierBoolean.MinimalHier
 import HierBoolean.MinimalDim
+import HierBoolean.CosetQuant

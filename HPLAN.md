@@ -388,6 +388,68 @@ on any layer pair. The Boolean engine made one variant per distinct context geom
   - `polygons()` (union-find over the held boxes of a cell) and the OASIS read/write are the
     remaining hot spots; plan and evaluation are a few seconds.
 
+### Stage H11 - Pattern grouping of top shapes, cosets, quantization (analysis 2026-12-22)
+Proposal: write the top cell's own shapes as cell x layer x placement (new cells holding repeated
+groups of met1, of met4, ...), and quantize so that the new cells land on top of each other and of
+the placed cells. Analysis only; nothing in the engine changed. Proofs
+`lean/HierBoolean/CosetQuant.lean` (no `sorry`; axioms propext / Quot.sound / Classical.choice);
+measurements `src/db/regressions/defpdn/coset_census.cpp` on
+`~/tiled_35m_60util_wxw_monolithic_pdn.def.gz` (35.7M components, 79 masters, 372 tile copies).
+
+- Model: placement group Z^2 (nm). `Stab T` = translations that leave a pattern T unchanged, a
+  subgroup (`stab_add`, `stab_neg`, `stab_lat`). A cell placed at g and at g' sees the same T iff
+  g' - g is in `Stab T` (`ctx_coset_iff`): **variants of a cell against T are the cosets of
+  `Stab T` that its placements meet**. Clipping to the cell's footprint only merges classes
+  (`ctxW_coset`, `ctxW_free`). For two new cells Q1, Q4 the result depends on the relative offset up
+  to `Stab Q1 + Stab Q4` (`pair_double_coset`).
+- Power grid against itself: feasible, exact, one evaluation. A pattern with periods a, b is the
+  array of its unit cell (`recut`), elements disjoint (`recut_unique`), and a Boolean of two
+  patterns on a common lattice is the array of the Boolean of the unit cells (`bool_unit`). pdngen's
+  grid: unit cell 27.14 x 27.2 um (2 met4 + 2 met5 straps, 10 rails, 10 via stacks, 2 via4), array
+  1031 x 1029 for 14,418 top shapes and 12.7M via placements. The translation (13.57, 13.6) um exchanges the
+  two nets: net-preserving periods have index 2 in the geometric ones (`colour_swap`). In integer
+  coordinates two pitches always have a common period, their lcm (`inter_lcm`); what matters is its
+  size: site 0.46 with strap 13.57 gives 27.14 um, with a 27.2 um strap pitch it would be 625.6 um.
+- Placed cells against the grid: feasible without quantization. The grid's lattice H has index
+  59 x 10 = 590 in the site lattice (`sky130hd_classes`; the 13.57 um geometric period is 29.5
+  sites, still 59 phases: `strap_site_phases`; JuliaXLS mesh 120 x 20: `juliaxls_classes`).
+  Measured: 35,748,788 placements fall in 26,616 (master, strap geometry in the footprint) classes;
+  51% of the placements are under no met4 strap, 60% under no met5 strap.
+- Placement error: the DEF's placements occupy 10 cosets of the site lattice, not 1: x off by
+  +-1 nm on 20% of the components, y by +-1 nm on 1%, and 346,704 buf_4 at (+109, -51) nm. An
+  error that is not a period is a new variant (`jitter_split`); each error value brings its own
+  590 classes (`jitter_classes`). Rounded to the site lattice (`snap_jitter`): 9,596 classes
+  instead of 26,616, occupied cosets 41,939 instead of 129,309 (a clean lattice allows at most
+  79 x 590 = 46,610). Rounding moves geometry by up to half a pitch (`snap_err`), so it is a repair of the
+  DEF writer, not something an operation may do to its input.
+- Proxy routes: 35,245,807 met1 wires, 2,675 distinct lengths, every one on a rail centre line, so
+  the merged top met1 is the 10,296 rails and nothing else. Kept as separate shapes they fall in
+  33,121 (length, strap phase) classes (track pitch 0.34 um against 13.57 um: 1357 phases,
+  `strap_track_phases`). The top-heavy fallback of H9 counts unmerged boxes; on merged ones this
+  layer is not top-heavy.
+- Larger pattern groups (a new cell holding placed cells together with its piece of the grid):
+  not present in this DEF, and this is where quantization decides. 614,058 of the 637,776 occupied
+  27.14 x 27.2 um supercells have distinct contents, even after rounding. No translation keeps more than 27% of the
+  placement. The 372 tile copies are laid in bands of 16 or 17 rows at unrelated x offsets; runs of
+  cells do repeat (210,060 distinct runs of 32 cells among 35.6M). A group repeated 372 times
+  shares its grid context only between copies in the same coset of H: masters placed once per tile
+  land in 266 to 297 cosets (uniform model: 590 (1 - (1 - 1/590)^372) = 276). So the proposal's
+  premise holds: without quantization the new cells almost never land on the same phase.
+- Quantization that works: tile origins on H (59 sites, 10 rows). Then every copy is one variant
+  (`quantized_one_variant`) and the cost is under one period per axis per tile (`pad_cost`): at
+  most 27.14 um on a 1,452 um tile, 1.9% per axis. With a free tile pitch the count is
+  59 / gcd(width in sites, 59) x 10 / gcd(height in rows, 10) (`phase_iff`): 59 is prime, so the
+  width is a multiple of 59 sites or all 59 phases occur. This is a constraint on the placer
+  (JuliaXLS+Physical), together with a strap pitch that is a multiple of the site pitch.
+- Not shown: any gain in run time. The flat GPU path does a 35M-box operation of this deck in about
+  a second, and MAGPARSER reads hierarchical results back flattened (H1). The gain would be in
+  what is stored and in operations that stay hierarchical end to end.
+- [ ] Loader: detect top shapes that form a lattice and hold them as one cell and an array
+  (`recut`); take the fallback statistics on merged top geometry.
+- [ ] Engine: key a placement's variant by (cell, coset of the foreign pattern's lattice) before
+  any geometric query (`ctx_coset_iff`).
+- [ ] Generator: tile origins on H; no +-1 nm rounding in the DEF writer.
+
 ## 4. Testing matrix (implementation gate per stage)
 
 | Stage | Correctness | Performance/scale | Command/style |
