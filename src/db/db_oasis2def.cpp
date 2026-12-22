@@ -352,6 +352,14 @@ int main(int argc, char** argv) {
                         ev.mask = (int)mask;
                         if (ne.flags & dos::F_DO) { ev.has_do = true; ev.do_x = dox; ev.do_y = doy; ev.step_x = dsx; ev.step_y = dsy; }
                         s.el.push_back(ev);
+                    } else if (ne.e.kind == 0 && (ne.flags & dos::F_POINT)) {   // zero-length wire
+                        const LdbBoxElem& bx = top->boxes[ne.e.idx];
+                        const int64_t ax = next_extra(), ay = next_extra();
+                        push_lead(ax, ay, ax - bx.x1, (ne.flags & dos::F_LEAD_EXT) != 0);
+                        RElem en; en.k = EK::POINT; en.x = ax; en.y = ay;
+                        en.has_ext = (ne.flags & dos::F_END_EXT) != 0; en.ext = bx.x2 - ax; en.mask = (int)mask;
+                        en.star_x = (ne.flags & dos::F_STARX) != 0; en.star_y = (ne.flags & dos::F_STARY) != 0;
+                        s.el.push_back(en);
                     } else if (ne.e.kind == 0) {                      // RECT patch
                         const LdbBoxElem& bx = top->boxes[ne.e.idx];
                         const int64_t ax = next_extra(), ay = next_extra();

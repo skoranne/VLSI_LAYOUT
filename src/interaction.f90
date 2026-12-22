@@ -679,7 +679,17 @@ contains
     tp = PhaseBegin('not.gpu.count')
     call NotKernelPass(1, TreeNodes, NumNodes, SortedBoxesB, NumBoxesB, RootIndex, BoxesA, NumBoxesA, &
          Counts, Offsets, Flags, Dummy, 1_int64, 0_int64)
-    !$omp target update from(Flags(1:NumBoxesA))
+    !> The boxes the kernel could not finish are counted on the device.  Usually there are none
+    !> (797 of the 799 NOTs of a 1000-relation deck): then the flags are not copied back and the
+    !> host does not walk them, which was most of the fixed cost of a NOT on a small result.
+    NumFlagged = 0_int64
+    !$omp target teams distribute parallel do reduction(+:NumFlagged)
+    do I = 1, NumBoxesA
+       if (Flags(I) /= 0_int8) NumFlagged = NumFlagged + 1_int64
+    end do
+    if (NumFlagged > 0_int64) then
+       !$omp target update from(Flags(1:NumBoxesA))
+    end if
     call PhaseEnd('not.gpu.count', tp, NumBoxesA)
 
     tp = PhaseBegin('not.gpu.scan')
@@ -689,6 +699,9 @@ contains
     if (scan_rc /= 0_c_int32_t) Status = 3_int32
     !> the boxes pass 1 could not finish, in index order (parallel stream compaction of Flags;
     !> both loops use the same static schedule, so each thread fills the slots it counted)
+    if (NumFlagged == 0_int64) then
+       allocate(Flagged(1))
+    else
     nthr = 1
     !$ nthr = omp_get_max_threads()
     allocate(FlagPos(0:nthr))
@@ -722,6 +735,7 @@ contains
     !$omp end do
     !$omp end parallel
     deallocate(FlagPos)
+    end if
     call PhaseEnd('not.gpu.scan', tp, NumFlagged)
 
     if (Status == 0_int32 .and. big .and. NumFlagged > 0_int64) then

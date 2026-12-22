@@ -446,6 +446,9 @@ contains
 
     any_ovf = .false.
     nthreads = max(1, omp_get_max_threads())
+    !> Nothing came back from the GPU for the CPU (the usual case): one empty buffer and no thread
+    !> team, instead of a buffer per thread and two parallel regions for no work.
+    if (use_gpu_not .and. n_work == 0_int64) nthreads = 1
     !> The GPU fallback list holds only the heavy A boxes (too many fragments for the kernel's
     !> fixed budget), often adjacent: chunks of 256 handed a few threads all the work (small
     !> SDT FRAMENOT/SIZE: fallback took 2x the whole CPU NOT). Hand them out one at a time.
@@ -453,12 +456,14 @@ contains
     if (use_gpu_not) sched_chunk = 1
     allocate(buffers(nthreads))
     init_cap = max(K_INIT_BOX_COUNT, n_work / int(nthreads, kind=int64) + 1024_int64)
+    if (n_work == 0_int64) init_cap = 1_int64
     do i = 1, nthreads
        allocate(buffers(i)%layer_boxes(init_cap))
        buffers(i)%n_alloc = init_cap
        buffers(i)%n_used = 0
     end do
 
+    if (n_work > 0_int64) then
     !$omp parallel default(shared) &
     !$omp private(dfs_stack, sp, lo, c_end, i, ii, k, m, tid, got, ovf, remB, &
     !$omp         boxA, boxB, frag_a, frag_b, &
@@ -567,6 +572,7 @@ contains
 
     deallocate(frag_a, frag_b)
     !$omp end parallel
+    end if
     if (any_ovf) call RTreeDfsOverflow('CalculateNOT')
 
     num_boxesC = gpu_count + sum([ (buffers(i)%n_used, i=1,nthreads) ])
@@ -610,7 +616,7 @@ contains
        offset = offset + buffers(tid)%n_used
     end do
 
-    !$omp parallel do default(shared) private(tid, j, offset) schedule(static, 1)
+    !$omp parallel do default(shared) private(tid, j, offset) schedule(static, 1) if(nthreads > 1)
     do tid = 1, nthreads
        if (buffers(tid)%n_used == 0) cycle
        offset = offsets(tid)

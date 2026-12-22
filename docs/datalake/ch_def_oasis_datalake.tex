@@ -505,6 +505,67 @@ It also checks the negative-\texttt{ORIGIN} macro in all eight orientations
 All checks pass: 27 without \texttt{MAGPARSER=}, 29 with it.
 
 % ----------------------------------------------------------------------------
+\section{Large Designs}
+\label{sec:dl-large}
+
+The model of a DEF costs about 1.6\,kB per component and net, so a design of 35 million of each
+would need some 70\,GB. \texttt{db\_def2oasis} therefore converts in several scans of the file
+(\texttt{ldm::scan\_def}, a lexer over a sliding window of the plain or gzipped text) unless
+\texttt{--rewrite-def} or \texttt{--check-connectivity} needs the model: the first scan keeps the
+statements, generic sections, pins, unplaced components and the masters and vias in use; the net
+headers, the placements and the wires are each written from a further scan. The output is
+byte-identical to the in-memory conversion. On \texttt{tiled\_35m} (35{,}748{,}788 components,
+35{,}644{,}132 nets, 7.2\,GB of DEF text) the conversion takes 530\,s and 11.6\,GB and writes a
+1.19\,GB lake (CBLOCK, strict).
+
+\paragraph{Zero-length wires.} A DEF wire \texttt{( x y ) ( x y )} has no centre line, and an
+OASIS point list may not be empty. Schema~3 writes its footprint as a rectangle flagged
+\texttt{POINT} (the point is in the record's extra values); schema~2 wrote an invalid PATH that
+KLayout rejects and that came back from \texttt{db\_oasis2def} without the wire.
+
+\paragraph{What a reader flattens.} The lake declares its design cell with the standard property
+\texttt{S\_TOP\_CELL}. The \texttt{<macro>\$LEF} abstracts are placed nowhere, so a reader that
+flattens ``every unreferenced cell'' piles them up at the origin, on the wire layers. All readers
+of the library now start from the declared tops (\texttt{ldb\_default\_tops}): MAGPARSER loads the
+design, and nothing else. A geometry-only open keeps neither properties nor the property-string
+table (70 million strings here). MAGPARSER loads the 35M lake in under a minute and runs eight
+Booleans on its two 35-million-box wire layers in 83\,s at 15\,GB.
+
+\paragraph{What does not scale.} \texttt{db\_oasis2def}, \texttt{db\_netxcheck} and the automatic
+cross-check after \texttt{CONNECT} read every property: about 9\,GB per million components and
+nets. Run them on a slice of the DEF, and set \texttt{var netxcheck 0} for the full design.
+
+\paragraph{A DEF that is not a routed design.} \texttt{db\_def2oasis} prints what the DEF holds
+(rows, nets without pin connections, wires and zero-length wires per layer, vias on nets and on
+special nets, supply rails) and warns when the wiring cannot be a routed design: nets without any
+pin connection, net wires on several layers without a via, layers whose wires are mostly points,
+fewer supply rails than rows. The 35M design is such a proxy: its nets join neighbouring cells with
+one met1 wire and a met2 point, and its supply was 2{,}060 li1 stripes with the polarity reversed.
+
+\paragraph{Power grid.} \texttt{db\_defpdn in.def out.def [--arrays]} replaces the supply wiring by
+the grid that OpenROAD's \texttt{pdngen} builds from \texttt{sky130hd.pdn.tcl}: met1 follow-pin
+rails on every row boundary, met4 and met5 straps, a via1--via3 stack with its met2 and met3
+patches where a rail crosses a met4 strap of its net, and via4 where the straps cross. For
+\texttt{pdngen}'s own test floorplan the result is its golden DEF wire for wire. With
+\texttt{--arrays} every regular block of vias is one \texttt{DO nx BY ny STEP dx dy} statement and
+the patches are drawn inside fixed vias, so the grid of the 35M design (10.6 million stacks and
+2.1 million via4) is 14{,}426 statements and the lake keeps its size (1.19\,GB); written wire by
+wire it would be 55 million statements, which the DEF reader holds a whole special net at a time
+(about 12\,GB for 21 million wires). MAGPARSER's merged area of each of the nine grid layers equals
+a scanline reference from the DEF text exactly. The vias are placed cells with geometry, so
+MAGPARSER executes hierarchically on such a lake unless \texttt{--flat} is given, or unless the
+operation is one the hierarchy cannot help (Chapter on hierarchical execution: the wire layers are
+drawn in the top cell, and the straps lie over all the via pads).
+
+\paragraph{Reading.} The CBLOCKs of a lake are inflated in windows of 256\,MB, on the GPU (nvCOMP)
+when that is faster: 4\,GB/s against 1.5\,GB/s on twenty cores for the 4\,MB blocks of this lake.
+The GPU decodes one block per thread, so a single large block is slow there: the 768\,MB string
+table of the 35M lake took 18.7\,s on the GPU and 1.7\,s on one core.  A window holding a block
+above 32\,MB (\texttt{LDB\_CBLOCK\_GPU\_MAX\_BLOCK\_MB}) is therefore inflated on the CPU;
+\texttt{LDB\_CBLOCK\_VERBOSE=2} prints every window.  What remains of the 35\,s read is the serial
+decoding of the records.
+
+% ----------------------------------------------------------------------------
 \section{Limitations}
 \label{sec:dl-limits}
 

@@ -254,7 +254,12 @@ non-O pixel; length 0 = inner edge on the outer edge, reported as a boundary edg
 ### Stage H9 - Hierarchical execution on by default (done)
 - [x] MAGPARSER runs every eligible Boolean, `POLY_*` selector / predicate and `DIM_*` check
   hierarchically by default (`hier_bool_run = 1`).  An ineligible operation falls back to flat:
-  operands not from the same `.oas`, rewritten since load, any-angle, or an engine error.
+  operands not from the same `.oas`, rewritten since load, any-angle, an engine error, or
+  (2026-12-21) operands drawn mostly in the top cell: the roots hold >= 4,000,000 boxes of the two
+  layers and >= half of their flat total (`HIERBOOL_ROOT_FLAT`, `HIERBOOL_FORCE`), or the top's own
+  boxes of the owner layer lie over >= half of the other layer's boxes below (straps over via
+  pads).  Both are decided from statistics taken at load (`ldb_note_hier_stats`), before the
+  hierarchical engine opens the file.
 - [x] Flat is opt-in: CTR `var execution flat|hierarchical` (alias `var hier_bool_run 0|1`; it may
   change mid-file); CLI `MAGPARSER.exe f.ctr N --flat|--hier`; env `MAGPARSER_EXECUTION=flat`.
   Precedence: CTR > CLI > env > default.
@@ -267,6 +272,184 @@ non-O pixel; length 0 = inner edge on the outer edge, reported as a boundary edg
     `var execution flat` explicitly.
 - [x] Docs: `docs/hierarchical/ch_hierarchical.tex` (+ standalone, README).
 
+### Stage H10 - Minimal promotion: every family, large designs (done 2026-12-21)
+Branch `feat/hier-minimal-promotion`. Engine `src/db/hier_min.cpp`; proofs
+`lean/HierBoolean/MinimalHier.lean`, `MinimalDim.lean` (no `sorry`; axioms propext / Quot.sound /
+Classical.choice).
+
+Why: the H7/H8 engine classified whole occurrences. One abutting rail made a standard cell I2, and
+then all of its geometry was evaluated in the parent, once per placement, with a linear scan of
+the parent's boxes and placements per element. On a placed and routed design the top residual was
+the flat design: every selector, predicate and dimensional check timed out (150 s) on MW4x4_HIER,
+on any layer pair. The Boolean engine made one variant per distinct context geometry (473K for XOR).
+
+- [x] Atom = polygon of A (Booleans: box of the owner layer). A polygon of an occurrence is
+  promoted to the parent exactly when it is in conflict with foreign geometry; everything else
+  is held by its cell and evaluated there once, against a view gathered read-only from the
+  cell's own subtree. Conflicts:
+  | operation | foreign A | foreign B |
+  |---|---|---|
+  | INTERACT INSIDE CUT COVEREDBY | edge contact | area overlap |
+  | TOUCH EQUAL CONTAINS COVERS OVERLAPS, edge selectors | edge contact | edge contact |
+  | OUTSIDE DISJOINT MEET | edge contact | corner contact |
+  | AREA PERIMETER BBOX RECT EDGE_LENGTH, WIDTH | edge contact | none |
+  | ENCLOSURE | edge contact | area overlap |
+  | SPACE | straight gap < dmax | none |
+  | AND, NOT (per box) | none | area overlap |
+  | OR | none | none |
+  A foreign B conflict counts only where the cell's own B does not already cover it (`effB`).
+  WIDTH and ENCLOSURE need no halo (their markers lie inside one polygon); condition c3 is gone
+  (B is read through a view, not partitioned).
+- [x] Variant = (cell, removed polygons, child overrides): a function of the promoted SET, not of
+  the foreign geometry. Hash-consed. Every polygon is evaluated once per cell, never per
+  placement or per variant (`eval_polys`).
+- [x] Output: one cell per live variant; a cell with several is a shared core (polygons no variant
+  promotes, placements no variant overrides) plus a small cell per variant (`name$C`, `name$T<n>`,
+  Booleans' second pass `$B`); once-referenced variant / core cells are spliced into the parent;
+  arrays are kept as arrays (row runs merged across rows).
+- [x] Cost: each placement element is classified once per cell (not per flat instance) through
+  per-cell static R-trees (`RT`, thread-safe, logarithmic for long wires); classification and
+  evaluation in parallel, variant numbering sequential (output independent of the thread count).
+- [x] Booleans by the same engine (`hier_bool_min`, default in `ldb_hierbool_ex`): AND / NOT one
+  pass, XOR two NOT passes with the roles exchanged, OR two passes without conflicts. The
+  context-variant engine stays for PRESERVE_HIERARCHY, `--json`, `--shards`, or
+  `HIERBOOL_ENGINE=context`.
+- [x] Lean:
+  - `facts_view`, `sel_view`, `esel_view`, `sel_window`: facts depend on B only next to the
+    polygon, at `lvl f` (`lvl_table` = the C++ table).
+  - `sel_cover`, `esel_cover`, `min_correct`, `min_correct_edges`: cover by held parts with their
+    own views; induction over the DAG of variants.
+  - Minimality: `root_poly_iff`, `view_iff`, `held_iff` (holdable iff no effective conflict),
+    `held_exact`, `least_promotion` (a promotion set is sound iff it contains the conflict set),
+    `keep_unsound` (EQUAL observes an A conflict), `contact_trichotomy` (a contact always forces a
+    promotion, or the two polygons are duplicates), `tests_sound`.
+  - Variants: `contact_union`, `touchB_union` (conflicts additive: delta against the cell),
+    `contact_comp`.
+  - Booleans: `bool_cover`, `xor_two_pass`, `bool_conflict_necessary` (pointwise necessity),
+    `bool_held_exact`.
+  - `MinimalDim.lean`: `width_part` / `width_cover`, `encl_part` / `encl_cover` (no halo),
+    `V_view`, `space_owner` (SPACE from views), `dim_min_correct_width`, `dim_min_correct_encl`,
+    `gap_iff`.
+  - Scope: for a B conflict of a selector the proven claim is "least promotion that keeps every
+    view context free"; a particular selector can give the same answer on a changed view. Still
+    trusted and covered by tests: the flat kernels, the completeness of `gather`, the hulls, and
+    that the code establishes the hypotheses of `min_correct` (cover / nocontact / view).
+- [x] Tests:
+  - `test_hier_min`: Booleans vs flat on random DAGs (18,000 cases); MINIMALITY ORACLE: the
+    promoted set equals the Lean conflict set computed by brute force, 21 operator families x
+    3,000 designs = 63,000 cases; sharing (a row of abutting cells keeps ONE variant and 51
+    polygon evaluations whether it is 20 or 200 wide); shadowed B promotes nothing; determinism;
+    the same plan when the foreign geometry is matched one box at a time (`HB_MIN_CTX_CHUNK=1`).
+    Mutations `HB_TOPO_MUTATE=1|2` fail it.
+  - `test_hier_topo` / `test_hier_dim` run this engine: random DAGs, exhaustive placement space
+    (5,861,376 and 173,568 cases), all PASS; mutations `HB_TOPO_MUTATE=1|2|4` (A conflicts, B
+    conflicts, one level of the B view) and `HB_DIM_MUTATE=1|2` (SPACE halo dmax-1 / none) caught.
+  - Real designs, `db_hierbool --verify` (hierarchical == flat exact): FFT16Complex16.oas and
+    cmac_int8_tile_top.gds, 5 layer pairs x 24 selectors / predicates / checks = 240 OK; Booleans
+    5 pairs x 4 ops x 2 designs = 40 OK.
+  - KLayout regressions (`run_hiertopo_regression.sh`, `run_hierdim_regression.sh`,
+    `run_hierbool_regression.sh`, now with both Boolean engines) and the MAGPARSER CTR three-way
+    A/B: PASS.
+- [x] Results (GB10, 20 threads, host shared at load ~35; engine s / wall s / peak RSS):
+  | design, operation | before | after |
+  |---|---|---|
+  | MW4x4 INTERACT poly, diff | > 150 s (timeout) | 0.4 / 5 / 1.3 GB |
+  | MW4x4 INSIDE_EDGE poly, diff | > 150 s | 0.8 / 8 / 1.5 GB |
+  | MW4x4 WIDTH poly; AREA poly | > 150 s | 0.3 / 5 / 1.3 GB |
+  | MW4x4 INTERACT met1, li1 | > 150 s | 13 / 21 / 2.1 GB |
+  | MW4x4 NOT_TOUCH li1, met1 | > 150 s | 18 / 26 / 2.8 GB |
+  | MW4x4 COINCIDENT_OUTSIDE_EDGE met1, li1 | > 150 s | 8.6 / 12 / 1.8 GB |
+  | MW4x4 WIDTH li1 (2 thresholds) | > 150 s | 7.0 / 12 / 1.9 GB |
+  | MW4x4 SPACE met1 (2 thresholds) | > 150 s | 14 / 21 / 2.2 GB |
+  | NVDLA top (2.8M placements, routed) INTERACT / edge / SPACE / WIDTH / ENCLOSURE / AREA | not run | 11 / 7.5 / 16 / 6.5 / 15 / 8.5 s engine, 10-20 s wall, 2.1-2.4 GB |
+  | MW4x4 XOR met1, li1 | 473,474 variants, 29,227 cells, 56 s wall | 70,894 variants, 15,655 cells, 36 s wall |
+  | MW4x4 NOT met1, li1 | 244,683 variants, 42,284 cells, 20 s | 687 variants, 174 cells, 19 s |
+  | MW4x4 AND met1, li1 | 3,515 variants, 47 s | 687 variants, 32 s |
+  | NVDLA XOR / NOT met1, li1 | 136,159 / 110,344 variants | 18,550 / 457 variants |
+- [x] One input file stays open between hierarchical operations (`hier_file_open`, keyed by
+  path / size / mtime / inode; `HIERBOOL_FILE_CACHE=0` disables, `ldb_hier_cache_clear()` frees):
+  a deck runs hundreds of operations on one design, and reading the file cost more than the
+  operation. Not used with `HIERBOOL_LOW_MEM`.
+- Note: a SPACE run between two polygons held by different cells is reported by both holders
+  (identical boxes). No orientation-independent rule can pick one of them from inside a cell.
+  Booleans may likewise emit overlapping boxes. Regions are equal; box counts are not.
+- [ ] Open:
+  - Two-sided descent. The foreign geometry of an element is gathered as boxes and matched in
+    bounded pieces (`ctx_chunk`, 1M boxes; conflicts are additive, Lean `contact_union`), so
+    memory stays bounded and no element is ever promoted whole for its size (only magnified
+    placements are). The work is still proportional to the foreign geometry inside the element's
+    window: two large subtrees that overlap each other would be faster with a dual descent of
+    both trees.
+  - Array orbit classes: elements of a large array are classified one by one (budget
+    `max_elements` = 50M per run); interior elements could share one classification.
+  - MAGPARSER still reads a hierarchical result back flattened (H1 `[~]`), so a chain of
+    operations is hierarchical per operation, not end to end. Flat inputs (one cell, e.g.
+    MW64.oas, SDT16_6x6.oas) gain nothing and load fully; they belong on the flat banded path.
+  - `polygons()` (union-find over the held boxes of a cell) and the OASIS read/write are the
+    remaining hot spots; plan and evaluation are a few seconds.
+
+### Stage H11 - Pattern grouping of top shapes, cosets, quantization (analysis 2026-12-22)
+Proposal: write the top cell's own shapes as cell x layer x placement (new cells holding repeated
+groups of met1, of met4, ...), and quantize so that the new cells land on top of each other and of
+the placed cells. Analysis only; nothing in the engine changed. Proofs
+`lean/HierBoolean/CosetQuant.lean` (no `sorry`; axioms propext / Quot.sound / Classical.choice);
+measurements `src/db/regressions/defpdn/coset_census.cpp` on
+`~/tiled_35m_60util_wxw_monolithic_pdn.def.gz` (35.7M components, 79 masters, 372 tile copies).
+
+- Model: placement group Z^2 (nm). `Stab T` = translations that leave a pattern T unchanged, a
+  subgroup (`stab_add`, `stab_neg`, `stab_lat`). A cell placed at g and at g' sees the same T iff
+  g' - g is in `Stab T` (`ctx_coset_iff`): **variants of a cell against T are the cosets of
+  `Stab T` that its placements meet**. Clipping to the cell's footprint only merges classes
+  (`ctxW_coset`, `ctxW_free`). For two new cells Q1, Q4 the result depends on the relative offset up
+  to `Stab Q1 + Stab Q4` (`pair_double_coset`).
+- Power grid against itself: feasible, exact, one evaluation. A pattern with periods a, b is the
+  array of its unit cell (`recut`), elements disjoint (`recut_unique`), and a Boolean of two
+  patterns on a common lattice is the array of the Boolean of the unit cells (`bool_unit`). pdngen's
+  grid: unit cell 27.14 x 27.2 um (2 met4 + 2 met5 straps, 10 rails, 10 via stacks, 2 via4), array
+  1031 x 1029 for 14,418 top shapes and 12.7M via placements. The translation (13.57, 13.6) um exchanges the
+  two nets: net-preserving periods have index 2 in the geometric ones (`colour_swap`). In integer
+  coordinates two pitches always have a common period, their lcm (`inter_lcm`); what matters is its
+  size: site 0.46 with strap 13.57 gives 27.14 um, with a 27.2 um strap pitch it would be 625.6 um.
+- Placed cells against the grid: feasible without quantization. The grid's lattice H has index
+  59 x 10 = 590 in the site lattice (`sky130hd_classes`; the 13.57 um geometric period is 29.5
+  sites, still 59 phases: `strap_site_phases`; JuliaXLS mesh 120 x 20: `juliaxls_classes`).
+  Measured: 35,748,788 placements fall in 26,616 (master, strap geometry in the footprint) classes;
+  51% of the placements are under no met4 strap, 60% under no met5 strap.
+- Placement error: the DEF's placements occupy 10 cosets of the site lattice, not 1: x off by
+  +-1 nm on 20% of the components, y by +-1 nm on 1%, and 346,704 buf_4 at (+109, -51) nm. An
+  error that is not a period is a new variant (`jitter_split`); each error value brings its own
+  590 classes (`jitter_classes`). Rounded to the site lattice (`snap_jitter`): 9,596 classes
+  instead of 26,616, occupied cosets 41,939 instead of 129,309 (a clean lattice allows at most
+  79 x 590 = 46,610). Rounding moves geometry by up to half a pitch (`snap_err`), so it is a repair of the
+  DEF writer, not something an operation may do to its input.
+- Proxy routes: 35,245,807 met1 wires, 2,675 distinct lengths, every one on a rail centre line, so
+  the merged top met1 is the 10,296 rails and nothing else. Kept as separate shapes they fall in
+  33,121 (length, strap phase) classes (track pitch 0.34 um against 13.57 um: 1357 phases,
+  `strap_track_phases`). The top-heavy fallback of H9 counts unmerged boxes; on merged ones this
+  layer is not top-heavy.
+- Larger pattern groups (a new cell holding placed cells together with its piece of the grid):
+  not present in this DEF, and this is where quantization decides. 614,058 of the 637,776 occupied
+  27.14 x 27.2 um supercells have distinct contents, even after rounding. No translation keeps more than 27% of the
+  placement. The 372 tile copies are laid in bands of 16 or 17 rows at unrelated x offsets; runs of
+  cells do repeat (210,060 distinct runs of 32 cells among 35.6M). A group repeated 372 times
+  shares its grid context only between copies in the same coset of H: masters placed once per tile
+  land in 266 to 297 cosets (uniform model: 590 (1 - (1 - 1/590)^372) = 276). So the proposal's
+  premise holds: without quantization the new cells almost never land on the same phase.
+- Quantization that works: tile origins on H (59 sites, 10 rows). Then every copy is one variant
+  (`quantized_one_variant`) and the cost is under one period per axis per tile (`pad_cost`): at
+  most 27.14 um on a 1,452 um tile, 1.9% per axis. With a free tile pitch the count is
+  59 / gcd(width in sites, 59) x 10 / gcd(height in rows, 10) (`phase_iff`): 59 is prime, so the
+  width is a multiple of 59 sites or all 59 phases occur. This is a constraint on the placer
+  (JuliaXLS+Physical), together with a strap pitch that is a multiple of the site pitch.
+- Not shown: any gain in run time. The flat GPU path does a 35M-box operation of this deck in about
+  a second, and MAGPARSER reads hierarchical results back flattened (H1). The gain would be in
+  what is stored and in operations that stay hierarchical end to end.
+- [ ] Loader: detect top shapes that form a lattice and hold them as one cell and an array
+  (`recut`); take the fallback statistics on merged top geometry.
+- [ ] Engine: key a placement's variant by (cell, coset of the foreign pattern's lattice) before
+  any geometric query (`ctx_coset_iff`).
+- [ ] Generator: tile origins on H; no +-1 nm rounding in the DEF writer.
+
 ## 4. Testing matrix (implementation gate per stage)
 
 | Stage | Correctness | Performance/scale | Command/style |
@@ -278,6 +461,7 @@ non-O pixel; length 0 = inner edge on the outer edge, reported as a boundary edg
 | H4 | emitted hierarchy flattens XOR-empty | output size/reuse metrics | count/area/digest report |
 | H5 | single-node == cluster == flat | speedup, network bytes, retries | `cluster/mp/mpcoord.jl --ctr ... --verify cross` |
 | H6 | no regressions in quick/full | large OASIS budget | opt-in large tier only |
+| H10 | hier == flat (all families), promoted set == Lean conflict set | MW4x4 / NVDLA every family in seconds | `test_hier_min`, `test_hier_topo`, `test_hier_dim`, `db_hierbool --verify`, KLayout regressions |
 
 KLayout use for ground truth: 0.30.3 Python API only (`klayout -b -r`, LD_LIBRARY_PATH as in AGENTS.md). Ruby only via system KLayout 0.27.8 `RBA::`.
 

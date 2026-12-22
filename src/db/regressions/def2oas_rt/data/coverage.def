@@ -128,7 +128,7 @@ SPECIALNETS 3 ;
       + USE SIGNAL ;
 END SPECIALNETS
 
-NETS 8 ;
+NETS 9 ;
     - n_in1 ( PIN in1 ) ( u_n A ) + USE SIGNAL + SHIELDNET shieldnet
       + ROUTED met2 ( 10000 0 0 ) ( * 5000 ) M1M2_PR
         NEW met1 ( 10000 5000 ) ( 6500 * 70 ) L1M1_PR_MR
@@ -154,6 +154,11 @@ NETS 8 ;
       + USE SIGNAL ;
     - n_tie ( u_fe A ) + USE TIEOFF + WEIGHT 2 + ESTCAP 5 + PROPERTY weightclass 1 + FIXEDBUMP + SOURCE TEST ;
     - n_unrouted ( u_eeq A ) ( u_unpl_loc A ) + USE SCAN ;
+    - n_point + USE SIGNAL
+      + ROUTED met1 ( 30000 30000 ) ( 30000 30000 )
+        NEW met2 ( 31000 30000 0 ) ( * * 100 )
+        NEW met1 ( 32000 30000 ) ( * 30000 ) M1M2_PR
+        NEW met2 ( 33000 30000 ) MASK 1 ( 33000 30000 ) ( 33000 30500 ) ;
 END NETS
 
 SCANCHAINS 1 ;

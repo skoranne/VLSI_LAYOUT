@@ -203,6 +203,9 @@ int ldb_dim_flat(const char* op, const int64_t* a, int64_t na, const int64_t* b,
 int ldb_is_dim_op(const char* op);
 /* Hierarchical hook with a value range: DIM checks threshold lo; polygon / edge predicates
    (AREA, PERIMETER, BBOX_MIN, BBOX_MAX, RECT, EDGE_LENGTH and NOT_*) select [lo, hi). */
+/* The hierarchical operations (ldb_hierbool_ex, ldb_hiertopo_ex, ldb_hierdim_ex, ldb_hierop_file2)
+ * keep their last input file open between calls (HIERBOOL_FILE_CACHE=0 disables).  This frees it. */
+void ldb_hier_cache_clear(void);
 int ldb_hierop_file2(const char* in_path, const char* out_path, const char* op,
                      int a_layer, int a_dt, int b_layer, int b_dt, int out_layer, int out_dt,
                      int64_t lo, int64_t hi, char* errbuf, size_t errbuf_sz);

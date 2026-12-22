@@ -75,6 +75,22 @@ src/db/db_defcheck --lef tech.tlef --lef cells.lef design.def.gz layout.oas   # 
 bash src/db/regressions/def2oas_mkALU.sh
 ```
 
+## Power grid in a DEF (`db_defpdn`, `defpdn/`)
+
+`bash defpdn/run_defpdn_regression.sh [MAGPARSER.exe] [workdir]` (KLayout from `KLAYOUT` or PATH).
+
+- Against OpenROAD (needs its source tree, `OPENROAD_PDN_TEST`, default `~/OpenROAD/src/pdn/test`;
+  skipped without): the grid for `sky130_gcd/floorplan.def` with the parameters of
+  `core_grid_offset_strap.tcl` equals pdngen's `core_grid_offset_strap.defok` wire for wire and via
+  for via (`specialnets_cmp.py`), the rest of the DEF is untouched, and the `--arrays` form read
+  into a lake XORs to zero against the golden DEF read by KLayout's LEF/DEF reader.
+- A floorplan made by the script, with an old li1 supply and a clock special net: old supply wires
+  removed, the other net kept, one rail per row boundary with ground under the N rows, both forms
+  round-trip through the lake, XOR to zero against each other and against KLayout's reading of the
+  plain DEF, and a second run changes nothing.
+- With MAGPARSER: `--flat` merged area of every layer equals KLayout's; in the default hierarchical
+  execution (the vias are placed cells) the eight `cut NOT metal` results are empty.
+
 ## MPW_MERGE (shuttle assembly)
 - `mpw_merge_check.rb`: KLayout batch script that compares one slot of an `MPW_MERGE`
   output with its original file. It walks the hierarchy cell by cell and compares
@@ -206,9 +222,23 @@ Sweep performance:
   ASSERT_ZERO.
 `test_hier_topo` also enumerates the placement space exhaustively (5.86M cases).
 `HB_TOPO_NO_EXHAUSTIVE=1` skips that part.
-The proofs are in `lean/HierBoolean/PolyTopo.lean` (selectors, locality, equivariance, induction)
-and `lean/HierBoolean/PolyEngine.lean` (the C++ expand/I0 test, proven to give hierarchical =
-flat).
+
+All hierarchical operations run by minimal promotion (`src/db/hier_min.cpp`, HPLAN H10).
+`make -C src/db test_hier_min && src/db/test_hier_min [n] [seed]` tests the engine itself:
+Booleans vs flat, the promoted set against the Lean conflict set (brute force, 21 operator
+families), variant sharing and determinism. Environment switches:
+- `HB_HIER_LEGACY=1`: the earlier whole-occurrence engine for selectors / predicates / checks.
+- `HIERBOOL_ENGINE=context`: the context-variant Boolean engine (also chosen by `--json`,
+  `--shards`, `--preserve`, `--no-inline`).
+- `HB_MIN_PROF=1`: per-cell plan timings on stderr. `HB_MIN_NO_INLINE=1`: keep once-referenced
+  variant cells. `HB_MIN_CTX_CHUNK=n`: foreign boxes matched at a time (default 1M; the plan does
+  not depend on it). `HIERBOOL_THREADS=n`. `HIERBOOL_FILE_CACHE=0`: reopen the input per operation.
+- Mutations (tests must fail): `HB_TOPO_MUTATE=1|2|4` drop the A conflicts, the B conflicts, one
+  level of the B view; `HB_DIM_MUTATE=1|2` SPACE halo dmax-1 / none.
+
+The proofs are in `lean/HierBoolean/MinimalHier.lean` and `MinimalDim.lean` (views, cover,
+induction over variants, least promotion), on top of `PolyTopo.lean` (selectors, equivariance).
+`PolyEngine.lean` models the earlier engine.
 
 `hiertopo/run_hierdim_regression.sh [n_dags] [seed] [MAGPARSER.exe]` (exit 0 = pass, a few
 minutes): hierarchical DIMENSIONAL checks (WIDTH / SPACE / ENCLOSURE, 5 thresholds in one pass)
@@ -220,4 +250,5 @@ and polygon / edge predicates (AREA, PERIMETER, BBOX_MIN/MAX, RECT, EDGE_LENGTH,
   `kl_hierdim_check.py` (KLayout `width_check` / `space_check` / `enclosing_check`, projection
   metric) and `kl_hierpred_check.py`, XOR 0.
 - MAGPARSER three-way CTR A/B: flat `DIM_*` / `POLY_<pred>` vs `var hier_bool_run 1` vs db_hierbool.
-Proofs: `lean/HierBoolean/DimCheck.lean`, `lean/HierBoolean/PolyPred.lean`.
+Proofs: `lean/HierBoolean/MinimalDim.lean` (WIDTH / ENCLOSURE per polygon without halo, SPACE
+from views), `lean/HierBoolean/DimCheck.lean`, `lean/HierBoolean/PolyPred.lean`.

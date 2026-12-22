@@ -5,7 +5,7 @@
 #   run_hierdim_regression.sh [n_dags] [seed] [MAGPARSER.exe]
 # 1. test_hier_dim: dim_flat vs pixel oracle, decomposition, D4 x Z^2 equivariance, multi-threshold
 #    == single threshold, hierarchical vs flat on random DAGs and on the exhaustive placement space;
-#    the same for the predicates.  Mutation check: halo dmax-2 must be caught.
+#    the same for the predicates.  Mutation check: a SPACE halo one short of dmax must be caught.
 # 2. Per KLayout-generated metal/via design (mk_hierdim_case.py, several seeds):
 #    db_hierbool --verify (hierarchical == flat, every threshold == its single-threshold run), then
 #    kl_hierdim_check.py / kl_hierpred_check.py (independent KLayout reference, XOR 0).
@@ -22,8 +22,8 @@ fail=0
 "$DB/test_hier_dim" "$N" "$SEED" > "$WORK/unit.log" 2>&1 || { echo "FAIL test_hier_dim (see $WORK/unit.log)"; fail=$((fail+1)); }
 tail -1 "$WORK/unit.log"
 if HB_DIM_MUTATE=1 HB_DIM_NO_EXHAUSTIVE=1 "$DB/test_hier_dim" 20 "$SEED" > "$WORK/mut.log" 2>&1; then
-    echo "FAIL mutation (halo dmax-2) not detected"; fail=$((fail+1))
-else echo "mutation halo dmax-2: detected ($(tail -1 "$WORK/mut.log"))"; fi
+    echo "FAIL mutation (SPACE halo dmax-1) not detected"; fail=$((fail+1))
+else echo "mutation SPACE halo dmax-1: detected ($(tail -1 "$WORK/mut.log"))"; fi
 THR="2,3,5,8,12"
 PSPEC="AREA:0:200 NOT_AREA:0:200 PERIMETER:20:60 NOT_PERIMETER:20:60 BBOX_MIN:0:8 NOT_BBOX_MIN:0:8 BBOX_MAX:20:-1 NOT_BBOX_MAX:20:-1 RECT:0:-1 NOT_RECT:0:-1 EDGE_LENGTH:0:5 NOT_EDGE_LENGTH:0:5"
 for s in 5 11 23; do

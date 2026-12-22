@@ -51,6 +51,11 @@ struct NameTable {
     std::map<uint64_t, std::string> names; uint64_t next_implicit = 0;
     void add_implicit(const std::string& s) { names[next_implicit++] = s; }
     void add(uint64_t ref, const std::string& s) { names[ref] = s; }
+    // lean tables (geometry-only reads): a string is kept only if a property that is kept refers to
+    // it, or while the table is still small (a table that precedes its uses).  A data lake of 35M
+    // components has 70M property strings; none of them matters to a geometry read.
+    std::unordered_set<uint64_t> wanted; bool lean = false;
+    bool keeps(uint64_t ref) const { return !lean || names.size() < 4096 || wanted.count(ref) != 0; }
     const std::string* find(uint64_t ref) const { auto it = names.find(ref); return it == names.end() ? nullptr : &it->second; }
 };
 
@@ -134,6 +139,7 @@ private:
     std::unique_ptr<Window> decode(size_t first) {
         std::unique_ptr<Window> w(new Window);
         w->first = first;
+        bool big_block = false;
         const db::CblockBackend be = choose_backend(refs_.size() - first);
         size_t align = 8;
         if (be == db::CblockBackend::Gpu) {
@@ -153,11 +159,28 @@ private:
             w->jobs.push_back(j);
         }
         w->last = i;
-        w->buf.reserve(off, be == db::CblockBackend::Gpu);
+        // The GPU inflates the blocks of a window side by side, one block per thread; a single
+        // block is decoded serially at about 40 MB/s, a tenth of one CPU core.  A window made of
+        // one oversized block (the 768 MB string table of a 35M-component lake: 18.7 s on the
+        // GPU, 1.7 s on the CPU) therefore goes to the CPU.  LDB_CBLOCK_GPU_MAX_BLOCK_MB sets
+        // the size (default 32).
+        if (be == db::CblockBackend::Gpu) {
+            static const size_t max_gpu = [] { const char* e = std::getenv("LDB_CBLOCK_GPU_MAX_BLOCK_MB");
+                                               return (e && *e ? (size_t)std::strtoull(e, nullptr, 10) : (size_t)32) * 1024 * 1024; }();
+            for (auto& j : w->jobs) if (j.uncomp_len > max_gpu) { big_block = true; break; }
+        }
+        const db::CblockBackend be_run = big_block ? db::CblockBackend::Cpu : be;
+        w->buf.reserve(off, be_run == db::CblockBackend::Gpu);
         const auto t0 = std::chrono::steady_clock::now();
-        db::decompress_cblock_batch(w->jobs, w->buf.p, be, st_, stats_);
+        db::decompress_cblock_batch(w->jobs, w->buf.p, be_run, st_, stats_);
         const double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-        if (be_ == db::CblockBackend::Auto && st_.available) {
+        if (const char* v = std::getenv("LDB_CBLOCK_VERBOSE")) if (v[0] >= '2') {
+            size_t comp = 0; double maxr = 0;
+            for (auto& j : w->jobs) { comp += j.comp_len; maxr = std::max(maxr, (double)j.uncomp_len / (double)std::max<size_t>(j.comp_len, 1)); }
+            std::fprintf(stderr, "LDB_CBLOCK_WINDOW %zu..%zu %s out=%.1fMB in=%.1fMB ratio=%.1f maxratio=%.1f %.3fs %.0fMB/s\n", first, i,
+                         db::cblock_backend_name(be_run), off / 1048576.0, comp / 1048576.0, (double)off / std::max<size_t>(comp, 1), maxr, s, off / 1048576.0 / std::max(s, 1e-9));
+        }
+        if (be_ == db::CblockBackend::Auto && st_.available && !big_block) {
             double& rate = (be == db::CblockBackend::Gpu) ? gpu_rate_ : cpu_rate_;
             rate = (double)off / std::max(s, 1e-9);           // bytes/s of decompressed output
         }
@@ -197,6 +220,7 @@ struct Parser {
     std::vector<PCell> cells; long cur = -1;
     NameTable cellnames, textstrings, propnames, propstrings;
     std::vector<PProp> props;
+    std::vector<PProp> topprops;             // file-level properties that may be S_TOP_CELL
     // Property association (31.8, 31.9): the closest preceding record other than PROPERTY, PAD,
     // CBLOCK (and XYABSOLUTE/XYRELATIVE). 0 file, 1 cell, 2 element, 3 placement, 4 CELLNAME,
     // 5 a record without properties in the model (other <name> records, XNAME, XELEMENT).
@@ -621,7 +645,9 @@ struct Parser {
             m.prop_by_number = (info & 0x02) != 0;
             if (m.prop_by_number) m.prop_number = s.uint_(); else m.prop_name = s.str();
         }
-        if (!(info & 0x08) && (geometry_only || scan_only)) {
+        // file-level properties are always read in full: S_TOP_CELL declares the tops
+        const bool fileprop = ptarget == 0 && !scan_only;
+        if (!(info & 0x08) && (geometry_only || scan_only) && !fileprop) {
             // the values are never stored: read past them (same checks, no strings built)
             uint64_t count = info >> 4; if (count == 15) count = s.uint_();
             m.values.clear();
@@ -653,6 +679,12 @@ struct Parser {
         record_property();
     }
     void record_property() {
+        // S_TOP_CELL (file level) in every mode; its name and value may be reference numbers
+        if (ptarget == 0 && !scan_only && (m.prop_by_number || m.prop_name == "S_TOP_CELL")) {
+            PProp tp{ -1, m.prop_by_number, m.prop_number, m.prop_name, m.values, 0, 0, 0, 0, -1, 0, 0 };
+            for (auto& v : tp.values) if (v.by_number) propstrings.wanted.insert(v.number);
+            topprops.push_back(std::move(tp));
+        }
         // placement properties (names) are always kept; file/cell/element/CELLNAME ones on request
         if ((!want_props && ptarget != 3) || ptarget == 5 || geometry_only) return;
         if (scan_only) return;
@@ -730,8 +762,15 @@ struct Parser {
             case 6: { std::string nm = s.str(); textstrings.add(s.uint_(), nm); } break;
             case 7: propnames.add_implicit(s.str()); break;
             case 8: { std::string nm = s.str(); propnames.add(s.uint_(), nm); } break;
-            case 9: propstrings.add_implicit(s.str()); break;
-            case 10: { std::string nm = s.str(); propstrings.add(s.uint_(), nm); } break;
+            case 9: {
+                const uint64_t ref = propstrings.next_implicit;
+                if (propstrings.keeps(ref)) propstrings.add_implicit(s.str()); else { s.skip_str(); ++propstrings.next_implicit; }
+            } break;
+            case 10: {
+                if (!propstrings.lean) { std::string nm = s.str(); propstrings.add(s.uint_(), nm); }
+                else { const size_t at = s.off; s.skip_str(); const uint64_t ref = s.uint_();
+                       if (propstrings.keeps(ref)) { const size_t end = s.off; s.off = at; std::string nm = s.str(); s.off = end; propstrings.add(ref, nm); } }
+            } break;
             case 11: case 12: s.skip_str(); skip_interval(s); skip_interval(s); break;   // LAYERNAME
             case 13: { CellRef id_; id_.by_number = true; id_.number = s.uint_(); start_cell(id_); } break;
             case 14: { CellRef id_; id_.name = s.str(); start_cell(id_); } break;
@@ -814,6 +853,15 @@ struct Parser {
                 if (kv.first > (uint64_t)INT_MAX) throw ParseError{ "reference number " + std::to_string(kv.first) + " out of int range" };
         for (auto& kv : propnames.names) f->propnames[(int)kv.first] = kv.second;
         for (auto& kv : propstrings.names) f->propstrings[(int)kv.first] = kv.second;
+        for (auto& tp : topprops) {
+            const std::string* nm = tp.name_by_number ? propnames.find(tp.name_number) : &tp.name;
+            if (!nm || *nm != "S_TOP_CELL") continue;
+            for (auto& v : tp.values) {
+                if (v.type < 10 || v.type > 15) continue;
+                const std::string* ps = v.by_number ? propstrings.find(v.number) : &v.s;
+                if (ps && std::find(f->declared_tops.begin(), f->declared_tops.end(), *ps) == f->declared_tops.end()) f->declared_tops.push_back(*ps);
+            }
+        }
         for (auto& pp : props) {
             LdbProperty lp;
             if (pp.name_by_number) {

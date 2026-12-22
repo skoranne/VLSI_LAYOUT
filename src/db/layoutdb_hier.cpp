@@ -1,4 +1,5 @@
 #include "layoutdb_internal.hpp"
+#include <mutex>
 #include "ldb_guard.hpp"
 #include "layoutdb_hier.h"
 #include "flat_xform.hpp"
@@ -8,6 +9,9 @@
 #include <set>
 #include <algorithm>
 #include <unordered_map>
+#include <chrono>
+#include <map>
+#include <memory>
 
 std::vector<LdbBoxElem> ldb_load_boxes_on_demand(LdbCell& c);   // layoutdb.cpp
 
@@ -216,26 +220,258 @@ static void report_approx(const char* who, int64_t approx){
                 who, (long long)approx);
 }
 
+// ---------------------------------------------------------------- geometry-flat files
+bool ldb_geometry_is_flat(LdbFile* f){
+    if(!f) return true;
+    std::unordered_map<std::string,char> has;      // the subtree of the cell holds a box
+    std::function<bool(const std::string&, int)> geo=[&](const std::string& name, int depth)->bool{
+        auto m=has.find(name); if(m!=has.end()) return m->second;
+        if(depth>256) return true;                 // a cycle or absurd depth: do not call it flat
+        has[name]=0;
+        LdbCell* c=ldb_find_cell_with_libs(f, name);
+        if(!c) return false;
+        bool r=!c->boxes.empty() || !c->boxes_compact.empty() || c->boxes_on_disk || !c->polys.empty();
+        for(auto& in: c->instances){ if(r) break; r = geo(in.ref_name, depth+1); }
+        return has[name]=r;
+    };
+    for(auto& t: ldb_default_tops(f)){
+        LdbCell* c=ldb_find_cell_with_libs(f, t);
+        if(!c) continue;
+        for(auto& in: c->instances) if(geo(in.ref_name, 1)) return false;
+    }
+    return true;
+}
+namespace { std::mutex g_flat_mu; std::unordered_map<std::string,bool> g_flat; }
+void ldb_note_geometry_flat(const std::string& path, bool flat){
+    if(path.empty()) return;
+    std::lock_guard<std::mutex> lk(g_flat_mu); g_flat[path]=flat;
+}
+int ldb_known_geometry_flat(const std::string& path){
+    std::lock_guard<std::mutex> lk(g_flat_mu);
+    auto it=g_flat.find(path); return it==g_flat.end()? -1 : (it->second? 1 : 0);
+}
+
+// ---------------------------------------------------------------- hierarchy statistics
+namespace {
+struct HierStats {
+    std::map<std::pair<int,int>, int> lidx;
+    std::vector<double> root_own, flat;                       // per layer: boxes in the tops / in the flat design
+    struct RP { double weight; std::vector<float> cov; std::vector<double> sub; };
+    std::vector<RP> rp;                                       // placements of the tops over geometry
+};
+std::mutex g_hs_mu; std::unordered_map<std::string, std::shared_ptr<HierStats>> g_hs;
+struct HBB { int64_t x1 = 0, y1 = 0, x2 = 0, y2 = 0; bool any = false;
+    void add(int64_t a, int64_t b, int64_t c, int64_t d){ if(!any){ x1=a; y1=b; x2=c; y2=d; any=true; } else { x1=std::min(x1,a); y1=std::min(y1,b); x2=std::max(x2,c); y2=std::max(y2,d); } } };
+// box of a child hull under element (col, row) of a placement
+HBB placed_hull(const LdbTransform& tr, int64_t col, int64_t row, const HBB& h){
+    HBB o; if(!h.any) return o;
+    const ldbflat::Affine a = ldbflat::from_placement(tr, col, row);
+    const int64_t xs[2] = { h.x1, h.x2 }, ys[2] = { h.y1, h.y2 };
+    for(int i=0;i<2;++i) for(int j=0;j<2;++j){ int64_t x, y; a.apply(xs[i], ys[j], x, y); o.add(x, y, x, y); }
+    return o;
+}
+}
+bool ldb_note_hier_stats(LdbFile* f, bool* geometry_flat){
+    if(!f || f->path.empty() || !f->external_libs.empty() || f->cells_consumed) return false;
+    const size_t nc = f->cells.size();
+    const auto t_start = std::chrono::steady_clock::now();
+    auto lap = [&](const char* what){ if(const char* v = std::getenv("LDB_HIER_STATS_VERBOSE")) if(*v && *v != '0')
+        fprintf(stderr, "LDB_HIER_STATS %-10s %.2f s\n", what, std::chrono::duration<double>(std::chrono::steady_clock::now() - t_start).count()); };
+    auto S = std::make_shared<HierStats>();
+    auto L = [&](int l, int d){ auto it = S->lidx.find({l,d}); if(it != S->lidx.end()) return it->second;
+                                const int k = (int)S->lidx.size(); S->lidx[{l,d}] = k; return k; };
+    std::unordered_map<std::string,int> id; id.reserve(nc * 2);
+    for(size_t i=0;i<nc;++i) id[f->cells[i].name] = (int)i;
+    // own boxes per layer, own bounding box, child ids
+    std::vector<std::vector<double>> own(nc);
+    std::vector<HBB> hull(nc);
+    std::vector<std::vector<int>> cid(nc);
+    // the boxes of the top cells are read again for the coverage: a compact cell is decoded once
+    std::vector<char> is_top(nc, 0);
+    for(auto& t : ldb_default_tops(f)){ auto it = id.find(t); if(it != id.end()) is_top[(size_t)it->second] = 1; }
+    std::vector<std::vector<LdbBoxElem>> held(nc);
+    std::vector<const std::vector<LdbBoxElem>*> top_boxes(nc, nullptr);
+    for(size_t i=0;i<nc;++i){
+        LdbCell& c = f->cells[i]; std::vector<LdbBoxElem> scratch;
+        const std::vector<LdbBoxElem>& cb = cell_boxes(c, scratch);
+        if(is_top[i]){ if(&cb == &scratch){ held[i].swap(scratch); top_boxes[i] = &held[i]; } else top_boxes[i] = &cb; }
+        for(auto& b : (is_top[i] ? *top_boxes[i] : cb)){
+            const size_t k = (size_t)L(b.layer, b.datatype);
+            if(own[i].size() <= k) own[i].resize(k + 1, 0.0);
+            own[i][k] += 1; hull[i].add(b.x1, b.y1, b.x2, b.y2);
+        }
+        cid[i].reserve(c.instances.size());
+        const std::string* last = nullptr; int last_id = -1;
+        for(auto& in : c.instances){
+            if(!last || *last != in.ref_name){ auto it = id.find(in.ref_name); last = &in.ref_name; last_id = it == id.end() ? -1 : it->second; }
+            cid[i].push_back(last_id);
+        }
+    }
+    const size_t nl = S->lidx.size();
+    for(auto& o : own) o.resize(nl, 0.0);
+    lap("cells");
+    // flat boxes per layer and hull of every subtree (children first)
+    std::vector<std::vector<double>> sub(nc);
+    std::vector<double> below(nc, 0.0);                       // flat boxes of the subtree, all layers
+    std::vector<char> state(nc, 0), shapes(nc, 0);            // shapes: the subtree holds a box or a polygon
+    for(size_t i=0;i<nc;++i) shapes[i] = hull[i].any || !f->cells[i].polys.empty();
+    std::function<void(int,int)> visit = [&](int c, int depth){
+        if(state[c]) return;
+        state[c] = 1; sub[c] = own[c];
+        if(depth < 256){
+            LdbCell& cell = f->cells[(size_t)c];
+            for(size_t k=0;k<cell.instances.size();++k){
+                const int ch = cid[c][k]; if(ch < 0) continue;
+                visit(ch, depth + 1);
+                if(shapes[ch]) shapes[c] = 1;
+                if(state[ch] != 2 || below[ch] == 0) continue;
+                const LdbTransform& tr = cell.instances[k].tr;
+                const int64_t cols = std::max<int64_t>(1, tr.cols), rows = std::max<int64_t>(1, tr.rows);
+                const double n = (double)cols * (double)rows;
+                for(size_t l=0;l<nl;++l) sub[c][l] += n * sub[ch][l];
+                for(int64_t kc : { (int64_t)0, cols - 1 }) for(int64_t kr : { (int64_t)0, rows - 1 }){
+                    const HBB e = placed_hull(tr, kc, kr, hull[ch]); if(e.any) hull[c].add(e.x1, e.y1, e.x2, e.y2); }
+            }
+        }
+        for(size_t l=0;l<nl;++l) below[c] += sub[c][l];
+        state[c] = 2;
+    };
+    std::vector<int> tops;
+    for(auto& t : ldb_default_tops(f)){ auto it = id.find(t); if(it != id.end()){ visit(it->second, 0); tops.push_back(it->second); } }
+    S->root_own.assign(nl, 0.0); S->flat.assign(nl, 0.0);
+    struct Ref { int top; size_t k; };
+    std::vector<Ref> refs;
+    if(geometry_flat){            // as ldb_geometry_is_flat: nothing drawn below the placements of the tops
+        *geometry_flat = true;
+        for(int t : tops) for(int ch : cid[t]) if(ch >= 0 && shapes[ch]){ *geometry_flat = false; break; }
+    }
+    for(int t : tops){
+        for(size_t l=0;l<nl;++l){ S->root_own[l] += own[t][l]; S->flat[l] += sub[t][l]; }
+        for(size_t k=0;k<cid[t].size();++k){ const int ch = cid[t][k]; if(ch >= 0 && state[ch] == 2 && below[ch] > 0) refs.push_back({t, k}); }
+    }
+    lap("subtrees");
+    // at most 20000 placements are looked at; each stands for `stride` of them
+    const size_t stride = std::max<size_t>(1, refs.size() / 20000);
+    struct Smp { HBB h; };
+    std::vector<std::vector<Smp>> samples;
+    for(size_t r=0;r<refs.size();r+=stride){
+        const LdbCell& cell = f->cells[(size_t)refs[r].top]; const LdbTransform& tr = cell.instances[refs[r].k].tr;
+        const int ch = cid[refs[r].top][refs[r].k];
+        const int64_t cols = std::max<int64_t>(1, tr.cols), rows = std::max<int64_t>(1, tr.rows);
+        HierStats::RP p; p.weight = (double)cols * (double)rows * (double)stride; p.sub = sub[ch]; p.cov.assign(nl, 0.f);
+        S->rp.push_back(std::move(p));
+        std::vector<Smp> sm;
+        const int64_t nx = std::min<int64_t>(cols, 16), ny = std::min<int64_t>(rows, 16);
+        for(int64_t j=0;j<ny;++j) for(int64_t i=0;i<nx;++i)
+            sm.push_back({ placed_hull(tr, (2*i + 1) * cols / (2*nx), (2*j + 1) * rows / (2*ny), hull[ch]) });
+        samples.push_back(std::move(sm));
+    }
+    // how much of each sampled element lies under the tops' own boxes of a layer: bucket grid per layer
+    if(!S->rp.empty()){
+        HBB rb; for(int t : tops) if(hull[t].any) rb.add(hull[t].x1, hull[t].y1, hull[t].x2, hull[t].y2);
+        const int G = 512;
+        const double cw = std::max<double>(1.0, (double)(rb.x2 - rb.x1) / G), chh = std::max<double>(1.0, (double)(rb.y2 - rb.y1) / G);
+        auto cx = [&](int64_t x){ return (int)std::min<double>(G - 1, std::max<double>(0, std::floor((double)(x - rb.x1) / cw))); };
+        auto cy = [&](int64_t y){ return (int)std::min<double>(G - 1, std::max<double>(0, std::floor((double)(y - rb.y1) / chh))); };
+        struct RB { int64_t x1, y1, x2, y2; };
+        for(size_t l=0;l<nl;++l){
+            if(S->root_own[l] == 0) continue;
+            int lay = 0, dt = 0; for(auto& kv : S->lidx) if((size_t)kv.second == l){ lay = kv.first.first; dt = kv.first.second; }
+            std::vector<RB> bx; bx.reserve((size_t)S->root_own[l]);
+            for(int t : tops)
+                for(auto& b : *top_boxes[(size_t)t]) if(b.layer == lay && b.datatype == dt && b.x2 > b.x1 && b.y2 > b.y1) bx.push_back({b.x1, b.y1, b.x2, b.y2});
+            std::vector<uint32_t> start((size_t)G * G + 1, 0);
+            std::vector<uint32_t> big;                          // boxes over many cells: tested against every sample
+            auto span = [&](const RB& b, int& x0, int& x1, int& y0, int& y1){ x0 = cx(b.x1); x1 = cx(b.x2 - 1); y0 = cy(b.y1); y1 = cy(b.y2 - 1);
+                                                                              return (int64_t)(x1 - x0 + 1) * (y1 - y0 + 1); };
+            for(size_t i=0;i<bx.size();++i){ int x0,x1,y0,y1; if(span(bx[i],x0,x1,y0,y1) > 1024){ big.push_back((uint32_t)i); continue; }
+                for(int y=y0;y<=y1;++y) for(int x=x0;x<=x1;++x) ++start[(size_t)y * G + x + 1]; }
+            for(size_t i=1;i<start.size();++i) start[i] += start[i-1];
+            std::vector<uint32_t> item(start.back()), fill(start.begin(), start.end() - 1);
+            for(size_t i=0;i<bx.size();++i){ int x0,x1,y0,y1; if(span(bx[i],x0,x1,y0,y1) > 1024) continue;
+                for(int y=y0;y<=y1;++y) for(int x=x0;x<=x1;++x) item[fill[(size_t)y * G + x]++] = (uint32_t)i; }
+            for(size_t r=0;r<S->rp.size();++r){
+                double acc = 0; size_t n = 0;
+                for(auto& sm : samples[r]){
+                    const HBB& h = sm.h; if(!h.any) continue;
+                    ++n;
+                    const double ha = (double)(h.x2 - h.x1) * (double)(h.y2 - h.y1); if(ha <= 0) continue;
+                    double a = 0;
+                    auto clip = [&](const RB& b, bool dedupe, int gx, int gy){
+                        const int64_t ix1 = std::max(b.x1, h.x1), iy1 = std::max(b.y1, h.y1), ix2 = std::min(b.x2, h.x2), iy2 = std::min(b.y2, h.y2);
+                        if(ix2 <= ix1 || iy2 <= iy1) return;
+                        if(dedupe && (cx(ix1) != gx || cy(iy1) != gy)) return;   // counted in the cell of its lower left corner
+                        a += (double)(ix2 - ix1) * (double)(iy2 - iy1);
+                    };
+                    for(int y=cy(h.y1); y<=cy(h.y2 - 1) && a < ha; ++y) for(int x=cx(h.x1); x<=cx(h.x2 - 1) && a < ha; ++x)
+                        for(uint32_t q=start[(size_t)y * G + x]; q<start[(size_t)y * G + x + 1]; ++q) clip(bx[item[q]], true, x, y);
+                    for(uint32_t q : big){ if(a >= ha) break; clip(bx[q], false, 0, 0); }
+                    acc += std::min(1.0, a / ha);
+                }
+                S->rp[r].cov[l] = n ? (float)(acc / (double)n) : 0.f;
+            }
+        }
+    }
+    lap("coverage");
+    std::lock_guard<std::mutex> lk(g_hs_mu); g_hs[f->path] = S;
+    return true;
+}
+int ldb_hier_stats_decide(const std::string& path, int la, int da, int lb, int db, int op_class, double min_boxes, std::string& why){
+    std::shared_ptr<HierStats> S;
+    { std::lock_guard<std::mutex> lk(g_hs_mu); auto it = g_hs.find(path); if(it == g_hs.end()) return -1; S = it->second; }
+    if(min_boxes <= 0) return 0;
+    auto idx = [&](int l, int d){ auto it = S->lidx.find({l,d}); return it == S->lidx.end() ? -1 : it->second; };
+    const int A = idx(la, da), B = idx(lb, db);
+    auto ro = [&](int k){ return k < 0 ? 0.0 : S->root_own[(size_t)k]; };
+    auto fl = [&](int k){ return k < 0 ? 0.0 : S->flat[(size_t)k]; };
+    char b[240];
+    // 1: most of the operand geometry is drawn in the top cell itself
+    const double root = ro(A) + ro(B), total = fl(A) + fl(B);
+    if(root >= min_boxes && 2 * root >= total){
+        snprintf(b, sizeof b, "the top cell itself holds %.0f of %.0f operand boxes (%.0f%%), nothing to share: flat path", root, total, total > 0 ? 100 * root / total : 100.0);
+        why = b; return 1;
+    }
+    // 2: the top's own boxes of the owner layer X lie over most of layer Y below it, so the top's
+    //    evaluation needs the flat Y anyway
+    auto under = [&](int X, int Y){ double v = 0; if(X < 0 || Y < 0 || ro(X) == 0) return v;
+                                    for(auto& p : S->rp) v += (double)p.cov[(size_t)X] * p.weight * p.sub[(size_t)Y]; return v; };
+    std::vector<std::pair<int,int>> passes;
+    if(op_class == 2) passes = { {A, B} };
+    else if(op_class == 3 || op_class == 1) passes = { {A, B}, {B, A} };   // OR: its result would be the flat boxes
+    else if(op_class == 0) passes = { ro(A) >= ro(B) ? std::make_pair(A, B) : std::make_pair(B, A) };
+    else if(op_class == 4) passes = { {A, B}, {A, A} };
+    for(auto& ps : passes){
+        const double v = under(ps.first, ps.second), below = fl(ps.second) - ro(ps.second);
+        if(v >= min_boxes && 2 * v >= below){
+            int l = 0, d = 0, l2 = 0, d2 = 0;
+            for(auto& kv : S->lidx){ if(kv.second == ps.first){ l = kv.first.first; d = kv.first.second; } if(kv.second == ps.second){ l2 = kv.first.first; d2 = kv.first.second; } }
+            snprintf(b, sizeof b, "the top cell's own %d/%d boxes lie over %.0f of the %.0f boxes of %d/%d in the cells below (%.0f%%), its evaluation is the flat one: flat path",
+                     l, d, v, below, l2, d2, below > 0 ? 100 * v / below : 100.0);
+            why = b; return 1;
+        }
+    }
+    return 0;
+}
+
 extern "C" int ldb_iterate_boxes_hier(ldb_file_t* fh, const char* top_cell, int max_depth, ldb_box_cb cb, void* ud){ LDB_API_TRY
     auto* f=(LdbFile*)fh; if(!f||!cb) return -1;
     if(f->cells_consumed){ ldb_set_last_error("ldb_iterate_boxes_hier: model consumed by ldb_flat_plan_create"); return -1; }
     std::string top = (top_cell && top_cell[0]) ? std::string(top_cell) : std::string();
     ldbflat::Affine idtr; int64_t approx = 0;
     std::vector<const LdbCell*> visiting;
+    if(top.empty()){ bool gf = true; if(!ldb_note_hier_stats(f, &gf)) gf = ldb_geometry_is_flat(f); ldb_note_geometry_flat(f->path, gf); }
     if(!top.empty()){
         ldb_check_flat_work(f, ldb_find_cell_with_libs(f, top), "ldb_iterate_boxes_hier");
         hier_iter_cell(f, ldb_find_cell_with_libs(f, top), top, idtr, 0, max_depth, cb, ud, visiting, approx);
         report_approx("ldb_iterate_boxes_hier", approx);
         return 0;
     }
-    // auto-detect tops: indegree 0
-    std::map<std::string,int> indeg;
-    for(auto& c: f->cells){ indeg[c.name]; for(auto& r: c.refs) indeg[r]++; for(auto& ins: c.instances) indeg[ins.ref_name]++; }
-    bool any=false;
-    for(auto& c: f->cells){
-        if(indeg[c.name]==0){ any=true; visiting.clear(); ldb_check_flat_work(f, ldb_find_cell_with_libs(f, c.name), "ldb_iterate_boxes_hier"); hier_iter_cell(f, ldb_find_cell_with_libs(f, c.name), c.name, idtr, 0, max_depth, cb, ud, visiting, approx); }
+    // no top named: the file's declared tops (S_TOP_CELL), else every cell of indegree 0
+    for(auto& t: ldb_default_tops(f)){
+        visiting.clear();
+        ldb_check_flat_work(f, ldb_find_cell_with_libs(f, t), "ldb_iterate_boxes_hier");
+        hier_iter_cell(f, ldb_find_cell_with_libs(f, t), t, idtr, 0, max_depth, cb, ud, visiting, approx);
     }
-    if(!any){ for(auto& c: f->cells){ visiting.clear(); ldb_check_flat_work(f, ldb_find_cell_with_libs(f, c.name), "ldb_iterate_boxes_hier"); hier_iter_cell(f, ldb_find_cell_with_libs(f, c.name), c.name, idtr, 0, max_depth, cb, ud, visiting, approx); } }
     report_approx("ldb_iterate_boxes_hier", approx);
     return 0;
  LDB_API_CATCH(-1) }
@@ -261,11 +497,7 @@ extern "C" int ldb_extent_whole_hier(ldb_file_t* fh, const char* top_cell, ldb_e
     if(!top.empty()){
         compute_one(top);
     } else {
-        std::map<std::string,int> indeg;
-        for(auto& c: f->cells){ indeg[c.name]; for(auto& r: c.refs) indeg[r]++; for(auto& ins: c.instances) indeg[ins.ref_name]++; }
-        bool any=false;
-        for(auto& c: f->cells){ if(indeg[c.name]==0){ any=true; compute_one(c.name); } }
-        if(!any){ for(auto& c: f->cells) compute_one(c.name); }
+        for(auto& t: ldb_default_tops(f)) compute_one(t);
     }
     if(result.valid){ *out = result; return 0; }
     // fallback to box iteration if memoized extent unavailable
@@ -276,20 +508,15 @@ extern "C" int ldb_extent_whole_hier(ldb_file_t* fh, const char* top_cell, ldb_e
 
 extern "C" int ldb_top_cell_count(ldb_file_t* fh){ LDB_API_TRY
     auto* f=(LdbFile*)fh; if(!f) return 0;
-    std::map<std::string,int> indeg;
-    for(auto& c: f->cells){ indeg[c.name]; for(auto& r: c.refs) indeg[r]++; for(auto& ins: c.instances) indeg[ins.ref_name]++; }
-    int n=0; for(auto& c: f->cells) if(indeg[c.name]==0) n++;
-    return n==0 ? (int)f->cells.size() : n;
+    return (int)ldb_default_tops(f).size();
  LDB_API_CATCH(0) }
 
 extern "C" const char* ldb_top_cell_name(ldb_file_t* fh, int i){ LDB_API_TRY
     auto* f=(LdbFile*)fh; if(!f) return nullptr;
-    std::map<std::string,int> indeg;
-    for(auto& c: f->cells){ indeg[c.name]; for(auto& r: c.refs) indeg[r]++; for(auto& ins: c.instances) indeg[ins.ref_name]++; }
-    int n=0;
-    for(auto& c: f->cells){ if(indeg[c.name]==0){ if(n==i) return c.name.c_str(); n++; } }
-    if(n==0 && i>=0 && i<(int)f->cells.size()) return f->cells[i].name.c_str();
-    return nullptr;
+    const std::vector<std::string> tops = ldb_default_tops(f);
+    if(i<0 || i>=(int)tops.size()) return nullptr;
+    auto it = f->cell_index.find(tops[(size_t)i]);        // a pointer that outlives this call
+    return it==f->cell_index.end() ? nullptr : f->cells[it->second].name.c_str();
  LDB_API_CATCH(nullptr) }
 
 // ---------------------------------------------------------------- cell view / layer summary

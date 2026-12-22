@@ -312,8 +312,8 @@ struct Builder {
     }
 };
 
-// The same tops as ldb_iterate_boxes_hier: the named cell, else every cell of indegree 0 in
-// file order, else (all cells in cycles) every cell.
+// The same tops as ldb_iterate_boxes_hier: the named cell, else ldb_default_tops (the tops the
+// file declares with S_TOP_CELL, else every cell of indegree 0 in file order).
 std::vector<LdbCell*> plan_tops(LdbFile* f, const char* top_cell) {
     std::vector<LdbCell*> tops;
     if (top_cell && top_cell[0]) {
@@ -322,17 +322,12 @@ std::vector<LdbCell*> plan_tops(LdbFile* f, const char* top_cell) {
         if (t) tops.push_back(t);
         return tops;
     }
-    std::map<std::string, int> indeg;
-    for (auto& c : f->cells) { indeg[c.name]; for (auto& r : c.refs) indeg[r]++; for (auto& ins : c.instances) indeg[ins.ref_name]++; }
-    bool any = false;
-    for (auto& c : f->cells) {
-        if (indeg[c.name] != 0) continue;
-        any = true;
-        LdbCell* t = ldb_find_cell_with_libs(f, c.name);
+    for (auto& name : ldb_default_tops(f)) {
+        LdbCell* t = ldb_find_cell_with_libs(f, name);
         ldb_check_flat_work(f, t, "ldb_iterate_boxes_hier");
         if (t) tops.push_back(t);
     }
-    if (!any) throw Unsupported("no top cell (cyclic hierarchy)");
+    if (tops.empty()) throw Unsupported("no top cell");
     return tops;
 }
 
@@ -450,6 +445,7 @@ extern "C" ldb_flat_plan_t* ldb_flat_plan_create(ldb_file_t* fh, const char* top
     std::unique_ptr<ldb_flat_plan> P(new ldb_flat_plan());
     try {
         const std::vector<LdbCell*> tops = plan_tops(f, top_cell);
+        if (!(top_cell && top_cell[0])) { bool gf = true; if (!ldb_note_hier_stats(f, &gf)) gf = ldb_geometry_is_flat(f); ldb_note_geometry_flat(f->path, gf); }
         Validator V{ f, {}, {}, {} };
         for (LdbCell* t : tops) V.visit(t, 0);
         Builder B{ f, P.get(), {}, {}, {} };

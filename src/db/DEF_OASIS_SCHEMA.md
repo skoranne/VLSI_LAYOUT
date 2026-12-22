@@ -1,4 +1,4 @@
-# LEF/DEF in OASIS: the data-lake schema (version 2)
+# LEF/DEF in OASIS: the data-lake schema (version 3)
 
 `db_def2oasis` writes a DEF design, its LEFs and the library GDS into one OASIS file.
 `db_oasis2def` reads that file back into the DEF and the LEFs. Nothing is lost:
@@ -61,12 +61,20 @@ The map text is stored as the `LEFDEF_LAYERMAP` file property, so the reader nee
 | `<macro>$LEF` | LEF PIN/OBS shapes on LEFPIN/OBS layers; pin-name texts on LEFLABEL | `LEF_MACRO [name, file#, item#]`; shapes `LEF_SHAPE [pin \| "OBS", layer]` |
 | top (= DESIGN) | see below | `DEF_ITEM`, `DEF_NETREC`, `DEF_PINREC`, `DEF_COMPREC` |
 
+The design cell is the file's only declared top: the standard property `S_TOP_CELL` names it.
+The `<macro>$LEF` cells are library views that nothing places, so they are roots of the cell
+graph but not of the design. Readers that flatten a file without being given a top start from
+the declared tops (`ldb_default_tops`: the MAGPARSER loader, `ldb_iterate_boxes_flat`/`_hier`,
+the extent and top-cell queries, the hierarchical engines). Flattening every root instead would
+put all LEF abstracts on top of each other at the origin, on the same layers as the wires
+(met1..met5 pins share `<n>:20` with the nets in the SKY130 map).
+
 ## File properties
 
 - `DEF2OASIS [schema, writer, writer version, design, DEF units/um, #nets, #components, #pins]`:
   the global property, written first. It marks the file as a data lake written by this translator
-  and carries the schema version (`dos::kSchemaVersion`, now 2) and the writer's name and version
-  (`db_def2oasis`, `2.0`). Readers look for it among the file properties only: `ldb_oas_info_fileprop`
+  and carries the schema version (`dos::kSchemaVersion`, now 3) and the writer's name and version
+  (`db_def2oasis`, `2.1`). Readers look for it among the file properties only: `ldb_oas_info_fileprop`
   (`oasis_tables.cpp`, which also follows CBLOCKs) or `nx::file_info`, so this is fast at any file size.
   `db_oasis2def` warns when the schema is newer than its own. Schema 1 files have no `DEF2OASIS`
   and are recognised by `LEFDEF_SCHEMA`.
@@ -115,6 +123,11 @@ The map text is stored as the `LEFDEF_LAYERMAP` file property, so the reader nee
   `DEF_NET [net name, net#, seg#, elo, ehi, flags, extra...]`.
   - `seg#` is the wire segment, either the first one or one introduced by `NEW`.
   - `elo..ehi` is the element range the record covers.
+  - A wire of zero length, `( x y ) ( x y )`, is a RECTANGLE `[x - ext0, y - w/2, x + ext1, y + w/2]`
+    with flag POINT and the point in the extra values (schema 3). An OASIS point list may not be
+    empty; schema 2 wrote such a piece as a PATH with an empty point list, which KLayout rejects
+    ("Invalid point list: length is zero") and which our own reader dropped, so the wire was
+    lost on the way back. Files with zero-length wires written before schema 3 must be converted again.
   - A PATH has 2 points: one DEF segment, centre line, half-width. The path extensions are the
     DEF extensions: half-width for regular nets (or LEF WIREEXTENSION), 0 for special nets, or the explicit `( x y ext )` value.
   - The first record of a segment also carries
@@ -135,13 +148,14 @@ Flags (`dos::F_*`):
 | 128..1024 | LEAD_STARX/Y, STARX/Y | point written with `*` |
 | 2048 | GEO | special geometry form |
 | 4096 | DO | via array `DO nx BY ny STEP dx dy` (extra values) |
+| 8192 | POINT | zero-length wire written as a RECTANGLE (extra values `x y`); the PATH flags apply |
 
 Extra values follow the flags, in this order:
 
 1. lead mask;
 2. mask;
 3. DO `nx ny dx dy`;
-4. RECT anchor `x y` (RECT patches);
+4. RECT anchor `x y` (RECT patches), or the point `x y` of a POINT record;
 5. POLYGON first two vertices (geometry-form polygons).
 
 OASIS writers may rotate or reverse a polygon. The reader restores the DEF vertex order from those
@@ -237,3 +251,25 @@ Regression: `regressions/def2oas_rt/run_roundtrip.sh [--klayout] [workdir]`. It 
 list of DEFs. Each design can have its own LEFs, library and macro GDS, and flow GDS.
 
 Not converted to geometry: SUBNET and VPIN wiring, which is kept as text with a warning.
+
+## Large designs
+
+`db_def2oasis` holds the DEF model in memory only when an option needs it (`--rewrite-def`,
+`--check-connectivity`, or `DEF2OASIS_INMEM=1`). Otherwise it scans the file several times through
+a sliding window (`ldm::scan_def`): one scan collects the statements, generic sections, pins,
+unplaced components, used masters and vias; the net headers, the placements and the wires are
+each written from another scan. The output is byte-identical to the in-memory conversion. The
+model costs about 1.6 kB per component + net, the scans nothing; what remains is the writer's
+property-string table in strict mode (about 0.3 kB per component + net). `DEF2OASIS_MEM=1` prints
+the resident size at the stage boundaries.
+
+| design | DEF | in memory (estimate) | streaming (measured) |
+|--------|-----|----------------------|----------------------|
+| 500,000 components, 500,002 nets (slice) | 94 MB | 0.99 GB, 4.4 s | 0.21 GB, 5.4 s |
+| tiled_35m: 35,748,788 components, 35,644,132 nets | 7.2 GB (678 MB gz) | about 70 GB | 11.6 GB, 530 s, 1.19 GB OASIS |
+
+Readers: a geometry-only open (`LDB_OPEN_GEOMETRY_ONLY`: the MAGPARSER loader, the hierarchical
+operations on `.oas` inputs) keeps no properties and no property-string table (70 million
+strings for tiled_35m). `db_oasis2def` and `db_netxcheck` need the properties and take about
+9 GB per million components + nets, so they do not fit a 35M design on a 128 GB machine; check
+those on a slice.

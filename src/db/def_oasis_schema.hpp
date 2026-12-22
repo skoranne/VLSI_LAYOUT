@@ -20,9 +20,9 @@ namespace dos {
 
 // Schema version. 1: first release. 2: adds the global file property DEF2OASIS (written first),
 // which tools (MAGPARSER CONNECT / defcheck / netxcheck, MAGVIEWER) use to recognise the file.
-constexpr int kSchemaVersion = 2;
+constexpr int kSchemaVersion = 3;
 constexpr const char* kWriterName = "db_def2oasis";
-constexpr const char* kWriterVersion = "2.0";
+constexpr const char* kWriterVersion = "2.1";
 
 // ---- property names -------------------------------------------------------------------------
 // file:      DEF2OASIS     [schema version, writer, writer version, design, DEF units/um,
@@ -101,9 +101,12 @@ enum : uint64_t {
     F_STARY = 1u << 10,
     F_GEO = 1u << 11,          // special-net geometry form (+ POLYGON / + RECT / + VIA)
     F_DO = 1u << 12,           // VIA: DO numX BY numY STEP stepX stepY (extra values)
+    F_POINT = 1u << 13,        // zero-length wire "( x y ) ( x y )": an OASIS PATH needs a non-empty point
+                               // list, so the piece is a RECTANGLE [x - ext0, y - w/2, x + ext1, y + w/2]
+                               // (schema 3); extra values: x, y.  The PATH flags (F_LEAD_EXT, ...) apply.
 };
 // extra values after flags, in this order when present:
-//   [lead mask] [mask] [DO: numX, numY, stepX, stepY] [RECT: anchor x, anchor y]
+//   [lead mask] [mask] [DO: numX, numY, stepX, stepY] [RECT: anchor x, anchor y] [F_POINT: x, y]
 //   [POLYGON (special geometry form): first vertex x, y, second vertex x, y]
 // DEF_PIN of a POLYGON pin shape carries the placed first and second vertex the same way (values 7..10).
 // A reader rotates the polygon read from the OASIS (writers may start it elsewhere, or reverse it)
