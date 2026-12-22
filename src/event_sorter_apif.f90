@@ -13,6 +13,8 @@ module EventTrackerSortModule
 #include "omp_requires.inc"
 
   ! Ensure these match the C++ definitions
+  private
+  public :: sort_event_trackers
   integer, parameter :: K_SMALL_THRESHOLD = 32
 
   ! Interface to the C++/Thrust function

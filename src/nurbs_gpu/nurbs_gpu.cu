@@ -100,6 +100,14 @@ HD inline void split_bez_hd(const BezSpan& b, double t, BezSpan& L, BezSpan& R) 
     }
 }
 
+// t1 = (-b-s)/2a, t2 = (-b+s)/2a with s = sqrt(b^2-4ac), without cancellation (nurbs_curve.f90).
+HD inline void quadratic_roots(double a, double b, double c, double s, double* t1, double* t2) {
+    const double q = -0.5 * (b + (b >= 0.0 ? s : -s));
+    if (q == 0.0) { *t1 = 0.0; *t2 = 0.0; }
+    else if (b >= 0.0) { *t1 = q / a; *t2 = c / q; }
+    else { *t1 = c / q; *t2 = q / a; }
+}
+
 // Exact y-extrema roots in (0, 1) for degree <= 3 rational/non-rational Bezier.
 HD inline int y_extrema_hd(const BezSpan& b, double roots[4]) {
     int n = 0;
@@ -122,8 +130,8 @@ HD inline int y_extrema_hd(const BezSpan& b, double roots[4]) {
             const double disc = B * B - 4.0 * A * C;
             if (disc >= 0.0) {
                 const double s = sqrt(disc);
-                const double t1 = (-B - s) / (2.0 * A);
-                const double t2 = (-B + s) / (2.0 * A);
+                double t1, t2;
+                quadratic_roots(A, B, C, s, &t1, &t2);
                 if (t1 > 1e-12 && t1 < 1.0 - 1e-12) roots[n++] = t1;
                 if (t2 > 1e-12 && t2 < 1.0 - 1e-12 && fabs(t2 - t1) > 1e-11) roots[n++] = t2;
             }

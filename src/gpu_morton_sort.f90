@@ -16,6 +16,7 @@ module MortonSortOMT
    integer(kind=int64), parameter :: MASK3 = int(Z'0F0F0F0F0F0F0F0F', kind=int64)
    integer(kind=int64), parameter :: MASK4 = int(Z'3333333333333333', kind=int64)
    integer(kind=int64), parameter :: MASK5 = int(Z'5555555555555555', kind=int64)
+   private
    public:: SortBoxesDirect, SortBoxesIndirect, thrust_exclusive_scan_i64
    public:: GpuSortAllowed, TrySortBoxesDirectGPU, SortBoxesHost
 

@@ -7,6 +7,12 @@ module SnappyCompressionModule
   use CommonModule
   use GeometryModule
   implicit none
+  private
+  public :: compress_box_array, decompress_box_array
+  public :: snappy_compress_buffer, snappy_uncompress_buffer, c_max_compressed_length
+  public :: zlib_compress_buffer, zlib_uncompress_buffer, zlib_compress_bound
+  public :: zstd_compress_buffer, zstd_uncompress_buffer, zstd_compress_bound
+  public :: zstd_compress, zstd_decompress, zstd_is_error
 
   ! ---------------------------------------------------------
   ! C++ Interfaces

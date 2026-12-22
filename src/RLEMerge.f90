@@ -12,6 +12,7 @@ module RLEMergeModule
   implicit none
 #include "omp_requires.inc"
 
+  private
   public :: PerformRLEMergeGPU
 
 contains

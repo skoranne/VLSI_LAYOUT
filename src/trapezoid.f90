@@ -599,7 +599,9 @@ contains
           j = j + 1; perm(j) = i
        end if
     end do
-    key(1:G%n) = G%key(perm(1:G%n))
+    do i = 1, G%n
+       key(i) = G%key(perm(i))
+    end do
     call sort_by_key(key, perm, G%n)
     frac = 0.0_real64; fi = 0_int64; fn = 0_int64; fd = 1_int64; fex = .true.
     do j = 1, G%n
@@ -682,10 +684,17 @@ contains
   subroutine sort_by_key(key, perm, n)
     integer(int64), intent(inout) :: key(:), perm(:)
     integer(int64), intent(in) :: n
-    integer(int64), allocatable :: p2(:)
+    integer(int64), allocatable :: p2(:), kt(:), pt(:)
+    integer(int64) :: i
     allocate(p2(n))
     call sort_keys(key(1:n), p2)
-    key(1:n) = key(p2); perm(1:n) = perm(p2)
+    allocate(kt(n), pt(n))             !> explicit loops: vector subscripts build stack temporaries
+    do i = 1, n
+       kt(i) = key(p2(i)); pt(i) = perm(p2(i))
+    end do
+    do i = 1, n
+       key(i) = kt(i); perm(i) = pt(i)
+    end do
   end subroutine sort_by_key
 
   elemental pure function slope_key(s) result(k)
@@ -701,7 +710,9 @@ contains
     integer(int64), allocatable :: tmp(:)
     integer(int64) :: n, width, lo, mid, hi, i, j, k
     n = size(key, kind=int64)
-    perm = [(i, i = 1, n)]
+    do i = 1, n
+       perm(i) = i
+    end do
     allocate(tmp(n))
     width = 1
     do while (width < n)

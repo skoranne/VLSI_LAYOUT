@@ -80,7 +80,8 @@ contains
     implicit none
 
     type (cudaDeviceProp) :: prop
-    integer :: nDevices=0, i, ierr
+    integer :: nDevices, i, ierr
+    nDevices = 0
     ! Number of CUDA-capable devices
     ierr = cudaGetDeviceCount(nDevices)
     if (nDevices == 0) then

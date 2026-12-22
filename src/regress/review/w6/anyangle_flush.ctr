@@ -1,0 +1,12 @@
+program anyangle_flush
+var temp_folder tmp
+var anyangle 1
+var abort_on_assert_zero 2
+decl design d = w6.gds
+decl output o = flushed.oas
+exec run o:L1_D0 = d:L1_D0 COPY nothing
+exec run o:L2_D0 = d:L2_D0 COPY nothing
+flush
+# a second flush must not replace the file by an empty one
+flush
+end

@@ -67,7 +67,7 @@ db_hierbool: db_hierbool.cpp $(CORE_OBJS)
 
 # HPLAN H2 property test (pure engine, no I/O): ./test_hier_engine [n_dags] [seed]
 test_hier_engine: test_hier_engine.cpp hier_engine.o hier_engine.hpp
-	$(CXX) $(CXXFLAGS) test_hier_engine.cpp hier_engine.o -o $@
+	$(CXX) $(CXXFLAGS) test_hier_engine.cpp hier_engine.o -o $@ -lpthread
 # exact polygon / edge topological selectors: flat vs pixel oracle, decomposition independence,
 # D4xZ2 equivariance, hierarchical vs flat on random deep/arrayed DAGs: ./test_hier_topo [n_dags] [seed]
 test_hier_topo: test_hier_topo.cpp hier_topo.o hier_min.o hier_engine.o hier_topo.hpp hier_engine.hpp

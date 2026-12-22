@@ -24,6 +24,7 @@ module DesignModule
   use PolygonFractureModule
   use MortonSortModule
   use MortonSortOMT
+  use Utilities, only: bsearch_int64
   use ProfilerModule
   use BoostPolygonAPIModule
   use RTreeBuilderGPU
@@ -476,6 +477,7 @@ contains
     allocate( grown( min_capacity ), stat=alloc_status )
     if( alloc_status /= 0 ) error stop "Memory allocation failed"
     ! Explicit loop: no array temporary on the stack for huge layers
+    !$omp parallel do simd schedule(static) if(this%n_used >= 1048576)
     do i = 1, this%n_used
        grown(i) = this%layer_boxes(i)
     end do
@@ -487,7 +489,7 @@ contains
     type(Box), intent(in) :: xbox
     type(Layer), intent(inout) :: th_layer
     integer(kind=int64), parameter :: K_GROWTH_FACTOR = 2
-    if( th_layer%n_used == th_layer%n_alloc ) then
+    if( th_layer%n_used >= th_layer%n_alloc ) then
        call LayerReserve( th_layer, max( 1_int64, th_layer%n_alloc * K_GROWTH_FACTOR ) )
     end if
     th_layer%n_used = th_layer%n_used + 1
@@ -527,6 +529,7 @@ contains
     input_layer_A%layerState = LAYER_STATE_EVERYTHING
     input_layer_A%on_disk = .false.
     input_layer_A%overlap_merged = .false.
+    input_layer_A%frozen_skip = .false.
   end subroutine ClearLayer
 
   !> Deep copy of the geometry and derived structures (not of the
@@ -565,8 +568,7 @@ contains
        call ClearLayer( output_layer )
        return
     end if
-    call LayerDeviceRelease( output_layer )
-    if( allocated( output_layer%layer_boxes ) ) deallocate( output_layer%layer_boxes )
+    call ClearLayer( output_layer )      !> nothing of the old contents (traps, tree, parts) may survive
     allocate( output_layer%layer_boxes, source=input_layer_A%layer_boxes(1:n) )
     output_layer%n_used = n
     output_layer%n_alloc = n
@@ -574,18 +576,15 @@ contains
     output_layer%layerState = input_layer_A%layerState
     output_layer%overlap_merged = input_layer_A%overlap_merged
 
-    if( allocated( output_layer%pnumtable%arr ) ) deallocate( output_layer%pnumtable%arr )
     if( allocated( input_layer_A%pnumtable%arr ) ) then
        allocate( output_layer%pnumtable%arr, source=input_layer_A%pnumtable%arr )
     end if
 
-    call drop_rtree( output_layer )
     if( allocated( input_layer_A%tree%tree_nodes ) ) then
        allocate( output_layer%tree%tree_nodes, source=input_layer_A%tree%tree_nodes )
        output_layer%tree%root_index = input_layer_A%tree%root_index
     end if
     !> properties travel with the geometry (e.g. o1:m = d1:m COPY nothing)
-    if( allocated( output_layer%props ) ) deallocate( output_layer%props )
     if( allocated( input_layer_A%props ) ) allocate( output_layer%props, source=input_layer_A%props )
   end subroutine CopyLayer
 
@@ -839,6 +838,7 @@ contains
     type(Layer), intent(in) :: L
     integer(kind=int64) :: a, i
     a = 0_int64
+    !$omp parallel do simd reduction(+:a) schedule(static) if(L%n_used >= 65536)
     do i = 1, L%n_used
        a = a + box_area_i64( L%layer_boxes(i) )
     end do
@@ -1099,14 +1099,8 @@ contains
        tp = PhaseBegin('pre.heal')
        raw_area = layer_raw_area_i64( input_layer )
        call heal_boxes( input_layer%n_used, input_layer%layer_boxes, output_box_count )
-       block
-         integer(kind=int64) :: k, healed_area
-         healed_area = 0_int64
-         do k = 1, output_box_count
-            healed_area = healed_area + box_area_i64( input_layer%layer_boxes(k) )
-         end do
-         if( healed_area /= raw_area ) input_layer%overlap_merged = .true.
-       end block
+       input_layer%n_used = output_box_count
+       if( layer_raw_area_i64( input_layer ) /= raw_area ) input_layer%overlap_merged = .true.
        call PhaseEnd('pre.heal', tp, input_layer%n_used)
        input_layer%layerState = LAYER_STATE_HEAL !> the boxes changed: everything else is stale
     end if
@@ -1133,7 +1127,9 @@ contains
        call sort_layer_boxes( input_layer, use_morton=.true. )
        call PhaseEnd('pre.sort', tp, input_layer%n_used)
     end if
-    if( NeedsRTree( input_layer ) ) then
+    !> the state bit alone is not trusted: a selector on a missing tree would see an empty layer
+    if( NeedsRTree( input_layer ) .or. .not. allocated( input_layer%tree%tree_nodes ) .or. &
+        input_layer%tree%root_index < 1 ) then
        tp = PhaseBegin('pre.rtree')
        call rebuild_rtree( input_layer )
        call PhaseEnd('pre.rtree', tp, input_layer%n_used)
@@ -1414,6 +1410,8 @@ contains
        call PhaseEnd('compact.encode', tp, 0_int64)
        return
     end if
+    !> the encoder keeps one copy of a repeated box: remember that a drawn self-overlap is gone
+    if( L%compact%n /= L%n_used ) L%overlap_merged = .true.
     call release_expanded( L )           !> boxes are encoded: free them before packing (peak 27-31 -> ~24 B/box)
     call CompactPack( L%compact )
     if( debug_verbosity > 0 .or. PhaseTimersEnabled() ) call CompactPrintStats( L%compact, 'layer' )
@@ -1542,6 +1540,7 @@ contains
        end if
        return
     end if
+    if( part%n /= L%n_used ) L%overlap_merged = .true.   !> repeated boxes were dropped by the encoder
     call CompactPack( part )
     if( .not. L%is_compact ) then
        call CompactMove( part, L%compact )

@@ -418,6 +418,7 @@ contains
     call TrapMergePolygons(1500_int64, poff, px, py, tr, n, st, status)
     h0 = ordhash(tr, n)
     hs = 0
+    deallocate(tr)          !> ifx 2025.0: a private copy of an *allocated* array frees a bad pointer
     !$omp parallel do num_threads(4) private(tr, st, n, status) schedule(static, 1)
     do i = 1, 8
        st = TrapMergeStats()

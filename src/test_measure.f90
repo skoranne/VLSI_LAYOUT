@@ -175,7 +175,7 @@ contains
     logical, intent(out) :: border
     integer :: st(2, (G+2)*(G+2)*8), sp, i, j, di, dj
     border = .false.
-    sp = 1; st(:,1) = [i0, j0]; lab(i0,j0) = id
+    sp = 1; st(1,1) = i0; st(2,1) = j0; lab(i0,j0) = id
     do while (sp > 0)
        i = st(1,sp); j = st(2,sp); sp = sp - 1
        if (i == 0 .or. j == 0 .or. i == G+1 .or. j == G+1) border = .true.
@@ -186,7 +186,7 @@ contains
              if (i+di < 0 .or. j+dj < 0 .or. i+di > G+1 .or. j+dj > G+1) cycle
              if ((px(i+di,j+dj) .eqv. val) .and. lab(i+di,j+dj) == 0) then
                 lab(i+di,j+dj) = id
-                sp = sp + 1; st(:,sp) = [i+di, j+dj]
+                sp = sp + 1; st(1,sp) = i+di; st(2,sp) = j+dj
              end if
           end do
        end do

@@ -1,0 +1,22 @@
+program stale_lhs
+var temp_folder tmp
+var anyangle 1
+var execution flat
+var abort_on_assert_zero 2
+decl design d = w6.gds
+decl memory m = nothing
+exec init m:nothing
+# an any-angle result, then a box result under the same name: no trapezoid may survive
+exec run m:x = d:L1_D0 COPY nothing
+exec run m:x = d:L2_D0 COPY nothing
+exec run m:y = m:x ^ d:L3_D0
+exec run m:nothing = m:y ASSERT_ZERO nothing
+exec run m:u = d:L1_D0 COPY nothing
+exec run m:u = d:L2_D0 + d:L3_D0
+exec run m:v = m:u ^ d:L3_D0
+exec run m:nothing = m:v ASSERT_ZERO nothing
+exec run m:w = d:L1_D0 COPY nothing
+exec run m:w = d:L2_D0 OR2 d:L3_D0
+exec run m:z = m:w ^ d:L3_D0
+exec run m:nothing = m:z ASSERT_ZERO nothing
+end

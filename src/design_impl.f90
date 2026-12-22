@@ -9,6 +9,7 @@ submodule (DesignModule) DesignImplModule
    use iso_fortran_env, only: int64, real64
    use CommonModule
    use GeometryModule
+   use BoxTransformModule, only: grow_box
    use MortonSortOMT
    use RTreeBuilderGPU
    use RTreeBuilder
@@ -206,16 +207,9 @@ contains
       integer,     intent(in)    :: GridOverlap
       real(kind=real64)           :: t_start
 
-      type(Box)                  :: input_box
-      integer(kind=K_COORDINATE_KIND) :: x_lo, x_hi, y_lo, y_hi
-      integer(kind=K_COORDINATE_KIND) :: full_w, full_h
-      integer(kind=K_COORDINATE_KIND) :: col_width, row_height
-      integer(kind=K_COORDINATE_KIND) :: extra_w, extra_h
-      integer(kind=int64)             :: i, j, idx, new_alloc
-      type(Box)                       :: subbox
-
-      ! Overlap padding variables
-      integer(kind=K_COORDINATE_KIND) :: overlap_val, pad_left, pad_right, pad_bottom, pad_top
+      type(Box)           :: input_box
+      integer(kind=int64) :: x0, y0, w, h, i, j, idx, padl, padr
+      integer(kind=int64), allocatable :: xs(:), ys(:)
 
       if (profiling_enabled) t_start = get_cpu_time()
       input_box = mbr_of_array( input_layer%layer_boxes, input_layer%n_used )
@@ -243,85 +237,37 @@ contains
          error stop "CreateGrid: input_box is not a valid rectangle"
       end if
 
-      !-----------------------------------------------------------------
-      !  2. Normalise the limits
-      !-----------------------------------------------------------------
-      x_lo = min(input_box%x1, input_box%x2)
-      x_hi = max(input_box%x1, input_box%x2)
-      y_lo = min(input_box%y1, input_box%y2)
-      y_hi = max(input_box%y1, input_box%y2)
+      !> Tile boundaries xs(0:cols), ys(0:rows): the remainder goes one unit each to the first
+      !> tiles. A grid finer than the layer has zero-width tiles; they are left out.
+      x0 = input_box%x1; w = int(input_box%x2, int64) - x0
+      y0 = input_box%y1; h = int(input_box%y2, int64) - y0
+      allocate( xs(0:cols), ys(0:rows) )
+      xs = [( x0 + i*(w/cols) + min( i, mod(w, int(cols,int64)) ), i = 0, cols )]
+      ys = [( y0 + i*(h/rows) + min( i, mod(h, int(rows,int64)) ), i = 0, rows )]
+      padl = GridOverlap / 2
+      padr = GridOverlap - padl
 
-      !-----------------------------------------------------------------
-      !  3. Compute continuous width/height (Removed the + 1)
-      !-----------------------------------------------------------------
-      full_w = x_hi - x_lo
-      full_h = y_hi - y_lo
-
-      !-----------------------------------------------------------------
-      !  4. Base size + remainder distribution
-      !-----------------------------------------------------------------
-      col_width = full_w / cols
-      extra_w   = mod(full_w, int(cols, kind=K_COORDINATE_KIND))
-
-      row_height = full_h / rows
-      extra_h    = mod(full_h, int(rows, kind=K_COORDINATE_KIND))
-
-      !-----------------------------------------------------------------
-      !  5. Calculate Padding from GridOverlap
-      !-----------------------------------------------------------------
-      overlap_val = int(GridOverlap, kind=K_COORDINATE_KIND)
-      pad_left    = overlap_val / 2
-      pad_right   = overlap_val - pad_left
-      pad_bottom  = overlap_val / 2
-      pad_top     = overlap_val - pad_bottom
-
-      !-----------------------------------------------------------------
-      !  6. Grow the destination array if necessary
-      !-----------------------------------------------------------------
-      new_alloc = int(rows, kind=int64) * int(cols, kind=int64)
-      allocate( output_layer%layer_boxes( new_alloc ) )
-      output_layer%n_alloc = new_alloc
-      output_layer%n_used  = new_alloc
-
-      !-----------------------------------------------------------------
-      !  7. Fill the sub‑boxes
-      !-----------------------------------------------------------------
-      idx = 1
+      call ClearLayer( output_layer )              !> input_box is known: the output may alias the input
+      idx = count( xs(1:) > xs(:cols-1), kind=int64 ) * count( ys(1:) > ys(:rows-1), kind=int64 )
+      allocate( output_layer%layer_boxes( idx ) )
+      output_layer%n_alloc = idx
+      output_layer%n_used  = idx
+      idx = 0
       do i = 1, rows
-         block
-            integer(kind=K_COORDINATE_KIND) :: core_y0, core_y1
-
-            ! Calculate exact touching boundaries (0 overlap)
-            core_y0 = y_lo + (i-1)*row_height + min(int(i-1, kind=K_COORDINATE_KIND), extra_h)
-            core_y1 = y_lo + i*row_height + min(int(i, kind=K_COORDINATE_KIND), extra_h)
-
-            do j = 1, cols
-               block
-                  integer(kind=K_COORDINATE_KIND) :: core_x0, core_x1
-
-                  ! Calculate exact touching boundaries (0 overlap)
-                  core_x0 = x_lo + (j-1)*col_width + min(int(j-1, kind=K_COORDINATE_KIND), extra_w)
-                  core_x1 = x_lo + j*col_width + min(int(j, kind=K_COORDINATE_KIND), extra_w)
-
-                  ! Apply padding outward
-                  subbox%x1 = core_x0 - pad_left
-                  subbox%x2 = core_x1 + pad_right
-                  subbox%y1 = core_y0 - pad_bottom
-                  subbox%y2 = core_y1 + pad_top
-
-                  ! Clamp to the global layer domain to prevent spilling out of bounds
-                  subbox%x1 = max(x_lo, subbox%x1)
-                  subbox%x2 = min(x_hi, subbox%x2)
-                  subbox%y1 = max(y_lo, subbox%y1)
-                  subbox%y2 = min(y_hi, subbox%y2)
-
-                  output_layer%layer_boxes(idx) = subbox
-                  idx = idx + 1
-               end block
-            end do
-         end block
+         if( ys(i) == ys(i-1) ) cycle
+         do j = 1, cols
+            if( xs(j) == xs(j-1) ) cycle
+            idx = idx + 1
+            associate( tile => output_layer%layer_boxes(idx) )
+              tile%x1 = int( max( x0,     xs(j-1) - padl ), K_COORDINATE_KIND )
+              tile%x2 = int( min( x0 + w, xs(j)   + padr ), K_COORDINATE_KIND )
+              tile%y1 = int( max( y0,     ys(i-1) - padl ), K_COORDINATE_KIND )
+              tile%y2 = int( min( y0 + h, ys(i)   + padr ), K_COORDINATE_KIND )
+            end associate
+         end do
       end do
-      call LayerMark( output_layer, LAYER_STATE_HEAL ) !> otherwise this might merge
+      output_layer%layerState = LAYER_STATE_NONE
+      if( GridOverlap == 0 ) call LayerMark( output_layer, LAYER_STATE_HEAL ) !> a partition: do not merge it
       call PreprocessLayer( output_layer )
        if (profiling_enabled) call RecordTime("CreateGrid", get_cpu_time() - t_start)
    end subroutine CreateGrid
@@ -494,8 +440,8 @@ contains
        type(Layer),      intent(in)    :: input_layer
        type(Layer),      intent(inout) :: output_layer
        integer(kind=K_COORDINATE_KIND), intent(in)   :: ivar(4)
-       integer(kind=int64), parameter :: K_COORD_LIM = int(huge(0_K_COORDINATE_KIND), int64)
-       integer(kind=int64) :: i, n, e, nn, w, s, nx1, ny1, nx2, ny2, nclamp
+       integer(kind=int64) :: i, n, e, nn, w, s, nclamp
+       logical :: ok
        n = input_layer%n_used
        if( n == 0 ) then
           call ClearLayer( output_layer )
@@ -509,26 +455,43 @@ contains
        e = int(ivar(1), int64); nn = int(ivar(2), int64)
        w = int(ivar(3), int64); s  = int(ivar(4), int64)
        nclamp = 0
-       !$omp parallel do if(n >= 4096) private(i, nx1, ny1, nx2, ny2) schedule(static) reduction(+:nclamp)
+       !$omp parallel do if(n >= 4096) private(i, ok) schedule(static) reduction(+:nclamp)
        do i = 1, n
-          nx1 = int(input_layer%layer_boxes(i)%x1, int64) - w
-          nx2 = int(input_layer%layer_boxes(i)%x2, int64) + e
-          ny1 = int(input_layer%layer_boxes(i)%y1, int64) - s
-          ny2 = int(input_layer%layer_boxes(i)%y2, int64) + nn
-          if( min(nx1,ny1) < -K_COORD_LIM .or. max(nx2,ny2) > K_COORD_LIM ) nclamp = nclamp + 1
-          nx1 = max(-K_COORD_LIM, min(K_COORD_LIM, nx1)); nx2 = max(-K_COORD_LIM, min(K_COORD_LIM, nx2))
-          ny1 = max(-K_COORD_LIM, min(K_COORD_LIM, ny1)); ny2 = max(-K_COORD_LIM, min(K_COORD_LIM, ny2))
-          output_layer%layer_boxes(i)%x1 = int(nx1, kind=K_COORDINATE_KIND)
-          output_layer%layer_boxes(i)%y1 = int(ny1, kind=K_COORDINATE_KIND)
-          output_layer%layer_boxes(i)%x2 = int(nx2, kind=K_COORDINATE_KIND)
-          output_layer%layer_boxes(i)%y2 = int(ny2, kind=K_COORDINATE_KIND)
+          call grow_box( e, nn, w, s, input_layer%layer_boxes(i), output_layer%layer_boxes(i), ok )
+          nclamp = nclamp + merge( 0_int64, 1_int64, ok )
        end do
        !$omp end parallel do
-       if( nclamp > 0 ) write(*,'(A,I0,A)') 'WARNING: GROW clamped ', nclamp, &
-            ' boxes to the int32 coordinate range (result is not an exact Minkowski sum)'
+       call warn_clamped( 'GROW', nclamp )
+       if( min(e, nn, w, s) < 0_int64 ) then      !> inward: boxes thinner than the inset vanish
+          call drop_empty_boxes( output_layer )
+          if( output_layer%n_used == 0 ) then
+             call ClearLayer( output_layer )
+             return
+          end if
+       end if
        call BuildTree( output_layer )
        call MergeHealLayer( output_layer )
     end subroutine grow_body
+
+    subroutine warn_clamped( op, nclamp )
+       character(len=*), intent(in) :: op
+       integer(kind=int64), intent(in) :: nclamp
+       if( nclamp > 0 ) write(*,'(3A,I0,A)') 'WARNING: ', op, ' clamped ', nclamp, &
+            ' boxes to the int32 coordinate range (result is not an exact Minkowski sum)'
+    end subroutine warn_clamped
+
+    !> Remove boxes without positive width and height, keeping the order.
+    subroutine drop_empty_boxes( L )
+       type(Layer), intent(inout) :: L
+       integer(kind=int64) :: i, k
+       k = 0
+       do i = 1, L%n_used
+          if( L%layer_boxes(i)%x2 <= L%layer_boxes(i)%x1 .or. L%layer_boxes(i)%y2 <= L%layer_boxes(i)%y1 ) cycle
+          k = k + 1
+          if( k /= i ) L%layer_boxes(k) = L%layer_boxes(i)
+       end do
+       L%n_used = k
+    end subroutine drop_empty_boxes
 
    !> Exact morphological erosion (SHRINK) via parallel + GPU-accelerated tiled complement:
    !>   SHRINK_{E,N,W,S}(A) = A \ GROW_{W,S,E,N}(B \ A)
@@ -677,316 +640,7 @@ contains
       end if
    end subroutine ConvertLayerToBox
 
-   !> Trying FRAME based OpenMP optimization for A - B (shown as A ~ B)
-   subroutine CalculateFrameNOTExplicit( input_layer_A, input_layer_B, output_layer )
-      type(Layer), intent(inout) :: input_layer_A, input_layer_B
-      type(Layer), intent(inout)   :: output_layer
-      type(TrackerCell), allocatable :: trackersGrid(:,:)
-      integer(kind=int64) :: total_count, i, number_tree_nodes
-      integer(kind=int64), parameter :: K_INIT_BOX_COUNT = 4096
-      integer :: K_GRID
-      integer :: rows, cols
-      type(Layer) :: gridA
-      type(Layer), allocatable :: grids(:,:)
-      type(Layer), allocatable :: outputGrid(:,:)
-      type(Layer), allocatable :: templayerGrid(:,:)
-      type(Layer), allocatable :: AinGrid(:,:)
-      type(Layer), allocatable :: BinGrid(:,:)       !> I dont know if it makes sense to create so many temp layers
-      type(Box)   :: bboxA
-      integer(kind=int64), allocatable :: start_tick(:,:), end_tick(:,:)
-      integer(kind=int64) :: clock_rate
-      real(kind=real64), allocatable :: start_time(:,:), end_time(:,:), elapsed_time(:,:)
-      integer(kind=int64), allocatable :: grid_layer_counts(:,:,:)
-      integer,parameter :: A_IN_GRID=1, B_IN_GRID=2, TRACKER_GRID=3, TEMP_LAYER_GRID=4, OUTPUT_LAYER_GRID=5
-      number_tree_nodes = CalculateTotalNodes( max( input_layer_A%n_used, input_layer_B%n_used ), K_LEAF_CAPACITY )
-      !> max(1,..): an empty input gives 0 nodes -> K_GRID 0 -> CreateGrid error stop
-      K_GRID = max( 1, int( sqrt( sqrt( real( number_tree_nodes, kind=real64) ) ) ) )
-      !write(*,*) '|TREE NODES| = ', number_tree_nodes, '  for ',  max( input_layer_A%n_used, input_layer_B%n_used ), ' -> ', K_GRID
 
-      allocate( grids(K_GRID, K_GRID) )
-      allocate( outputGrid( K_GRID, K_GRID) )
-      allocate( templayerGrid( K_GRID, K_GRID) )
-      allocate( AinGrid(K_GRID, K_GRID) )
-      allocate( BinGrid(K_GRID, K_GRID) )
-      allocate( start_time(K_GRID,K_GRID) )
-      allocate( end_time(K_GRID,K_GRID) )
-      allocate( elapsed_time(K_GRID,K_GRID) )
-      allocate( start_tick(K_GRID,K_GRID) )
-      allocate( end_tick(K_GRID,K_GRID) )
-      allocate( grid_layer_counts(K_GRID, K_GRID, OUTPUT_LAYER_GRID) )
-      call PreprocessLayer( input_layer_A )
-      call CreateGrid( input_layer_A, gridA, K_GRID, K_GRID,0) !> create overlapping GRID
-      !call WriteKLBin("MY_gridA_L10_D10.bin", gridA%layer_boxes, gridA%n_used)
-      allocate( trackersGrid(K_GRID,K_GRID) )
-
-      call PreprocessLayer( input_layer_B )
-      call system_clock(count_rate=clock_rate)
-
-      bboxA = mbr_of_array( input_layer_A%layer_boxes, input_layer_A%n_used )
-      !write(*,*) 'BBOX OF A = ', bboxA
-      !write(*,*) '|B| = ', input_layer_B%n_used, ' ', input_layer_B%layerState
-      if( debug_verbosity > 1 ) then
-         write(*,'(A85)') '+----------------------------------------------------------------------------------+'
-         write(*,'(A,A3,A,A3,A,A12,A,A12,A,A12,A,A12,A,A12,A,A,A)') &
-              '|','RO','|','CO','|','A in Grid','|','B in Grid','|',' Trackers ', &
-              '|', ' Comp B', '|', ' A AND COMP B', '|', ' REAL TIME', '|'
-         write(*,'(A85)') '+----------------------------------------------------------------------------------+'
-      end if
-
-      do rows = 1, K_GRID
-         do cols = 1, K_GRID
-            call system_clock(count=start_tick(rows,cols))
-            call cpu_time(start_time(rows,cols))
-            grids(rows,cols) = gridA%layer_boxes( (rows-1)*K_GRID+cols ) !> this does Layer = Box
-            !> it is possible that AinGrid or BinGrid is empty, then we have to see what to do
-            !> thats why we generate AinGrid asap
-            call ClearLayer( AinGrid( rows, cols ) )
-            AinGrid(rows,cols)%layerState = LAYER_STATE_EVERYTHING !> we dont any processing
-            call FilterLayer( input_layer_A, grids(rows,cols)%layer_boxes(1), AinGrid(rows, cols) )
-            if( AinGrid(rows,cols)%n_used == 0 ) then
-               cycle
-            end if
-            grid_layer_counts(rows,cols,A_IN_GRID) = AinGrid(rows,cols)%n_used
-            call ClearLayer( BinGrid( rows, cols ) )
-            BinGrid( rows, cols )%layerState = LAYER_STATE_EVERYTHING !> we dont want any processing
-            call FilterLayer( input_layer_B, grids(rows,cols)%layer_boxes(1), BinGrid(rows, cols) )
-            grid_layer_counts(rows,cols,B_IN_GRID) = BinGrid(rows,cols)%n_used
-            !write(*,*) '|G| = ', grids(rows,cols)%n_used, ' ', grids(rows,cols)%layerState, ' ', grids(rows,cols)%layer_boxes(1)
-            if( BinGrid(rows,cols)%n_used == 0 ) then
-               !> this is not a logical problem
-               templayerGrid(rows,cols) = grids(rows,cols)%layer_boxes(1)
-               grid_layer_counts(rows,cols,TRACKER_GRID) = 0
-               grid_layer_counts(rows,cols,TEMP_LAYER_GRID) = 0
-            else
-               call generate_trackers( BinGrid(rows,cols)%layer_boxes, grids(rows,cols)%layer_boxes(1), &
-                  trackersGrid(rows,cols)%trackers ) !> this does CW ordering of inner contours
-               grid_layer_counts(rows,cols,TRACKER_GRID) = size( trackersGrid(rows,cols)%trackers )
-               call ClearLayer( BinGrid(rows,cols) )
-               call scanline_fracture(trackersGrid(rows,cols)%trackers, templayerGrid(rows,cols)%layer_boxes)
-               templayerGrid(rows,cols)%n_used = size( templayerGrid(rows,cols)%layer_boxes)
-               if( allocated( trackersGrid(rows,cols)%trackers)) deallocate( trackersGrid(rows,cols)%trackers )
-               grid_layer_counts(rows,cols,TEMP_LAYER_GRID) = templayerGrid(rows,cols)%n_used
-               call LayerMark( templayerGrid(rows,cols), LAYER_STATE_HEAL )
-               if( templayerGrid(rows,cols)%n_used == 0 ) error stop "GENERATED TASK 2 FRAME tempLayer EMPTY"
-            end if
-
-            if( templayerGrid(rows,cols)%n_used == 0 ) error stop "CONSUMED TASK 3 FRAME tempLayer EMPTY"
-            outputGrid(rows,cols)%layerState = LAYER_STATE_EVERYTHING !> since this is just a collector
-            call ClearLayer( outputGrid(rows,cols) )
-            call CalculateAND( AinGrid(rows,cols), templayerGrid(rows,cols), outputGrid(rows,cols))
-            grid_layer_counts(rows,cols,OUTPUT_LAYER_GRID) = outputGrid(rows,cols)%n_used
-            call cpu_time(end_time(rows,cols))
-            call system_clock(count=end_tick(rows,cols))
-            elapsed_time(rows,cols) = real(end_tick(rows,cols) - start_tick(rows,cols), kind=real64) / real(clock_rate, kind=real64)
-            if( debug_verbosity > 1 ) then
-               write(*,'(A,I3,A,I3,A,I12,A,I12,A,I12,A,I12,A,I12,A,F10.3,A)') '|',rows,'|',cols,'|',&
-                  grid_layer_counts(rows,cols,A_IN_GRID),'|',&
-                  grid_layer_counts(rows,cols,B_IN_GRID),'|',&
-                  grid_layer_counts(rows,cols,TRACKER_GRID),'|',&
-                  grid_layer_counts(rows,cols,TEMP_LAYER_GRID),'|',grid_layer_counts(rows,cols,OUTPUT_LAYER_GRID),&
-                  '|',elapsed_time(rows,cols), '|'
-            end if
-
-            if( allocated( AinGrid(rows,cols)%layer_boxes )) call ClearLayer( AinGrid( rows, cols ) )
-            if( allocated( templayerGrid(rows,cols)%layer_boxes )) call ClearLayer( templayerGrid(rows, cols) )
-         end do
-      end do
-      if( debug_verbosity > 1 ) then
-         write(*,'(A85)') '+-----------------------------------------------------------------------------------+'
-      end if
-      total_count = 0
-      do rows = 1, K_GRID
-         do cols = 1, K_GRID
-            total_count = total_count + outputGrid(rows,cols)%n_used
-         end do
-      end do
-      !write(*,*) 'TOTAL COUNT = ', total_count
-
-      deallocate( grids )
-      deallocate( templayerGrid )
-      deallocate( AinGrid )
-      deallocate( BinGrid )
-      deallocate( start_time )
-      deallocate( end_time )
-      deallocate( elapsed_time )
-      deallocate( start_tick )
-      deallocate( end_tick )
-
-      if( allocated( output_layer%layer_boxes )) deallocate( output_layer%layer_boxes )
-      allocate( output_layer%layer_boxes( total_count ) )
-      total_count = 0
-      do rows = 1, K_GRID
-         do cols = 1, K_GRID
-            do i = 1, outputGrid(rows,cols)%n_used
-               output_layer%layer_boxes( total_count + i ) =  outputGrid(rows,cols)%layer_boxes(i)
-            end do
-            total_count = total_count + outputGrid(rows,cols)%n_used
-         end do
-      end do
-      deallocate( outputGrid )
-      output_layer%n_used = total_count
-      call LayerMark( output_layer, LAYER_STATE_HEAL )    !> correct by construction in each GRID
-      call PreprocessLayer( output_layer )
-      if( debug_verbosity > 2 ) write(*,*) '|FRAME| = ', output_layer%n_used
-   end subroutine CalculateFrameNOTExplicit
-
-   ! Convert this function to use OpenMP task with dependencies;
-   ! use rows, cols as indices for the dependencies between tiles
-   ! all of which are independent. Even within a tile there is a
-   ! clear logic and sequence of tasks as shown below. Devise a
-   ! method and generate an optimized OpenMP function. Some of
-   ! the routines called here also use OpenMP so be aware of
-   ! that.
-   subroutine CalculateFrameNOTTask( input_layer_A, input_layer_B, output_layer )
-      type(Layer), intent(inout) :: input_layer_A, input_layer_B
-      type(Layer), intent(inout)   :: output_layer
-      type(TrackerCell), allocatable :: trackersGrid(:,:)
-      integer(kind=int64) :: total_count, i
-      integer(kind=int64), parameter :: K_INIT_BOX_COUNT = 4096
-      integer, parameter :: K_GRID = 16
-      integer :: rows, cols
-      type(Layer) :: gridA
-      type(Layer) :: grids(K_GRID,K_GRID)
-      type(Layer) :: outputGrid(K_GRID, K_GRID)
-      type(Layer) :: templayerGrid(K_GRID, K_GRID)
-      type(Layer) :: AinGrid(K_GRID, K_GRID)
-      type(Layer) :: BinGrid(K_GRID, K_GRID)       !> I dont know if it makes sense to create so many temp layers
-      type(Box)   :: bboxA
-      integer(kind=int64) :: start_tick(K_GRID,K_GRID), end_tick(K_GRID,K_GRID), clock_rate
-      real(kind=real64) :: start_time(K_GRID, K_GRID), end_time(K_GRID, K_GRID), elapsed_time(K_GRID,K_GRID)
-      call CreateGrid( input_layer_A, gridA, K_GRID, K_GRID,0) !> create overlapping GRID
-      !call WriteKLBin("MY_gridA_L10_D10.bin", gridA%layer_boxes, gridA%n_used)
-      allocate( trackersGrid(K_GRID,K_GRID) )
-      call PreprocessLayer( input_layer_A )
-      call PreprocessLayer( input_layer_B )
-      call system_clock(count_rate=clock_rate)
-
-      bboxA = mbr_of_array( input_layer_A%layer_boxes, input_layer_A%n_used )
-      !write(*,*) 'BBOX OF A = ', bboxA
-      !write(*,*) '|B| = ', input_layer_B%n_used, ' ', input_layer_B%layerState
-      do rows = 1, K_GRID
-         do cols = 1, K_GRID
-            !write(*,*) 'Processing ', rows, ' ', cols, ' Flat address ', (rows-1)*K_GRID+cols
-            grids(rows,cols) = gridA%layer_boxes( (rows-1)*K_GRID+cols ) !> this does Layer = Box
-            !write(*,*) '|G| = ', grids(rows,cols)%n_used, ' ', grids(rows,cols)%layerState, ' ', grids(rows,cols)%layer_boxes(1)
-            call ClearLayer( AinGrid( rows, cols ) )
-            call ClearLayer( BinGrid( rows, cols ) )
-         end do
-      end do
-      write(*,'(A85)') '+----------------------------------------------------------------------------------+'
-      write(*,'(A,A3,A,A3,A,A12,A,A12,A,A12,A,A12,A,A12,A,A,A)') &
-           '|','RO','|','CO','|','A in Grid','|','B in Grid','|',' Trackers ', &
-           '|', ' Comp B', '|', ' A AND COMP B', '|', ' REAL TIME', '|'
-      write(*,'(A85)') '+----------------------------------------------------------------------------------+'
-      !> Initiate OpenMP Parallel region and spawn tasks from a single thread
-
-      !> Initiate OpenMP Parallel Loop over the independent tiles
-      !> schedule(dynamic, 1) means threads grab 1 tile, finish it, and grab the next available.
-      !$omp parallel do collapse(2) schedule(dynamic, 1) &
-      !$omp& private(rows, cols) &
-      !$omp& shared(gridA, input_layer_A, input_layer_B, grids, AinGrid, BinGrid, &
-      !$omp&        templayerGrid, trackersGrid, outputGrid)
-      do rows = 1, K_GRID
-         do cols = 1, K_GRID
-            call system_clock(count=start_tick(rows,cols))
-            call cpu_time(start_time(rows,cols))
-            !> TASK 1: Initialization and Filtering of Layer A
-            !$komp task shared(gridA, grids, input_layer_A, AinGrid, outputGrid) &
-            !$komp& depend(out: grids(rows,cols), AinGrid(rows,cols)) firstprivate(rows, cols)
-            grids(rows,cols) = gridA%layer_boxes( (rows-1)*K_GRID+cols ) !> this does Layer = Box
-            !write(*,*) '|G| = ', grids(rows,cols)%n_used, ' ', grids(rows,cols)%layerState, ' ', grids(rows,cols)%layer_boxes(1)
-            call ClearLayer( AinGrid( rows, cols ) )
-            call ClearLayer( outputGrid(rows,cols) )
-            !> find all B inside this GRID
-            !write(*,*) 'Now processing B'
-            !write(*,*) '|G| = ', grids(rows,cols)%n_used, ' ', grids(rows,cols)%layerState, ' ', grids(rows,cols)%layer_boxes(1)
-            call FilterLayer( input_layer_A, grids(rows,cols)%layer_boxes(1), AinGrid(rows, cols) )
-            !$komp end task
-
-            !if( AinGrid(rows,cols)%n_used == 0 ) then
-            !   cycle
-            !end if
-            !> TASK 2: Filtering Layer B, Tracking, and Fracturing
-            !$komp task shared(input_layer_B, grids, AinGrid, BinGrid, templayerGrid, trackersGrid) &
-            !$komp& depend(in: grids(rows,cols), AinGrid(rows,cols)) &
-            !$komp& depend(out: BinGrid(rows,cols), templayerGrid(rows,cols), trackersGrid(rows,cols)) firstprivate(rows, cols)
-
-            if( AinGrid(rows,cols)%n_used > 0 ) then
-               call ClearLayer( BinGrid( rows, cols ) )
-               call FilterLayer( input_layer_B, grids(rows,cols)%layer_boxes(1), BinGrid(rows, cols) )
-               !write(*,*) '|G| = ', grids(rows,cols)%n_used, ' ', grids(rows,cols)%layerState, ' ', grids(rows,cols)%layer_boxes(1)
-               !> it is possible that AinGrid or BinGrid is empty, then we have to see what to do
-               if( BinGrid(rows,cols)%n_used == 0 ) then
-                  !> this is not a logical problem
-                  templayerGrid(rows,cols) = grids(rows,cols)%layer_boxes(1)
-               else
-                  call generate_trackers( BinGrid(rows,cols)%layer_boxes, grids(rows,cols)%layer_boxes(1), &
-                     trackersGrid(rows,cols)%trackers ) !> this does CW ordering of inner contours
-                  call scanline_fracture(trackersGrid(rows,cols)%trackers, templayerGrid(rows,cols)%layer_boxes)
-                  call LayerMark( templayerGrid(rows,cols), LAYER_STATE_HEAL )
-                  templayerGrid(rows,cols)%n_used = size( templayerGrid(rows,cols)%layer_boxes)
-                  if( templayerGrid(rows,cols)%n_used == 0 ) error stop "GENERATED TASK 2 FRAME tempLayer EMPTY"
-               end if
-            end if
-            !$komp end task
-
-            !> TASK 3: Logic AND, I/O Output, and Cleanup
-            !$komp task shared(AinGrid, BinGrid, templayerGrid, outputGrid, trackersGrid) &
-            !$komp& depend(in: AinGrid(rows,cols), BinGrid(rows,cols), templayerGrid(rows,cols), trackersGrid(rows,cols)) &
-            !$komp& depend(out: outputGrid(rows,cols)) firstprivate(rows, cols)
-            if( AinGrid(rows,cols)%n_used > 0 ) then
-               if( templayerGrid(rows,cols)%n_used == 0 ) error stop "CONSUMED TASK 3 FRAME tempLayer EMPTY"
-               !write(*,*) 'Now processing A'
-               !write(*,*) '|G| = ', grids(rows,cols)%n_used, ' ', grids(rows,cols)%layerState, ' ', grids(rows,cols)%layer_boxes(1)
-               outputGrid(rows,cols)%layerState = LAYER_STATE_EVERYTHING !> since this is just a collector
-               !$omp critical (gpu_lock)
-               call CalculateAND( AinGrid(rows,cols), templayerGrid(rows,cols), outputGrid(rows,cols))
-               !$omp end critical (gpu_lock)
-               call cpu_time(end_time(rows,cols))
-               call system_clock(count=end_tick(rows,cols))
-               elapsed_time(rows,cols) = real(end_tick(rows,cols) - start_tick(rows,cols), kind=real64) / &
-                    real(clock_rate, kind=real64)
-               !$omp critical (print_lock)
-               write(*,'(A,I3,A,I3,A,I12,A,I12,A,I12,A,I12,A,I12,A,F10.3,A)') '|',rows,'|',cols,'|',AinGrid(rows,cols)%n_used,'|',&
-                  BinGrid(rows,cols)%n_used,'|', size(trackersGrid(rows,cols)%trackers),'|',&
-                  templayerGrid(rows,cols)%n_used,'|', outputGrid(rows,cols)%n_used,'|',elapsed_time(rows,cols), '|'
-
-               if( allocated( BinGrid(rows,cols)%layer_boxes )) call ClearLayer( BinGrid( rows, cols ) )
-               if( allocated( trackersGrid(rows,cols)%trackers)) deallocate( trackersGrid(rows,cols)%trackers )
-               if( allocated( AinGrid(rows,cols)%layer_boxes )) call ClearLayer( AinGrid( rows, cols ) )
-               if( allocated( templayerGrid(rows,cols)%layer_boxes )) call ClearLayer( templayerGrid(rows, cols) )
-               !$omp end critical (print_lock)
-            end if
-            !$komp end task
-            !write(*,*) 'Processing ', rows, ' ', cols, ' ', outputGrid(rows,cols)%n_used
-         end do
-      end do
-      !$omp end parallel do
-      write(*,'(A85)') '+-----------------------------------------------------------------------------------+'
-      total_count = 0
-      do rows = 1, K_GRID
-         do cols = 1, K_GRID
-            total_count = total_count + outputGrid(rows,cols)%n_used
-         end do
-      end do
-      write(*,*) 'TOTAL COUNT = ', total_count
-
-      if( allocated( output_layer%layer_boxes )) deallocate( output_layer%layer_boxes )
-      allocate( output_layer%layer_boxes( total_count ) )
-      total_count = 0
-      do rows = 1, K_GRID
-         do cols = 1, K_GRID
-            do i = 1, outputGrid(rows,cols)%n_used
-               output_layer%layer_boxes( total_count + i ) =  outputGrid(rows,cols)%layer_boxes(i)
-            end do
-            total_count = total_count + outputGrid(rows,cols)%n_used
-         end do
-      end do
-      output_layer%n_used = total_count
-      call LayerMark( output_layer, LAYER_STATE_HEAL )    !> correct by construction in each GRID
-      call PreprocessLayer( output_layer )
-      if( debug_verbosity > 2 ) write(*,*) '|FRAME| = ', output_layer%n_used
-   end subroutine CalculateFrameNOTTask
 
    module subroutine CalculateBoostOperation( input_layer_A, input_layer_B, output_layer, control_parameter, &
         control_value, status )
@@ -995,6 +649,8 @@ contains
      integer(kind=int64), intent(in) :: control_parameter, control_value
      integer, intent(out), optional :: status
      type(Box), allocatable :: empty_boxes(:), sized_boxes(:), result_boxes(:)
+     integer(kind=int64) :: nclamp
+     logical :: ok
      integer(kind=int64) :: i, nA, nB
      integer :: bst
      if( present( status ) ) status = 0
@@ -1083,13 +739,14 @@ contains
             return
          else if (control_value > 0) then
             allocate(sized_boxes(nA))
-            !$omp parallel do if(nA >= 4096) private(i)
+            nclamp = 0_int64
+            !$omp parallel do if(nA >= 4096) private(i, ok) reduction(+:nclamp)
             do i = 1, nA
-               sized_boxes(i)%x1 = input_layer_A%layer_boxes(i)%x1 - int(control_value, kind=K_COORDINATE_KIND)
-               sized_boxes(i)%y1 = input_layer_A%layer_boxes(i)%y1 - int(control_value, kind=K_COORDINATE_KIND)
-               sized_boxes(i)%x2 = input_layer_A%layer_boxes(i)%x2 + int(control_value, kind=K_COORDINATE_KIND)
-               sized_boxes(i)%y2 = input_layer_A%layer_boxes(i)%y2 + int(control_value, kind=K_COORDINATE_KIND)
+               call grow_box( control_value, control_value, control_value, control_value, &
+                    input_layer_A%layer_boxes(i), sized_boxes(i), ok )
+               nclamp = nclamp + merge( 0_int64, 1_int64, ok )
             end do
+            call warn_clamped( 'SIZE', nclamp )
             call MergeBoxesUsingBoostPolygon(sized_boxes, result_boxes, bst)
             if (allocated(sized_boxes)) deallocate(sized_boxes)
          else
@@ -1127,13 +784,9 @@ contains
          end if
          return
       end if
-      call LayerDeviceRelease( output_layer )     !> its boxes are replaced below
+      call ClearLayer( output_layer )             !> old boxes, traps, tree, PNUM and properties
       call move_alloc( from=result_boxes, to=output_layer%layer_boxes )
-      if( allocated( output_layer%tree%tree_nodes ) ) deallocate( output_layer%tree%tree_nodes )
-      if( allocated( output_layer%pnumtable%arr ) ) deallocate( output_layer%pnumtable%arr )
-      output_layer%tree%root_index = 0
       output_layer%layerState = LAYER_STATE_HEAL
-      output_layer%overlap_merged = .false.
       output_layer%n_used = size( output_layer%layer_boxes, kind=int64 )
       output_layer%n_alloc = output_layer%n_used
    end subroutine CalculateBoostOperation
@@ -1182,19 +835,6 @@ contains
       call move_alloc( from=tempLayer, to=boxes )
    end subroutine MergeBoxes
 
-   subroutine CalculateExplicitXOR( input_layer_A, input_layer_B, output_layer )
-      type(Layer), intent(inout) :: input_layer_A, input_layer_B
-      type(Layer), intent(inout) :: output_layer
-      type(Layer)                :: AnotB, BnotA
-      call PreprocessLayer( input_layer_A )
-      call PreprocessLayer( input_layer_B )
-
-      AnotB%layerState = LAYER_STATE_EVERYTHING
-      BnotA%layerState = LAYER_STATE_EVERYTHING
-      call CalculateFrameNOT( input_layer_A, input_layer_B, AnotB )
-      call CalculateFrameNOT( input_layer_B, input_layer_A, BnotA )
-      call CalculateOR( AnotB, BnotA, output_layer )
-   end subroutine CalculateExplicitXOR
 
    module subroutine CalculateFrameFunction2( input_layer_A, input_layer_B, output_layer, &
         kernel, control_opcode, control_parameter )
@@ -1238,11 +878,9 @@ contains
       allocate( start_tick(K_GRID,K_GRID) )
       allocate( end_tick(K_GRID,K_GRID) )
       allocate( grid_layer_counts(K_GRID, K_GRID, OUTPUT_LAYER_GRID) )
-      if( NeedsHealing( input_layer_A ) ) call MergeHealLayer( input_layer_A )
-      call PreprocessLayer( input_layer_A )
+      call PreprocessLayer( input_layer_A )      !> heals (with the tree the frame merge needs), sorts, indexes
       call CreateGrid( input_layer_A, gridA, K_GRID, K_GRID,0) !> create overlapping GRID
 
-      if( NeedsHealing( input_layer_B ) ) call MergeHealLayer( input_layer_B )
       call PreprocessLayer( input_layer_B )
       call system_clock(count_rate=clock_rate)
 
@@ -1267,7 +905,7 @@ contains
       tp = PhaseBegin('frame2.cells')
       !$omp parallel do default(shared) schedule(dynamic,1) firstprivate(kernel_ptr) &
       !$omp private(cell, rows, cols, local_arg, cell_box)
-      do cell = 1, K_GRID*K_GRID
+      do cell = 1, int( gridA%n_used )     !> a grid finer than the layer has fewer tiles
             rows = (cell-1)/K_GRID + 1
             cols = mod(cell-1, K_GRID) + 1
             call system_clock(count=start_tick(rows,cols))
@@ -1329,11 +967,14 @@ contains
       deallocate( start_tick )
       deallocate( end_tick )
 
-      if( allocated( output_layer%layer_boxes )) deallocate( output_layer%layer_boxes )
+      call ClearLayer( output_layer )
+      output_layer%layerState = LAYER_STATE_NONE
       allocate( output_layer%layer_boxes( total_count ) )
+      output_layer%n_alloc = total_count
       total_count = 0
       do rows = 1, K_GRID
          do cols = 1, K_GRID
+            !$omp parallel do simd schedule(static) if(outputGrid(rows,cols)%n_used >= 65536)
             do i = 1, outputGrid(rows,cols)%n_used
                output_layer%layer_boxes( total_count + i ) =  outputGrid(rows,cols)%layer_boxes(i)
             end do
@@ -1394,19 +1035,8 @@ contains
       type(Layer), intent(inout) :: input_layer_A, input_layer_B
       type(Layer), intent(inout) :: output_layer
 
-      !> The frame grid is built over A's MBR, so an empty operand must not reach it.
-      if( input_layer_A%n_used == 0 .and. input_layer_B%n_used == 0 ) then
-         call ClearLayer( output_layer )
-         return
-      else if( input_layer_A%n_used == 0 ) then
-         call CopyLayer( output_layer, input_layer_B )
-         return
-      else if( input_layer_B%n_used == 0 ) then
-         call CopyLayer( output_layer, input_layer_A )
-         return
-      end if
-      call CalculateFrameFunction2( input_layer_A, input_layer_B, output_layer, BoostKernelBinary, K_BOOST_CONTROL_XOR, 0_int64 )
-      output_layer%layerState = LAYER_STATE_HEAL
+      !> Not framed: the frame grid covers A only and would lose the parts of B outside it.
+      call CalculateBoostOperation( input_layer_A, input_layer_B, output_layer, K_BOOST_CONTROL_XOR, 0_int64 )
       call PreprocessLayer( output_layer )
    end subroutine CalculateXOR
 
@@ -1483,6 +1113,7 @@ contains
       !$omp single
       do rows = 1, K_GRID
          do cols = 1, K_GRID
+            if( int(rows-1,int64)*K_GRID + cols > gridA%n_used ) cycle   !> grid finer than the layer
             !$omp task default(shared) firstprivate(rows, cols, kernel_ptr) private(local_arg, cell_box)
             call system_clock(count=start_tick(rows,cols))
             call cpu_time(start_time(rows,cols))
@@ -1548,11 +1179,14 @@ contains
       deallocate( start_tick )
       deallocate( end_tick )
 
-      if( allocated( output_layer%layer_boxes )) deallocate( output_layer%layer_boxes )
+      call ClearLayer( output_layer )
+      output_layer%layerState = LAYER_STATE_NONE
       allocate( output_layer%layer_boxes( total_count ) )
+      output_layer%n_alloc = total_count
       total_count = 0
       do rows = 1, K_GRID
          do cols = 1, K_GRID
+            !$omp parallel do simd schedule(static) if(outputGrid(rows,cols)%n_used >= 65536)
             do i = 1, outputGrid(rows,cols)%n_used
                output_layer%layer_boxes( total_count + i ) =  outputGrid(rows,cols)%layer_boxes(i)
             end do
@@ -1572,7 +1206,7 @@ contains
       integer(kind=int64)          :: output_box_count, raw_area
       logical                      :: was_merged
       call LayerDeviceRelease( input_layer )   !> boxes are healed in place / replaced below
-      raw_area = sum_box_area_i64( input_layer%layer_boxes, input_layer%n_used )
+      raw_area = layer_raw_area_i64( input_layer )
       was_merged = input_layer%overlap_merged
       if( input_layer%n_used < K_FRAME_THRESHOLD ) then
          call heal_boxes( input_layer%n_used, input_layer%layer_boxes, output_box_count )
@@ -1592,20 +1226,7 @@ contains
       end if
       !> overlapping interiors were merged: the drawn self-overlap is no longer recoverable
       input_layer%overlap_merged = was_merged .or. &
-           ( sum_box_area_i64( input_layer%layer_boxes, input_layer%n_used ) /= raw_area )
+           ( layer_raw_area_i64( input_layer ) /= raw_area )
    end subroutine MergeHealLayer
 
-   !> Sum of the int64 box areas of boxes(1:n) (overlaps counted twice).
-   function sum_box_area_i64( boxes, n ) result( a )
-      type(Box), intent(in), allocatable :: boxes(:)
-      integer(kind=int64), intent(in) :: n
-      integer(kind=int64) :: a, i
-      a = 0_int64
-      if( .not. allocated( boxes ) ) return
-      do i = 1, min( n, size( boxes, kind=int64 ) )
-         if( boxes(i)%x2 > boxes(i)%x1 .and. boxes(i)%y2 > boxes(i)%y1 ) &
-              a = a + ( int(boxes(i)%x2, int64) - int(boxes(i)%x1, int64) ) * &
-                      ( int(boxes(i)%y2, int64) - int(boxes(i)%y1, int64) )
-      end do
-   end function sum_box_area_i64
 end submodule DesignImplModule

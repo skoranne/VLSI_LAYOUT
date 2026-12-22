@@ -23,6 +23,7 @@ module PNumMergeModule
   implicit none
 #include "omp_requires.inc"
   ! Explicitly define what is exposed to the rest of the program
+  private
   public :: EdgeBuffer, init_buffer, push_edge, PerformMerge, FindSingletonsCPU, ComputeInteractionsCPU,&
        PerformMergeWithOverlapDetection
   type :: EdgeBuffer

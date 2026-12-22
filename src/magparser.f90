@@ -62,7 +62,6 @@ module MagicVLSILayoutParser
   use hash_mod
   use DesignModule
   use GeometryModule
-  use DesignModule
   use RTreeBuilder
   use HDFDataModule
   use KLDataModule
@@ -74,7 +73,7 @@ module MagicVLSILayoutParser
   use PolygonFractureModule
   use SerializationModule
   use iso_c_binding
-  use iso_fortran_env, only : int32, int64
+  use, intrinsic :: iso_fortran_env, only: int32, int64, real64
   implicit none
   private
   public:: parseMagicLayoutFile, writeMagicLayoutFile, writeSingleLayer, PostProcessDesign
@@ -207,9 +206,7 @@ contains
     integer :: skipped_unused, filter_dummy
     character(len=1024), dimension(:), pointer :: layerNames(:)
     type(Layer), pointer :: layers(:)
-    type(Box), pointer :: boxes(:)
     type(Box)          :: tempBox
-    integer :: box_count = 0
     character(len=1024) :: line
     character(len=:), allocatable :: fileName
     character(len=200) :: section_name
@@ -221,8 +218,8 @@ contains
     logical :: found_section
     integer :: layer_id
     logical :: ins,ok
-    integer :: ASCALE = 1
-    integer :: BSCALE = 1
+    integer :: ascale, bscale
+    integer :: mag_unit, ios
     integer, parameter :: INIT_ALLOC = 4
     !> fileName processing logic for HDF5
     integer :: dot_pos
@@ -232,6 +229,8 @@ contains
     type(Box), pointer            :: DESIGN_EXTENT
     integer            :: NUM_LAYERS
     fileName = load_design%fileName
+    ascale = 1
+    bscale = 1
     line_number = 0
     layer_count = 1
     found_section = .false.
@@ -265,23 +264,28 @@ contains
     !write(*,*) '+++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++'
     !write(*,*)
     ! Open and parse the file
-    i = len_trim(fileName)
-    open(unit=10, file=fileName, status='old', action='read')
+    open(newunit=mag_unit, file=fileName, status='old', action='read')
     dot_pos = index( trim( fileName ), '.', back = .true. )
-    if( dot_pos < 0 ) then
-       stop 'Use proper file name'
-    end if
+    if( dot_pos == 0 ) error stop 'ERROR: MAG file name has no suffix'   !> index() returns 0, never < 0
     prefix = fileName( 1 : dot_pos - 1 )
     print *, "The file is NOT a gzipped file, w/prefix: ", prefix
     mag_file_processing_loop:do
-       read(10, '(A)', end=100) line
+       read(mag_unit, '(A)', iostat=ios) line
+       if( ios /= 0 ) then
+          if( .not. is_iostat_end(ios) ) then
+             write(*,'(3A,I0)') 'ERROR: cannot read ', trim(fileName), ' after line ', line_number
+             error stop 'ERROR: MAG read error'
+          end if
+          exit mag_file_processing_loop
+       end if
        line_number = line_number + 1
 
        ! Skip empty lines and comments
        if (len_trim(line) == 0 .or. line(1:1) == '#') cycle
        if (line(1:8) == 'magscale') then
-          read(line, *, iostat=i) dummy, ASCALE, BSCALE
-          write(*,*) 'MAGIC is using scaling parameters: ', ASCALE, ' ', BSCALE
+          read(line, *, iostat=ios) dummy, ascale, bscale
+          if( ios /= 0 ) call bad_line('magscale')
+          write(*,*) 'MAGIC is using scaling parameters: ', ascale, ' ', bscale
           cycle
        end if
 
@@ -302,6 +306,15 @@ contains
                 cycle
              end if
           end if
+          !> A section may be repeated: append to the layer it names.  Registering a second layer
+          !> under the same name dropped every box of the first one.
+          call hash_get( ht, trim(section_name), layer_id, ok )
+          if( ok ) then
+             write(*,*) 'INFO: repeated layer section (appended): ', trim(section_name)
+             current_layer_id = layer_id
+             found_section = .true.
+             cycle
+          end if
           !> More sections than max_layers: skip this section (and its rects) instead of
           !> indexing layers/layerNames out of bounds.
           if( layer_count > MAX_LAYERS ) then
@@ -312,7 +325,6 @@ contains
           end if
           write (*,'(3A10,I5)') 'Layer = ', section_name, ' = id: ', layer_count
           call hash_put( ht, section_name, layer_count, ins )
-          if( .not. ins ) write (*,*) 'Duplicate layer seen: ', section_name
           layerNames(layer_count) = trim(adjustl(section_name))
           current_layer_id = layer_count
           layer_count = layer_count + 1
@@ -324,7 +336,9 @@ contains
        if (line(1:4) == 'rect' .and. found_section) then
           !write (*,*) line
           ! Parse rectangle coordinates
-          read(line, *, iostat=i) dummy, x1, y1, x2, y2
+          read(line, *, iostat=ios) dummy, x1, y1, x2, y2
+          !> an unchecked failure stored the previous rect's coordinates again
+          if( ios /= 0 ) call bad_line('rect')
           associate( resolved_layer => layers(current_layer_id) )
             tempBox%x1 = x1
             tempBox%y1 = y1
@@ -374,6 +388,10 @@ contains
        if ( line(1:4) == 'SNAP' .and. found_section) then
           !write (*,*) line
           call hash_get( ht, trim(section_name), layer_id, ok )
+          if( .not. ok .or. layer_id < 1 .or. layer_id > size(layers) ) then
+             write(*,*) 'WARNING: SNAP section ', trim(section_name), ' skipped (layer not loaded; raise max_layers)'
+             cycle
+          end if
           associate( resolved_layer => layers(layer_id) )
             section_name = trim(line(6:len_trim(line))) !>>> ROOKIE <<<
             if( load_design%design_direction == DESIGN_DIRECTION_INPUT ) then
@@ -389,6 +407,10 @@ contains
        if (line(1:5) == 'DSNAP' .and. found_section) then
           !write (*,*) line
           call hash_get( ht, trim(section_name), layer_id, ok )
+          if( .not. ok .or. layer_id < 1 .or. layer_id > size(layers) ) then
+             write(*,*) 'WARNING: DSNAP section ', trim(section_name), ' skipped (layer not loaded; raise max_layers)'
+             cycle
+          end if
           ! Parse rectangle coordinates
           section_name = trim(line(7:len_trim(line)))
           if( load_design%design_direction == DESIGN_DIRECTION_INPUT ) then
@@ -400,22 +422,8 @@ contains
           end if
           allocate( layers(layer_id)%fileName, source= trim(adjustl(section_name)))
        end if
-
-       ! Parse label definitions
-       if (line(1:5) == 'rlabel' .and. found_section) then
-          ! Parse label information
-          ! rlabel metal1 -25 145 90 160 1 VPWR
-          read(line, *, iostat=i) dummy, dummy, x1, y1, x2, y2, dummy, dummy
-          box_count = box_count + 1
-          !boxes(box_count)%x1 = x1
-          !boxes(box_count)%y1 = y1
-          !boxes(box_count)%x2 = x2
-          !boxes(box_count)%y2 = y2
-       end if
     end do mag_file_processing_loop
-100 continue ! this is end of file
-    close(10)
-    nullify(boxes)
+    close(mag_unit)
     !> The hash holds every layer *name* seen in the file, including sections skipped
     !> because they exceed MAX_LAYERS; only layers(1:MAX_LAYERS) exist.  Indexing past
     !> that read garbage Layer records (huge n_used -> multi-GB GPU sort -> system OOM).
@@ -427,6 +435,12 @@ contains
     end if
     call StopMarkTime("ReadDB")
     call PostProcessDesign(load_design, MAX_LAYERS, NUM_LAYERS, use_filter)
+  contains
+    subroutine bad_line(what)
+      character(len=*), intent(in) :: what
+      write(*,'(4A,I0,2A)') 'ERROR: ', trim(fileName), ': malformed ', what//' record, line ', line_number, ': ', trim(line)
+      error stop 'ERROR: malformed MAG record'
+    end subroutine bad_line
   end subroutine parseMagicLayoutFile
 
   subroutine PostProcessDesign(load_design, MAX_LAYERS, NUM_LAYERS, use_filter)
@@ -727,7 +741,9 @@ contains
     if( i < 1 .or. i > size( load_design%layers ) ) return
     call LayerExpand( load_design%layers(i) )   !> compact layers carry no Box array
     associate( resolved_layer => load_design%layers(i) )
-      if( resolved_layer%n_used == 0 ) return
+      if( resolved_layer%n_used == 0 .and. .not. LayerIsAnyAngle( resolved_layer ) ) return
+      !> trapezoids have no .snap/.bin form: a memory layer stays in memory, an output must be OASIS
+      if( LayerIsAnyAngle( resolved_layer ) .and. load_design%design_direction == DESIGN_DIRECTION_MEMORY ) return
       if(.not. allocated( resolved_layer%fileName ) ) then
          write(*,*) 'Layer id: ', i, ' not assigned backing store.'
          error stop "ERROR: layer backing store name not allocated"
@@ -741,8 +757,13 @@ contains
          wrote = .true.
          return
       end if
-      pos = index( resolved_layer%fileName, ".snap" )
-      if( pos == len_trim(resolved_layer%fileName)-4 ) then
+      if( LayerIsAnyAngle( resolved_layer ) .and. &
+          index( resolved_layer%fileName, '.oas', back=.true. ) /= len_trim(resolved_layer%fileName)-3 ) then
+         write(*,*) 'ERROR: any-angle layer cannot be written to ', resolved_layer%fileName
+         error stop "any-angle output layers need a .oas file name"
+      end if
+      pos = index( resolved_layer%fileName, ".snap", back=.true. )
+      if( pos > 0 .and. pos == len_trim(resolved_layer%fileName)-4 ) then
          call SaveLayerToSnap( resolved_layer, resolved_layer%fileName, K_COMPRESSION_METHOD_TO_USE )
          call ClearLayer( resolved_layer )
          resolved_layer%on_disk = .true.
@@ -826,7 +847,7 @@ contains
   subroutine writeOASISDesign( load_design )
     type(Design), intent(inout), target :: load_design
     type(OasisWriter) :: ow
-    integer :: i, st, st2
+    integer :: i, n, st, st2
     integer(kind=int64) :: lno, dt
     logical :: ok
     character(len=:), allocatable :: msg, m2, lname, cellname
@@ -834,11 +855,20 @@ contains
     if( allocated( load_design%designName ) ) then
        if( len_trim(load_design%designName) > 0 ) cellname = trim(load_design%designName)
     end if
+    n = min( hash_nitems( load_design%ht), size( load_design%layers ) )
+    !> already flushed and nothing new since: do not replace the file by an empty one
+    if( n > 0 ) then
+       if( any( load_design%layers(1:n)%on_disk ) .and. &
+           all( load_design%layers(1:n)%n_used == 0 .and. load_design%layers(1:n)%n_traps == 0 .and. &
+                .not. load_design%layers(1:n)%is_compact ) ) return
+       if( any( load_design%layers(1:n)%on_disk ) ) write(*,'(3A)') 'WARNING: ', trim(load_design%fileName), &
+            ' is flushed again: it now holds only the layers written since the previous flush'
+    end if
     call OasisPropOpen( ow, trim(load_design%fileName), trim(cellname) )
     st = 0; msg = ''
-    do i=1,min( hash_nitems( load_design%ht), size( load_design%layers ) )
+    do i = 1, n
        call LayerExpand( load_design%layers(i) )
-       if( load_design%layers(i)%n_used == 0 ) cycle
+       if( load_design%layers(i)%n_used == 0 .and. .not. LayerIsAnyAngle( load_design%layers(i) ) ) cycle
        lname = trim(load_design%layerNames(i))
        if( len(lname) > 4 ) then
           if( lname(1:4) == 'MTL_' ) lname = lname(5:)
@@ -852,6 +882,7 @@ contains
        end if
        call OasisPropAddLayer( ow, load_design%layers(i), lname, lno, dt, st, msg )
        call ClearLayer( load_design%layers(i) )  !> free memory as soon as layer is written to OASIS
+       load_design%layers(i)%on_disk = .true.
        if( st /= 0 ) exit
     end do
     if( st == 0 ) then

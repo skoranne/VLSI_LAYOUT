@@ -142,7 +142,7 @@ contains
     integer :: i, j, k, l, n, nbad, ncase, cnt(0:3), kk
     n = 0
     do i = 0, 3; do j = 0, 3
-       n = n + 1; pts(:, n) = [int(i, int64), int(j, int64)]
+       n = n + 1; pts(1, n) = i; pts(2, n) = j   ! elementwise: ifx -check all misreports `pts(:, n) = [..]`
     end do; end do
     ! also a few off-lattice-direction points
     nbad = 0; ncase = 0; cnt = 0

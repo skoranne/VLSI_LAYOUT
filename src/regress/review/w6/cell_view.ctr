@@ -1,0 +1,9 @@
+program cell_view
+var temp_folder tmp
+var execution hier
+decl celldesign c = LEAF cell.oas
+decl memory m = nothing
+exec init m:nothing
+exec run m:x = c:L2_D0 * c:L3_D0
+exec area m:x
+end

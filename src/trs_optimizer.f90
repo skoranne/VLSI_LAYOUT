@@ -794,6 +794,16 @@ contains
     end if
   end function nameable
 
+  !> Node nid is an alias of the value its own left-hand side already names. (Two tests, not one
+  !> .and. : %target is 0 unless the node is an alias, and .and. may evaluate both sides.)
+  logical function already_holds(G, nid)
+    type(prog_t), intent(in) :: G
+    integer, intent(in) :: nid
+    already_holds = .false.
+    if (G%nodes(nid)%state == ST_ALIAS) &
+         already_holds = vname(G, G%nodes(nid)%target) == trim(G%nodes(nid)%lhs)
+  end function already_holds
+
   function vname(G, v) result(s)
     type(prog_t), intent(in) :: G
     integer, intent(in) :: v
@@ -1116,7 +1126,7 @@ contains
                  trim(nd%lhs) // ' is used later'
             write(u, '(A)') ln
             st(4) = st(4) + 1
-         else if (nd%state == ST_ALIAS .and. vname(G, nd%target) == trim(nd%lhs)) then
+         else if (already_holds(G, nid)) then
             ! the name already holds the value: emit nothing (the engine's `X = X COPY nothing`
             ! is not a no-op, it destroys X)
             write(u, '(A)') '# TRS: removed, ' // trim(nd%lhs) // ' already holds this value by ' &

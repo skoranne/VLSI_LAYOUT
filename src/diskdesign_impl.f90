@@ -219,7 +219,7 @@ contains
     open(newunit = input_layer%iunit, file=snap_filename, status='old', access='stream', form='unformatted', iostat=ios)
     if (ios /= 0) then
        write(*,*) 'ERROR: Unable to open file: ', snap_filename, ' for reading.'
-       stop "Error opening file for reading."
+       error stop "Error opening file for reading."
     end if
     call PrintFileUnitInformation( input_layer%iunit )
   end subroutine RestoreSnapToDLayer

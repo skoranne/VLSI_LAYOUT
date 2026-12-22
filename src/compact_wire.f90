@@ -60,7 +60,10 @@ contains
     integer(int64), intent(inout) :: p
     integer(int32), intent(in) :: a(:)
     integer(int64), intent(in) :: m
-    if (m > 0) buf(p+1:p+4*m) = transfer(a(1:m), [0_int8], 4*m)
+    integer(int64) :: i
+    do i = 1, m                    !> no whole-array transfer(): its temporary is m*4 bytes of stack
+       buf(p+4*i-3:p+4*i) = transfer(a(i), [0_int8], 4)
+    end do
     p = p + 4*m
   end subroutine put32a
 
@@ -69,7 +72,10 @@ contains
     integer(int64), intent(inout) :: p
     integer(int64), intent(in) :: a(:)
     integer(int64), intent(in) :: m
-    if (m > 0) buf(p+1:p+8*m) = transfer(a(1:m), [0_int8], 8*m)
+    integer(int64) :: i
+    do i = 1, m
+       buf(p+8*i-7:p+8*i) = transfer(a(i), [0_int8], 8)
+    end do
     p = p + 8*m
   end subroutine put64a
 

@@ -2,6 +2,9 @@ module ASCIIPlotModule
   use CommonModule
   use GeometryModule
   use iso_fortran_env, only: int64
+  implicit none
+  private
+  public :: ascii_plot_boxes
 contains
   subroutine ascii_plot_boxes(boxes)
     type(Box), intent(in) :: boxes(:)

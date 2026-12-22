@@ -45,7 +45,7 @@ module AnyAngleOpsModule
   public :: AnyAnglePredCode, AnyAngleParsePredArgs, AnyAnglePredicate
   public :: AnyAngleLayerTraps, AnyAngleStoreTraps
   public :: AnyAngleBoolean, AnyAngleMeasure, AnyAngleDigest, AnyAngleOpFromChar, AnyAngleOpFromName
-  public :: AnyAngleResetState, AnyAngleSetBand, AnyAngleBandedBoolean, AnyAngleBandStats
+  public :: AnyAngleResetState, AnyAngleSetBand, AnyAngleBandedBoolean
 
   !> per-run state (AnyAngleResetState clears it between RPC jobs): the any-angle switch and
   !> the cached MAGPARSER_AA_PROFILE / MAGPARSER_AA_POLYCACHE environment toggles

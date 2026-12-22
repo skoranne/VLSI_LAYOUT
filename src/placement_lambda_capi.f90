@@ -4,6 +4,8 @@ module placement_lambda_capi
   use iso_fortran_env, only: int32, int64, int8
   use placement_lambda_codec
   implicit none
+  private
+  public :: plc_morton2d, plc_signature, plc_decode_boxes_ccompat
 contains
   subroutine plc_morton2d(x,y,code) bind(C,name="plc_morton2d")
     integer(c_int32_t), value :: x,y

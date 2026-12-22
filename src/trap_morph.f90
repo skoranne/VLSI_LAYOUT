@@ -585,7 +585,9 @@ contains
   !> where they converge, the miter point when both edges are long enough, else q1 -> v -> q2
   !> (the small reversed loop cancels under the positive winding rule).
   !> fill = .false.: only count points into n; fill = .true.: write them at xC/yC(base+1:).
-  pure subroutine loop_contour(lx, ly, a, b, d, is_shrink, cmode, cnseg, n, xC, yC, base, fill)
+  !> Not PURE: the internal procedures put / put_miter advance the host's cnt and xC / yC, which a
+  !> pure internal procedure may not do (F2018 C1594; ifx rejects it, nvfortran does not check).
+  subroutine loop_contour(lx, ly, a, b, d, is_shrink, cmode, cnseg, n, xC, yC, base, fill)
     integer(int64), intent(in) :: lx(:), ly(:), a, b, d, base
     logical, intent(in) :: is_shrink, fill
     integer, intent(in) :: cmode, cnseg
@@ -660,7 +662,7 @@ contains
     end do
     n = cnt
   contains
-    pure subroutine put(x, y)
+    subroutine put(x, y)
       integer(int64), intent(in) :: x, y
       if (fill) then
          if (cnt > 0) then
@@ -673,7 +675,7 @@ contains
     !> miter point of the exact (unrounded) offset lines, v + d (n1 + n2) / (1 + n1.n2): the
     !> intersection of the rounded offset lines would move by (rounding / sin(turn)) along
     !> nearly parallel edges (spikes on finely discretised arcs)
-    pure subroutine put_miter()
+    subroutine put_miter()
       t = real(d, real64) / (1.0_real64 + dot)
       call put(vx + nint(t * (nx1 + nx2), int64), vy + nint(t * (ny1 + ny2), int64))
     end subroutine put_miter

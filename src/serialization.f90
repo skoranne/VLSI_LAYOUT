@@ -28,6 +28,7 @@ module SerializationModule
    use iso_fortran_env
    use iso_c_binding, only: c_int
    implicit none
+   private
    public:: SaveCompressedStreamToDisk, RestoreCompressedStreamFromDisk, AnalyzeSnapFile, AnalyzeUnit
    public:: K_SNAP_MAGIC, K_SNAP_FORMAT_VERSION
 

@@ -18,7 +18,7 @@ CHECK_UNIT ?= test_size.exe test_hash_table.exe test_datastructures.exe test_box
               test_bitonic.exe test_qsortgpu.exe test_qsortgpu2.exe test_viewer_index.exe \
               test_compact_layer.exe test_geom_backend.exe test_wide_int.exe \
               test_predicates.exe test_measure.exe test_trapmerge.exe test_trapbool.exe test_trapoverlap.exe \
-              test_compact_trap.exe $(CHECK_UNIT_EXTRA)
+              test_compact_trap.exe test_trapezoid.exe test_placement_lambda.exe $(CHECK_UNIT_EXTRA)
 # CHECK_UNIT_SKIP: tests a compiler cannot build (set by the including makefile)
 CHECK_RUN = $(filter-out $(CHECK_UNIT_SKIP),$(CHECK_UNIT))
 # (test_contour.exe is not listed: it needs a .bin layer dump as input)
@@ -80,6 +80,9 @@ check-review: MAGPARSER.exe
 # --- unit tests without a rule of their own in the including makefile -------------------
 test_compact_trap.exe: test_compact_trap.o $(LIBRARY)
 	$(FORTRAN_COMPILER) $(FCFLAGS) $^ -o $@ $(LDFLAGS) $(LDLIBS)
+placement_lambda_capi.o test_placement_lambda.o: placement_lambda_codec.o
+test_placement_lambda.exe: test_placement_lambda.o placement_lambda_codec.o placement_lambda_capi.o
+	$(FORTRAN_COMPILER) $(FCFLAGS) $^ -o $@
 test_size.exe: test_size.f90
 	$(FORTRAN_COMPILER) $(FCFLAGS) $< -o $@
 test_omp1.exe: test_omp1.f90
@@ -101,5 +104,5 @@ test_rectboolean.exe: test_rectboolean.o rectboolean.o $(LIBRARY)
 # the modules a test uses come from the library: build it first
 $(filter-out test_size.o test_omp1.o test_bitonic.o test_qsortgpu.o test_qsortgpu2.o,$(CHECK_UNIT:.exe=.o)): | $(LIBRARY)
 # fallback for tests the including makefile has no rule for (explicit rules win)
-test_%.exe: test_%.o $(LIBRARY) db/liblayoutdb.a
-	$(FORTRAN_COMPILER) $(FCFLAGS) $< $(LIBRARY) -o $@ $(LDFLAGS) $(LDLIBS)
+test_%.exe: test_%.o $(LIBRARY) db/liblayoutdb.a $(OMP_STUBS)
+	$(FORTRAN_COMPILER) $(FCFLAGS) $< $(LIBRARY) $(OMP_STUBS) -o $@ $(LDFLAGS) $(LDLIBS)

@@ -285,8 +285,8 @@ contains
        h = RegionFromTraps(dummy, 0_int64); return
     end if
     ad = abs(d)
-    call TrapMorphGetCorner(m0, n0)
     !$omp critical (mpr_morph_mode)
+    call TrapMorphGetCorner(m0, n0)
     if (mode >= 0) call TrapMorphSetCorner(int(mode), merge(int(nseg), n0, nseg > 0))
     call TrapMorph(ra%t, ra%n, ad, ad, ad, ad, d < 0, res, nres, st, ist)
     call TrapMorphSetCorner(m0, n0)

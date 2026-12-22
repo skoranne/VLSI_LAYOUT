@@ -14,7 +14,8 @@ module BoostPolygonAPIModule
   use iso_fortran_env, only: int32, int64
   use, intrinsic :: iso_c_binding
   implicit none
-  public:: MergeBoxesUsingBoostPolygon, OperateBoxesUsingBoostPolygon, BoostPolygonErrorMessage
+  private
+  public :: MergeBoxesUsingBoostPolygon, OperateBoxesUsingBoostPolygon, BoostPolygonErrorMessage
   integer, parameter, public :: K_BOOSTPOLY_OK = 0, K_BOOSTPOLY_ENOMEM = 1, K_BOOSTPOLY_EXCEPTION = 2, &
        K_BOOSTPOLY_EINVAL = 3, K_BOOSTPOLY_FALLOC = 4
   interface

@@ -218,7 +218,7 @@ contains
   end subroutine expect_no_crash
 
   !> Run a child; must_fail: exit status must be a clean failure (1..127), otherwise any
-  !> status below 128 is fine. 128+ (signal: segfault, abort) is always a failure.
+  !> status up to 128 is fine (ifx: error stop "message" exits with 128). 129+ (signal: segfault, abort) is always a failure.
   subroutine expect_child(cmd, must_fail, what)
     character(len=*), intent(in) :: cmd, what
     logical, intent(in) :: must_fail
@@ -226,7 +226,7 @@ contains
     call execute_command_line(cmd // ' > /dev/null 2>&1', exitstat=es, cmdstat=cs)
     if (cs /= 0) then
        call fail(what // ' (could not run the child)')
-    else if (es >= 128) then
+    else if (es > 128) then
        call fail(what // ' (crashed)')
     else if (must_fail .and. es == 0) then
        call fail(what // ' (accepted)')

@@ -52,6 +52,7 @@ program mag_parser
   use MagicVLSILayoutParser               ! <-- your parser module
   use DesignModule
   use ControlModule
+  use CommonModule, only: profiling_enabled
   use ProfilerModule
   use DeviceRegistryModule, only: DevicePrintStats
   use version_mod, only: commit_hash

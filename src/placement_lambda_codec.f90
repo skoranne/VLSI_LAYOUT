@@ -1,6 +1,7 @@
 ! placement_lambda_codec.f90
 ! Quantized rectilinear box + placement-lambda lossless codec (Fortran 2018)
-! - lossless delta/varint byte encoding (entropy-friendly lambda stream)
+! - lossless delta/varint byte encoding (entropy-friendly lambda stream); encoders return out_n = -1
+!   when out is too small, decoders n = -1 on truncated or corrupt input
 ! - quantized rectilinear boxes (int32)
 ! - cell/layer/placement offsets and constant placement enumeration ids
 ! - spatial hash key (Morton-like) for fast context lookup
@@ -59,32 +60,53 @@ contains
     sig = x
   end function placement_signature
 
+  !> Append v (as unsigned) at buf(n+1:).  n < 0 on return: buf is full (sticky).
   pure subroutine push_uvar(v, buf, n)
     integer(int64), intent(in) :: v
     integer(int8), intent(inout) :: buf(:)
     integer(int32), intent(inout) :: n
     integer(int64) :: x
+    if (n < 0) return
     x = v
     do
+       if (n >= size(buf)) then
+          n = -1
+          return
+       end if
        n = n + 1
        if (iand(x, not(127_int64)) == 0_int64) then
-          buf(n) = int(x, int8)
+          buf(n) = to_byte(x)
           exit
        else
-          buf(n) = int(ior(iand(x, 127_int64), 128_int64), int8)
+          buf(n) = to_byte(ior(iand(x, 127_int64), 128_int64))
           x = ishft(x, -7)
        end if
     end do
   end subroutine push_uvar
 
-  pure subroutine pop_uvar(buf, n, v)
+  !> low 8 bits of x; int(x, int8) is undefined for 128..255
+  pure integer(int8) function to_byte(x) result(b)
+    integer(int64), intent(in) :: x
+    integer(int64) :: u
+    u = iand(x, 255_int64)
+    b = int(merge(u - 256_int64, u, u > 127_int64), int8)
+  end function to_byte
+
+  !> Read one varint of buf(1:last) at n+1.  n < 0 on return: truncated or longer than 64 bits (sticky).
+  pure subroutine pop_uvar(buf, last, n, v)
     integer(int8), intent(in) :: buf(:)
+    integer(int32), intent(in) :: last
     integer(int32), intent(inout) :: n
     integer(int64), intent(out) :: v
     integer(int64) :: shift, b
     shift = 0_int64
     v = 0_int64
+    if (n < 0) return
     do
+       if (n >= min(last, size(buf)) .or. shift > 63_int64) then
+          n = -1
+          return
+       end if
        n = n + 1
        b = iand(int(buf(n), int64), 255_int64)
        v = ior(v, ishft(iand(b, 127_int64), int(shift, int32)))
@@ -95,7 +117,7 @@ contains
 
   pure integer(int64) function zigzag_encode(x) result(z)
     integer(int64), intent(in) :: x
-    z = ieor(ishft(x, 1), -ishft(x, 63))
+    z = ieor(shiftl(x, 1), shifta(x, 63))   ! arithmetic shift: 0 or all ones
   end function zigzag_encode
 
   pure integer(int64) function zigzag_decode(z) result(x)
@@ -137,20 +159,25 @@ contains
     integer(int32) :: i, p
     integer(int64) :: nn, px1, py1, px2, py2, v
     p = 0
-    call pop_uvar(inp, p, nn)
+    call pop_uvar(inp, inp_n, p, nn)
+    if (p < 0 .or. nn < 0_int64 .or. nn > size(boxes, kind=int64)) then
+       n = -1                      ! corrupt count, or more records than the caller has room for
+       return
+    end if
     n = int(nn, int32)
     px1 = 0; py1 = 0; px2 = 0; py2 = 0
     do i = 1, n
-       call pop_uvar(inp, p, v); px1 = px1 + zigzag_decode(v)
-       call pop_uvar(inp, p, v); py1 = py1 + zigzag_decode(v)
-       call pop_uvar(inp, p, v); px2 = px2 + zigzag_decode(v)
-       call pop_uvar(inp, p, v); py2 = py2 + zigzag_decode(v)
+       call pop_uvar(inp, inp_n, p, v); px1 = px1 + zigzag_decode(v)
+       call pop_uvar(inp, inp_n, p, v); py1 = py1 + zigzag_decode(v)
+       call pop_uvar(inp, inp_n, p, v); px2 = px2 + zigzag_decode(v)
+       call pop_uvar(inp, inp_n, p, v); py2 = py2 + zigzag_decode(v)
+       if (p < 0) exit
        boxes(i)%x1 = int(px1, int32)
        boxes(i)%y1 = int(py1, int32)
        boxes(i)%x2 = int(px2, int32)
        boxes(i)%y2 = int(py2, int32)
     end do
-    if (p > inp_n) n = -1
+    if (p < 0) n = -1
   end subroutine decode_boxes
 
   pure subroutine encode_placements(pl, n, out, out_n)
@@ -181,16 +208,20 @@ contains
     integer(int32) :: p, i
     integer(int64) :: nn, v, pox, poy
     p = 0; pox = 0; poy = 0
-    call pop_uvar(inp, p, nn)
+    call pop_uvar(inp, inp_n, p, nn)
+    if (p < 0 .or. nn < 0_int64 .or. nn > size(pl, kind=int64)) then
+       n = -1                      ! corrupt count, or more records than the caller has room for
+       return
+    end if
     n = int(nn, int32)
     do i = 1, n
-       call pop_uvar(inp, p, v); pl(i)%cell_id = int(v, int32)
-       call pop_uvar(inp, p, v); pl(i)%layer_id = int(v, int32)
-       call pop_uvar(inp, p, v); pl(i)%place_id = int(v, int32)
-       call pop_uvar(inp, p, v); pox = pox + zigzag_decode(v); pl(i)%ox = pox
-       call pop_uvar(inp, p, v); poy = poy + zigzag_decode(v); pl(i)%oy = poy
+       call pop_uvar(inp, inp_n, p, v); pl(i)%cell_id = int(v, int32)
+       call pop_uvar(inp, inp_n, p, v); pl(i)%layer_id = int(v, int32)
+       call pop_uvar(inp, inp_n, p, v); pl(i)%place_id = int(v, int32)
+       call pop_uvar(inp, inp_n, p, v); pox = pox + zigzag_decode(v); pl(i)%ox = pox
+       call pop_uvar(inp, inp_n, p, v); poy = poy + zigzag_decode(v); pl(i)%oy = poy
     end do
-    if (p > inp_n) n = -1
+    if (p < 0) n = -1
   end subroutine decode_placements
 
 end module placement_lambda_codec

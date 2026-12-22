@@ -46,12 +46,15 @@ module ControlModule
   use TrapMorphModule, only: TrapMorphSetCorner, TrapMorphGetCorner
   use ArrayStmtModule, only: ArrayDeclToHier
   use HierTopoDE9IMModule
+  use DataStructuresModule, only: UnionFind
   use TrapCompactModule, only: TrapColdBytes
   use CompactLayerModule, only: CompactLayer, CompactDecodeBlocks, CompactBytes, K_CL_BLOCK
   use CompactEntropyModule, only: CompactFreeze, CompactThaw, CompactPayloadBytes
   use GeometryModule, only: Box
   use iso_fortran_env, only: int32, int64, real64
+  use BoxTransformModule, only: LatticeTransform, lattice_transform_of, transform_box, scale_box
   implicit none
+  private
   !> Every operand use in the CTR (db:layer key, line), from dag_liveness_scan: the budget
   !> enforcer evicts the expanded layer whose next use is farthest (Belady), never one the
   !> current line reads.
@@ -68,6 +71,9 @@ module ControlModule
      integer, allocatable :: last(:)
   end type DagEffLast
   type(DagEffLast), allocatable, save :: dag_eff(:)
+  !> 'db:layer' indices no longer equal to the source file ('db:*': the whole db), which the
+  !> hierarchical hook must therefore not re-read from disk
+  type(hash_type), save :: hier_dirty
   integer, save :: ctr_run_serial = 0     !> ParseControlFile calls in this process (spill names)
   type(Layer), pointer, save :: hook_collect_layer => null()
   integer, save :: hook_collect_layer_id = -1
@@ -149,6 +155,7 @@ contains
     if( present(hi) ) vhi = int(hi, c_int64_t)
     if( .not. associated(lhs_layer) ) return
     if( d1 <= 0 .or. d2 <= 0 .or. l1 <= 0 .or. l2 <= 0 ) return
+    if( .not. allocated(design_dbs(d1)%fileName) .or. .not. allocated(design_dbs(d2)%fileName) ) return
     fn1 = trim(design_dbs(d1)%fileName); fn2 = trim(design_dbs(d2)%fileName)
     if( len(fn1) == 0 .or. fn1 /= fn2 ) return
     dpos = index(fn1, '.', back=.true.)
@@ -158,6 +165,9 @@ contains
     !> operands must be the geometry of the file: not rewritten by the CTR, no any-angle traps
     write(k1,'(I0,A,I0)') d1, ':', l1; write(k2,'(I0,A,I0)') d2, ':', l2
     call hash_get( dirty, trim(k1), dv, f1 ); call hash_get( dirty, trim(k2), dv, f2 )
+    write(k1,'(I0,A)') d1, ':*'; write(k2,'(I0,A)') d2, ':*'
+    if( .not. f1 ) call hash_get( dirty, trim(k1), dv, f1 )
+    if( .not. f2 ) call hash_get( dirty, trim(k2), dv, f2 )
     if( f1 .or. f2 ) then
        write(*,*) 'INFO: hier_bool_run=1 operand modified since load, flat path: ', trim(op_str)
        return
@@ -171,7 +181,8 @@ contains
     end if
     !> per-run temp file in temp_folder (the input directory may be read-only, and concurrent
     !> runs would collide); removed at exit via TempFileRegister
-    write(out_tmp,'(A,A,I0,A,A)') trim(tmp_dir), 'hierbool_l', line_no, trim(tmp_tag), '.oas'
+    write(out_tmp,'(A,I0,A,A)') 'hierbool_l', line_no, trim(tmp_tag), '.oas'
+    out_tmp = path_join( tmp_dir, trim(out_tmp) )
     call TempFileRegister( trim(out_tmp) )
     c_err = c_null_char
     rc = ldb_hierop_file2_c( trim(fn1)//c_null_char, trim(out_tmp)//c_null_char, trim(op_str)//c_null_char, &
@@ -247,19 +258,26 @@ contains
     end interface
     integer(c_int64_t), allocatable :: ba(:), bb(:)
     integer(c_int64_t) :: na, nb, npoly, i
+    logical :: any_angle
     integer(c_int) :: rc
     if( .not. associated(A) .or. .not. associated(C) ) error stop "POLY_ selector: missing layer"
     na = A%n_used; nb = 0
-    if( associated(B) ) nb = B%n_used
-    if( A%n_traps > 0 .or. ( associated(B) .and. nb > 0 .and. B%n_traps > 0 ) ) then
+    any_angle = A%n_traps > 0
+    if( associated(B) ) then
+       nb = B%n_used
+       any_angle = any_angle .or. B%n_traps > 0     ! also when B has no boxes at all
+    end if
+    if( any_angle ) then
        write(*,'(A,I0,A)') 'ERROR: line ', line_no, ': '//trim(op)//' needs rectilinear (box) layers'
        error stop "POLY_ selector on any-angle layer"
     end if
     allocate( ba(4*max(na,1_c_int64_t)), bb(4*max(nb,1_c_int64_t)) )
+    !$omp parallel do schedule(static) if(na >= 65536)
     do i = 1, na
        ba(4*i-3) = A%layer_boxes(i)%x1; ba(4*i-2) = A%layer_boxes(i)%y1
        ba(4*i-1) = A%layer_boxes(i)%x2; ba(4*i)   = A%layer_boxes(i)%y2
     end do
+    !$omp parallel do schedule(static) if(nb >= 65536)
     do i = 1, nb
        bb(4*i-3) = B%layer_boxes(i)%x1; bb(4*i-2) = B%layer_boxes(i)%y1
        bb(4*i-1) = B%layer_boxes(i)%x2; bb(4*i)   = B%layer_boxes(i)%y2
@@ -322,10 +340,12 @@ contains
        error stop "DIM_ check on any-angle layer"
     end if
     allocate( ba(4*max(na,1_c_int64_t)), bb(4*max(nb,1_c_int64_t)) )
+    !$omp parallel do schedule(static) if(na >= 65536)
     do i = 1, na
        ba(4*i-3) = A%layer_boxes(i)%x1; ba(4*i-2) = A%layer_boxes(i)%y1
        ba(4*i-1) = A%layer_boxes(i)%x2; ba(4*i)   = A%layer_boxes(i)%y2
     end do
+    !$omp parallel do schedule(static) if(nb >= 65536)
     do i = 1, nb
        bb(4*i-3) = B%layer_boxes(i)%x1; bb(4*i-2) = B%layer_boxes(i)%y1
        bb(4*i-1) = B%layer_boxes(i)%x2; bb(4*i)   = B%layer_boxes(i)%y2
@@ -646,33 +666,6 @@ contains
     input_layer = design_dbs(db_index)%layers(layer_index)
 
   end subroutine GetLayerFromDBName
-  !=================================================================
-  ! EvaluateExpression – parses a whole expression and returns a Layer.
-  !=================================================================
-  function EvaluateExpression( expr, design_hash_table, design_dbs, status ) result(res_layer)
-    character(len=*), intent(in) :: expr
-    type(hash_type),   intent(in) :: design_hash_table
-    type(Design), allocatable, intent(in) :: design_dbs(:)
-    integer,            intent(out) :: status
-    type(Layer) :: res_layer
-    integer :: pos, err
-
-    pos = 1
-    err = PARSE_OK
-
-    call skip_spaces( expr, pos )
-    call parse_expr( expr, pos, design_hash_table, design_dbs, &
-         res_layer, err )
-    call skip_spaces( expr, pos )
-    if ( pos <= len_trim(expr) .and. err == PARSE_OK ) err = PARSE_ERR_SYNTAX
-
-    status = err
-    if ( err /= PARSE_OK ) then
-       write(*,*) "Parse error (code=", err, ") near: '", &
-            expr(pos:), "'"
-       error stop "Expression parsing failed"
-    end if
-  end function EvaluateExpression
 
   !> Regression aid: when MAGPARSER_LAYER_DIGEST is set (to anything but 0), print an
   !> order-independent digest of an operation's output layer so that runs (CPU vs GPU,
@@ -1578,7 +1571,6 @@ contains
     type(Design), allocatable, target :: design_dbs(:)
     type(Layer), pointer :: lhs_layer, rhs1_layer, rhs2_layer !> either dont use
     type(hash_type) :: ht, dag_last_use, dag_db_refs, dag_whole_db
-    type(hash_type) :: hier_dirty           !> 'db:layer' indices written by exec run (hier hook guard)
     logical :: hier_applied
     logical :: ins
     character :: operator_char !> single letter only
@@ -2103,10 +2095,12 @@ contains
                !> An output file is normally written by this run: read it only if it
                !> already exists, otherwise start with an empty design (like a memory db).
                inquire( file=trim(fname_tmp), exist=out_exists )
+               !> an OASIS/GDS output is only ever written: reading an old one would mix its layers in
+               if( out_exists ) out_exists = .not. is_stream_layout_name( fname_tmp )
                if( out_exists ) then
                   call LoadDesignFileByExt(design_dbs(db_count), MAX_LAYERS)
                else
-                  write(*,*) 'INFO: output file does not exist yet, starting empty: ', trim(fname_tmp)
+                  write(*,*) 'INFO: output starts empty: ', trim(fname_tmp)
                   allocate( design_dbs(db_count)%layerNames( MAX_LAYERS ) )
                   design_dbs(db_count)%layerNames = ''
                   call hash_create(design_dbs(db_count)%ht, MAX_LAYERS )
@@ -2147,10 +2141,8 @@ contains
                   call LoadDesignFileByExt(design_dbs(db_count), MAX_LAYERS)
                end if
              end block
-             if( len_trim(current_tech) > 0 ) then
-                call ApplyTechAliases( design_dbs(db_count), current_tech )
-                call dag_build_eff( design_dbs(db_count), db_count, K_MAX_DBS )
-             end if
+             if( len_trim(current_tech) > 0 ) call ApplyTechAliases( design_dbs(db_count), current_tech )
+             call dag_build_eff( design_dbs(db_count), db_count, K_MAX_DBS )   !> one layer may have several names
              db_count = db_count + 1
           else if( trim(rest(1:pos-1)) == 'hierdesign' ) then
              rest = adjustl(rest(pos+1:))
@@ -2203,12 +2195,11 @@ contains
                          lib_files=fnames(1:max(0,fnfiles-1)), n_libs=max(0,fnfiles-1))
                  end if
                end block
+               if( fnfiles > 1 ) call MarkHierDirty( db_count, 0 )   !> the hook opens one file, not its libraries
                if( allocated(fnames) ) deallocate(fnames)
              end block
-             if( len_trim(current_tech) > 0 ) then
-                call ApplyTechAliases( design_dbs(db_count), current_tech )
-                call dag_build_eff( design_dbs(db_count), db_count, K_MAX_DBS )
-             end if
+             if( len_trim(current_tech) > 0 ) call ApplyTechAliases( design_dbs(db_count), current_tech )
+             call dag_build_eff( design_dbs(db_count), db_count, K_MAX_DBS )   !> one layer may have several names
              db_count = db_count + 1
           else if( trim(rest(1:pos-1)) == 'celldesign' ) then
              !> decl celldesign d = CELL file.oas : the hierarchy below CELL only, flattened
@@ -2230,7 +2221,9 @@ contains
                design_dbs(db_count)%fileName = trim(fname_tmp)
                call LoadDesignFileByExtHier(design_dbs(db_count), MAX_LAYERS, view_cell=trim(cname))
              end block
+             call MarkHierDirty( db_count, 0 )     !> a cell view: the hook would run on the whole file
              if( len_trim(current_tech) > 0 ) call ApplyTechAliases( design_dbs(db_count), current_tech )
+             call dag_build_eff( design_dbs(db_count), db_count, K_MAX_DBS )
              db_count = db_count + 1
           else if( trim(rest(1:pos-1)) == 'memory' ) then
              rest = adjustl(rest(pos+1:))             
@@ -2830,6 +2823,7 @@ contains
                    lhs_layer => alias_scratch
                    lhs_aliased = .true.
                 end if
+                call ResetResultLayer( lhs_layer )
                 banded_done = .false.
                 aa_any = LayerIsAnyAngle( rhs1_layer ) .or. LayerIsAnyAngle( rhs2_layer )
                 if( aa_any .or. AnyAngleForce() ) then
@@ -2849,11 +2843,6 @@ contains
                       if( abort_on_assert_zero > 0 ) error stop "ERROR: unsupported any-angle operator in self-checking run"
                       call ClearLayer( lhs_layer )
                       banded_done = .true.
-                   end if
-                   if( banded_done .and. operator_char == '^' .and. abort_on_xor > 0 .and. &
-                       ( lhs_layer%n_used > 0 .or. lhs_layer%n_traps > 0 ) ) then
-                      write(*,*) 'ERROR: Aborting RUN since abort_on_xor set > 0, and ^ layer has non-zero shapes.'
-                      error stop
                    end if
                 end if
                 if( .not. banded_done .and. hier_bool_run == 1 .and. index('+*@~!^', operator_char) > 0 ) then
@@ -2891,10 +2880,6 @@ contains
                          call StartMarkTime("BOOSTXOR")
                          call BandedRun( rhs1_layer, rhs2_layer, lhs_layer, K_BAND_XOR, 0_int64 )
                          call StopMarkTime("BOOSTXOR")
-                         if( abort_on_xor > 0 .and. LayerBoxCount( lhs_layer ) > 0 ) then
-                            write(*,*) 'ERROR: Aborting RUN since abort_on_xor set > 0, and ^ layer has non-zero shapes.'
-                            error stop
-                         end if
                       end select
                       banded_done = .true.
                    end if
@@ -2949,10 +2934,6 @@ contains
                    call CalculateBoostOperation( rhs1_layer, rhs2_layer, lhs_layer, K_BOOST_CONTROL_XOR, 0_int64 )
                    call StopMarkTime("BOOSTXOR")                                                      
                    !write(*,'(A,I12,A,I12,A,I12)') '|R1| = ', rhs1_layer%n_used, ' |R2| = ', rhs2_layer%n_used, ' |O1| = ', lhs_layer%n_used
-                   if( abort_on_xor > 0 .and. lhs_layer%n_used > 0 ) then
-                      write(*,*) 'ERROR: Aborting RUN since abort_on_xor set > 0, and ^ layer has non-zero shapes.'
-                      error stop
-                   end if
                 case('%')
                    !> reserved, never implemented: it used to leave the LHS unchanged silently
                    write(*,'(A,I0,A)') 'ERROR: line ', line_number-1, ': operator % is not implemented'
@@ -3017,6 +2998,7 @@ contains
                         alias_scratch%fileName = alias_real%fileName
                         lhs_layer => alias_scratch
                      end if
+                     if( .not. op_keeps_lhs( primary_operator ) ) call ResetResultLayer( lhs_layer )
                      call StartMarkTime(primary_operator)
                      banded_done = .false.
                      aa_any = .false.
@@ -3326,11 +3308,6 @@ contains
                         !> The grid/frame path (CalculateXOR/CalculateFrameFunction2) can be
                         !> expensive or unstable on large/unhealed inputs.
                         call CalculateBoostOperation( rhs1_layer, rhs2_layer, lhs_layer, K_BOOST_CONTROL_XOR, 0_int64 )
-                        !> same contract as the `^` operator
-                        if( abort_on_xor > 0 .and. lhs_layer%n_used > 0 ) then
-                           write(*,*) 'ERROR: Aborting RUN since abort_on_xor set > 0, and XOR layer has non-zero shapes.'
-                           error stop
-                        end if
                      case ('INTERACT')
                         call CalculateTopologicalSelect(rhs1_layer, rhs2_layer, lhs_layer, K_TOPO_INTERACT)
                      case ('NOT_INTERACT')
@@ -3407,9 +3384,14 @@ contains
                         call CopyLayer( lhs_layer, rhs1_layer )
                         call MergeHealLayer( lhs_layer )
                      case ('GRID')
-                        !> d1:poly GRID nothing 10 10
-                        !write(*,*) 'Found PRIMARY_OPERATOR = GRID'
-                        call CreateGRID( rhs1_layer, lhs_layer, 10, 10, 10 ) !> the last argument is OVERLAP
+                        !> d1:poly GRID nothing [rows [cols]] (default 10 10): the extent cut into abutting tiles
+                        if( .not. is_nothing_ref( rhs2_source_name ) ) &
+                             error stop "GRID must use nothing as second layer"
+                        if( run_nargs < 1 ) rvar(1) = 10.0_real64
+                        if( run_nargs < 2 ) rvar(2) = rvar(1)
+                        if( any( rvar(1:2) < 1.0_real64 .or. rvar(1:2) > 32768.0_real64 .or. rvar(1:2) /= aint(rvar(1:2)) ) ) &
+                             call ctr_syntax_error( line_number-1, 'exec run: GRID needs whole numbers 1..32768' )
+                        call CreateGrid( rhs1_layer, lhs_layer, int(rvar(1)), int(rvar(2)), 0 )
                      case ('GROW') !> lhs = rhs GROW nothing EAST NORTH WEST SOUTH (all positive)
                         if( .not. is_nothing_ref( rhs2_source_name ) ) &
                              error stop "GROW must use nothing as second layer"
@@ -3448,16 +3430,11 @@ contains
                         if( .not. is_nothing_ref( rhs2_source_name ) ) &
                              error stop "MOVE must use nothing as second layer"
                         block
-                          integer(kind=K_COORDINATE_KIND) :: dx, dy
-                          integer(kind=int64) :: bi
-                          dx = nint(rvar(1)*used_precision, kind=K_COORDINATE_KIND)
-                          dy = nint(rvar(2)*used_precision, kind=K_COORDINATE_KIND)
-                          call ClearLayer(lhs_layer)
-                          do bi=1, rhs1_layer%n_used
-                             call push_box(Box(rhs1_layer%layer_boxes(bi)%x1+dx, rhs1_layer%layer_boxes(bi)%y1+dy, &
-                                               rhs1_layer%layer_boxes(bi)%x2+dx, rhs1_layer%layer_boxes(bi)%y2+dy), lhs_layer)
-                          end do
-                          lhs_layer%layerState = rhs1_layer%layerState
+                          call TransformBoxLayer( rhs1_layer, lhs_layer, line_number-1, map=lattice_transform_of( &
+                               dx=nint(rvar(1)*used_precision, int64), dy=nint(rvar(2)*used_precision, int64) ) )
+                          !> boxes stay disjoint and self-overlaps stay visible; order and tree are not kept
+                          lhs_layer%layerState = iand( rhs1_layer%layerState, LAYER_STATE_HEAL )
+                          lhs_layer%overlap_merged = rhs1_layer%overlap_merged
                         end block
                      case ('SCALE', 'SCALED')
                         !> d1:poly SCALE nothing fx [fy] (origin scale; default fy=fx)
@@ -3465,101 +3442,36 @@ contains
                              error stop "SCALE must use nothing as second layer"
                         block
                           real(kind=real64) :: sx, sy
-                          integer(kind=int64) :: bi
-                          integer(kind=K_COORDINATE_KIND) :: x1,y1,x2,y2,nx1,ny1,nx2,ny2
                           sx = rvar(1); sy = sx
-                          if (abs(rvar(2)) > 1.0d-30) sy = rvar(2)
-                          call ClearLayer(lhs_layer)
-                          do bi=1,rhs1_layer%n_used
-                             x1=rhs1_layer%layer_boxes(bi)%x1; y1=rhs1_layer%layer_boxes(bi)%y1
-                             x2=rhs1_layer%layer_boxes(bi)%x2; y2=rhs1_layer%layer_boxes(bi)%y2
-                             nx1=nint(real(x1,real64)*sx, kind=K_COORDINATE_KIND)
-                             ny1=nint(real(y1,real64)*sy, kind=K_COORDINATE_KIND)
-                             nx2=nint(real(x2,real64)*sx, kind=K_COORDINATE_KIND)
-                             ny2=nint(real(y2,real64)*sy, kind=K_COORDINATE_KIND)
-                             if (nx1>nx2) then; x1=nx1; nx1=nx2; nx2=x1; end if
-                             if (ny1>ny2) then; y1=ny1; ny1=ny2; ny2=y1; end if
-                             call push_box(Box(nx1,ny1,nx2,ny2), lhs_layer)
-                          end do
-                          lhs_layer%layerState = LAYER_STATE_NONE
+                          if( run_nargs >= 2 ) sy = rvar(2)
+                          if( sx == 0.0_real64 .or. sy == 0.0_real64 ) &
+                               call ctr_syntax_error( line_number-1, 'exec run: SCALE factor must not be 0' )
+                          call TransformBoxLayer( rhs1_layer, lhs_layer, line_number-1, scale=[sx, sy] )
                         end block
                      case ('ROTATE', 'ROTATED')
                         !> d1:poly ROTATE nothing angle_deg (0/90/180/270 around origin)
                         if( .not. is_nothing_ref( rhs2_source_name ) ) &
                              error stop "ROTATE must use nothing as second layer"
                         block
-                          integer :: ang, k
-                          integer(kind=int64) :: bi
-                          integer(kind=K_COORDINATE_KIND) :: x1,y1,x2,y2, rx1,ry1,rx2,ry2, t
-                          ang = modulo(nint(rvar(1)), 360)
-                          k = modulo(ang/90, 4)
-                          call ClearLayer(lhs_layer)
-                          do bi=1,rhs1_layer%n_used
-                             x1=rhs1_layer%layer_boxes(bi)%x1; y1=rhs1_layer%layer_boxes(bi)%y1
-                             x2=rhs1_layer%layer_boxes(bi)%x2; y2=rhs1_layer%layer_boxes(bi)%y2
-                             select case(k)
-                             case(0); rx1=x1; ry1=y1; rx2=x2; ry2=y2
-                             case(1); rx1=-y2; ry1=x1; rx2=-y1; ry2=x2  ! 90
-                             case(2); rx1=-x2; ry1=-y2; rx2=-x1; ry2=-y1 ! 180
-                             case default; rx1=y1; ry1=-x2; rx2=y2; ry2=-x1 ! 270
-                             end select
-                             if (rx1>rx2) then; t=rx1; rx1=rx2; rx2=t; end if
-                             if (ry1>ry2) then; t=ry1; ry1=ry2; ry2=t; end if
-                             call push_box(Box(rx1,ry1,rx2,ry2), lhs_layer)
-                          end do
-                          lhs_layer%layerState = LAYER_STATE_NONE
+                          call TransformBoxLayer( rhs1_layer, lhs_layer, line_number-1, &
+                               map=lattice_transform_of( quarter_turns=quarter_turns_of( rvar(1), line_number-1 ) ) )
                         end block
                      case ('MIRROR', 'MIRRORED')
                         !> d1:poly MIRROR nothing axis(0=X,1=Y)
                         if( .not. is_nothing_ref( rhs2_source_name ) ) &
                              error stop "MIRROR must use nothing as second layer"
                         block
-                          integer :: axis
-                          integer(kind=int64) :: bi
-                          integer(kind=K_COORDINATE_KIND) :: x1,y1,x2,y2, rx1,ry1,rx2,ry2, t
-                          axis = nint(rvar(1))
-                          call ClearLayer(lhs_layer)
-                          do bi=1,rhs1_layer%n_used
-                             x1=rhs1_layer%layer_boxes(bi)%x1; y1=rhs1_layer%layer_boxes(bi)%y1
-                             x2=rhs1_layer%layer_boxes(bi)%x2; y2=rhs1_layer%layer_boxes(bi)%y2
-                             if (axis == 0) then; rx1=x1; rx2=x2; ry1=-y2; ry2=-y1
-                             else; rx1=-x2; rx2=-x1; ry1=y1; ry2=y2; end if
-                             if (rx1>rx2) then; t=rx1; rx1=rx2; rx2=t; end if
-                             if (ry1>ry2) then; t=ry1; ry1=ry2; ry2=t; end if
-                             call push_box(Box(rx1,ry1,rx2,ry2), lhs_layer)
-                          end do
-                          lhs_layer%layerState = LAYER_STATE_NONE
+                          call TransformBoxLayer( rhs1_layer, lhs_layer, line_number-1, map=lattice_transform_of( &
+                               mirror_x=nint(rvar(1)) /= 0, mirror_y=nint(rvar(1)) == 0 ) )
                         end block
                      case ('TRANSFORM', 'TRANSFORMED')
                         !> d1:poly TRANSFORM nothing dx dy rot90 mirrorX  (D4 ⋉ Z^2 group element)
                         if( .not. is_nothing_ref( rhs2_source_name ) ) &
                              error stop "TRANSFORM must use nothing as second layer"
                         block
-                          integer(kind=K_COORDINATE_KIND) :: dx,dy
-                          integer :: rot, mx, k
-                          integer(kind=int64) :: bi
-                          integer(kind=K_COORDINATE_KIND) :: x1,y1,x2,y2, rx1,ry1,rx2,ry2, t
-                          dx=nint(rvar(1)*used_precision, kind=K_COORDINATE_KIND)
-                          dy=nint(rvar(2)*used_precision, kind=K_COORDINATE_KIND)
-                          rot=modulo(nint(rvar(3))/90,4); mx=nint(rvar(4))
-                          call ClearLayer(lhs_layer)
-                          do bi=1,rhs1_layer%n_used
-                             x1=rhs1_layer%layer_boxes(bi)%x1; y1=rhs1_layer%layer_boxes(bi)%y1
-                             x2=rhs1_layer%layer_boxes(bi)%x2; y2=rhs1_layer%layer_boxes(bi)%y2
-                             if (mx /= 0) then; t=x1; x1=-x2; x2=-t; end if
-                             k=rot
-                             select case(k)
-                             case(0); rx1=x1; ry1=y1; rx2=x2; ry2=y2
-                             case(1); rx1=-y2; ry1=x1; rx2=-y1; ry2=x2
-                             case(2); rx1=-x2; ry1=-y2; rx2=-x1; ry2=-y1
-                             case default; rx1=y1; ry1=-x2; rx2=y2; ry2=-x1
-                             end select
-                             rx1=rx1+dx; rx2=rx2+dx; ry1=ry1+dy; ry2=ry2+dy
-                             if (rx1>rx2) then; t=rx1; rx1=rx2; rx2=t; end if
-                             if (ry1>ry2) then; t=ry1; ry1=ry2; ry2=t; end if
-                             call push_box(Box(rx1,ry1,rx2,ry2), lhs_layer)
-                          end do
-                          lhs_layer%layerState = LAYER_STATE_NONE
+                          call TransformBoxLayer( rhs1_layer, lhs_layer, line_number-1, map=lattice_transform_of( &
+                               quarter_turns=quarter_turns_of( rvar(3), line_number-1 ), mirror_x=nint(rvar(4)) /= 0, &
+                               dx=nint(rvar(1)*used_precision, int64), dy=nint(rvar(2)*used_precision, int64) ) )
                         end block
                      case ('EXTENTS','EXTENT_PER_OBJECT')
                         !> d1:poly EXTENTS nothing  (per-object bbox; boxes are already AABBs => per-box extent)
@@ -3571,7 +3483,8 @@ contains
                           do bi=1, rhs1_layer%n_used
                              call push_box(rhs1_layer%layer_boxes(bi), lhs_layer)
                           end do
-                          lhs_layer%layerState = rhs1_layer%layerState
+                          lhs_layer%layerState = iand( rhs1_layer%layerState, LAYER_STATE_HEAL )
+                          lhs_layer%overlap_merged = rhs1_layer%overlap_merged
                         end block
                      case ('WORMHOLE')
                         write(*,*) 'Found PRIMARY_OPERATOR = WORMHOLE'
@@ -3599,9 +3512,16 @@ contains
                   end if
                 end block
              end if
+             !> the same contract for ^ and XOR on every path (flat, banded, any-angle, hierarchical)
+             if( abort_on_xor > 0 .and. ( trim(run_op) == '^' .or. trim(run_op) == 'XOR' ) ) then
+                if( LayerBoxCount( lhs_layer ) > 0 .or. lhs_layer%n_traps > 0 ) then
+                   write(*,*) 'ERROR: Aborting RUN since abort_on_xor set > 0, and ', trim(run_op), &
+                        ' layer has non-zero shapes.'
+                   error stop
+                end if
+             end if
              if( lhs_aliased ) then
-                if( trim(run_op) == 'ASSERT_ZERO' .or. trim(run_op) == 'ASSERT_THIN' .or. &
-                    trim(run_op) == 'WORMHOLE' ) then
+                if( op_keeps_lhs( run_op ) ) then
                    call ClearLayer( alias_scratch )      !> checks do not write their LHS
                 else
                    call LayerMoveInto( alias_real, alias_scratch )
@@ -3612,10 +3532,7 @@ contains
              if( lhs_db_index > 0 .and. lhs_layer_index > 0 ) then
                 !> this layer no longer equals its source file (hierarchical hook guard)
                 block
-                  character(len=32) :: dkey
-                  logical :: dins
-                  write(dkey,'(I0,A,I0)') lhs_db_index, ':', lhs_layer_index
-                  call hash_put( hier_dirty, trim(dkey), 1, dins )
+                  call MarkHierDirty( lhs_db_index, lhs_layer_index )
                 end block
              end if
              if( associated( lhs_layer ) ) call PrintLayerDigest( lhs_layer, &
@@ -3686,6 +3603,7 @@ contains
                call hash_get( design_dbs(lhs_db_index)%ht, del_tok(colon_pos+1:), lhs_layer_index, ins )
                if( ins .and. lhs_layer_index >= 1 .and. lhs_layer_index <= size(design_dbs(lhs_db_index)%layers) ) then
                   call ClearLayer( design_dbs(lhs_db_index)%layers(lhs_layer_index) )
+                  call MarkHierDirty( lhs_db_index, lhs_layer_index )
                else
                   write(*,*) 'INFO: DELETE layer not found: ', del_tok, ' line: ', line_number-1
                end if
@@ -3758,6 +3676,7 @@ contains
        status = 1; msg = 'layer '//trim(spec)//' was skipped at load (raise max_layers)'; return
     end if
     L => dbs(idb)%layers(il)
+    call RestoreIfSpilled( L )      !> flushed to disk: read it back, it is not empty
   end subroutine ResolveLayerSpec
 
   !> db:layer of an existing db; the layer is created (empty) when the db has no such layer
@@ -3789,6 +3708,7 @@ contains
             allocate( dbs(idb)%layers(il)%fileName, source = trim(dbs(idb)%designName)//'_MTL_'//trim(spec(p+1:)) )
     end if
     L => dbs(idb)%layers(il)
+    call MarkHierDirty( idb, il )   !> resolved to be written
   end subroutine ResolveOrCreateLayer
 
   !> exec shapes L <geometry> | widthcheck A limit [M] | spacecheck A limit [M] |
@@ -3843,11 +3763,15 @@ contains
        kind = 0
        if( cmd == 'spacecheck' ) kind = 1
        if( cmd == 'sepcheck' ) kind = 2
-       k = 2
+       k = merge( 3, 2, kind == 2 )
+       !> create the marker layer first: it may reallocate the layer array under A and B
+       if( len_trim(t(k+1)) > 0 ) then
+          call ResolveOrCreateLayer( t(k+1), ht, dbs, M, status, msg )
+          if( status /= 0 ) error stop 'exec check: marker layer'
+       end if
        call ResolveLayerSpec( t(1), ht, dbs, A, status, msg )
        if( status == 0 .and. kind == 2 ) then
           call ResolveLayerSpec( t(2), ht, dbs, B, status, msg )
-          k = 3
        end if
        if( status /= 0 .or. .not. associated(A) ) then
           write(*,'(A,A,A,A,A,I0)') 'ERROR: exec ', cmd, ': ', msg, ' line ', lineno
@@ -3855,10 +3779,6 @@ contains
        end if
        read(t(k), *, iostat=ios) lim
        if( ios /= 0 ) error stop 'exec check: limit (um) expected'
-       if( len_trim(t(k+1)) > 0 ) then
-          call ResolveOrCreateLayer( t(k+1), ht, dbs, M, status, msg )
-          if( status /= 0 ) error stop 'exec check: marker layer'
-       end if
        if( associated(M) ) then
           if( associated(B) ) then
              call PicCheckLayers( kind, A, B, lim * prec, M, cmd//' '//trim(t(1))//' '//trim(t(2)), nviol, dmin, status )
@@ -4413,7 +4333,7 @@ contains
                       write(*,'(A,A,A,I0,A)') 'WARNING: no layer/datatype for ', lname, ', using ', lno, '/0'
                    end if
                    call OasisPropAddLayer( w, L, lname, lno, dt, status, msg )
-                   if( dbs(idb)%design_direction /= DESIGN_DIRECTION_INPUT ) call ClearLayer( L )  !> free memory as soon as written
+                   if( dbs(idb)%design_direction == DESIGN_DIRECTION_OUTPUT ) call ClearLayer( L )  !> free memory as soon as written
                    if( status /= 0 ) exit
                 end do
                 if( status == 0 .and. nmap_entries > 0 .and. nmapped /= nmap_entries ) then
@@ -5191,6 +5111,8 @@ contains
                 read(rest, *, iostat=ios) t1
                 if( len_trim(t1) > 0 .and. index(t1, ':') == 0 ) call hash_put( whole_db, trim(t1), 1, ins )
              end if
+          case ('tech')
+             has_tech = .true.                     !> `exec tech` adds aliases as `var tech` does
           case ('antenna')
              !> the layers are named by GDS number in key=value form: record db:layer for each
              call dag_record_refs_in_str( AntennaRefsString( rest ), line_no, last_use, db_refs )
@@ -5277,278 +5199,6 @@ contains
   !---------------------------------------------------------------
   ! Skip blanks – tiny utility used everywhere.
   !---------------------------------------------------------------
-  pure subroutine skip_spaces( str, i )
-    character(len=*), intent(in) :: str
-    integer,          intent(inout) :: i
-    do while ( i <= len_trim(str) .and. str(i:i) == ' ' )
-       i = i + 1
-    end do
-  end subroutine skip_spaces
-
-  !---------------------------------------------------------------
-  ! parse_expr  →  term { (+|-) term }
-  !---------------------------------------------------------------
-  subroutine parse_expr( str, i, dhash, dbs, result, err )
-    character(len=*), intent(in)    :: str
-    integer,          intent(inout) :: i
-    type(hash_type),  intent(in)    :: dhash
-    type(Design), allocatable, intent(in) :: dbs(:)
-    type(Layer),      intent(out)   :: result
-    integer,          intent(inout) :: err
-
-    type(Layer) :: left, right
-    character(len=1) :: op
-
-    call parse_term( str, i, dhash, dbs, left, err )
-    if ( err /= PARSE_OK ) return
-
-    call skip_spaces( str, i )
-    do while ( i <= len_trim(str) .and. ( str(i:i) == '+' .or. &
-         str(i:i) == '-' ) )
-       op = str(i:i)
-       i = i + 1
-       call skip_spaces( str, i )
-       call parse_term( str, i, dhash, dbs, right, err )
-       if ( err /= PARSE_OK ) return
-
-       select case (op)
-       case ('+')
-          call CalculateOR ( left, right, left )
-       case ('-')
-          call CalculateOR( left, right, left )
-       end select
-       call skip_spaces( str, i )
-    end do
-    result = left
-  end subroutine parse_expr
-
-  !---------------------------------------------------------------
-  ! parse_term  →  factor { (*|%) factor }
-  !---------------------------------------------------------------
-  subroutine parse_term( str, i, dhash, dbs, result, err )
-    character(len=*), intent(in)    :: str
-    integer,          intent(inout) :: i
-    type(hash_type),  intent(in)    :: dhash
-    type(Design), allocatable, intent(in) :: dbs(:)
-    type(Layer),      intent(out)   :: result
-    integer,          intent(inout) :: err
-
-    type(Layer) :: left, right
-    character(len=1) :: op
-
-    call parse_factor( str, i, dhash, dbs, left, err )
-    if ( err /= PARSE_OK ) return
-
-    call skip_spaces( str, i )
-    do while ( i <= len_trim(str) .and. ( str(i:i) == '*' .or. &
-         str(i:i) == '%' ) )
-       op = str(i:i)
-       i = i + 1
-       call skip_spaces( str, i )
-       call parse_factor( str, i, dhash, dbs, right, err )
-       if ( err /= PARSE_OK ) return
-
-       select case (op)
-       case ('*')
-          call CalculateAND ( left, right, left )
-       case ('%')
-          call CalculateAND  ( left, right, left )
-       end select
-       call skip_spaces( str, i )
-    end do
-    result = left
-  end subroutine parse_term
-
-  !---------------------------------------------------------------
-  ! parse_factor → primary { ^ primary }
-  !---------------------------------------------------------------
-  subroutine parse_factor( str, i, dhash, dbs, result, err )
-    character(len=*), intent(in)    :: str
-    integer,          intent(inout) :: i
-    type(hash_type),  intent(in)    :: dhash
-    type(Design), allocatable, intent(in) :: dbs(:)
-    type(Layer),      intent(out)   :: result
-    integer,          intent(inout) :: err
-
-    type(Layer) :: left, right
-
-    call parse_primary( str, i, dhash, dbs, left, err )
-    if ( err /= PARSE_OK ) return
-
-    call skip_spaces( str, i )
-    do while ( i <= len_trim(str) .and. str(i:i) == '^' )
-       i = i + 1
-       call skip_spaces( str, i )
-       call parse_primary( str, i, dhash, dbs, right, err )
-       if ( err /= PARSE_OK ) return
-       call CalculateAND( left, right, left )
-       call skip_spaces( str, i )
-    end do
-    result = left
-  end subroutine parse_factor
-
-  !---------------------------------------------------------------
-  ! parse_primary → layer_ref | number | '(' expr ')'
-  !---------------------------------------------------------------
-  subroutine parse_primary( str, i, dhash, dbs, result, err )
-    character(len=*), intent(in)    :: str
-    integer,          intent(inout) :: i
-    type(hash_type),  intent(in)    :: dhash
-    type(Design), allocatable, intent(in) :: dbs(:)
-    type(Layer),      intent(out)   :: result
-    integer,          intent(inout) :: err
-
-    character(len=:), allocatable :: token
-    integer :: db_index, layer_index
-    logical :: present
-
-    call skip_spaces( str, i )
-    if ( i > len_trim(str) ) then
-       err = PARSE_ERR_SYNTAX
-       return
-    end if
-
-    select case ( str(i:i) )
-    case ( '(' )
-       i = i + 1
-       call parse_expr( str, i, dhash, dbs, result, err )
-       if ( err /= PARSE_OK ) return
-       call skip_spaces( str, i )
-       if ( i > len_trim(str) .or. str(i:i) /= ')' ) then
-          err = PARSE_ERR_SYNTAX
-          return
-       end if
-       i = i + 1
-
-    case default
-       ! Try to see if we have a design:layer reference.
-       call extract_until( str, i, ':', token )
-       if ( token /= '' .and. i <= len_trim(str) .and. str(i:i) == ':' ) then
-          ! We really have a layer reference.
-          i = i + 1          ! skip the ':'
-          call extract_word( str, i, token )   ! token now holds the layer name
-
-          ! ---- look up the design ----
-          call hash_get( dhash, token, db_index, present )
-          if ( .not. present ) then
-             err = PARSE_ERR_UNKNOWN
-             return
-          end if
-
-          ! ---- look up the layer inside that design ----
-          call hash_get( dbs(db_index)%ht, token, layer_index, present )
-          if ( .not. present ) then
-             err = PARSE_ERR_UNKNOWN
-             return
-          end if
-
-          result = dbs(db_index)%layers(layer_index)
-       else
-          ! No ':' → must be a numeric constant.
-          call extract_number( str, i, token )
-          if ( token == '' ) then
-             err = PARSE_ERR_SYNTAX
-             return
-          end if
-          ! For the moment we treat a constant as a *dummy* layer.
-          ! You can replace this by a proper conversion routine that
-          ! creates a Layer from a real value.
-          !result%dummy = int(token)   ! <-- placeholder
-       end if
-    end select
-  end subroutine parse_primary
-  !---------------------------------------------------------------
-  ! extract_until – returns characters from i up to (but not
-  !                 including) the delimiter.  i is left pointing
-  !                 at the delimiter (or at the end of the string).
-  !---------------------------------------------------------------
-  pure subroutine extract_until( str, i, delim, token )
-    character(len=*), intent(in)  :: str
-    integer,          intent(inout):: i
-    character(len=1), intent(in)   :: delim
-    character(len=:), allocatable, intent(out) :: token
-
-    integer :: start, finish
-
-    start = i
-    do while ( i <= len_trim(str) .and. str(i:i) /= delim )
-       i = i + 1
-    end do
-    finish = i - 1
-    if ( finish < start ) then
-       token = ''
-    else
-       token = str(start:finish)
-    end if
-  end subroutine extract_until
-
-  !---------------------------------------------------------------
-  ! extract_word – reads a sequence of non‑blank characters.
-  !---------------------------------------------------------------
-  pure subroutine extract_word( str, i, token )
-    character(len=*), intent(in)  :: str
-    integer,          intent(inout):: i
-    character(len=:), allocatable, intent(out) :: token
-
-    integer :: start
-
-    call skip_spaces( str, i )
-    start = i
-    do while ( i <= len_trim(str) .and. str(i:i) > ' ' )
-       i = i + 1
-    end do
-    token = str(start:i-1)
-  end subroutine extract_word
-
-  !---------------------------------------------------------------
-  ! extract_number – reads a Fortran‑compatible real literal.
-  !---------------------------------------------------------------
-  pure subroutine extract_number( str, i, token )
-    character(len=*), intent(in)  :: str
-    integer,          intent(inout):: i
-    character(len=:), allocatable, intent(out) :: token
-
-    integer :: start
-    logical :: dot_seen, exp_seen, sign_seen
-
-    call skip_spaces( str, i )
-    start = i
-    dot_seen = .false.
-    exp_seen = .false.
-    sign_seen = .false.
-
-    do while ( i <= len_trim(str) )
-       select case ( str(i:i) )
-       case ( '0':'9' )
-          i = i + 1
-       case ( '.' )
-          if ( dot_seen ) exit
-          dot_seen = .true.
-          i = i + 1
-       case ( 'e','E','d','D' )
-          if ( exp_seen ) exit
-          exp_seen = .true.
-          i = i + 1
-          if ( i <= len_trim(str) .and. &
-               ( str(i:i) == '+' .or. str(i:i) == '-' ) ) i = i + 1
-       case default
-          exit
-       end select
-    end do
-    token = str(start:i-1)
-  end subroutine extract_number
-  subroutine shrink_to_fit(str)
-    character(len=:), allocatable, intent(inout) :: str
-    character(len=:), allocatable               :: tmp
-    integer                                     :: n
-
-    n   = len_trim(str)                 ! number of non‑blank characters
-    allocate(character(len=n) :: tmp)   ! temporary of the right size
-    tmp = str(:n)                       ! copy the trimmed part
-    deallocate(str)                     ! free the old 256‑char block
-    allocate(character(len=n) :: str)   ! allocate the right‑sized block
-    str = tmp
-  end subroutine shrink_to_fit
 
   pure function to_upper_f(s) result(r)
     character(len=*), intent(in) :: s
@@ -5829,6 +5479,14 @@ contains
        nmin = 1; nmax = 1
     case( 'GRID' )
        nmin = 0; nmax = 2
+    case( 'MOVE', 'MOVED', 'TRANSLATE' )
+       nmin = 2; nmax = 2                          !> dx dy (user units)
+    case( 'SCALE', 'SCALED' )
+       nmin = 1; nmax = 2                          !> fx [fy]
+    case( 'ROTATE', 'ROTATED', 'MIRROR', 'MIRRORED' )
+       nmin = 1; nmax = 1                          !> degrees (multiple of 90) | axis (0 = x, 1 = y)
+    case( 'TRANSFORM', 'TRANSFORMED' )
+       nmin = 4; nmax = 4                          !> dx dy degrees mirror_x
     case( 'WORMHOLE' )
        nmin = 0; nmax = size(args)
     case( 'DIM_WIDTH', 'DIM_SPACE', 'DIM_ENCLOSURE' )
@@ -5873,6 +5531,7 @@ contains
   subroutine RestoreIfSpilled( L )
     type(Layer), intent(inout) :: L
     integer :: n
+    logical :: have_file
     if( .not. L%on_disk ) return
     if( .not. allocated( L%fileName ) ) error stop "RestoreIfSpilled: layer has no backing file"
     n = len_trim( L%fileName )
@@ -5883,12 +5542,94 @@ contains
           error stop "flushed OASIS layer used as an operand"
        end if
     end if
+    inquire( file=L%fileName, exist=have_file )
+    if( .not. have_file ) then
+       write(*,'(3A)') 'ERROR: layer was flushed into the file of its design and cannot be read back: ', trim(L%fileName), &
+            '; use it before the flush'
+       error stop "flushed layer used as an operand"
+    end if
     call RestoreSnapToLayer( L, L%fileName )
     L%on_disk = .false.
   end subroutine RestoreIfSpilled
 
   !> The layer is about to receive a new value: a spill file of the old value is stale.
   !> Only memory-db spill files (this run's temporaries) are deleted, never output files.
+  logical function is_stream_layout_name( fn )
+    character(len=*), intent(in) :: fn
+    character(len=:), allocatable :: ext
+    ext = lower_f( trim( fn(index(fn, '.', back=.true.)+1:) ) )
+    is_stream_layout_name = ext == 'oas' .or. ext == 'oasis' .or. ext == 'gds' .or. ext == 'gdsii'
+  end function is_stream_layout_name
+
+  integer function quarter_turns_of( degrees, line_no ) result(k)
+    real(real64), intent(in) :: degrees
+    integer, intent(in) :: line_no
+    k = nint( degrees / 90.0_real64 )
+    if( degrees /= 90.0_real64 * k ) call ctr_syntax_error( line_no, &
+         'exec run: box layers rotate by multiples of 90 degrees only' )
+  end function quarter_turns_of
+
+  !> Checks (and the unimplemented WORMHOLE) do not write their LHS.
+  pure logical function op_keeps_lhs( op )
+    character(len=*), intent(in) :: op
+    op_keeps_lhs = trim(op) == 'ASSERT_ZERO' .or. trim(op) == 'ASSERT_THIN' .or. trim(op) == 'WORMHOLE'
+  end function op_keeps_lhs
+
+  !> A result layer starts empty and stateless: boxes, trapezoids, R-tree, PNUM, properties and
+  !> state bits of an earlier `exec run` with the same name must not leak into the new result.
+  subroutine ResetResultLayer( L )
+    type(Layer), intent(inout) :: L
+    call ClearLayer( L )
+    L%layerState = LAYER_STATE_NONE
+  end subroutine ResetResultLayer
+
+  !> Layer il of db idb (il = 0: all of them) is not what its source file holds.
+  subroutine MarkHierDirty( idb, il )
+    integer, intent(in) :: idb, il
+    character(len=32) :: key
+    logical :: ins
+    if( il > 0 ) then
+       write(key,'(I0,A,I0)') idb, ':', il
+    else
+       write(key,'(I0,A)') idb, ':*'
+    end if
+    call hash_put( hier_dirty, trim(key), 1, ins )
+  end subroutine MarkHierDirty
+
+  !> dst = map(src), box by box. Boxes that collapse are dropped; leaving the coordinate range
+  !> is an error, never a wrapped or clamped result.
+  subroutine TransformBoxLayer( src, dst, line_no, map, scale )
+    type(Layer), intent(in)    :: src
+    type(Layer), intent(inout) :: dst
+    integer, intent(in)        :: line_no
+    type(LatticeTransform), intent(in), optional :: map
+    real(real64), intent(in), optional :: scale(2)
+    integer(int64) :: i, k, nbad
+    logical :: ok
+    call ResetResultLayer( dst )
+    if( src%n_used == 0 ) return
+    allocate( dst%layer_boxes(src%n_used) )
+    nbad = 0
+    !$omp parallel do if(src%n_used >= 65536) private(i, ok) reduction(+:nbad)
+    do i = 1, src%n_used
+       if( present(scale) ) then
+          call scale_box( scale(1), scale(2), src%layer_boxes(i), dst%layer_boxes(i), ok )
+       else
+          call transform_box( map, src%layer_boxes(i), dst%layer_boxes(i), ok )
+       end if
+       nbad = nbad + merge( 0_int64, 1_int64, ok )
+    end do
+    if( nbad > 0 ) call ctr_syntax_error( line_no, 'transformed boxes leave the int32 coordinate range' )
+    k = 0
+    do i = 1, src%n_used
+       if( dst%layer_boxes(i)%x2 <= dst%layer_boxes(i)%x1 .or. dst%layer_boxes(i)%y2 <= dst%layer_boxes(i)%y1 ) cycle
+       k = k + 1
+       if( k /= i ) dst%layer_boxes(k) = dst%layer_boxes(i)
+    end do
+    dst%n_used = k
+    dst%n_alloc = src%n_used
+  end subroutine TransformBoxLayer
+
   subroutine ForgetSpill( D, L )
     type(Design), intent(in) :: D
     type(Layer), intent(inout) :: L
@@ -5910,6 +5651,7 @@ contains
     n_dag_uses = 0
     if( allocated( dag_eff ) ) deallocate( dag_eff )
     call BandResetState()     !> band_override and the heal-once cache (band_exec.f90)
+    call TrapMorphSetCorner( 2, 64 )
     call AnyAngleResetState() !> anyangle_on, cached AA env toggles, sweep arenas (anyangle_ops.f90)
   end subroutine ResetInterpreterState
 

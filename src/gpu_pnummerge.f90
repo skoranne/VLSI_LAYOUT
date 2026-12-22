@@ -15,6 +15,7 @@ module GPUMergeModule
   implicit none
 #include "omp_requires.inc"
 
+  private
   public :: PerformMergeGPU, FindSingletonsGPU
 
 contains

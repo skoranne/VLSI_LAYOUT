@@ -96,7 +96,8 @@ contains
     character(len=*), intent(in) :: inpath, outpath
     integer, intent(out) :: nlow, status
     integer :: iu, ou, ios, n, k, ntmp, cur_mode, cur_nseg, ndb, i, ncell
-    character(len=4096) :: line
+    integer, parameter :: LINELEN = 65536      !> never truncated silently: a longer line is an error
+    character(len=LINELEN) :: line
     character(len=TOKLEN), allocatable :: tok(:)
     character(len=TOKLEN) :: dbname(256), dbfile(256), cellkey(256)
     logical :: have_mem, any_region, have_tmp
@@ -109,6 +110,10 @@ contains
     do
        read(iu, '(A)', iostat=ios) line
        if (ios /= 0) exit
+       if (line(LINELEN:LINELEN) /= ' ') then
+          write(*, '(A,I0,A)') 'ERROR: CTR line longer than ', LINELEN - 1, ' characters'
+          close(iu); status = 1; return
+       end if
        call split_tokens(line, tok, n)
        if (is_region_stmt(tok, n)) then
           any_region = .true.; exit
@@ -126,6 +131,10 @@ contains
     do
        read(iu, '(A)', iostat=ios) line
        if (ios /= 0) exit
+       if (line(LINELEN:LINELEN) /= ' ') then
+          write(*, '(A,I0,A)') 'ERROR: CTR line longer than ', LINELEN - 1, ' characters'
+          close(iu); status = 1; return
+       end if
        call split_tokens(line, tok, n)
        if (n >= 4) then
           ! remember design files (for CELL) and the memory db `region`
@@ -231,7 +240,7 @@ contains
       integer, intent(in) :: m
       integer, intent(out) :: st
       character(len=TOKLEN) :: target, cur, nxt, dst, cdb, lay, key
-      character(len=4096) :: buf
+      character(len=LINELEN) :: buf
       integer :: j, q, p, last_op, mode_set, nseg_set, ios2
       st = 0
       target = 'region:'//trim(t(2))

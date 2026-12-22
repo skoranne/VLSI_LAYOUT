@@ -464,6 +464,7 @@ module HDFDataModule
   use GeometryModule
   use iso_fortran_env, only: int32
   implicit none
+  private
   public :: saveToHDF, loadFromHDF, LoadJuliaHDF5, LoadPolygonOffsetsHDF5
 contains
   subroutine saveToHDF(filename, boxes)

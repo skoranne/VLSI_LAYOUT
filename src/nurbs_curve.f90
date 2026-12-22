@@ -291,7 +291,7 @@ contains
           disc = bv*bv - 4.0_real64*a*c
           if (disc >= 0.0_real64) then
              s = sqrt(disc)
-             t1 = (-bv - s) / (2.0_real64*a); t2 = (-bv + s) / (2.0_real64*a)
+             call quadratic_roots(a, bv, c, s, t1, t2)
              if (t1 > 1.0e-12_real64 .and. t1 < 1.0_real64 - 1.0e-12_real64) then
                 nroots = nroots + 1; roots(nroots) = t1
              end if
@@ -402,7 +402,7 @@ contains
        else
           disc = max(0.0_real64, Bv*Bv - 4.0_real64*A*C)
           s = sqrt(disc)
-          r1 = (-Bv - s) / (2.0_real64*A); r2 = (-Bv + s) / (2.0_real64*A)
+          call quadratic_roots(A, Bv, C, s, r1, r2)
           if (r1 >= -1.0e-9_real64 .and. r1 <= 1.0_real64 + 1.0e-9_real64) then
              t = max(0.0_real64, min(1.0_real64, r1))
           else
@@ -752,4 +752,20 @@ contains
     spans(2)%cx(1:2) = [57.0_real64, 59.0_real64]; spans(2)%cy(1:2) = [65.0_real64, 87.0_real64]
   end subroutine nurbs_json_curve1_hole
 
+
+  !> Roots of a t^2 + b t + c with s = sqrt(b^2 - 4 a c), a /= 0: t1 = (-b-s)/2a, t2 = (-b+s)/2a,
+  !> without the cancellation of the textbook formula when |b| ~ s.
+  pure subroutine quadratic_roots(a, b, c, s, t1, t2)
+    real(real64), intent(in)  :: a, b, c, s
+    real(real64), intent(out) :: t1, t2
+    real(real64) :: q
+    q = -0.5_real64 * (b + sign(s, b))
+    if (q == 0.0_real64) then
+       t1 = 0.0_real64; t2 = 0.0_real64
+    else if (b >= 0.0_real64) then
+       t1 = q / a; t2 = c / q
+    else
+       t1 = c / q; t2 = q / a
+    end if
+  end subroutine quadratic_roots
 end module NurbsCurveModule

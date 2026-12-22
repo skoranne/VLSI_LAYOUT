@@ -173,7 +173,9 @@ contains
        buffers(i)%n_used = 0
     end do
 
-    if( numB == 0 .or. .not. allocated(input_layer_B%tree%tree_nodes) ) then
+    if( numB > 0 .and. .not. allocated(input_layer_B%tree%tree_nodes) ) &
+         error stop "topological select: operand B has no R-tree"
+    if( numB == 0 ) then
        ! B empty: everything in A is OUTSIDE/NOT_INTERACT/NOT_INSIDE/NOT_TOUCH/NOT_CUT
        !$omp parallel do private(i,tid,select_it)
        do i=1,numA
@@ -457,7 +459,9 @@ contains
        end block
     end if
 
-    if( numB == 0 .or. .not. allocated(input_layer_B%tree%tree_nodes) ) then
+    if( numB > 0 .and. .not. allocated(input_layer_B%tree%tree_nodes) ) &
+         error stop "topological select: operand B has no R-tree"
+    if( numB == 0 ) then
        !> purely_*/coinc_* are written per edge: they must be private (were shared -> data race).
        !$omp parallel do private(i,e,tid,abox,ex1,ey1,ex2,ey2,ebox,select_it, &
        !$omp   purely_inside,purely_outside,coinc_in,coinc_out)

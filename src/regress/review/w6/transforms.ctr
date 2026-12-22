@@ -1,0 +1,43 @@
+program transforms
+var temp_folder tmp
+var execution flat
+var abort_on_assert_zero 2
+decl design d = w6.gds
+decl memory m = nothing
+exec init m:nothing
+# MOVE keeps no stale R-tree: a selector must see the moved boxes
+exec run m:mv = d:L4_D0 MOVE nothing 10 -2.5
+exec run m:mk = d:L6_D0 MOVE nothing 10 -2.5
+exec run m:sel = m:mv INTERACT m:mk
+exec run m:x0 = m:sel ^ m:mv
+exec run m:nothing = m:x0 ASSERT_ZERO nothing
+exec run m:bk = m:mv MOVE nothing -10 2.5
+exec run m:x1 = m:bk ^ d:L4_D0
+exec run m:nothing = m:x1 ASSERT_ZERO nothing
+exec run m:cp = d:L4_D0 EXTENTS nothing
+exec run m:s2 = d:L6_D0 INSIDE m:cp
+exec run m:x2 = m:s2 ^ d:L6_D0
+exec run m:nothing = m:x2 ASSERT_ZERO nothing
+# group relations of D4: r^4 = 1, m^2 = 1, r^2 = mx my, TRANSFORM = translate . rotate . mirror
+exec run m:r1 = d:L4_D0 ROTATE nothing 90
+exec run m:r2 = m:r1 ROTATE nothing 90
+exec run m:r4 = m:r2 ROTATE nothing 180
+exec run m:x3 = m:r4 ^ d:L4_D0
+exec run m:nothing = m:x3 ASSERT_ZERO nothing
+exec run m:mx = d:L4_D0 MIRROR nothing 0
+exec run m:my = m:mx MIRROR nothing 1
+exec run m:x4 = m:my ^ m:r2
+exec run m:nothing = m:x4 ASSERT_ZERO nothing
+exec run m:t1 = d:L4_D0 TRANSFORM nothing 1 2 90 1
+exec run m:t2 = d:L4_D0 MIRROR nothing 1
+exec run m:t3 = m:t2 ROTATE nothing 90
+exec run m:t4 = m:t3 MOVE nothing 1 2
+exec run m:x5 = m:t1 ^ m:t4
+exec run m:nothing = m:x5 ASSERT_ZERO nothing
+exec run m:sc = d:L4_D0 SCALE nothing 2 3
+exec run m:sd = m:sc SCALE nothing 0.5 0.33333333333333
+exec run m:x6 = m:sd ^ d:L4_D0
+exec run m:nothing = m:x6 ASSERT_ZERO nothing
+exec bbox m:r1
+exec bbox m:t1
+end

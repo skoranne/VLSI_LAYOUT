@@ -3,8 +3,9 @@
 ! Purpose : General purpose utilities for file, system etc
 module Utilities
   use iso_fortran_env, only: int64
-  implicit none  
-  public:: PrintFileUnitInformation, sort_int64, bsearch_int64
+  implicit none
+  private
+  public :: PrintFileUnitInformation, sort_int64, bsearch_int64
 contains
   subroutine PrintFileUnitInformation( iunit )
     integer :: iunit

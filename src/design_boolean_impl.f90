@@ -76,17 +76,15 @@ contains
       integer(kind=int64) :: k
       allocate( merged( nTot ), stat=alloc_status )
       if( alloc_status /= 0 ) error stop "ALLOCATION FAILED in CalculateOR"
+      !$omp parallel do schedule(static) if(nA >= 65536)
       do k = 1, nA
          merged(k) = input_layer_A%layer_boxes(k)
       end do
+      !$omp parallel do schedule(static) if(nB >= 65536)
       do k = 1, nB
          merged(nA + k) = input_layer_B%layer_boxes(k)
       end do
-      call LayerDeviceRelease( output_layer )
-      if( allocated( output_layer%tree%tree_nodes ) ) deallocate( output_layer%tree%tree_nodes )
-      if( allocated( output_layer%pnumtable%arr ) ) deallocate( output_layer%pnumtable%arr )
-      output_layer%tree%root_index = 0
-      output_layer%device_resident = .false.
+      call ClearLayer( output_layer )
       call move_alloc( from=merged, to=output_layer%layer_boxes )
     end block
     output_layer%n_used = nTot

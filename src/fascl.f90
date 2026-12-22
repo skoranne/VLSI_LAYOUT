@@ -33,6 +33,7 @@
 module FASCLModule
   use iso_fortran_env, only: int8, int32, int64, real64
   use, intrinsic :: iso_c_binding, only: c_int64_t, c_int32_t
+  use GeometryModule, only: Box
   use DesignModule
   use PNumMergeModule
   use PropertyTableModule

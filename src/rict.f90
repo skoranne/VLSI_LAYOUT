@@ -916,6 +916,7 @@ contains
       integer(int32), intent(inout) :: v(:)
       integer(int32), allocatable :: tmpv(:)
       integer :: n, width, i0, i1, i2, a, b, c
+      logical :: take_a
       n = size(v)
       allocate(tmpv(n))
       width = 1
@@ -925,7 +926,14 @@ contains
             i1 = min(i0 + width, n + 1); i2 = min(i0 + 2*width, n + 1)
             a = i0; b = i1; c = i0
             do while (c < i2)
-               if (a < i1 .and. (b >= i2 .or. .not. plt(pxi(M, M%tb(v(b))), pyi(M, M%tb(v(b))), pxi(M, M%tb(v(a))), pyi(M, M%tb(v(a)))))) then
+               if (a >= i1) then               ! nested: .and./.or. may evaluate v(b) past the end
+                  take_a = .false.
+               else if (b >= i2) then
+                  take_a = .true.
+               else
+                  take_a = .not. plt(pxi(M, M%tb(v(b))), pyi(M, M%tb(v(b))), pxi(M, M%tb(v(a))), pyi(M, M%tb(v(a))))
+               end if
+               if (take_a) then
                   tmpv(c) = v(a); a = a + 1
                else
                   tmpv(c) = v(b); b = b + 1

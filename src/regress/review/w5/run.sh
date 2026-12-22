@@ -45,7 +45,7 @@ if [ -x "$MP" ]; then
         rss=$(echo "$out" | awk '/MAXRSS_KB/{print $2}')
         ok=0
         echo "$out" | grep -q "terminate called\|Aborted\|signal 6\|Segmentation" && ok=1
-        [ $rc -ge 124 ] && ok=1                       # timeout / signal
+        { [ $rc -ge 124 ] && [ $rc -ne 128 ]; } && ok=1   # timeout, signal; 128 = ifx `error stop "message"`
         [ -n "$rss" ] && [ "$rss" -lt 2000000 ] || ok=1
         if [ "$b" != deep_ok ]; then echo "$out" | grep -q "OASIS parse error" || ok=1; fi
         res $ok "magparser_bomb_$b (rc=$rc rss=${rss:-?}KB)"

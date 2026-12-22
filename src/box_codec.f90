@@ -79,6 +79,8 @@ module CompressionChunkManagerModule
    use iso_fortran_env, only : int32, int64, real64
    !use snappy_mod, only: Box, compress_box_array, decompress_box_array
    implicit none
+   private
+   public :: Chunk, CompressedChunks, compress, decompress, compress_to_chunks, decompress_from_chunks
 
    ! ---------------------------------------------------------
    ! Hardware/R-Tree Tuning Constants
@@ -198,8 +200,10 @@ module BoxCodecModule
   use CommonModule
   use GeometryModule
   use SnappyCompressionModule
+  use, intrinsic :: iso_c_binding, only: c_int
   use iso_fortran_env, only: int8, int16, int32, int64
   implicit none
+  integer(int64), parameter :: K_MAX_REF_INDEX = int(huge(0_int16), int64)   !> largest dictionary reference
   private
   public ::  BoxCodec, CompressBoxesUsingCodec, DecompressBoxesUsingCodec
   public :: CompressedChunk, CompressedStream
@@ -856,7 +860,7 @@ contains
        w_idx = codec_get_w_index_c(codec_state, w)
        if (w_idx /= codec_state%current_w_index .or. codec_state%num_w == 0) then
           infobyte = ibset(infobyte, 0)
-          if (w_idx <= 0) then
+          if (w_idx <= 0 .or. w_idx > K_MAX_REF_INDEX) then      !> not addressable by an int16 reference
              infobyte = ibset(infobyte, 1)
              call codec_add_w_c(codec_state, w, w_idx)
           end if
@@ -868,7 +872,7 @@ contains
           h_idx = codec_get_h_index_c(codec_state, h)
           if (h_idx /= codec_state%current_h_index .or. codec_state%num_h == 0) then
              infobyte = ibset(infobyte, 2)
-             if (h_idx <= 0) then
+             if (h_idx <= 0 .or. h_idx > K_MAX_REF_INDEX) then
                 infobyte = ibset(infobyte, 3)
                 call codec_add_h_c(codec_state, h, h_idx)
              end if
