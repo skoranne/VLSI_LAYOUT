@@ -273,8 +273,7 @@ int32_t oas_nets_mark_critical_cmd(const char* cmd, const char* oas_path) { LDB_
     return (int32_t)(after - before);
  LDB_API_CATCH(-1) }
 
-int32_t oas_nets_shape_boxes(const char* path, const char* net_name, int64_t* out4, int32_t maxn) { LDB_API_TRY
-    if (!path || !*path || !net_name || !*net_name) return 0;
+static int32_t shape_boxes_impl(const char* path, const std::unordered_set<std::string>& want, int64_t* out4, int32_t maxn) {
     LdbFile* f = nullptr; ldb_file_t* h = nullptr;
     char eb[512] = {0};
     ldb_open_opts_t o; memset(&o, 0, sizeof o); o.flags = LDB_OPEN_PROPERTY;
@@ -286,7 +285,6 @@ int32_t oas_nets_shape_boxes(const char* path, const char* net_name, int64_t* ou
     for (auto& c : f->cells) if (c.name == top) { topc = &c; break; }
     if (!topc && !f->cells.empty()) topc = &f->cells.back();
     if (!topc) { ldb_close(h); return 0; }
-    const std::string want = net_name;
     int32_t total = 0;
     auto emit = [&](int64_t x1,int64_t y1,int64_t x2,int64_t y2) {
         if (out4 && total < maxn) { out4[4*total+0]=x1; out4[4*total+1]=y1; out4[4*total+2]=x2; out4[4*total+3]=y2; }
@@ -308,7 +306,7 @@ int32_t oas_nets_shape_boxes(const char* path, const char* net_name, int64_t* ou
     };
     for (auto& pr : topc->properties) {
         if (pr.name != dos::P_NET) continue;
-        if (pr.values.empty() || pr.values[0] != want) continue;
+        if (pr.values.empty() || !want.count(pr.values[0])) continue;
         if (pr.elem_kind == 0) {
             size_t hi = pr.elem_hi ? pr.elem_hi : (pr.elem_lo + 1);
             for (size_t i = pr.elem_lo; i < hi && i < topc->boxes.size(); ++i) emit_box(i);
@@ -324,6 +322,21 @@ int32_t oas_nets_shape_boxes(const char* path, const char* net_name, int64_t* ou
     }
     ldb_close(h);
     return total;
+}
+
+int32_t oas_nets_shape_boxes(const char* path, const char* net_name, int64_t* out4, int32_t maxn) { LDB_API_TRY
+    if (!path || !*path || !net_name || !*net_name) return 0;
+    std::unordered_set<std::string> want; want.insert(net_name);
+    return shape_boxes_impl(path, want, out4, maxn);
+ LDB_API_CATCH(-1) }
+
+int32_t oas_nets_shape_boxes_mask(const char* path, const int32_t* sel_mask, int32_t nmask, int64_t* out4, int32_t maxn) { LDB_API_TRY
+    if (!path || !*path || !sel_mask || nmask <= 0) return 0;
+    std::unordered_set<std::string> want;
+    const int32_t n = (int32_t)std::min<size_t>((size_t)nmask, G.nets.size());
+    for (int32_t i = 0; i < n; ++i) if (sel_mask[i]) want.insert(G.nets[i].name);
+    if (want.empty()) return 0;
+    return shape_boxes_impl(path, want, out4, maxn);
  LDB_API_CATCH(-1) }
 
 } // extern "C"

@@ -249,6 +249,13 @@ module DrawUsingOpenGL
        integer(c_int64_t), intent(out) :: out4(*)
        integer(c_int32_t), value :: maxn
      end function oas_nets_shape_boxes
+     integer(c_int32_t) function oas_nets_shape_boxes_mask(path, sel_mask, nmask, out4, maxn) bind(C, name="oas_nets_shape_boxes_mask")
+       import :: c_char, c_int32_t, c_int64_t
+       character(kind=c_char), intent(in) :: path(*)
+       integer(c_int32_t), intent(in) :: sel_mask(*)
+       integer(c_int32_t), value :: nmask, maxn
+       integer(c_int64_t), intent(out) :: out4(*)
+     end function oas_nets_shape_boxes_mask
   end interface
 
 
@@ -1018,11 +1025,11 @@ contains
   end function NetVisibleByFilter
 
   subroutine RebuildNetHighlight()
-    integer :: i, nsel, cap, total
+    integer :: i, nsel
     integer(c_int32_t) :: got
-    integer(c_int64_t), allocatable :: tmp(:,:)
+    integer(c_int32_t), allocatable :: mask(:)
+    integer(c_int64_t) :: dummy(4,1)
     character(kind=c_char, len=1024) :: cpath
-    character(kind=c_char, len=512) :: cname
     if (.not. net_hl_dirty) return
     net_hl_dirty = .false.
     n_net_hl = 0
@@ -1032,29 +1039,26 @@ contains
        if (net_sel(i)) nsel = nsel + 1
     end do
     if (nsel == 0) return
-    cpath = trim(net_file) // c_null_char
-    cap = 65536
-    if (allocated(net_hl_box)) deallocate(net_hl_box)
-    allocate(net_hl_box(4, cap))
-    total = 0
+    allocate(mask(n_nets))
+    mask = 0_c_int32_t
     do i = 1, n_nets
-       if (.not. net_sel(i)) cycle
-       cname = trim(net_name(i)) // c_null_char
-       got = oas_nets_shape_boxes(cpath, cname, net_hl_box(1, min(total+1,cap)), int(max(0, cap-total), c_int32_t))
-       if (got < 0) cycle
-       if (got > cap - total) then
-          do while (cap < total + int(got))
-             cap = cap * 2
-          end do
-          allocate(tmp(4, cap))
-          if (total > 0) tmp(:,1:total) = net_hl_box(:,1:total)
-          call move_alloc(tmp, net_hl_box)
-          got = oas_nets_shape_boxes(cpath, cname, net_hl_box(1, total+1), int(cap-total, c_int32_t))
-          if (got < 0) cycle
-       end if
-       total = total + min(int(got), cap-total)
+       if (net_sel(i)) mask(i) = 1_c_int32_t
     end do
-    n_net_hl = total
+    cpath = trim(net_file) // c_null_char
+    got = oas_nets_shape_boxes_mask(cpath, mask, int(n_nets, c_int32_t), dummy, 0_c_int32_t)
+    if (got <= 0) then
+       if (got < 0) write(*,'(A)') 'NETS: highlight query failed'
+       return
+    end if
+    if (allocated(net_hl_box)) deallocate(net_hl_box)
+    allocate(net_hl_box(4, got))
+    got = oas_nets_shape_boxes_mask(cpath, mask, int(n_nets, c_int32_t), net_hl_box, got)
+    if (got < 0) then
+       n_net_hl = 0
+       write(*,'(A)') 'NETS: highlight query failed'
+       return
+    end if
+    n_net_hl = int(got)
     write(*,'(A,I0,A,I0,A)') 'NETS: highlighted ', n_net_hl, ' shape(s) from ', nsel, ' selected net(s)'
   end subroutine RebuildNetHighlight
 
@@ -2020,6 +2024,20 @@ contains
              case (4); nets_show_special = cmd_a(2) > 0.5_c_double
              case (5); nets_show_critical_only = cmd_a(2) > 0.5_c_double
              end select
+             ! Also toggle highlight selection for small categories (clock/power/ground/special).
+             ! Signal is excluded: bulk-selecting all signals is expensive and not useful.
+             if (nint(cmd_a(1)) >= 1 .and. nint(cmd_a(1)) <= 4) then
+                li = nint(cmd_a(1))
+                do j = 1, n_nets
+                   select case (li)
+                   case (1); if (iand(net_flags(j),2) /= 0)  net_sel(j) = cmd_a(2) > 0.5_c_double
+                   case (2); if (iand(net_flags(j),4) /= 0)  net_sel(j) = cmd_a(2) > 0.5_c_double
+                   case (3); if (iand(net_flags(j),8) /= 0)  net_sel(j) = cmd_a(2) > 0.5_c_double
+                   case (4); if (iand(net_flags(j),1) /= 0)  net_sel(j) = cmd_a(2) > 0.5_c_double
+                   end select
+                end do
+                net_hl_dirty = .true.
+             end if
              call PublishNets()
           case (21)  ! net select: a1=index(0-based), a2=select
              li = nint(cmd_a(1)) + 1

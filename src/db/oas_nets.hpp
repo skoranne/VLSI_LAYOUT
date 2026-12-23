@@ -29,4 +29,7 @@ int32_t oas_nets_mark_critical_cmd(const char* cmd, const char* oas_path);
 // Collect bounding boxes of top-cell shapes whose DEF_NET property names this net.
 // out4 receives x1,y1,x2,y2 per box (file dbu). Returns total match count (may exceed maxn).
 int32_t oas_nets_shape_boxes(const char* path, const char* net_name, int64_t* out4, int32_t maxn);
+// Like shape_boxes but matches any net whose index is selected in sel_mask[i]!=0 (length nmask,
+// same order as oas_nets_open). Opens the file once.
+int32_t oas_nets_shape_boxes_mask(const char* path, const int32_t* sel_mask, int32_t nmask, int64_t* out4, int32_t maxn);
 }
