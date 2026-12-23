@@ -233,6 +233,18 @@ families), variant sharing and determinism. Environment switches:
 - `HB_MIN_PROF=1`: per-cell plan timings on stderr. `HB_MIN_NO_INLINE=1`: keep once-referenced
   variant cells. `HB_MIN_CTX_CHUNK=n`: foreign boxes matched at a time (default 1M; the plan does
   not depend on it). `HIERBOOL_THREADS=n`. `HIERBOOL_FILE_CACHE=0`: reopen the input per operation.
+- `HIERBOOL_KEEP_MB=n`: the largest loaded model (default 1024) MAGPARSER keeps for the hierarchical
+  operations instead of parsing the file again; 0: never.
+- `HIERBOOL_FLAT_GAIN=x`: a Boolean called from MAGPARSER runs flat below x flat boxes per box the plan
+  would handle (default 3; 0: never), from 500,000 flat boxes on.
+- `HIERBOOL_FLAT_PASS=n`: the largest flat operand size (boxes, default 48,000,000; 0 or
+  `HIERBOOL_FORCE`: never) for which a selector, predicate or check called from MAGPARSER is
+  evaluated in one flat pass (`src/db/hier_flat.cpp`) instead of by a plan; also only when the
+  flat size is below ten times what the plan would visit. `HIERBOOL_DAG_CACHE_MB` (1024),
+  `HIERBOOL_PLAN_CACHE_MB` (2048, once for plans and once for flat layers): memory for what is kept
+  between operations; 0 keeps nothing.
+- `make -C src/db test_hier_flat && src/db/test_hier_flat [seed]`: the tiled and parallel kernels
+  against their sequential forms, and the flat pass and kept plans against fresh plans.
 - Mutations (tests must fail): `HB_TOPO_MUTATE=1|2|4` drop the A conflicts, the B conflicts, one
   level of the B view; `HB_DIM_MUTATE=1|2` SPACE halo dmax-1 / none.
 

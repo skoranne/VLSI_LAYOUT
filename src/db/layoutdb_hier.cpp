@@ -256,6 +256,7 @@ namespace {
 struct HierStats {
     std::map<std::pair<int,int>, int> lidx;
     std::vector<double> root_own, flat;                       // per layer: boxes in the tops / in the flat design
+    std::vector<double> stored, elems;                        // per layer: boxes as stored (each cell once) / boxes the plan may promote
     struct RP { double weight; std::vector<float> cov; std::vector<double> sub; };
     std::vector<RP> rp;                                       // placements of the tops over geometry
 };
@@ -339,6 +340,17 @@ bool ldb_note_hier_stats(LdbFile* f, bool* geometry_flat){
     std::vector<int> tops;
     for(auto& t : ldb_default_tops(f)){ auto it = id.find(t); if(it != id.end()){ visit(it->second, 0); tops.push_back(it->second); } }
     S->root_own.assign(nl, 0.0); S->flat.assign(nl, 0.0);
+    S->stored.assign(nl, 0.0); S->elems.assign(nl, 0.0);
+    for(size_t c=0;c<nc;++c){
+        if(state[c] != 2) continue;                           // not below a top
+        for(size_t l=0;l<nl;++l) S->stored[l] += own[c][l];
+        for(size_t k=0;k<cid[c].size();++k){
+            const int ch = cid[c][k]; if(ch < 0 || state[ch] != 2 || below[ch] == 0) continue;
+            const LdbTransform& tr = f->cells[c].instances[k].tr;
+            const double n = (double)std::max<int64_t>(1, tr.cols) * (double)std::max<int64_t>(1, tr.rows);
+            for(size_t l=0;l<nl;++l) if(sub[ch][l] > 0) S->elems[l] += (0.9 + 0.1 * n) * std::min(sub[ch][l], 32.0);
+        }
+    }
     struct Ref { int top; size_t k; };
     std::vector<Ref> refs;
     if(geometry_flat){            // as ldb_geometry_is_flat: nothing drawn below the placements of the tops
@@ -447,6 +459,28 @@ int ldb_hier_stats_decide(const std::string& path, int la, int da, int lb, int d
             for(auto& kv : S->lidx){ if(kv.second == ps.first){ l = kv.first.first; d = kv.first.second; } if(kv.second == ps.second){ l2 = kv.first.first; d2 = kv.first.second; } }
             snprintf(b, sizeof b, "the top cell's own %d/%d boxes lie over %.0f of the %.0f boxes of %d/%d in the cells below (%.0f%%), its evaluation is the flat one: flat path",
                      l, d, v, below, l2, d2, below > 0 ? 100 * v / below : 100.0);
+            why = b; return 1;
+        }
+    }
+    // 3: a Boolean of layers that are hardly shared.  The caller holds both layers flat and compact
+    //    and wants the result flat, so the plan pays only when it handles far fewer boxes than the
+    //    banded flat operation.  It handles every stored box once, and for every placement the boxes
+    //    in conflict with foreign geometry: of a small cell (a standard cell) that is most of them,
+    //    of a large one its rim, hence at most 32 per placement here;
+    //    the elements of a regular array share their variants and count a tenth.  Counting a placement as one
+    //    box made li1 look shared seven times where the plan was no faster than flat.  Below about
+    //    three flat boxes per handled one the flat operations won on every layer pair measured
+    //    (docs/hierarchical/README.md).  One limit for all four operations: each path has a one-time
+    //    cost per layer (healing it / indexing and planning it), and a limit per operation made a
+    //    deck pay both.  HIERBOOL_FLAT_GAIN sets the limit, 0: never.  Under 500,000 boxes the flat
+    //    OR and XOR are one serial Boost sweep (design_impl.f90), slower than the plan.
+    if(op_class >= 0 && op_class <= 3){
+        const char* e = std::getenv("HIERBOOL_FLAT_GAIN");
+        const double gain = e ? std::atof(e) : 3.0;
+        auto at = [&](const std::vector<double>& v, int k){ return k < 0 ? 0.0 : v[(size_t)k]; };
+        const double visit = at(S->stored, A) + at(S->stored, B) + at(S->elems, A) + (B == A ? 0.0 : at(S->elems, B));
+        if(total >= 500000 && total < gain * visit){
+            snprintf(b, sizeof b, "%.0f flat operand boxes against %.0f stored or promoted ones, too little shared: flat path", total, visit);
             why = b; return 1;
         }
     }

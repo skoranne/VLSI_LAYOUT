@@ -8,7 +8,9 @@
 #   3. KLayout ground truth for both: flat KLayout op vs flattened hierarchical output, XOR empty
 #   4. MAGPARSER `var hier_bool_run 1` CTR path (single-character and text operators, and a
 #      90K-box result above the compaction threshold), ASSERT_ZERO against the flat op
-#   5. optional: $HIERBOOL_EXTRA="file.oas A B top" (e.g. FFT16Complex16.oas 68/20 67/20 FFT16Complex16)
+#   5. the choice of the path: a Boolean of hardly shared layers runs flat, the same cell placed
+#      more often and a large array run hierarchically, all with the same region as the forced other path
+#   6. optional: $HIERBOOL_EXTRA="file.oas A B top" (e.g. FFT16Complex16.oas 68/20 67/20 FFT16Complex16)
 # Usage: run_hierbool_regression.sh [MAGPARSER.exe] [workdir]   exit 0 = pass
 set -u
 HERE=$(cd "$(dirname "$0")" && pwd)
@@ -20,6 +22,7 @@ mkdir -p "$WD"; cd "$WD" || exit 2
 fail=0
 "$DB/test_hier_min" 300 7 > min.log 2>&1 && tail -1 min.log || { echo "FAIL test_hier_min"; tail -5 min.log; fail=1; }
 if HB_TOPO_MUTATE=2 "$DB/test_hier_min" 60 7 > mut.log 2>&1; then echo "FAIL mutation HB_TOPO_MUTATE=2 (no B conflicts) not caught"; fail=1; else echo "mutation HB_TOPO_MUTATE=2 caught: $(tail -1 mut.log)"; fi
+"$DB/test_hier_flat" 7 > flat.log 2>&1 && tail -1 flat.log || { echo "FAIL test_hier_flat"; tail -5 flat.log; fail=1; }
 "$DB/test_hier_engine" 300 7 > engine.log 2>&1 && tail -1 engine.log || { echo "FAIL test_hier_engine"; tail -5 engine.log; fail=1; }
 "$KL" -b -r "$HERE/mk_hier_case.py" -rd out="$WD/hcase.oas" || exit 2
 "$KL" -b -r "$HERE/mk_hier_big.py" -rd out="$WD/hbig.oas" || exit 2
@@ -93,6 +96,22 @@ CTR
   echo "MAGPARSER hier path applied $n/7, ASSERT_ZERO failures $nf (expected 1: the h:big nonempty probe)"
   [ "$n" = 7 ] || { echo "FAIL hier path not taken"; fail=1; }
   [ "$nf" = 1 ] || { echo "FAIL hier vs flat mismatch"; grep -B2 'ASSERT_ZERO fail' mp.log | head; fail=1; }
+fi
+if [ -x "$EXE" ]; then
+  "$KL" -b -r "$HERE/mk_hier_route.py" -rd out="$WD" || exit 2
+  for n in x2 x9 array; do
+    { echo "program hierroute"; echo "var temp_folder $WD/tmp/"; echo "var abort_on_assert_zero 1"; echo "var trs_enable 0"
+      echo "decl hierdesign d = $WD/hroute_$n.oas"; echo "decl memory f = nothing"; echo "decl memory h = nothing"
+      for v in 1 0; do echo "var hier_bool_run $v"; [ $v = 1 ] && l=h || l=f
+        echo "exec run $l:and = d:1:0 * d:2:0"; echo "exec run $l:or = d:1:0 + d:2:0"; echo "exec run $l:xor = d:1:0 ^ d:2:0"; echo "exec run $l:not = d:1:0 @ d:2:0"; done
+      for o in and or xor not; do echo "exec run f:d$o = f:$o ^ h:$o"; echo "exec run f:nothing = f:d$o ASSERT_ZERO f:nothing"; done
+      echo "exec run f:nothing = h:and ASSERT_ZERO f:nothing"; echo end; } > hr$n.ctr
+    "$EXE" hr$n.ctr 64 > hr$n.log 2> hr$n.err || { echo "FAIL route CTR $n rc=$?"; tail -5 hr$n.log hr$n.err; fail=1; }
+    a=$(grep -c 'hierarchical boolean applied' hr$n.log); b=$(grep -c 'hierarchical boolean fallback (rc= *3 )' hr$n.log); z=$(grep -c 'ASSERT_ZERO fail' hr$n.log)
+    echo "route $n: hierarchical $a, flat $b, ASSERT_ZERO failures $z (expected 1: the nonempty probe)"
+    [ $n = x2 ] && want="0 4 1" || want="4 0 1"
+    [ "$a $b $z" = "$want" ] || { echo "FAIL route $n: got $a $b $z, want $want"; fail=1; }
+  done
 fi
 if [ -n "${HIERBOOL_EXTRA:-}" ]; then
   set -- $HIERBOOL_EXTRA; check "$1" "$2" "$3" "$4" AND OR NOT XOR
