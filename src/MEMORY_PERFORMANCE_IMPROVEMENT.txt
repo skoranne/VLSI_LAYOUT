@@ -1,0 +1,88 @@
+MEMORY_PERFORMANCE_IMPROVEMENT.txt
+==================================
+
+Subject: scanline_fracture / Boost-GTL incidence-mark sweep memory (4 events per box)
+Code:    src/polygon_fracture.f90 (scanline_fracture, good_scanline_fracture,
+         heal_boxes, generate_trackers, update_active_edges)
+Date:    2026-05-23 (A/B test branch ab-sweep-bo-test, test_ab_sweep_bo.f90)
+
+Issue (found during A/B: incidence-mark scanline vs Cairo BO rectangular)
+-------------------------------------------------------------------------
+MAGPARSER's scanline_fracture uses the Boost.Polygon GTL property-map /
+incidence-mark model:
+
+  - generate_trackers() emits 4 XYTracker vertex events per input box
+    (+1 bbox frame emits 4 more).  Each event carries (X, Y, polygonNumber/+/-1).
+  - scanline_fracture() sorts the full event array (quicksort/insertion),
+    then sweeps in X, applying lap_delta (+/-1) into an active-Y skiplist.
+  - Two region banks (prev/curr ActiveRegion) hold the current/previous
+    covered Y-interval set; output box bank holds fractured boxes.
+
+Memory model (per box, algorithmic minimum)
+-------------------------------------------
+  Events:             4 events/box
+  XYTracker (current): X (int64) + Y (int64) + polygonNumber (int32) = 20 B
+                       + padding/alignment => typically 24 B/event in array storage
+                       => 96 B/box for events alone (24 B * 4).
+  A packed event:     x int64 + y int64 + delta int8 (or 2-bit) = 17 B -> 24 B aligned
+                      or x int64 + y int32 + delta int8 packed = 13 B (not aligned)
+                      or delta folded into sign bit of a y-index: 16 B/event => 64 B/box.
+  Active Y skiplist:  1 node per distinct active Y (arena-allocated, MAX_SKIP_LEVEL=24,
+                      forward pointers + y_val + lap_change; ~ (24*8 + 8 + 8) B worst
+                      case per node in current layout) but only for ACTIVE edges, not all.
+  Region banks:       2 * (active_intervals) * sizeof(ActiveRegion) (3 coords each).
+  Output boxes:       nout * sizeof(Box) (4 coords).
+
+Scale impact (100,000,000,000 = 100B boxes)
+-------------------------------------------
+  Events (4/box):           400,000,000,000 events
+  Event storage @ 24 B:     9,600,000,000,000 B  = 9.6 TB
+  Event storage @ 16 B:     6,400,000,000,000 B  = 6.4 TB
+  Event storage @ 8 B(min): 3,200,000,000,000 B  = 3.2 TB  (unrealistic packing)
+  Plus sort scratch / region banks / output => exceeds any single-node memory.
+
+For reference, 500M boxes (a large but plausible case) => 2B events => 48 GB @ 24 B,
+already above typical single-socket RAM once banks/output are included.
+
+Why this matters vs the Cairo BO rectangular shape
+--------------------------------------------------
+Cairo's rectangular BO keeps 1 rectangle record + 2 active-edge slots per rect
+(start/stop event is the rect itself via heap), not 4 explicit vertex events in a
+separate sorted event array. It trades event-array memory for an active X edge
+list + stop heap. (Different sweep axis/orientation; not a drop-in replacement for
+the polygon-fracture use case, but the storage contrast is real.)
+
+Directions to reduce memory (evaluate before implementing)
+---------------------------------------------------------
+1. Banded/streaming X-sweep: partition by X bands so only events in the active band
+   (plus boundary) are resident; emit boxes per band. Matches existing MAGPARSER band
+   execution style (band_exec.f90 / banded boolean path).
+2. Implicit event generation: do not materialize 4 XYTracker records; generate the two
+   (y1,+/-),(y2,-/+) incidences on-the-fly from sorted-by-X box endpoints (needs a
+   sorted box view by x1/x2, 2 passes or a merge of x1/x2 streams).
+3. Packed event layout: drop polygonNumber from the hot path where only +/-1 matters;
+   store delta as int8; pack (y, delta) into one 64-bit word; SoA layout (all X, all Y,
+   all delta) for better sort/cache behavior.
+4. External/merge sort of events: disk-backed or chunked merge sort when event array
+   exceeds RAM budget.
+5. Active-Y structure slimming: fixed-level skiplist node or flat sorted vector + gap
+   buffer for small active sets; current node carries MAX_SKIP_LEVEL forward pointers
+   regardless of level used by this node.
+6. Avoid double-buffer region-bank peak: reuse/compact; emit directly when interval is
+   unchanged across slice (already done) and cap bank to active coverage, not n.
+7. 32-bit coordinates where domain allows: halves X/Y footprint (valid when coords fit
+   int32; VLSI DBU coords often do, but verify extents).
+
+A/B (model, gfortran -O2, macOS x86_64, union of random overlapping rects)
+--------------------------------------------------------------------------
+nrect   A avg s   B avg s   B/A    A mem(bytes)  B mem(bytes)  area match
+2000    0.002295  0.001778  0.77   480096        364090        yes
+5000    0.007815  0.009189  1.18   1200096       1070090       yes
+10000   0.016662  0.028467  1.71   2400096       2140090       yes
+20000   0.030637  0.084727  2.77   4160096       3640090       yes
+
+Note: A/B is an algorithmic Fortran model mirroring each code's structure, not a
+linked benchmark of cairo-bentley-ottmann-rectangular.c vs production
+scanline_fracture. Real MAGPARSER uses a skiplist arena and region banks; real Cairo
+uses pointer-list merge inserts and a stop heap. Use for direction, not absolute
+production claims.
