@@ -2,6 +2,7 @@
 // See hier_topo.hpp for the model and lean/HierBoolean/PolyTopo.lean for the proofs.
 #include "hier_topo.hpp"
 #include "hier_prune.hpp"
+#include "region_split.hpp"
 #include <algorithm>
 #include <chrono>
 #include <cmath>
@@ -758,52 +759,27 @@ bool dim_same(const DimOut& a, const DimOut& b) {
 }
 
 namespace {
-typedef std::vector<std::pair<int64_t, int64_t>> Ivs;
-struct Band { int64_t y1, y2; Ivs a, b; };
-// merged x-intervals of A and B on every elementary y-band (bands where neither changes)
-static std::vector<Band> bands2(const std::vector<Box>& A, const std::vector<Box>& B) {
-    std::vector<int64_t> ys;
-    for (auto* v : { &A, &B }) for (auto& r : *v) if (okb(r)) { ys.push_back(r.y1); ys.push_back(r.y2); }
-    std::sort(ys.begin(), ys.end()); ys.erase(std::unique(ys.begin(), ys.end()), ys.end());
-    std::vector<Band> out;
-    if (ys.size() < 2) return out;
-    std::vector<const Box*> sa, sb;
-    for (auto& r : A) if (okb(r)) sa.push_back(&r);
-    for (auto& r : B) if (okb(r)) sb.push_back(&r);
-    auto by1 = [](const Box* p, const Box* q) { return p->y1 < q->y1; };
-    std::sort(sa.begin(), sa.end(), by1); std::sort(sb.begin(), sb.end(), by1);
-    std::vector<const Box*> ka, kb; size_t ia = 0, ib = 0;
-    for (size_t t = 0; t + 1 < ys.size(); ++t) {
-        const int64_t y1 = ys[t], y2 = ys[t + 1];
-        while (ia < sa.size() && sa[ia]->y1 <= y1) ka.push_back(sa[ia++]);
-        while (ib < sb.size() && sb[ib]->y1 <= y1) kb.push_back(sb[ib++]);
-        ka.erase(std::remove_if(ka.begin(), ka.end(), [&](const Box* p) { return p->y2 <= y1; }), ka.end());
-        kb.erase(std::remove_if(kb.begin(), kb.end(), [&](const Box* p) { return p->y2 <= y1; }), kb.end());
-        Band bd; bd.y1 = y1; bd.y2 = y2;
-        for (int L = 0; L < 2; ++L) {
-            Ivs v; for (auto* p : (L ? kb : ka)) v.push_back({ p->x1, p->x2 });
-            (L ? bd.b : bd.a) = iv_merge(std::move(v));
-        }
-        out.push_back(std::move(bd));
-    }
-    return out;
-}
+typedef detail::IvList Ivs;
 static bool iv_has(const Ivs& v, int64_t x) {   // pixel x in the union?
     auto it = std::upper_bound(v.begin(), v.end(), std::make_pair(x, INT64_MAX));
     if (it == v.begin()) return false;
     --it; return it->first <= x && x < it->second;
 }
 struct Run { Box b; int64_t L; };
-// runs along rows (horizontal).  transposed: coordinates are (y, x) and the caller swaps back.
-static void row_runs(int op, const std::vector<Box>& A, const std::vector<Box>& B, int64_t dmax,
-                     std::vector<Run>& runs, std::vector<Edge>& zero) {
-    for (const Band& bd : bands2(A, B)) {
+// runs along rows (horizontal) that start in [x0, x1).  transposed: coordinates are (y, x) and the
+// caller swaps back.
+static void row_runs(int op, detail::RowSweep& sweep, detail::TBox* b, detail::TBox* e, int64_t dmax,
+                     int64_t x0, int64_t x1, std::vector<Run>& runs, std::vector<Edge>& zero) {
+    auto mine = [&](int64_t x) { return x0 <= x && x < x1; };          // the row position of a run is its first pixel
+    struct BandRef { int64_t y1, y2; const Ivs &a, &b; };
+    sweep.run(b, e, [&](int64_t y1, int64_t y2, const Ivs& ia, const Ivs& ib) {
+        const BandRef bd{ y1, y2, ia, ib };
         if (op == D_WIDTH) {
-            for (auto& iv : bd.a) { int64_t L = iv.second - iv.first; if (L < dmax) runs.push_back({ Box{ iv.first, bd.y1, iv.second, bd.y2 }, L }); }
+            for (auto& iv : bd.a) { int64_t L = iv.second - iv.first; if (L < dmax && mine(iv.first)) runs.push_back({ Box{ iv.first, bd.y1, iv.second, bd.y2 }, L }); }
         } else if (op == D_SPACE || op == D_SPACE_OWN) {
             for (size_t i = 0; i + 1 < bd.a.size(); ++i) {
                 int64_t g0 = bd.a[i].second, g1 = bd.a[i + 1].first, L = g1 - g0;
-                if (!(L >= 1 && L < dmax)) continue;
+                if (!(L >= 1 && L < dmax) || !mine(g0)) continue;
                 // ownership (b = the owned part of a): one of the two A pixels that bound the run is owned
                 if (op == D_SPACE_OWN && !iv_has(bd.b, g0 - 1) && !iv_has(bd.b, g1)) continue;
                 runs.push_back({ Box{ g0, bd.y1, g1, bd.y2 }, L });
@@ -829,30 +805,97 @@ static void row_runs(int op, const std::vector<Box>& A, const std::vector<Box>& 
             for (auto& r : m) {
                 int cl = cls(r.first - 1), cr = cls(r.second);
                 int64_t L = r.second - r.first;
-                if (((cl == 1 && cr == 2) || (cl == 2 && cr == 1)) && L < dmax) runs.push_back({ Box{ r.first, bd.y1, r.second, bd.y2 }, L });
+                if (((cl == 1 && cr == 2) || (cl == 2 && cr == 1)) && L < dmax && mine(r.first)) runs.push_back({ Box{ r.first, bd.y1, r.second, bd.y2 }, L });
             }
             // zero-length: an O boundary unit edge with I on the inner side
             for (auto& o : bd.a) {
-                if (iv_has(bd.b, o.first)) zero.push_back(Edge{ o.first, bd.y1, o.first, bd.y2, 2 });
-                if (iv_has(bd.b, o.second - 1)) zero.push_back(Edge{ o.second, bd.y1, o.second, bd.y2, 3 });
+                if (mine(o.first) && iv_has(bd.b, o.first)) zero.push_back(Edge{ o.first, bd.y1, o.first, bd.y2, 2 });
+                if (mine(o.second) && iv_has(bd.b, o.second - 1)) zero.push_back(Edge{ o.second, bd.y1, o.second, bd.y2, 3 });
             }
         }
-    }
-}
-static std::vector<Box> transpose(const std::vector<Box>& v) {
-    std::vector<Box> o; o.reserve(v.size()); for (auto& b : v) o.push_back(Box{ b.y1, b.x1, b.y2, b.x2 }); return o;
+    });
 }
 }  // namespace
 
-std::vector<DimOut> dim_flat(int op, const std::vector<Box>& A, const std::vector<Box>& B, const std::vector<int64_t>& ds) {
+// A marker is found once per band of the sweep: join the equal runs of consecutive bands (equal
+// ends, so equal length).  Fewer boxes for every merge that follows.
+static void stack_runs(std::vector<Run>& r) {
+    std::sort(r.begin(), r.end(), [](const Run& p, const Run& q) {
+        return p.b.x1 != q.b.x1 ? p.b.x1 < q.b.x1 : p.b.x2 != q.b.x2 ? p.b.x2 < q.b.x2 : p.b.y1 < q.b.y1; });
+    size_t k = 0;
+    for (size_t i = 0; i < r.size(); ++i) {
+        if (k > 0 && r[k - 1].b.x1 == r[i].b.x1 && r[k - 1].b.x2 == r[i].b.x2 && r[k - 1].b.y2 == r[i].b.y1) r[k - 1].b.y2 = r[i].b.y2;
+        else r[k++] = r[i];
+    }
+    r.resize(k);
+}
+// The runs of a large flat box set, tile by tile.  A run shorter than dmax is decided by the
+// pixels from one before its first to dmax after it, so the tile that holds the first pixel finds
+// it in a window that reaches 1 to the left and dmax to the right:
+//   a run cut by the left edge of the window starts outside the tile, and is another tile's;
+//   one cut by the right edge is longer than dmax there already, or (SPACE) has no far end at all.
+// Rows are cut at the tile border; dim_flat joins the pieces when it merges the runs.
+static void dim_tiled(int op, const std::vector<Box>& A, const std::vector<Box>& B, int64_t dmax,
+                      std::vector<Run>& hr, std::vector<Run>& vr, std::vector<Edge>& hz, std::vector<Edge>& vz) {
+    const size_t na = A.size(), n = na + (op == D_ENCL ? B.size() : 0);
+    auto at = [&](size_t i) -> const Box& { return i < na ? A[i] : B[i - na]; };
+    detail::Tiles T; T.build(n, at, dmax + 1, 2048);
+    struct Out { std::vector<Run> r[2]; std::vector<Edge> z[2]; };
+    std::vector<Out> part(T.count());
+    detail::par_for(T.count(), true, 1, [&](size_t t) {
+        if (T.off[t] == T.off[t + 1]) return;
+        static thread_local detail::RowSweep sweep; static thread_local std::vector<detail::TBox> rs;
+        const Box q = T.tile(t);
+        for (int dir = 0; dir < 2; ++dir) {
+            const Box w = dir == 0 ? Box{ q.x1 - 1, q.y1, q.x2 + dmax + 1, q.y2 } : Box{ q.x1, q.y1 - 1, q.x2, q.y2 + dmax + 1 };
+            rs.clear(); bool has[2] = { false, false };
+            for (uint64_t k = T.off[t]; k < T.off[t + 1]; ++k) {
+                const uint32_t i = T.idx[k]; const Box& b = at(i);
+                if (!okb(b)) continue;
+                const Box c = isect(b, w);
+                if (!okb(c)) continue;
+                const uint8_t l = i < na ? 0 : 1; has[l] = true;
+                rs.push_back(dir == 0 ? detail::TBox{ c.x1, c.y1, c.x2, c.y2, l } : detail::TBox{ c.y1, c.x1, c.y2, c.x2, l });
+            }
+            if (!has[0] || (op == D_ENCL && !has[1])) continue;
+            const int64_t x0 = dir == 0 ? q.x1 : q.y1, x1 = dir == 0 ? q.x2 : q.y2;
+            auto leaf = [&](detail::TBox* b, detail::TBox* e) { row_runs(op, sweep, b, e, dmax, x0, x1, part[t].r[dir], part[t].z[dir]); };
+            detail::gap_split(rs.data(), rs.data() + rs.size(), op == D_SPACE ? std::max<int64_t>(1, dmax) : 1, 1, true, 0, leaf);
+            stack_runs(part[t].r[dir]);
+        }
+    });
+    for (auto& o : part) {
+        hr.insert(hr.end(), o.r[0].begin(), o.r[0].end()); vr.insert(vr.end(), o.r[1].begin(), o.r[1].end());
+        hz.insert(hz.end(), o.z[0].begin(), o.z[0].end()); vz.insert(vz.end(), o.z[1].begin(), o.z[1].end());
+        o = Out();
+    }
+}
+
+std::vector<DimOut> dim_flat(int op, const std::vector<Box>& A, const std::vector<Box>& B, const std::vector<int64_t>& ds, bool joined) {
     std::vector<DimOut> out(ds.size());
     if (ds.empty()) return out;
     const int64_t dmax = *std::max_element(ds.begin(), ds.end());
-    const std::vector<Box> noB;
-    const std::vector<Box>& Bu = (op == D_ENCL || op == D_SPACE_OWN) ? B : noB;
     std::vector<Run> hr, vr; std::vector<Edge> hz, vz;
-    row_runs(op, A, Bu, dmax, hr, hz);                         // one pass at dmax ...
-    row_runs(op, transpose(A), transpose(Bu), dmax, vr, vz);
+    const bool useB = op == D_ENCL || op == D_SPACE_OWN;
+    if (A.size() + (useB ? B.size() : 0) >= 50000 && op != D_SPACE_OWN && !detail::in_worker()) dim_tiled(op, A, B, dmax, hr, vr, hz, vz);
+    else {
+        // one pass at dmax, piece by piece: a WIDTH or ENCLOSURE run lies inside one connected
+        // piece of A, and a SPACE run shorter than dmax never crosses a gap of dmax or more
+        std::vector<detail::TBox> rs; rs.reserve(A.size() + B.size());
+        for (auto& b : A) if (okb(b)) rs.push_back({ b.x1, b.y1, b.x2, b.y2, 0 });
+        if (useB) for (auto& b : B) if (okb(b)) rs.push_back({ b.x1, b.y1, b.x2, b.y2, 1 });
+        detail::RowSweep sweep;
+        auto leaf = [&](detail::TBox* b, detail::TBox* e) {
+            bool ha = false, hb_ = false;
+            for (auto* p = b; p < e; ++p) (p->w ? hb_ : ha) = true;
+            if (!ha || (op != D_WIDTH && op != D_SPACE && !hb_)) return;      // nothing to report here
+            row_runs(op, sweep, b, e, dmax, INT64_MIN, INT64_MAX, hr, hz);
+            for (auto* p = b; p < e; ++p) { std::swap(p->x1, p->y1); std::swap(p->x2, p->y2); }
+            row_runs(op, sweep, b, e, dmax, INT64_MIN, INT64_MAX, vr, vz);
+        };
+        if (!rs.empty()) detail::gap_split(rs.data(), rs.data() + rs.size(), (op == D_SPACE || op == D_SPACE_OWN) ? std::max<int64_t>(1, dmax) : 1, 1, true, 0, leaf);
+        stack_runs(hr); stack_runs(vr);
+    }
     for (auto& r : vr) r.b = Box{ r.b.y1, r.b.x1, r.b.y2, r.b.x2 };
     for (auto& e : vz) e = Edge{ e.y1, e.x1, e.y2, e.x2, e.side == 2 ? 0 : 1 };
     std::vector<Edge> zall = hz; zall.insert(zall.end(), vz.begin(), vz.end());
@@ -861,6 +904,7 @@ std::vector<DimOut> dim_flat(int op, const std::vector<Box>& A, const std::vecto
         std::vector<Box> h, v;
         for (auto& r : hr) if (r.L < ds[k]) h.push_back(r.b);
         for (auto& r : vr) if (r.L < ds[k]) v.push_back(r.b);
+        if (joined) { h.insert(h.end(), v.begin(), v.end()); v.clear(); }
         out[k].h = region_merge(h); out[k].v = region_merge(v);
         if (op == D_ENCL && ds[k] >= 1) out[k].e = zc;
     }

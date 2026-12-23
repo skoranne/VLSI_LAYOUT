@@ -1,5 +1,6 @@
 // hier_engine.cpp -- context-variant hierarchical Boolean engine (see hier_engine.hpp).
 #include "hier_engine.hpp"
+#include "region_split.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -11,6 +12,7 @@
 #include <unordered_set>
 #include <atomic>
 #include <deque>
+#include <exception>
 #include <mutex>
 #include <thread>
 #include <cstdlib>
@@ -65,61 +67,103 @@ static inline bool keep_op(int op, bool pa, bool pb) {
     switch (op) { case OP_AND: return pa && pb; case OP_OR: return pa || pb; case OP_NOT: return pa && !pb; default: return pa != pb; }
 }
 
+// x intervals of op(a, b) for two lists of disjoint, non-touching, sorted intervals
+static void iv_op(const detail::IvList& a, const detail::IvList& b, int op, detail::IvList& cur) {
+    cur.clear();
+    size_t i = 0, j = 0; bool pa = false, pb = false, in = false; int64_t xs = 0;
+    while (i < a.size() || j < b.size()) {
+        const int64_t xa = i < a.size() ? (pa ? a[i].second : a[i].first) : INT64_MAX;
+        const int64_t xb = j < b.size() ? (pb ? b[j].second : b[j].first) : INT64_MAX;
+        const int64_t x = std::min(xa, xb);
+        if (xa == x) { if (pa) ++i; pa = !pa; }
+        if (xb == x) { if (pb) ++j; pb = !pb; }
+        const bool s = keep_op(op, pa, pb);
+        if (s && !in) xs = x;
+        else if (!s && in) cur.push_back({ xs, x });
+        in = s;
+    }
+}
+namespace {
+struct RegionSweep {
+    struct Open { int64_t x1, x2, y1; };
+    detail::RowSweep rows; detail::IvList cur; std::vector<Open> open, nopen;
+    void close_all(int64_t y, std::vector<Box>& out) { for (auto& o : open) out.push_back(Box{ o.x1, o.y1, o.x2, y }); open.clear(); }
+    void run(detail::TBox* b, detail::TBox* e, int op, std::vector<Box>& out) {
+        bool has[2] = { false, false }; int64_t ytop = INT64_MIN;
+        for (detail::TBox* p = b; p < e; ++p) { has[p->w] = true; ytop = std::max(ytop, p->y2); }
+        if ((op == OP_AND && !(has[0] && has[1])) || (op == OP_NOT && !has[0])) return;
+        if (e - b == 1) { out.push_back(Box{ b->x1, b->y1, b->x2, b->y2 }); return; }
+        open.clear();
+        rows.run(b, e, [&](int64_t y, int64_t, const detail::IvList& a, const detail::IvList& c) {
+            iv_op(a, c, op, cur);
+            // vertical coalescing with the open strips of the previous band (canonical form)
+            nopen.clear();
+            size_t p = 0;
+            for (auto& iv : cur) {
+                while (p < open.size() && (open[p].x1 < iv.first || (open[p].x1 == iv.first && open[p].x2 != iv.second))) {
+                    out.push_back(Box{ open[p].x1, open[p].y1, open[p].x2, y }); ++p;
+                }
+                if (p < open.size() && open[p].x1 == iv.first && open[p].x2 == iv.second) { nopen.push_back(open[p]); ++p; }
+                else nopen.push_back({ iv.first, iv.second, y });
+            }
+            for (; p < open.size(); ++p) out.push_back(Box{ open[p].x1, open[p].y1, open[p].x2, y });
+            open.swap(nopen);
+        });
+        close_all(ytop, out);
+    }
+};
+}  // namespace
+
 std::vector<Box> region_op(const std::vector<Box>& A, const std::vector<Box>& B, int op) {
-    struct R { int64_t x1, x2, y1, y2; uint8_t w; };
-    std::vector<R> rs; rs.reserve(A.size() + B.size());
-    for (auto& b : A) if (okb(b)) rs.push_back({ b.x1, b.x2, b.y1, b.y2, 0 });
-    if (op != OP_AND || !rs.empty())
-        for (auto& b : B) if (okb(b)) rs.push_back({ b.x1, b.x2, b.y1, b.y2, 1 });
+    typedef detail::TBox TBox;
+    std::vector<TBox> rs; rs.reserve(A.size() + B.size());
+    for (auto& b : A) if (okb(b)) rs.push_back(TBox{ b.x1, b.y1, b.x2, b.y2, 0 });
+    if ((op != OP_AND && op != OP_NOT) || !rs.empty())
+        for (auto& b : B) if (okb(b)) rs.push_back(TBox{ b.x1, b.y1, b.x2, b.y2, 1 });
     std::vector<Box> out;
     if (rs.empty()) return out;
-    std::vector<int64_t> ys; ys.reserve(rs.size() * 2);
-    for (auto& r : rs) { ys.push_back(r.y1); ys.push_back(r.y2); }
-    std::sort(ys.begin(), ys.end()); ys.erase(std::unique(ys.begin(), ys.end()), ys.end());
-    std::sort(rs.begin(), rs.end(), [](const R& p, const R& q) { return p.y1 < q.y1; });
-    std::vector<R> act;
-    struct Ev { int64_t x; int8_t da, db; };
-    std::vector<Ev> ev;
-    struct Open { int64_t x1, x2, y1; };
-    std::vector<Open> open, nopen;
-    std::vector<std::pair<int64_t, int64_t>> cur;
-    size_t nxt = 0;
-    for (size_t i = 0; i < ys.size(); ++i) {
-        const int64_t y = ys[i];
-        act.erase(std::remove_if(act.begin(), act.end(), [y](const R& r) { return r.y2 <= y; }), act.end());
-        while (nxt < rs.size() && rs[nxt].y1 <= y) act.push_back(rs[nxt++]);
-        cur.clear();
-        if (i + 1 < ys.size() && !act.empty()) {
-            ev.clear();
-            for (auto& r : act) {
-                if (r.w == 0) { ev.push_back({ r.x1, 1, 0 }); ev.push_back({ r.x2, -1, 0 }); }
-                else { ev.push_back({ r.x1, 0, 1 }); ev.push_back({ r.x2, 0, -1 }); }
+    if (rs.size() < 100000 || detail::in_worker() || detail::engine_threads() < 2) {
+        RegionSweep sw;
+        auto leaf = [&](TBox* b, TBox* e) { sw.run(b, e, op, out); };
+        detail::gap_split(rs.data(), rs.data() + rs.size(), 1, 1, true, 0, leaf);
+    } else {
+        // Cut along gaps until the pieces are small, sorting the large ones in threads; then the
+        // pieces, in groups of a few thousand boxes, are cut further and swept in parallel.
+        struct Pc { TBox *b, *e; int axis; bool fresh; };
+        std::vector<Pc> todo{ Pc{ rs.data(), rs.data() + rs.size(), 1, true } }, pc;
+        while (!todo.empty()) {
+            const Pc c = todo.back(); todo.pop_back();
+            if (c.e - c.b <= 16384) { pc.push_back(c); continue; }
+            bool cut = false;
+            for (int t = 0, ax = c.axis; t < (c.fresh ? 2 : 1) && !cut; ++t, ax ^= 1) {
+                auto lo = [ax](const TBox& r) { return ax == 0 ? r.x1 : r.y1; }; auto hi = [ax](const TBox& r) { return ax == 0 ? r.x2 : r.y2; };
+                detail::par_sort(c.b, c.e, [&](const TBox& p, const TBox& q) { return lo(p) < lo(q); });
+                TBox* st = c.b; int64_t h = hi(*c.b);
+                for (TBox* p = c.b + 1; p < c.e; ++p) {
+                    if (lo(*p) > h) { todo.push_back(Pc{ st, p, ax ^ 1, false }); st = p; cut = true; h = hi(*p); }
+                    else h = std::max(h, hi(*p));
+                }
+                if (cut) todo.push_back(Pc{ st, c.e, ax ^ 1, false });
             }
-            std::sort(ev.begin(), ev.end(), [](const Ev& p, const Ev& q) { return p.x < q.x; });
-            int ca = 0, cb = 0; bool in = false; int64_t xs = 0;
-            for (size_t k = 0; k < ev.size();) {
-                const int64_t x = ev[k].x;
-                while (k < ev.size() && ev[k].x == x) { ca += ev[k].da; cb += ev[k].db; ++k; }
-                bool s = keep_op(op, ca > 0, cb > 0);
-                if (s && !in) { in = true; xs = x; }
-                else if (!s && in) { in = false; cur.push_back({ xs, x }); }
-            }
+            if (!cut) { Pc d = c; d.axis = -1; pc.push_back(d); }        // one block
         }
-        // vertical coalescing with the open strips of the previous slab (canonical form)
-        nopen.clear();
-        size_t p = 0;
-        for (auto& iv : cur) {
-            while (p < open.size() && (open[p].x1 < iv.first || (open[p].x1 == iv.first && open[p].x2 != iv.second))) {
-                out.push_back(Box{ open[p].x1, open[p].y1, open[p].x2, y }); ++p;
+        std::vector<size_t> grp(1, 0); size_t nb = 0;
+        for (size_t i = 0; i < pc.size(); ++i) { nb += (size_t)(pc[i].e - pc[i].b); if (nb >= 4096 || i + 1 == pc.size()) { grp.push_back(i + 1); nb = 0; } }
+        std::vector<std::vector<Box>> part(grp.size() - 1);
+        detail::par_for(part.size(), true, 1, [&](size_t k) {
+            RegionSweep sw;
+            auto leaf = [&](TBox* b, TBox* e) { sw.run(b, e, op, part[k]); };
+            for (size_t i = grp[k]; i < grp[k + 1]; ++i) {
+                if (pc[i].axis < 0) leaf(pc[i].b, pc[i].e);
+                else detail::gap_split(pc[i].b, pc[i].e, 1, pc[i].axis, pc[i].fresh, 0, leaf);
             }
-            if (p < open.size() && open[p].x1 == iv.first && open[p].x2 == iv.second) { nopen.push_back(open[p]); ++p; }
-            else nopen.push_back({ iv.first, iv.second, y });
-        }
-        for (; p < open.size(); ++p) out.push_back(Box{ open[p].x1, open[p].y1, open[p].x2, y });
-        open.swap(nopen);
+        });
+        std::vector<size_t> po(part.size() + 1, 0);
+        for (size_t k = 0; k < part.size(); ++k) po[k + 1] = po[k] + part[k].size();
+        out.resize(po.back());
+        detail::par_for(part.size(), true, 8, [&](size_t k) { std::copy(part[k].begin(), part[k].end(), out.begin() + (long)po[k]); std::vector<Box>().swap(part[k]); });
     }
-    for (auto& o : open) out.push_back(Box{ o.x1, o.y1, o.x2, ys.back() });
-    std::sort(out.begin(), out.end(), [](const Box& p, const Box& q) {
+    detail::par_sort(out.begin(), out.end(), [](const Box& p, const Box& q) {
         return p.y1 != q.y1 ? p.y1 < q.y1 : p.x1 < q.x1; });
     return out;
 }

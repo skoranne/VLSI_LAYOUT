@@ -81,6 +81,9 @@ struct Cell {
 struct Dag {
     std::vector<Cell> cells;
     std::vector<int> roots;  // filled by compute_roots() if empty
+    uint64_t uid = 0;        // nonzero: the owner keeps this Dag unchanged and in place, so plans of it may be
+                             // kept between operations until plan_cache_drop(uid) (hier_min.cpp)
+    uint64_t uid_a = 0, uid_b = 0;   // likewise for the layer a / b alone: equal ids are equal flat layers
     void compute_roots();
 };
 

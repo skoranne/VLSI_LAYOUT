@@ -176,7 +176,8 @@ struct DimOut {
 };
 bool dim_same(const DimOut& a, const DimOut& b);
 // one output per threshold (ds: thresholds in dbu, any order); A = the layer (or outer), B = inner
-std::vector<DimOut> dim_flat(int op, const std::vector<Box>& A, const std::vector<Box>& B, const std::vector<int64_t>& ds);
+// joined: the runs of both orientations as one region in DimOut::h (v stays empty)
+std::vector<DimOut> dim_flat(int op, const std::vector<Box>& A, const std::vector<Box>& B, const std::vector<int64_t>& ds, bool joined = false);
 // SPACE runs of A with at least one of the two bounding A pixels in `own` (own is a subset of A).
 // The hierarchical engine evaluates the polygons a cell holds (own) inside a view of everything
 // within dmax of them (A); runs between two view pixels belong to other holders.
@@ -193,6 +194,8 @@ struct DimResult { std::vector<DimCell> cells; TopoStats st; std::string error; 
 // they need no halo at all: WIDTH conflicts are edge contacts with foreign A, ENCLOSURE adds area
 // overlap with foreign B.  Only SPACE reads across polygons, within the straight distance dmax.
 DimResult hier_dim(const Dag& g, int op, const std::vector<int64_t>& ds, size_t max_elements = 50000000);
+// Plans kept from earlier operations on Dag uid (0: all of them) are freed.
+void plan_cache_drop(uint64_t uid);
 DimResult hier_dim_legacy(const Dag& g, int op, const std::vector<int64_t>& ds, size_t max_elements = 50000000);
 std::vector<DimOut> flatten_dim(const DimResult& r, int cell, size_t budget, bool& overflow);
 long bbox_selfcheck(const Dag& g, size_t max_elements = 10000000);

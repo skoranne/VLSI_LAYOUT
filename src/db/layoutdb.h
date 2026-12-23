@@ -206,9 +206,24 @@ int ldb_is_dim_op(const char* op);
 /* The hierarchical operations (ldb_hierbool_ex, ldb_hiertopo_ex, ldb_hierdim_ex, ldb_hierop_file2)
  * keep their last input file open between calls (HIERBOOL_FILE_CACHE=0 disables).  This frees it. */
 void ldb_hier_cache_clear(void);
+/* Let a loader hand its open file to the hierarchical operations instead of closing it:
+   ldb_hier_adopt_want(1) once, then per file ldb_hier_adopt_ok(f) before ldb_flat_plan_create
+   (1: call it with consume = 0) and ldb_hier_adopt(f) in place of ldb_close(f). */
+void ldb_hier_adopt_want(int on);
+int ldb_hier_adopt_ok(ldb_file_t* f);
+void ldb_hier_adopt(ldb_file_t* f);
 int ldb_hierop_file2(const char* in_path, const char* out_path, const char* op,
                      int a_layer, int a_dt, int b_layer, int b_dt, int out_layer, int out_dt,
                      int64_t lo, int64_t hi, char* errbuf, size_t errbuf_sz);
+/* The same operation with its result in memory instead of in a file: the flat boxes of the result as
+   int32 x1,y1,x2,y2.  rc as ldb_hierop_file2; 6: only the file form can do this (legacy operations,
+   HIERBOOL_OPTS that write a plan or verify).  Free the result with ldb_hier_result_free. */
+typedef struct ldb_hier_result ldb_hier_result_t;
+int ldb_hierop_mem(const char* in_path, const char* op, int a_layer, int a_dt, int b_layer, int b_dt,
+                   int64_t lo, int64_t hi, ldb_hier_result_t** res, char* errbuf, size_t errbuf_sz);
+int64_t ldb_hier_result_count(const ldb_hier_result_t* r);
+int ldb_hier_result_fill(const ldb_hier_result_t* r, int32_t* xyxy, int64_t cap);
+void ldb_hier_result_free(ldb_hier_result_t* r);
 int ldb_poly_pred_flat(const char* op, const int64_t* a, int64_t na, int64_t lo, int64_t hi,
                        ldb_box_cb cb, void* ud, int64_t* npoly);
 /* 1 if op names a polygon / edge topological selector, else 0. */

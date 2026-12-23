@@ -4,6 +4,12 @@
 #include "ldb_guard.hpp"
 #include "hier_engine.hpp"
 #include "hier_topo.hpp"
+#include "hier_prune.hpp"
+#include "hier_flat.hpp"
+#include "region_split.hpp"
+#include <atomic>
+#include <memory>
+#include <thread>
 #include <functional>
 #include <sstream>
 #include <algorithm>
@@ -605,11 +611,30 @@ static std::string build_dag(LdbFile* f,int la,int da,int lb,int db, hb::Dag& g)
             return "operand layer "+std::to_string(ld.first)+":"+std::to_string(ld.second)+
                    " has any-angle or round shapes that the box view approximates (accuracy guard)";
     g.cells.resize(f->cells.size());
+    // the operand boxes of every cell, in file order, in threads (a flat top cell alone has millions)
+    {
+        auto on_demand=[](const LdbCell& c){ return c.boxes.empty() && (!c.boxes_compact.empty() || c.boxes_on_disk); };
+        struct Part { size_t cell,i0,i1; std::vector<hb::Box> a,b; };
+        std::vector<Part> ps; const size_t K=1u<<17;
+        for(size_t i=0;i<f->cells.size();++i) if(!on_demand(f->cells[i])) for(size_t k=0;k<f->cells[i].boxes.size();k+=K){ Part q; q.cell=i; q.i0=k; q.i1=std::min(k+K,f->cells[i].boxes.size()); ps.push_back(std::move(q)); }
+        hb::detail::par_for(ps.size(),true,1,[&](size_t j){
+            Part& q=ps[j]; const LdbBoxElem* b=f->cells[q.cell].boxes.data();
+            for(size_t k=q.i0;k<q.i1;++k){
+                if(b[k].layer==la && b[k].datatype==da) q.a.push_back(hb::Box{b[k].x1,b[k].y1,b[k].x2,b[k].y2});
+                if(b[k].layer==lb && b[k].datatype==db) q.b.push_back(hb::Box{b[k].x1,b[k].y1,b[k].x2,b[k].y2});
+            }
+        });
+        for(size_t j=0;j<ps.size();){
+            size_t e=j, na=0, nb=0; for(;e<ps.size() && ps[e].cell==ps[j].cell;++e){ na+=ps[e].a.size(); nb+=ps[e].b.size(); }
+            hb::Cell& h=g.cells[ps[j].cell];
+            if(e==j+1){ h.a=std::move(ps[j].a); h.b=std::move(ps[j].b); }
+            else { h.a.reserve(na); h.b.reserve(nb); for(size_t t=j;t<e;++t){ h.a.insert(h.a.end(),ps[t].a.begin(),ps[t].a.end()); h.b.insert(h.b.end(),ps[t].b.begin(),ps[t].b.end()); } }
+            j=e;
+        }
+    }
     for(size_t i=0;i<f->cells.size();++i){
         LdbCell& c=f->cells[i]; hb::Cell& h=g.cells[i]; h.name=c.name;
-        const std::vector<LdbBoxElem>* boxes=&c.boxes; std::vector<LdbBoxElem> dec;
-        if(boxes->empty() && (!c.boxes_compact.empty() || c.boxes_on_disk)){ dec=ldb_load_boxes_on_demand(c); boxes=&dec; }
-        for(auto& b:*boxes){
+        if(c.boxes.empty() && (!c.boxes_compact.empty() || c.boxes_on_disk)) for(auto& b:ldb_load_boxes_on_demand(c)){
             if(b.layer==la && b.datatype==da) h.a.push_back(hb::Box{b.x1,b.y1,b.x2,b.y2});
             if(b.layer==lb && b.datatype==db) h.b.push_back(hb::Box{b.x1,b.y1,b.x2,b.y2});
         }
@@ -683,13 +708,15 @@ static std::string build_dag(LdbFile* f,int la,int da,int lb,int db, hb::Dag& g)
 // operand layers and at least half of their flat total.  The stand-alone tools (no flat path)
 // and HIERBOOL_FORCE always run hierarchically.
 static thread_local bool g_flat_fallback=false;
-static bool dag_root_heavy(const hb::Dag& g, std::string& why){
+// one: a one-layer operation, whose caller names the layer as both operands; it counts twice as before
+static bool dag_root_heavy(const hb::Dag& g, bool one, std::string& why){
     if(!g_flat_fallback || getenv("HIERBOOL_FORCE")) return false;
     long long minroot=4000000; if(const char* e=getenv("HIERBOOL_ROOT_FLAT")) minroot=atoll(e);
     if(minroot<=0) return false;
     const size_t n=g.cells.size();
+    const long double w = one? 2 : 1;
     long double root=0;
-    for(int r: g.roots) root += (long double)(g.cells[(size_t)r].a.size()+g.cells[(size_t)r].b.size());
+    for(int r: g.roots) root += w*(long double)(g.cells[(size_t)r].a.size()+g.cells[(size_t)r].b.size());
     if(root < (long double)minroot) return false;
     std::vector<int> order; std::vector<char> seen(n,0);           // post-order: children first
     std::function<void(int)> dfs=[&](int c){ if(seen[(size_t)c]) return; seen[(size_t)c]=1; for(auto& p:g.cells[(size_t)c].pl) dfs(p.child); order.push_back(c); };
@@ -699,7 +726,7 @@ static bool dag_root_heavy(const hb::Dag& g, std::string& why){
     long double total=0;
     for(size_t k=order.size(); k-- > 0;){
         const int c=order[k]; const hb::Cell& h=g.cells[(size_t)c];
-        total += mult[(size_t)c]*(long double)(h.a.size()+h.b.size());
+        total += w*mult[(size_t)c]*(long double)(h.a.size()+h.b.size());
         for(auto& p:h.pl) mult[(size_t)p.child] += mult[(size_t)c]*(long double)p.cols*(long double)p.rows;
     }
     if(2*root < total) return false;
@@ -710,8 +737,9 @@ static bool dag_root_heavy(const hb::Dag& g, std::string& why){
 // hundreds of operations on the layers of one design; reading and decoding the file each time
 // costs more than the operation.  One file is cached (path, size, mtime, inode, open flags);
 // HIERBOOL_FILE_CACHE=0 disables it, ldb_hier_cache_clear() frees it.  Not used in low-memory mode.
-struct HierFileCache { std::mutex mu; std::string path; uint32_t flags=0; long long size=-1, mtime=-1, mnsec=-1, ino=-1; ldb_file_t* fh=nullptr; bool busy=false; };
+struct HierFileCache { std::mutex mu; std::string path; uint32_t flags=0; long long size=-1, mtime=-1, mnsec=-1, ino=-1; ldb_file_t* fh=nullptr; bool busy=false, encoded=false; };
 static HierFileCache g_hfc;
+static void dag_cache_clear();
 // The hierarchical operations read boxes and placements only.  An OASIS file is therefore opened
 // geometry-only: a strict-mode file would otherwise have every property parsed and kept, and a
 // DEF2OASIS data lake carries several per component and per wire (tens of GB for 35M components).
@@ -722,33 +750,170 @@ static uint32_t hier_open_flags(const char* in){
     auto ends=[&](const char* e){ const size_t n=strlen(e); return p.size()>=n && strcasecmp(p.c_str()+p.size()-n,e)==0; };
     return (ends(".oas") || ends(".oasis")) ? (uint32_t)LDB_OPEN_GEOMETRY_ONLY : 0u;
 }
+static struct timespec file_time(const struct stat& st){
+#if defined(__APPLE__)
+    return st.st_mtimespec;                             // macOS name of st_mtim
+#else
+    return st.st_mtim;
+#endif
+}
 static ldb_file_t* hier_file_open(const char* in, const ldb_open_opts_t* o, char* eb, size_t n){
     const char* e=getenv("HIERBOOL_FILE_CACHE");
     struct stat st;
     if((e && *e=='0') || (o->flags & LDB_OPEN_LOW_MEMORY) || !in || stat(in,&st)!=0) return ldb_open_opts(in,o,eb,n);
-#if defined(__APPLE__)
-    const long long st_msec = (long long)st.st_mtimespec.tv_sec;
-    const long long st_mnsec = (long long)st.st_mtimespec.tv_nsec;
-#else
-    const long long st_msec = (long long)st.st_mtim.tv_sec;
-    const long long st_mnsec = (long long)st.st_mtim.tv_nsec;
-#endif
+    const long long st_msec=(long long)file_time(st).tv_sec, st_mnsec=(long long)file_time(st).tv_nsec;
     std::lock_guard<std::mutex> lk(g_hfc.mu);
     if(g_hfc.busy) return ldb_open_opts(in,o,eb,n);        // in use by another call: a private handle
     if(g_hfc.fh && g_hfc.path==in && g_hfc.flags==o->flags && g_hfc.size==(long long)st.st_size &&
        g_hfc.mtime==st_msec && g_hfc.mnsec==st_mnsec && g_hfc.ino==(long long)st.st_ino){
+        // a model taken over from the loader has its cells encoded: decode them once, at the first
+        // operation that uses it, not at every extraction of a layer
+        if(g_hfc.encoded){
+            auto& C=((LdbFile*)g_hfc.fh)->cells;
+            hb::detail::par_for(C.size(),true,1,[&](size_t i){ LdbCell& c=C[i];
+                if(c.boxes.empty() && !c.boxes_compact.empty()){ c.boxes=ldb_load_boxes_on_demand(c); std::vector<uint8_t>().swap(c.boxes_compact); } });
+            g_hfc.encoded=false;
+        }
         g_hfc.busy=true; return g_hfc.fh;
     }
+    dag_cache_clear();
     if(g_hfc.fh){ ldb_close(g_hfc.fh); g_hfc.fh=nullptr; }
     ldb_file_t* fh=ldb_open_opts(in,o,eb,n);
     if(!fh) return nullptr;
-    g_hfc.path=in; g_hfc.flags=o->flags; g_hfc.size=(long long)st.st_size; g_hfc.mtime=st_msec;
+    g_hfc.encoded=false; g_hfc.path=in; g_hfc.flags=o->flags; g_hfc.size=(long long)st.st_size; g_hfc.mtime=st_msec;
     g_hfc.mnsec=st_mnsec; g_hfc.ino=(long long)st.st_ino; g_hfc.fh=fh; g_hfc.busy=true;
     return fh;
+}
+// The loader has the file open and is done with it once its flatten plan exists.  Handing the model
+// over instead of closing it saves the first hierarchical operation from parsing the file again.
+// Off unless the caller asks (ldb_hier_adopt_want): a program without hierarchical operations
+// would only hold the memory.
+static std::atomic<int> g_adopt_want{0};
+extern "C" void ldb_hier_adopt_want(int on){ g_adopt_want = on; }
+// 1: the loader should keep the model whole and give it to ldb_hier_adopt.  Only OASIS files (a
+// GDSII file is opened with other flags here) up to HIERBOOL_KEEP_MB (default 1024) of boxes and
+// placements, with something placed below the tops.
+extern "C" int ldb_hier_adopt_ok(ldb_file_t* fh){ LDB_API_TRY
+    auto* f=(LdbFile*)fh; const char* e=getenv("HIERBOOL_FILE_CACHE"); const char* lm=getenv("HIERBOOL_LOW_MEM");
+    if(!f || !g_adopt_want || (e && *e=='0') || (lm && (*lm=='1'||*lm=='t'||*lm=='T'))) return 0;
+    if(f->path.empty() || hier_open_flags(f->path.c_str())==0 || !f->external_libs.empty() || f->cells_consumed) return 0;
+    const char* k=getenv("HIERBOOL_KEEP_MB"); const double lim=(k?atof(k):1024.0)*1048576.0;
+    double m=0; size_t inst=0;
+    for(auto& c:f->cells){ if(c.boxes_on_disk) return 0; inst+=c.instances.size(); m+=(double)(c.boxes.capacity()*sizeof(LdbBoxElem)+c.boxes_compact.capacity()+c.instances.capacity()*sizeof(LdbInstance)); }
+    return inst>0 && m<=lim ? 1 : 0;
+ LDB_API_CATCH(0) }
+// Takes fh over (the caller must not use or close it any more); closes it when it cannot be kept.
+extern "C" void ldb_hier_adopt(ldb_file_t* fh){
+    if(!fh) return;
+    auto* f=(LdbFile*)fh; struct stat st;
+    std::unique_lock<std::mutex> lk(g_hfc.mu);
+    if(g_hfc.busy || f->cells_consumed || stat(f->path.c_str(),&st)!=0){ lk.unlock(); ldb_close(fh); return; }
+    dag_cache_clear();
+    if(g_hfc.fh) ldb_close(g_hfc.fh);
+    g_hfc.path=f->path; g_hfc.flags=hier_open_flags(f->path.c_str()); g_hfc.size=(long long)st.st_size; g_hfc.mtime=(long long)file_time(st).tv_sec;
+    g_hfc.mnsec=(long long)file_time(st).tv_nsec; g_hfc.ino=(long long)st.st_ino; g_hfc.fh=fh; g_hfc.encoded=true;
 }
 static void hier_file_close(ldb_file_t* fh){
     { std::lock_guard<std::mutex> lk(g_hfc.mu); if(fh && fh==g_hfc.fh){ g_hfc.busy=false; return; } }
     ldb_close(fh);
+}
+// The operand layers of the cached file as a Dag, kept between operations (most recently used
+// last, HIERBOOL_DAG_CACHE_MB, default 1024, 0: off): extracting two layers walks every box of the
+// file.  A kept Dag has a uid, under which hier_min.cpp keeps its plans.
+struct DagEnt { int la, da, lb, db; std::shared_ptr<hb::Dag> g; size_t bytes; bool checked; };
+static std::mutex g_dag_mu;
+static std::vector<DagEnt> g_dags;
+static std::map<std::pair<int,int>,uint64_t> g_layer_ids;      // of the cached file
+static void dag_cache_clear(){
+    std::lock_guard<std::mutex> lk(g_dag_mu);
+    hb::plan_cache_drop(0);
+    g_dags.clear(); g_layer_ids.clear();
+}
+constexpr int kNoLayer = INT32_MIN;      // operand b of a one-layer operation
+static std::shared_ptr<hb::Dag> dag_open(ldb_file_t* fh,int la,int da,int lb,int db, std::string& err){
+    static const long long mb=[]{ const char* e=getenv("HIERBOOL_DAG_CACHE_MB"); return e?atoll(e):1024LL; }();
+    bool keep; { std::lock_guard<std::mutex> lk(g_hfc.mu); keep = mb>0 && fh==g_hfc.fh; }
+    if(keep){
+        std::lock_guard<std::mutex> lk(g_dag_mu);
+        for(size_t i=0;i<g_dags.size();++i) if(g_dags[i].la==la && g_dags[i].da==da && g_dags[i].lb==lb && g_dags[i].db==db){
+            std::rotate(g_dags.begin()+(long)i, g_dags.begin()+(long)i+1, g_dags.end());
+            return g_dags.back().g;
+        }
+    }
+    auto g=std::make_shared<hb::Dag>();
+    err=build_dag((LdbFile*)fh,la,da,lb,db,*g);
+    if(!err.empty() || !keep) return g;
+    for(auto& c:g->cells){ c.a.shrink_to_fit(); c.b.shrink_to_fit(); c.pl.shrink_to_fit(); }
+    size_t bytes=0; for(auto& c:g->cells) bytes += sizeof(hb::Cell) + (c.a.capacity()+c.b.capacity())*sizeof(hb::Box) + c.pl.capacity()*sizeof(hb::Place);
+    const size_t lim=(size_t)mb<<20;
+    if(bytes>lim) return g;
+    static std::atomic<uint64_t> next(0); g->uid=++next;
+    std::lock_guard<std::mutex> lk(g_dag_mu);
+    auto layer_id=[&](int l,int d){ uint64_t& u=g_layer_ids[{l,d}]; if(!u) u=++next; return u; };
+    g->uid_a=layer_id(la,da); g->uid_b=layer_id(lb,db);
+    size_t tot=bytes; for(auto& e:g_dags) tot+=e.bytes;
+    while(tot>lim && !g_dags.empty()){ tot-=g_dags.front().bytes; hb::plan_cache_drop(g_dags.front().g->uid); g_dags.erase(g_dags.begin()); }
+    g_dags.push_back(DagEnt{la,da,lb,db,g,bytes,false});
+    return g;
+}
+// runtime certificate of the bbox() hulls the pruning relies on (all array elements, up to 1e7);
+// once per kept Dag
+static long dag_selfcheck(const hb::Dag& g){
+    if(g.uid){ std::lock_guard<std::mutex> lk(g_dag_mu); for(auto& e:g_dags) if(e.g->uid==g.uid && e.checked) return 0; }
+    const long nb=hb::bbox_selfcheck(g,10000000);
+    if(g.uid && nb==0){ std::lock_guard<std::mutex> lk(g_dag_mu); for(auto& e:g_dags) if(e.g->uid==g.uid) e.checked=true; }
+    return nb;
+}
+}  // namespace
+// ---------------------------------------------------------------------------------------------
+// The result of a hierarchical operation in memory, for a caller that wants its flat boxes: the
+// result cells as the engine made them.  Writing them as an OASIS file and reading that back was
+// nine tenths of a Boolean on a large design (array detection sorts the boxes of every cell).
+// ---------------------------------------------------------------------------------------------
+struct ldb_hier_result {
+    struct C { std::vector<hb::Box> box; std::vector<hb::TopoInst> inst; int64_t n=-1; bool has=false; hb::Box bb; };
+    std::vector<C> cells; std::vector<int> roots; int64_t n=0;
+    // flat box count and hull of cell c, children first
+    void measure(int c){
+        C& x=cells[(size_t)c]; if(x.n>=0) return;
+        x.n=0; int64_t n=(int64_t)x.box.size();
+        auto grow=[&](const hb::Box& b){ x.bb = x.has? hb::hull(x.bb,b) : b; x.has=true; };
+        for(auto& b:x.box) grow(b);
+        for(auto& in:x.inst){
+            measure(in.cell); const C& d=cells[(size_t)in.cell]; if(!d.n) continue;
+            int64_t m=0;
+            if(__builtin_mul_overflow(in.cols,in.rows,&m) || __builtin_mul_overflow(m,d.n,&m) || __builtin_add_overflow(n,m,&n)) throw std::runtime_error("result too large");
+            const hb::Box b0=in.t.apply(d.bb);
+            for(int i=0;i<4;++i){ const int64_t k=(i&1)?in.cols-1:0, r=(i&2)?in.rows-1:0, dx=k*in.ux+r*in.vx, dy=k*in.uy+r*in.vy;
+                grow(hb::Box{b0.x1+dx,b0.y1+dy,b0.x2+dx,b0.y2+dy}); }
+        }
+        cells[(size_t)c].n=n;
+    }
+    const std::vector<hb::Box>& boxes(int c) const { return cells[(size_t)c].box; }
+    size_t places(int c) const { return cells[(size_t)c].inst.size(); }
+    hb::Place place(int c,size_t q) const { const hb::TopoInst& in=cells[(size_t)c].inst[q]; hb::Place p; p.child=in.cell; p.t=in.t; p.cols=in.cols; p.rows=in.rows; p.ux=in.ux; p.uy=in.uy; p.vx=in.vx; p.vy=in.vy; return p; }
+};
+namespace {
+// Set by ldb_hierop_mem around an operation: the *_ex entry points hand their result cells over
+// here instead of writing out_path.
+static thread_local ldb_hier_result* g_mem=nullptr;
+// 0: taken; otherwise the return code of the operation
+static int mem_take(const hb::Dag& g, std::vector<ldb_hier_result::C>&& cells, char* eb, size_t n){
+    g_mem->cells=std::move(cells); g_mem->roots=g.roots;
+    g_mem->n=0;
+    for(int r:g_mem->roots){
+        g_mem->measure(r);
+        const auto& c=g_mem->cells[(size_t)r];
+        if(__builtin_add_overflow(g_mem->n,c.n,&g_mem->n)) throw std::runtime_error("result too large");
+        if(c.has && (c.bb.x1<INT32_MIN || c.bb.y1<INT32_MIN || c.bb.x2>INT32_MAX || c.bb.y2>INT32_MAX)){
+            if(eb) snprintf(eb,n,"result coordinates exceed 32 bits"); return 3; }
+    }
+    return 0;
+}
+static std::vector<ldb_hier_result::C> mem_cells(hb::TopoResult& R, bool edges){
+    std::vector<ldb_hier_result::C> v(R.cells.size());
+    for(size_t i=0;i<v.size();++i){ auto& t=R.cells[i]; v[i].box = edges? hb::edges_to_boxes(t.edges) : std::move(t.region); v[i].inst=std::move(t.inst); }
+    return v;
 }
 // one line of plan statistics for the minimal-promotion engine (hier_min.cpp)
 static void hier_min_report(const char* tag, const char* what, const hb::Dag& g, const hb::TopoStats& s, size_t out_cells, uint64_t out_inst){
@@ -800,6 +965,7 @@ static void emit_topo_cells(const hb::Dag& g, const hb::TopoResult& R, bool edge
 
 extern "C" void ldb_hier_cache_clear(void){
     std::lock_guard<std::mutex> lk(g_hfc.mu);
+    if(!g_hfc.busy) dag_cache_clear();
     if(g_hfc.fh && !g_hfc.busy){ ldb_close(g_hfc.fh); g_hfc.fh=nullptr; g_hfc.path.clear(); }
 }
 
@@ -815,9 +981,10 @@ extern "C" int ldb_hierbool_ex(const char* in, const char* outp, const char* op_
     ldb_file_t* fh=hier_file_open(in,&oopts,errbuf,errbuf_sz); if(!fh) return -1;
     if(lowmem) ldb_apply_low_memory(fh,1);
     auto* f=(LdbFile*)fh;
-    hb::Dag g; std::string e=build_dag(f,la,da,lb,db,g);
+    std::string e; const bool one=false;
+    const std::shared_ptr<hb::Dag> gp=dag_open(fh,la,da,one?kNoLayer:lb,one?kNoLayer:db,e); const hb::Dag& g=*gp;
     if(!e.empty()){ if(errbuf) snprintf(errbuf,errbuf_sz,"%s",e.c_str()); hier_file_close(fh); return 3; }
-    if(dag_root_heavy(g,e)){ if(errbuf) snprintf(errbuf,errbuf_sz,"%s",e.c_str()); hier_file_close(fh); return 3; }
+    if(dag_root_heavy(g,one,e)){ if(errbuf) snprintf(errbuf,errbuf_sz,"%s",e.c_str()); hier_file_close(fh); return 3; }
     if(ho.report) fputs(hb::dag_report(g).c_str(), stderr);
     // Default: minimal promotion (hier_min.cpp), every box evaluated once per cell, variants shared
     // by promoted set.  The context-variant engine (one result cell per distinct context geometry)
@@ -828,6 +995,10 @@ extern "C" int ldb_hierbool_ex(const char* in, const char* outp, const char* op_
       if(!ctx_engine){
         hb::TopoResult R=hb::hier_bool_min(g,op,50000000,ho.and_owner);
         if(!R.error.empty()){ if(errbuf) snprintf(errbuf,errbuf_sz,"hier engine: %s",R.error.c_str()); hier_file_close(fh); return 5; }
+        if(g_mem){
+            hier_min_report("hierbool", op_name(op), g, R.st, R.cells.size(), 0);
+            const int mrc=mem_take(g,mem_cells(R,false),errbuf,errbuf_sz); hier_file_close(fh); return mrc;
+        }
         LdbFile out; out.format=2; out.dbu_per_micron = f->dbu_per_micron>0? f->dbu_per_micron : 1000.0;
         uint64_t n_inst=0;
         emit_topo_cells(g,R,false,outl,outd,out,n_inst);
@@ -927,13 +1098,17 @@ extern "C" int ldb_hiertopo_ex(const char* in, const char* outp, const char* op_
     ldb_file_t* fh=hier_file_open(in,&oopts,errbuf,errbuf_sz); if(!fh) return -1;
     if(lowmem) ldb_apply_low_memory(fh,1);
     auto* f=(LdbFile*)fh;
-    hb::Dag g; std::string e=build_dag(f,la,da,lb,db,g);
+    std::string e; const bool one=hb::topo_is_pred(op);
+    const std::shared_ptr<hb::Dag> gp=dag_open(fh,la,da,one?kNoLayer:lb,one?kNoLayer:db,e); const hb::Dag& g=*gp;
     if(!e.empty()){ if(errbuf) snprintf(errbuf,errbuf_sz,"%s",e.c_str()); hier_file_close(fh); return 3; }
-    if(dag_root_heavy(g,e)){ if(errbuf) snprintf(errbuf,errbuf_sz,"%s",e.c_str()); hier_file_close(fh); return 3; }
-    // runtime certificate of the bbox() hulls the pruning relies on (all array elements, up to 1e7)
-    if(long nb=hb::bbox_selfcheck(g,10000000)){ if(errbuf) snprintf(errbuf,errbuf_sz,"hier topo: bbox self-check failed (%ld)",nb); hier_file_close(fh); return 5; }
+    if(dag_root_heavy(g,one,e)){ if(errbuf) snprintf(errbuf,errbuf_sz,"%s",e.c_str()); hier_file_close(fh); return 3; }
+    if(long nb=hb::flat_root(g,!hb::topo_is_pred(op))>=0 ? 0 : dag_selfcheck(g)){ if(errbuf) snprintf(errbuf,errbuf_sz,"hier topo: bbox self-check failed (%ld)",nb); hier_file_close(fh); return 5; }
     hb::TopoResult R=hb::hier_topo(g,op,50000000,TP);
     if(!R.error.empty()){ if(errbuf) snprintf(errbuf,errbuf_sz,"hier topo: %s",R.error.c_str()); hier_file_close(fh); return 5; }
+    if(g_mem){
+        hier_min_report("hiertopo", hb::topo_name(op), g, R.st, R.cells.size(), 0);
+        const int mrc=mem_take(g,mem_cells(R,hb::topo_is_edge(op)),errbuf,errbuf_sz); hier_file_close(fh); return mrc;
+    }
     LdbFile out; out.format=2; out.dbu_per_micron = f->dbu_per_micron>0? f->dbu_per_micron : 1000.0;
     uint64_t n_inst=0;
     emit_topo_cells(g,R,hb::topo_is_edge(op),outl,outd,out,n_inst);
@@ -989,12 +1164,27 @@ extern "C" int ldb_hierdim_ex(const char* in, const char* outp, const char* op_s
     ldb_file_t* fh=hier_file_open(in,&oopts,errbuf,errbuf_sz); if(!fh) return -1;
     if(lowmem) ldb_apply_low_memory(fh,1);
     auto* f=(LdbFile*)fh;
-    hb::Dag g; std::string e=build_dag(f,la,da,lb,db,g);
+    std::string e; const bool one=op!=hb::D_ENCL;
+    const std::shared_ptr<hb::Dag> gp=dag_open(fh,la,da,one?kNoLayer:lb,one?kNoLayer:db,e); const hb::Dag& g=*gp;
     if(!e.empty()){ if(errbuf) snprintf(errbuf,errbuf_sz,"%s",e.c_str()); hier_file_close(fh); return 3; }
-    if(dag_root_heavy(g,e)){ if(errbuf) snprintf(errbuf,errbuf_sz,"%s",e.c_str()); hier_file_close(fh); return 3; }
-    if(long nb=hb::bbox_selfcheck(g,10000000)){ if(errbuf) snprintf(errbuf,errbuf_sz,"hier dim: bbox self-check failed (%ld)",nb); hier_file_close(fh); return 5; }
+    if(dag_root_heavy(g,one,e)){ if(errbuf) snprintf(errbuf,errbuf_sz,"%s",e.c_str()); hier_file_close(fh); return 3; }
+    if(long nb=hb::flat_root(g,op==hb::D_ENCL)>=0 ? 0 : dag_selfcheck(g)){ if(errbuf) snprintf(errbuf,errbuf_sz,"hier dim: bbox self-check failed (%ld)",nb); hier_file_close(fh); return 5; }
     hb::DimResult R=hb::hier_dim(g,op,D);
     if(!R.error.empty()){ if(errbuf) snprintf(errbuf,errbuf_sz,"hier dim: %s",R.error.c_str()); hier_file_close(fh); return 5; }
+    std::string dl; for(auto d:D) dl+=(dl.empty()?"":",")+std::to_string(d);
+    if(g_mem){        // the runs of the first threshold, as on out_layer/out_dt of the file
+        hier_min_report("hierdim", (std::string(hb::dim_name(op))+" thresholds="+dl).c_str(), g, R.st, R.cells.size(), 0);
+        std::vector<ldb_hier_result::C> v(R.cells.size());
+        for(size_t i=0;i<v.size();++i){
+            auto& t=R.cells[i]; v[i].inst=std::move(t.inst);
+            if(t.res.empty()) continue;
+            std::vector<hb::Box> u=std::move(t.res[0].h);
+            if(t.res[0].v.empty()){ v[i].box=std::move(u); continue; }      // canonical already
+            u.insert(u.end(),t.res[0].v.begin(),t.res[0].v.end());
+            v[i].box=hb::region_merge(u);
+        }
+        const int mrc=mem_take(g,std::move(v),errbuf,errbuf_sz); hier_file_close(fh); return mrc;
+    }
     LdbFile out; out.format=2; out.dbu_per_micron = f->dbu_per_micron>0? f->dbu_per_micron : 1000.0;
     auto rname=[&](int c)->std::string{ return !R.cells[c].name.empty()? R.cells[c].name : g.cells[c].name; };
     std::vector<char> done(R.cells.size(),0), nonempty(R.cells.size(),0), emitted(R.cells.size(),0);
@@ -1024,7 +1214,6 @@ extern "C" int ldb_hierdim_ex(const char* in, const char* outp, const char* op_s
     };
     for(int r:g.roots) emit(r);
     if(out.cells.empty()){ LdbCell oc; oc.name = g.roots.empty()? "TOP" : g.cells[g.roots.back()].name; out.cell_index[oc.name]=0; out.cells.push_back(oc); }
-    std::string dl; for(auto d:D) dl+=(dl.empty()?"":",")+std::to_string(d);
     hier_min_report("hierdim", (std::string(hb::dim_name(op))+" thresholds="+dl).c_str(), g, R.st, out.cells.size(), n_inst);
     (void)n_box;
     ldb_oasis_write_opts_t wo; ldb_oasis_write_opts_default(&wo);
@@ -1109,6 +1298,36 @@ extern "C" int ldb_hierop_file2(const char* in, const char* outp, const char* op
     return ldb_hierop_file(in,outp,op_s,la,da,lb,db,outl,outd,lo,errbuf,errbuf_sz);
  LDB_API_CATCH_EB(-1, errbuf, errbuf_sz) }
 
+// ldb_hierop_file2 with the result in memory (0: *res holds it, free with ldb_hier_result_free).
+// rc 6: this operation or a user option needs the file form.
+extern "C" int ldb_hierop_mem(const char* in, const char* op_s, int la,int da,int lb,int db, int64_t lo, int64_t hi,
+                              ldb_hier_result_t** res, char* errbuf, size_t errbuf_sz){ LDB_API_TRY
+    if(!res) return -2;
+    *res=nullptr;
+    const int oc=op_code(op_s);
+    const char* en=getenv("HIERBOOL_ENGINE"); const HierOpts ho=parse_hier_opts(nullptr);
+    // the operations and options that only the file form has
+    if((hb::topo_code(op_s)<0 && hb::dim_code(op_s)<0 && !(oc>=0 && oc<=3)) || getenv("HIERBOOL_LEGACY") || (en && !strcmp(en,"context")) ||
+       ho.verify || !ho.inline_ || !ho.json.empty() || ho.shards>0 || !ho.preserve.empty()){
+        if(errbuf) snprintf(errbuf,errbuf_sz,"needs the file form"); return 6; }
+    std::unique_ptr<ldb_hier_result> R(new ldb_hier_result);
+    struct MemScope { MemScope(ldb_hier_result* r){ g_mem=r; hb::flat_result_wanted()=true; } ~MemScope(){ g_mem=nullptr; hb::flat_result_wanted()=false; } };
+    int rc; { MemScope ms(R.get()); rc=ldb_hierop_file2(in,"",op_s,la,da,lb,db,la,da,lo,hi,errbuf,errbuf_sz); }
+    if(rc==0) *res=R.release();
+    return rc;
+ LDB_API_CATCH_EB(-1, errbuf, errbuf_sz) }
+extern "C" int64_t ldb_hier_result_count(const ldb_hier_result_t* r){ return r? r->n : 0; }
+// x1,y1,x2,y2 of every flat box, in parallel; cap in boxes
+extern "C" int ldb_hier_result_fill(const ldb_hier_result_t* r, int32_t* xyxy, int64_t cap){ LDB_API_TRY
+    if(!r || cap<r->n || (r->n && !xyxy)) return -1;
+    hb::detail::FlatWalk<ldb_hier_result> w(*r,r->cells.size());
+    int64_t n=0; for(int c:r->roots) n+=w.count(c);
+    if(n!=r->n) return -1;
+    w.run(r->roots,[&](int64_t i,const hb::Box& b){ int32_t* o=xyxy+4*i; o[0]=(int32_t)b.x1; o[1]=(int32_t)b.y1; o[2]=(int32_t)b.x2; o[3]=(int32_t)b.y2; });
+    return 0;
+ LDB_API_CATCH(-1) }
+extern "C" void ldb_hier_result_free(ldb_hier_result_t* r){ delete r; }
+
 // Flat polygon / edge predicate with range [lo, hi) (MAGPARSER POLY_AREA ...)
 extern "C" int ldb_poly_pred_flat(const char* op_s, const int64_t* a, int64_t na, int64_t lo, int64_t hi,
                                   ldb_box_cb cb, void* ud, int64_t* npoly){ LDB_API_TRY
@@ -1116,7 +1335,7 @@ extern "C" int ldb_poly_pred_flat(const char* op_s, const int64_t* a, int64_t na
     std::vector<hb::Box> A((size_t)std::max<int64_t>(na,0));
     for(int64_t i=0;i<na;++i) A[i]=hb::Box{a[4*i],a[4*i+1],a[4*i+2],a[4*i+3]};
     hb::TopoParam P; P.lo=lo; P.hi=hi;
-    hb::TopoOut o=hb::topo_flat(A,{},op,P);
+    hb::TopoOut o=hb::topo_flat_par(std::move(A),{},op,P);
     std::vector<hb::Box> bx = hb::topo_is_edge(op) ? hb::edges_to_boxes(o.edges) : o.region;
     for(auto& x:bx) cb(ud,"",0,0,2,x.x1,x.y1,x.x2,x.y2);
     if(npoly) *npoly=(int64_t)o.npoly;
@@ -1133,7 +1352,7 @@ extern "C" int ldb_poly_topo_flat(const char* op_s, const int64_t* a, int64_t na
     std::vector<hb::Box> A((size_t)std::max<int64_t>(na,0)), B((size_t)std::max<int64_t>(nb,0));
     for(int64_t i=0;i<na;++i) A[i]=hb::Box{a[4*i],a[4*i+1],a[4*i+2],a[4*i+3]};
     for(int64_t i=0;i<nb;++i) B[i]=hb::Box{b[4*i],b[4*i+1],b[4*i+2],b[4*i+3]};
-    hb::TopoOut o=hb::topo_flat(A,B,op);
+    hb::TopoOut o=hb::topo_flat_par(std::move(A),std::move(B),op,hb::TopoParam());
     std::vector<hb::Box> bx = hb::topo_is_edge(op) ? hb::edges_to_boxes(o.edges) : o.region;
     for(auto& x:bx) cb(ud,"",-1,-1,2,x.x1,x.y1,x.x2,x.y2);
     if(npoly) *npoly=(int64_t)o.npoly;

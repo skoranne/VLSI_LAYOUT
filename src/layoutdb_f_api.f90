@@ -43,6 +43,23 @@ module layoutdb_f_api
        type(c_ptr), value :: f
      end subroutine ldb_close_c
 
+     !> hand a loaded file to the hierarchical operations instead of closing it (layoutdb.h)
+     subroutine ldb_hier_adopt_want_c(on) bind(C, name="ldb_hier_adopt_want")
+       import :: c_int
+       integer(c_int), value :: on
+     end subroutine ldb_hier_adopt_want_c
+
+     function ldb_hier_adopt_ok_c(f) bind(C, name="ldb_hier_adopt_ok")
+       import :: c_ptr, c_int
+       integer(c_int) :: ldb_hier_adopt_ok_c
+       type(c_ptr), value :: f
+     end function ldb_hier_adopt_ok_c
+
+     subroutine ldb_hier_adopt_c(f) bind(C, name="ldb_hier_adopt")
+       import :: c_ptr
+       type(c_ptr), value :: f
+     end subroutine ldb_hier_adopt_c
+
      function ldb_format_c(f) bind(C, name="ldb_format")
        import :: c_ptr, c_int
        integer(c_int) :: ldb_format_c
