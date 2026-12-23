@@ -7,8 +7,11 @@ LDFLAGS ?= -lz
 # The Fortran link on macOS (ifort) targets an older libc++ than the default
 # SDK; without a matching deployment target std::function leaves undefined
 # symbols (bad_function_call) in MAGPARSER.exe.
+OPENMP_FLAG ?= -fopenmp
 ifeq ($(shell uname -s),Darwin)
 CXXFLAGS += -mmacosx-version-min=11.0
+# Apple clang does not support -fopenmp.
+OPENMP_FLAG :=
 endif
 NVCC ?= nvcc
 # GPU CBLOCK decompression via nvCOMP: auto-detected (see nvcomp.mk; NVCOMP=0 disables).
@@ -128,7 +131,7 @@ db_oasis_selftest: db_oasis_selftest.cpp $(CORE_OBJS) oasis_rec.o
 	$(CXX) $(CXXFLAGS) $^ -o $@ $(LDFLAGS)
 
 bin2oas: bin2oas.cpp oasis_writer.o oasis_writer.hpp oasis_codec.hpp
-	$(CXX) $(CXXFLAGS) -O3 -fopenmp bin2oas.cpp oasis_writer.o -o $@ -lz
+	$(CXX) $(CXXFLAGS) -O3 $(OPENMP_FLAG) bin2oas.cpp oasis_writer.o -o $@ -lz
 
 # Rotation check of the flatten logic (regress/rotation)
 db_rotcheck: db_rotcheck.cpp $(CORE_OBJS)

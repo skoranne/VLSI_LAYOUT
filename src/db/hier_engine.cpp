@@ -217,9 +217,9 @@ static bool range1d(int64_t a1, int64_t a2, int64_t s, int64_t w1, int64_t w2, i
 }
 
 // ============================================================================ engine
-extern "C" __attribute__((weak)) void plc_signature(int32_t cell,int32_t layer,int64_t ox,int64_t oy,int64_t parent,int64_t* sig);
+// No in-tree plc_signature definition; weak undefined symbols break macOS linking.
 static inline void plc_signature_safe(int32_t cell,int32_t layer,int64_t ox,int64_t oy,int64_t parent,int64_t* sig){
-    if(plc_signature) plc_signature(cell,layer,ox,oy,parent,sig); else *sig = (int64_t)((uint64_t)cell*1469598103934665603ull ^ (uint64_t)layer*1099511628211ull ^ (uint64_t)ox ^ ((uint64_t)oy<<1) ^ (uint64_t)parent);
+    *sig = (int64_t)((uint64_t)cell*1469598103934665603ull ^ (uint64_t)layer*1099511628211ull ^ (uint64_t)ox ^ ((uint64_t)oy<<1) ^ (uint64_t)parent);
 }
 namespace {
 

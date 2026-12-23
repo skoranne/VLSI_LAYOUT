@@ -6,10 +6,11 @@ Guidance for agentic work in this VLSI layout research repository (Fortran 90 + 
 - No root `Makefile`. Use toolchain-specific makefiles in `src/`:
   - `Makefile.ifx` (x86_64/Intel): `ifx`/`h5fc`/`mpiifx`; CPU stubs for `.cu` files (g++). `DEBUG=1`, `STRICT=1`, `PROFILE=1`, `COVERAGE=1`, `USE_HDF5=1` optional.
   - `Makefile.nvf` (non-x86_64/NVIDIA HPC SDK): `nvfortran`+`nvcc`; GPU/OpenMP offload (`GPU_CC`, `GPU=0` CPU-only, `APU=1` unified-memory experimental). `box_codec.o` is intentionally built at `-O1` (nvfortran -O3 miscompile).
-- Intel toolchain is **not on PATH**. Source in the same shell as `make` (subshell loses env):
+  - `Makefile.mac` (macOS/Intel ifort): `make -C db` first (not auto-relinked; delete `MAGPARSER.exe`/`MAGVIEWER.exe` after lib changes). Run needs `DYLD_LIBRARY_PATH=/opt/intel/oneapi/intelpython/python3.9/envs/2022.2.1/lib:/usr/local/opt/zstd/lib`, `ulimit -s 65532`, `OMP_STACKSIZE=1G` (do not export that DYLD globally). `Makefile.gfortran` (CPU-only, build serially) and `Makefile.amd` (ROCm, unverified) also exist; see `CLAUDE.md`.
+- Intel toolchain is **not on PATH** on Linux. Source in the same shell as `make` (subshell loses env):
   - `bash -lc 'source ~/LOAD_IFX.sh && cd /home/skoranne/GITHUB/VLSI_LAYOUT/src && make -f Makefile.ifx all'`
   - See `ENVIRONMENT.md` for module/load details (`~/modulefiles`, `/scratch1/skoranne/intel/oneapi`).
-- Common targets: `all` -> `MAGPARSER.exe`; `unit_test` (builds test_*.exe set; see makefile); `clean` removes `*.o *.mod *.a *.exe` in `src/`.
+- Common targets: `all` -> `MAGPARSER.exe` (does not build `MAGVIEWER.exe`; build it explicitly). `unit_test` builds the test_*.exe set; `clean` removes `*.o *.mod *.a *.exe` in `src/`.
 - Single target/test: `make -f Makefile.ifx test_morton.exe` (or any explicit `*.exe` target). `TRS_OPT.exe` is a small stand-alone target (`trs_main.o` + `trs_optimizer.o`).
 - `src/db/liblayoutdb.a` is FORCE-rebuilt via `make -C db` from both makefiles; C++ DB tools are built in `src/db/` (e.g. `make -C db db_defcheck db_netxcheck db_def2oasis db_oasis2def`).
 - `src/start_development.sh` defines `bc/bx/bd` helpers and selects makefile by `uname -m`, but hardcodes `BUILD_HOME=/home/skoranne/GITHUB/VLSI_LAYOUT/src`.
@@ -23,11 +24,12 @@ Guidance for agentic work in this VLSI layout research repository (Fortran 90 + 
 - Useful runtime env vars: `MAGPARSER_LAYER_DIGEST=1` (order-independent op digest; used by regressions), `MAGPARSER_PHASE_TIMERS=1`, `MAGPARSER_TRS_RULES`, `OMP_TARGET_OFFLOAD=MANDATORY|DISABLED` (nvf). `abort_on_assert_zero` is a level (2 aborts, 1 prints). Exit status is 1 when any `ERROR` line was printed by the control parser.
 - Units: CTR distances are microns. The first GDSII/OASIS/DXF design sets the database units per micron (default 1000); a design with another unit is an error unless `var precision N` was given.
 - `.mag` = Magic layout I/O; `.bin` = intermediate/binary layer data. Conversion helpers in `src/` (`gds2bin`, `bin2gds`, `binall2gds`, `kconvert`, `createmagic`) invoke `klayout` and embed machine-specific paths.
-- No CI / no single test runner. Validate by building a target and running a focused exe/CTR. Engine regression: `python3 regress/regress.py run --tier quick --modes cpu --bin-dir . --out OUT [--only NAME]` then `regress.py compare BASE NEW` (exit status = failures; known HEAD failures exist). Feature regressions: `src/db/regressions/{fascl,defcheck,hier_load}/run_*_regression.sh`, `db/regressions/xor_regression.sh --quick`.
+- No CI / no single test runner. Validate by building a target and running a focused exe/CTR. Engine regression (from `src/`): `python3 regress/regress.py run --tier quick --modes cpu --bin-dir . --out OUT [--only NAME]` then `python3 regress/regress.py compare BASE/results.json NEW/results.json` (exit status = failures; known HEAD failures exist). Feature regressions (from `src/`): `db/regressions/{fascl,defcheck,hier_load}/run_*_regression.sh [MAGPARSER.exe] [workdir]`, `db/regressions/xor_regression.sh --quick`.
 
 ## Ground-truth validation (KLayout)
 - KLayout 0.30.3 (`/scratch1/skoranne/OSS_EDA_TOOLS/klayout-0.30.3/bin-release/klayout`, `HAVE_PYTHON=1 HAVE_RUBY=0`): **Python macros only**. Needs `LD_LIBRARY_PATH` set to include the klayout release dir + `/usr/local/lib64` + Intel oneAPI (`mpi/libfabric/lib`, `mpi/lib`, `umf/lib`, `compiler/*/lib`) + conda env lib (e.g. `/scratch1/skoranne/CAD/CONDA/envs/idp/lib`). Run: `klayout -b -r script.py -rd NAME=value` (`import pya`; `-rd` values become globals).
 - System `/usr/bin/klayout` (0.27.8) runs Ruby only via `RBA::` namespace (`RBA::Layout.new`, not bare `Layout`); `strmxor`/`strmcmp` live in `/usr/bin`. `src/db/regressions/mpw_merge_check.rb` targets this.
+- On macOS, KLayout may be absent; use `gdstk` from `/Users/skoranne/opt/anaconda3/bin/python3` as independent GDSII/OASIS reader (fails under `python -I` / other Pythons). Repo sample `.oas`/`.gds` may be Git LFS pointers, not real layouts.
 
 ## Architecture (high-signal map)
 - Fortran core (`src/`): parse/control (`mainmagparser.f90`, `magparser.f90`, `controlparser.f90`), geometry/design (`geometry*.f90`, `design*.f90`, `datastructures.f90`), spatial/ops (`rtree.f90`, `morton.f90`, `pnummerge.f90`, `RLEMerge.f90`, `interaction.f90`, `contour.f90`, `polygon_fracture.f90`, `box*`), I/O (`hdfdata.f90`, `kldata.f90`, `serialization.f90`, `boxbytestream.f90`).
@@ -48,5 +50,6 @@ Guidance for agentic work in this VLSI layout research repository (Fortran 90 + 
 - `src/` contains generated artifacts and ad-hoc logs/binaries (`*.o *.mod *.exe *.ctr *.mag *.bin` etc.); do not blanket-delete. Never commit generated layout/DRC artifacts (DEF/SPEF/ODB/reports/routed outputs); keep ignored / `git rm --cached` if tracked.
 - ifx vs nvf builds differ in preprocessing/CUDA/offload handling and linked objects; use the matching makefile.
 - **Intel ifx `class(...)` hazard (hot paths):** avoid `class(...)` dummies, type-bound procedures on concrete derived types with allocatable components, and allocatable-component derived-type copies in OpenMP hot loops. `ifx` emits global RTTI/descriptor writes causing cache-line ping-pong (seen as severe CPU slowdowns; fixed in commits like `55b8c2f`/`7138cb2`). Prefer `type(...)`/POD/no-allocatable-component hot structs on all branches.
-- Prebuilt binaries exist in top-level `bin/`; `runmag.sh` uses them. Rebuilding in `src/` does not update `bin/` unless copied. `src/MAGPARSER.exe` on this machine is intentionally kept as a DEBUG build; avoid overwriting it casually (build/test out-of-tree or copy deliberately).
+- If present, top-level `bin/` holds prebuilt binaries; `runmag.sh` uses `$INSTALL_PATH/bin/MAGPARSER.exe` (not `src/`). Rebuilding in `src/` does not update `bin/`. `src/MAGPARSER.exe` on this machine is intentionally kept as a DEBUG build; avoid overwriting it casually (build/test out-of-tree or copy deliberately).
+- Whole-tree `git status` is slow in this repo; limit to paths (e.g. `git status -- src/foo.f90`).
 - Make each feature/fix on its own git branch.

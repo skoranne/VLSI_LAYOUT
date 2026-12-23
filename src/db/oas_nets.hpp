@@ -26,4 +26,7 @@ int32_t oas_nets_mark_critical_file(const char* path);
 // Mark critical nets by running an external STA command (shell) that prints net names to stdout.
 // The command string may contain %s which is replaced by the OASIS path. Returns count marked, -1 on error.
 int32_t oas_nets_mark_critical_cmd(const char* cmd, const char* oas_path);
+// Collect bounding boxes of top-cell shapes whose DEF_NET property names this net.
+// out4 receives x1,y1,x2,y2 per box (file dbu). Returns total match count (may exceed maxn).
+int32_t oas_nets_shape_boxes(const char* path, const char* net_name, int64_t* out4, int32_t maxn);
 }

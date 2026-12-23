@@ -113,6 +113,9 @@ module DrawUsingOpenGL
   character(len=256), allocatable :: net_name(:), net_use(:)
   integer, allocatable :: net_flags(:), net_nconn(:), net_idv(:)
   logical, allocatable :: net_sel(:)
+  integer(c_int64_t), allocatable :: net_hl_box(:,:)   ! (4, n) dbu
+  integer :: n_net_hl = 0
+  logical :: net_hl_dirty = .true.
   logical, public :: nets_show_special = .true., nets_show_clock = .true.
   logical, public :: nets_show_power = .true., nets_show_ground = .true., nets_show_signal = .true.
   logical, public :: nets_show_critical_only = .false.
@@ -240,6 +243,12 @@ module DrawUsingOpenGL
        import :: c_char, c_int32_t
        character(kind=c_char), intent(in) :: cmd(*), oas_path(*)
      end function oas_nets_mark_critical_cmd
+     integer(c_int32_t) function oas_nets_shape_boxes(path, net_name, out4, maxn) bind(C, name="oas_nets_shape_boxes")
+       import :: c_char, c_int32_t, c_int64_t
+       character(kind=c_char), intent(in) :: path(*), net_name(*)
+       integer(c_int64_t), intent(out) :: out4(*)
+       integer(c_int32_t), value :: maxn
+     end function oas_nets_shape_boxes
   end interface
 
 
@@ -923,6 +932,8 @@ contains
        if (any(layers(1:n_layers)%outline_only .and. layers(1:n_layers)%visible)) call RenderPlacementMarkers(cam)
     end if
     call RenderChipBox()
+    if (net_hl_dirty) call RebuildNetHighlight()
+    call RenderNetHighlight(cam)
     call RenderErrorMarkers(cam)
   end subroutine RenderMainViewport
 
@@ -964,6 +975,8 @@ contains
     allocate(net_name(max(1,n)), net_use(max(1,n)), net_flags(max(1,n)), net_nconn(max(1,n)), net_idv(max(1,n)), net_sel(max(1,n)))
     n_nets = n
     net_sel = .false.
+    net_hl_dirty = .true.
+    n_net_hl = 0
     do i = 0, n - 1
        net_name(i+1) = cptr_to_fstr(oas_nets_name_c(i))
        net_use(i+1)  = cptr_to_fstr(oas_nets_use_c(i))
@@ -1003,6 +1016,47 @@ contains
     if (iand(f, 1) /= 0) then; v = nets_show_special; return; end if
     v = nets_show_signal
   end function NetVisibleByFilter
+
+  subroutine RebuildNetHighlight()
+    integer :: i, nsel, cap, total
+    integer(c_int32_t) :: got
+    integer(c_int64_t), allocatable :: tmp(:,:)
+    character(kind=c_char, len=1024) :: cpath
+    character(kind=c_char, len=512) :: cname
+    if (.not. net_hl_dirty) return
+    net_hl_dirty = .false.
+    n_net_hl = 0
+    if (len_trim(net_file) == 0 .or. n_nets <= 0) return
+    nsel = 0
+    do i = 1, n_nets
+       if (net_sel(i)) nsel = nsel + 1
+    end do
+    if (nsel == 0) return
+    cpath = trim(net_file) // c_null_char
+    cap = 65536
+    if (allocated(net_hl_box)) deallocate(net_hl_box)
+    allocate(net_hl_box(4, cap))
+    total = 0
+    do i = 1, n_nets
+       if (.not. net_sel(i)) cycle
+       cname = trim(net_name(i)) // c_null_char
+       got = oas_nets_shape_boxes(cpath, cname, net_hl_box(1, min(total+1,cap)), int(max(0, cap-total), c_int32_t))
+       if (got < 0) cycle
+       if (got > cap - total) then
+          do while (cap < total + int(got))
+             cap = cap * 2
+          end do
+          allocate(tmp(4, cap))
+          if (total > 0) tmp(:,1:total) = net_hl_box(:,1:total)
+          call move_alloc(tmp, net_hl_box)
+          got = oas_nets_shape_boxes(cpath, cname, net_hl_box(1, total+1), int(cap-total, c_int32_t))
+          if (got < 0) cycle
+       end if
+       total = total + min(int(got), cap-total)
+    end do
+    n_net_hl = total
+    write(*,'(A,I0,A,I0,A)') 'NETS: highlighted ', n_net_hl, ' shape(s) from ', nsel, ' selected net(s)'
+  end subroutine RebuildNetHighlight
 
   !> Read the error OASIS `path` (markers in its own units, scaled to the layout's).
   subroutine LoadErrorMarkers(path)
@@ -1071,6 +1125,23 @@ contains
        c = 0.5_c_double * (y1 + y2); y1 = c - 0.5_c_double * m; y2 = c + 0.5_c_double * m
     end if
   end subroutine err_draw_box
+
+  subroutine RenderNetHighlight(cam)
+    type(CameraState), intent(in) :: cam
+    integer :: i
+    real(c_double) :: x1, y1, x2, y2
+    integer, parameter :: K_MAX_DRAWN = 50000
+    if (n_net_hl <= 0) return
+    do i = 1, min(n_net_hl, K_MAX_DRAWN)
+       x1 = real(net_hl_box(1,i), c_double); y1 = real(net_hl_box(2,i), c_double)
+       x2 = real(net_hl_box(3,i), c_double); y2 = real(net_hl_box(4,i), c_double)
+       if (x2 < cam%left .or. x1 > cam%right .or. y2 < cam%bottom .or. y1 > cam%top) cycle
+       call viewer_gfx_set_color(0.20_c_float, 1.00_c_float, 0.95_c_float, 0.35_c_float)
+       call viewer_gfx_fill_rect(x1, y1, x2, y2)
+       call viewer_gfx_set_color(0.20_c_float, 1.00_c_float, 0.95_c_float, 1.0_c_float)
+       call viewer_gfx_draw_line_loop([x1, y1, x2, y1, x2, y2, x1, y2], 4_c_int, 1.0_c_float)
+    end do
+  end subroutine RenderNetHighlight
 
   !> Error markers on top of the layout: OPEN bounding boxes as outlines, the rest filled and
   !> outlined (short shapes outlined only), at least 7 pixels; the hovered and the current
@@ -1955,6 +2026,7 @@ contains
              if (li >= 1 .and. li <= n_nets) then
                 net_sel(li) = cmd_a(2) > 0.5_c_double
                 net_cur = li
+                net_hl_dirty = .true.
                 if (iand(net_flags(li),16) /= 0) then
                    write(cmd_out,'(A,A,A,A,A)') 'net ', trim(net_name(li)), ' use=', trim(net_use(li)), ' [CRITICAL]'
                 else

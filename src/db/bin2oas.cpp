@@ -37,7 +37,12 @@
 #include <algorithm>
 #include <chrono>
 #include <climits>
-#include <parallel/algorithm>
+#if defined(__has_include)
+#  if __has_include(<parallel/algorithm>)
+#    include <parallel/algorithm>
+#    define BIN2OAS_HAS_GNU_PARALLEL 1
+#  endif
+#endif
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -242,15 +247,24 @@ int main(int argc, char** argv) {
             auto key = [&](const Box& b) {
                 return morton2((uint32_t)((b.x1 - bx1) / bin), (uint32_t)((b.y1 - by1) / bin));
             };
-            __gnu_parallel::sort(v.begin(), v.end(), [&](const Box& a, const Box& b) {
+            auto cmp = [&](const Box& a, const Box& b) {
                 uint64_t ka = key(a), kb = key(b);
                 if (ka != kb) return ka < kb;
                 return shape_row(a, b);
-            }, __gnu_parallel::balanced_quicksort_tag());
+            };
+#ifdef BIN2OAS_HAS_GNU_PARALLEL
+            __gnu_parallel::sort(v.begin(), v.end(), cmp, __gnu_parallel::balanced_quicksort_tag());
+#else
+            std::sort(v.begin(), v.end(), cmp);
+#endif
             binkey.resize(v.size());
             for (size_t k = 0; k < v.size(); ++k) binkey[k] = key(v[k]);
         } else {
+#ifdef BIN2OAS_HAS_GNU_PARALLEL
             __gnu_parallel::sort(v.begin(), v.end(), shape_row, __gnu_parallel::balanced_quicksort_tag());
+#else
+            std::sort(v.begin(), v.end(), shape_row);
+#endif
         }
         if (dedup) {
             size_t o = 0;

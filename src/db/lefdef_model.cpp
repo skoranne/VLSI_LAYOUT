@@ -2,7 +2,9 @@
 // Author : Sandeep Koranne (C) 2026. All rights reserved.
 // Purpose: Lossless LEF/DEF 5.8 parser and writer (see lefdef_model.hpp).
 #include "lefdef_model.hpp"
+#ifdef __GLIBC__
 #include <malloc.h>
+#endif
 #include <zlib.h>
 #include <algorithm>
 #include <cctype>

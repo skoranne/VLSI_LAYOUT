@@ -726,17 +726,24 @@ static ldb_file_t* hier_file_open(const char* in, const ldb_open_opts_t* o, char
     const char* e=getenv("HIERBOOL_FILE_CACHE");
     struct stat st;
     if((e && *e=='0') || (o->flags & LDB_OPEN_LOW_MEMORY) || !in || stat(in,&st)!=0) return ldb_open_opts(in,o,eb,n);
+#if defined(__APPLE__)
+    const long long st_msec = (long long)st.st_mtimespec.tv_sec;
+    const long long st_mnsec = (long long)st.st_mtimespec.tv_nsec;
+#else
+    const long long st_msec = (long long)st.st_mtim.tv_sec;
+    const long long st_mnsec = (long long)st.st_mtim.tv_nsec;
+#endif
     std::lock_guard<std::mutex> lk(g_hfc.mu);
     if(g_hfc.busy) return ldb_open_opts(in,o,eb,n);        // in use by another call: a private handle
     if(g_hfc.fh && g_hfc.path==in && g_hfc.flags==o->flags && g_hfc.size==(long long)st.st_size &&
-       g_hfc.mtime==(long long)st.st_mtim.tv_sec && g_hfc.mnsec==(long long)st.st_mtim.tv_nsec && g_hfc.ino==(long long)st.st_ino){
+       g_hfc.mtime==st_msec && g_hfc.mnsec==st_mnsec && g_hfc.ino==(long long)st.st_ino){
         g_hfc.busy=true; return g_hfc.fh;
     }
     if(g_hfc.fh){ ldb_close(g_hfc.fh); g_hfc.fh=nullptr; }
     ldb_file_t* fh=ldb_open_opts(in,o,eb,n);
     if(!fh) return nullptr;
-    g_hfc.path=in; g_hfc.flags=o->flags; g_hfc.size=(long long)st.st_size; g_hfc.mtime=(long long)st.st_mtim.tv_sec;
-    g_hfc.mnsec=(long long)st.st_mtim.tv_nsec; g_hfc.ino=(long long)st.st_ino; g_hfc.fh=fh; g_hfc.busy=true;
+    g_hfc.path=in; g_hfc.flags=o->flags; g_hfc.size=(long long)st.st_size; g_hfc.mtime=st_msec;
+    g_hfc.mnsec=st_mnsec; g_hfc.ino=(long long)st.st_ino; g_hfc.fh=fh; g_hfc.busy=true;
     return fh;
 }
 static void hier_file_close(ldb_file_t* fh){

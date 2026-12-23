@@ -19,6 +19,8 @@ SNAPPY_PREFIX ?= /opt/intel/oneapi/intelpython/python3.9/envs/2022.2.1
 ZSTD_PREFIX ?= /usr/local/opt/zstd
 
 CPPFLAGS_EXTRA ?= -I$(SNAPPY_PREFIX)/include -I$(ZSTD_PREFIX)/include
+# ifort fpp on macOS may not predefine __APPLE__; existing sources rely on it.
+FCFLAGS_EXTRA += -D__APPLE__
 
 ifeq ($(USE_HDF5),1)
   FCFLAGS_EXTRA += -DUSE_HDF5
@@ -79,8 +81,11 @@ $(LIBRARY): $(LIB_OBJS) $(TSV_OBJS)
 	$(AR) rcs $@ $^
 
 # --- Executables ---
-MAGPARSER.exe: mainmagparser.o $(LIBRARY)
-	$(FC) $(FCFLAGS) $^ -o $@ $(LDFLAGS) $(LDLIBS)
+db/liblayoutdb.a: FORCE
+	$(MAKE) -C db
+
+MAGPARSER.exe: mainmagparser.o $(LIBRARY) db/liblayoutdb.a
+	$(FC) $(FCFLAGS) mainmagparser.o $(LIBRARY) -o $@ $(LDFLAGS) $(LDLIBS)
 
 test_contour.exe: test_contour.o $(LIBRARY)
 	$(FC) $(FCFLAGS) $^ -o $@ $(LDFLAGS) $(LDLIBS)
@@ -129,6 +134,12 @@ boost_polygon_api.o: boost_polygon_api.cpp
 event_sorter.o: event_sorter.cu
 	$(CXX) -x c++ -O3 -c event_sorter.cu -o $@
 
+pnum_cc_gpu.o: pnum_cc_gpu.cu gpu_portable.h
+	$(CXX) -O3 -c -x c++ pnum_cc_gpu.cu -o $@
+
+box_not_gpu.o: box_not_gpu.cu gpu_portable.h
+	$(CXX) -O3 -c -x c++ box_not_gpu.cu -o $@
+
 gpu_morton.o: gpu_morton.cu
 	$(CXX) -O3 -c -x c++ gpu_morton.cu -o $@
 
@@ -137,7 +148,7 @@ nurbs_gpu.o: nurbs_gpu/nurbs_gpu.cu nurbs_gpu/nurbs_types.hpp
 
 # MAGVIEWER: GLFW + OpenGL 3.3 core profile (viewer_gl.c). GLFW 3.3+ headers/dylib: Homebrew
 # (brew install glfw) or override GLFW_PREFIX, e.g. a Julia GLFW_jll artifact directory.
-GLFW_PREFIX ?= $(firstword $(wildcard /usr/local/opt/glfw /opt/homebrew/opt/glfw))
+GLFW_PREFIX ?= $(firstword $(wildcard /usr/local/opt/glfw /opt/homebrew/opt/glfw $(shell brew --prefix glfw 2>/dev/null) /usr/local/Cellar/glfw/* /opt/homebrew/Cellar/glfw/*))
 GLFW_LIBDIR ?= $(GLFW_PREFIX)/lib
 GLFW_INC    ?= $(GLFW_PREFIX)/include
 # The Intel Python env (SNAPPY_PREFIX) ships an older libc++ that must not be loaded next to the
@@ -155,9 +166,12 @@ viewer_font.o: viewer_font.f90
 viewer_tiles.o: viewer_tiles.f90 $(LIBRARY)
 	$(FC) $(FCFLAGS) -c viewer_tiles.f90 -o $@
 
+db/oas_nets.o: db/oas_nets.cpp db/oas_nets.hpp db/def_oasis_schema.hpp db/layoutdb_internal.hpp
+	$(CXX) -O2 -std=c++17 -c $< -o $@
+
 include viewer_ui.mk
-MAGVIEWER.exe: magviewer.f90 $(LIBRARY) viewer_gl.o viewer_font.o viewer_tiles.o $(UI_OBJS) db/liblayoutdb.a
-	$(FC) $(FCFLAGS) magviewer.f90 viewer_font.o viewer_tiles.o $(LIBRARY) viewer_gl.o $(UI_OBJS) -o MAGVIEWER.exe \
+MAGVIEWER.exe: magviewer.f90 $(LIBRARY) viewer_gl.o viewer_font.o viewer_tiles.o $(UI_OBJS) db/oas_nets.o db/liblayoutdb.a
+	$(FC) $(FCFLAGS) magviewer.f90 viewer_font.o viewer_tiles.o $(LIBRARY) viewer_gl.o $(UI_OBJS) db/oas_nets.o -o MAGVIEWER.exe \
 	  $(VIEWER_LDLIBS) -L$(GLFW_LIBDIR) -Wl,-rpath,$(GLFW_LIBDIR) -lglfw -lcurl $(GL_LIBS_MAC)
 
 unit_test: test_contour.exe test_morton.exe test_polygonfracture.exe test_boxmerge.exe test_skiplist.exe

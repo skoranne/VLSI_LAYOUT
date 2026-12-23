@@ -613,6 +613,7 @@ contains
   end subroutine AnyAngleResetState
 
   subroutine aa_release_heap()
+#ifndef __APPLE__
     interface
        integer(c_int) function malloc_trim(pad) bind(c, name='malloc_trim')
          import :: c_int, c_size_t
@@ -620,8 +621,11 @@ contains
        end function malloc_trim
     end interface
     integer(c_int) :: r
+#endif
     call TrapReleaseArenas()
+#ifndef __APPLE__
     r = malloc_trim(0_c_size_t)
+#endif
   end subroutine aa_release_heap
 
   !> Band-local snap rounding controls (plan D3):

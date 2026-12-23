@@ -273,4 +273,57 @@ int32_t oas_nets_mark_critical_cmd(const char* cmd, const char* oas_path) { LDB_
     return (int32_t)(after - before);
  LDB_API_CATCH(-1) }
 
+int32_t oas_nets_shape_boxes(const char* path, const char* net_name, int64_t* out4, int32_t maxn) { LDB_API_TRY
+    if (!path || !*path || !net_name || !*net_name) return 0;
+    LdbFile* f = nullptr; ldb_file_t* h = nullptr;
+    char eb[512] = {0};
+    ldb_open_opts_t o; memset(&o, 0, sizeof o); o.flags = LDB_OPEN_PROPERTY;
+    h = ldb_open_opts(path, &o, eb, sizeof eb);
+    if (!h) { G.err = std::string("cannot open ") + path + ": " + eb; return -1; }
+    f = (LdbFile*)h;
+    const std::string top = top_cell_name(f);
+    const LdbCell* topc = nullptr;
+    for (auto& c : f->cells) if (c.name == top) { topc = &c; break; }
+    if (!topc && !f->cells.empty()) topc = &f->cells.back();
+    if (!topc) { ldb_close(h); return 0; }
+    const std::string want = net_name;
+    int32_t total = 0;
+    auto emit = [&](int64_t x1,int64_t y1,int64_t x2,int64_t y2) {
+        if (out4 && total < maxn) { out4[4*total+0]=x1; out4[4*total+1]=y1; out4[4*total+2]=x2; out4[4*total+3]=y2; }
+        ++total;
+    };
+    auto emit_box = [&](size_t idx) {
+        if (idx >= topc->boxes.size()) return;
+        const auto& b = topc->boxes[idx];
+        emit(b.x1,b.y1,b.x2,b.y2);
+    };
+    auto emit_poly = [&](size_t idx) {
+        if (idx >= topc->polys.size()) return;
+        const auto& p = topc->polys[idx];
+        if (p.pts.empty()) return;
+        int64_t x1=p.pts[0].x, y1=p.pts[0].y, x2=x1, y2=y1;
+        for (auto& q : p.pts) { if(q.x<x1)x1=q.x; if(q.y<y1)y1=q.y; if(q.x>x2)x2=q.x; if(q.y>y2)y2=q.y; }
+        if (p.kind == 1 && p.width > 0) { int64_t hw = p.width/2; x1-=hw; y1-=hw; x2+=hw; y2+=hw; }
+        emit(x1,y1,x2,y2);
+    };
+    for (auto& pr : topc->properties) {
+        if (pr.name != dos::P_NET) continue;
+        if (pr.values.empty() || pr.values[0] != want) continue;
+        if (pr.elem_kind == 0) {
+            size_t hi = pr.elem_hi ? pr.elem_hi : (pr.elem_lo + 1);
+            for (size_t i = pr.elem_lo; i < hi && i < topc->boxes.size(); ++i) emit_box(i);
+        } else if (pr.elem_kind == 1) {
+            size_t hi = pr.elem_hi ? pr.elem_hi : (pr.elem_lo + 1);
+            for (size_t i = pr.elem_lo; i < hi && i < topc->polys.size(); ++i) emit_poly(i);
+        } else if (pr.elem_kind == 2) {
+            size_t hi = pr.elem_hi ? pr.elem_hi : (pr.elem_lo + 1);
+            for (size_t i = pr.elem_lo; i < hi && i < topc->texts.size(); ++i) {
+                const auto& t = topc->texts[i]; emit(t.x,t.y,t.x,t.y);
+            }
+        }
+    }
+    ldb_close(h);
+    return total;
+ LDB_API_CATCH(-1) }
+
 } // extern "C"
