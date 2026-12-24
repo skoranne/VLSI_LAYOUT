@@ -3,7 +3,7 @@
 // Purpose: Rudimentary DXF -> OASIS converter and inspector (db/dxf_reader.hpp).
 //
 //   db_dxf2oas IN.dxf [OUT.oas] [--tol dbu] [--dbu um] [--unit um] [--layermap file]
-//              [--curvi OUT.curvi] [--loops OUT.txt] [--keyhole]
+//              [--curvi OUT.curvi] [--loops OUT.txt] [--keyhole] [--hier]
 //
 // OUT.oas: one POLYGON per flattened loop, in cell TOP, on the mapped layer with
 // datatype = base datatype + nesting depth (depth 0 filled, 1 hole, 2 island, ...). OASIS
@@ -11,6 +11,8 @@
 //   R = D0 - (D1 - (D2 - ...)), per depth the union of its loops.
 // --keyhole instead writes the region itself: every filled loop (even depth) with the holes
 // it encloses joined by zero-width keyhole cuts (keyhole.hpp), all on the base datatype.
+// --hier keeps the hierarchy: a cell per BLOCK (its region, as --keyhole), a placement or array per INSERT
+// (dxf::read_hier says which INSERTs are expanded instead). --unit 4 on a drawing in um magnifies 4 x.
 // --curvi writes the exact boundary pieces as rational NURBS records for the curvilinear
 // kernel (curvi_main.f90). --loops writes the flattened oriented loops as text
 // ("LOOP layer depth n" + n "x y" lines) for test scripts.
@@ -30,15 +32,79 @@ extern "C" int ldb_dxf_nlayers(void*);
 extern "C" void ldb_dxf_layer(void*, int, int*, int*, char*, size_t);
 extern "C" void ldb_polys_free(void*);
 
+namespace {
+typedef std::map<std::string, std::pair<int, int>> LayerMap;
+
+// The region of a drawing as keyholed polygons in the open cell.
+void write_region(oasis_writer::Writer& w, const dxf::Drawing& D, LayerMap& ld) {
+    std::vector<oasis_writer::Pt> pts;
+    for (auto& nm : D.layers) {
+        auto p = ld[nm];
+        std::vector<keyhole::Ring> rings, wide, out;
+        for (auto& L : D.loops) {
+            if (L.layer != nm) continue;
+            keyhole::Ring r;
+            for (size_t k = 0; k < L.xs.size(); ++k) r.push_back({L.xs[k], L.ys[k]});
+            (L.solid_add ? wide : rings).push_back(std::move(r));   // wide-polyline outline: no holes
+        }
+        keyhole::Stats ks;
+        std::string kerr;
+        if (!keyhole::cut(rings, out, &ks, &kerr)) std::printf("WARNING layer %s: %s\n", nm.c_str(), kerr.c_str());
+        std::printf("KEYHOLE %s outers=%zu holes=%zu axis_cuts=%zu vertex_cuts=%zu touch_cuts=%zu splits=%zu\n",
+                    nm.c_str(), ks.outers, ks.holes, ks.axis_cuts, ks.vertex_cuts, ks.touch_cuts, ks.edge_splits);
+        for (auto* v : {&wide, &out})
+            for (auto& r : *v) {
+                pts.clear();
+                for (auto& q : r) pts.push_back({q.x, q.y});
+                w.polygon((uint64_t)p.first, (uint64_t)p.second, pts.data(), pts.size());
+            }
+    }
+}
+
+int convert_hier(const std::string& in, const std::string& out, const std::string& lmap, const dxf::Options& o) {
+    std::vector<dxf::HierCell> cells;
+    std::string err;
+    LayerMap ld;
+    auto fail = [&](const std::string& m) { std::fprintf(stderr, "db_dxf2oas: %s\n", m.c_str()); return 1; };
+    if (!dxf::read_hier(in, o, cells, err)) return fail(err);
+    std::set<std::string> names;
+    for (auto& c : cells) names.insert(c.D.layers.begin(), c.D.layers.end());
+    if (!dxf::layer_numbers(lmap, std::vector<std::string>(names.begin(), names.end()), ld, err)) return fail(err);
+    oasis_writer::Writer w;
+    oasis_writer::Options wo; wo.unit = 1.0 / o.dbu_um;
+    if (!w.open(out, wo)) return fail(w.error());
+    w.add_top_cell(cells.back().name);
+    for (auto& c : cells) {
+        size_t nv = 0; long double a2 = 0; int64_t np = 0;
+        for (auto& L : c.D.loops) { nv += L.xs.size(); a2 += L.area2; }
+        std::printf("CELL %s loops=%zu vertices=%zu area2=%.0Lf", c.name.c_str(), c.D.loops.size(), nv, a2);
+        w.begin_cell(c.name);
+        for (auto& p : c.places) {
+            oasis_writer::Transform t; t.x = p.x; t.y = p.y; t.angle = 90.0 * p.quarter; t.mirror = p.mirror;
+            auto rep = oasis_writer::Repetition::lattice(p.cols, p.dx, p.dy, p.rows, p.rdx, p.rdy);
+            w.placement(p.cell, t, p.cols * p.rows > 1 ? &rep : nullptr);
+            np += p.cols * p.rows;
+        }
+        std::printf(" inserts=%zu placements=%lld\n", c.places.size(), (long long)np);
+        for (auto& m : c.D.st.warnings) std::printf("WARNING %s: %s\n", c.name.c_str(), m.c_str());
+        write_region(w, c.D, ld);
+        w.end_cell();
+    }
+    if (!w.close()) return fail(w.error());
+    for (auto& n : names) std::printf("LAYER %s -> %d/%d\n", n.c_str(), ld[n].first, ld[n].second);
+    return 0;
+}
+}  // namespace
+
 int main(int argc, char** argv) {
     if (argc < 2) {
         std::fprintf(stderr, "usage: db_dxf2oas IN.dxf [OUT.oas] [--tol dbu] [--dbu um] [--unit um] "
-                             "[--layermap f] [--curvi OUT] [--loops OUT] [--keyhole]\n");
+                             "[--layermap f] [--curvi OUT] [--loops OUT] [--keyhole] [--hier]\n");
         return 2;
     }
     std::string in = argv[1], out, curvi, loops, lmap;
     dxf::Options o;
-    bool kh = false;
+    bool kh = false, hier = false;
     for (int i = 2; i < argc; ++i) {
         std::string a = argv[i];
         auto val = [&]() { if (i + 1 >= argc) { std::fprintf(stderr, "missing value for %s\n", a.c_str()); std::exit(2); } return std::string(argv[++i]); };
@@ -49,8 +115,13 @@ int main(int argc, char** argv) {
         else if (a == "--curvi") curvi = val();
         else if (a == "--loops") loops = val();
         else if (a == "--keyhole") kh = true;
+        else if (a == "--hier") hier = true;
         else if (out.empty()) out = a;
         else { std::fprintf(stderr, "unknown argument %s\n", a.c_str()); return 2; }
+    }
+    if (hier) {
+        if (out.empty() || !curvi.empty() || !loops.empty()) { std::fprintf(stderr, "db_dxf2oas: --hier needs OUT.oas and takes no --curvi / --loops\n"); return 2; }
+        return convert_hier(in, out, lmap, o);
     }
     dxf::Drawing D;
     std::string err;
@@ -86,29 +157,7 @@ int main(int argc, char** argv) {
         w.begin_cell("TOP");
         std::vector<oasis_writer::Pt> pts;
         if (kh) {
-            for (auto& nm : D.layers) {
-                auto p = ld[nm];
-                std::vector<keyhole::Ring> rings, cut;
-                for (auto& L : D.loops) {
-                    if (L.layer != nm) continue;
-                    keyhole::Ring r;
-                    for (size_t k = 0; k < L.xs.size(); ++k) r.push_back({L.xs[k], L.ys[k]});
-                    if (L.solid_add) cut.push_back(std::move(r));   // wide-polyline outline: no holes
-                    else rings.push_back(std::move(r));
-                }
-                std::vector<keyhole::Ring> out;
-                keyhole::Stats ks;
-                std::string kerr;
-                if (!keyhole::cut(rings, out, &ks, &kerr)) std::printf("WARNING layer %s: %s\n", nm.c_str(), kerr.c_str());
-                std::printf("KEYHOLE %s outers=%zu holes=%zu axis_cuts=%zu vertex_cuts=%zu touch_cuts=%zu splits=%zu\n",
-                            nm.c_str(), ks.outers, ks.holes, ks.axis_cuts, ks.vertex_cuts, ks.touch_cuts, ks.edge_splits);
-                for (auto& r : out) cut.push_back(std::move(r));
-                for (auto& r : cut) {
-                    pts.clear();
-                    for (auto& q : r) pts.push_back({q.x, q.y});
-                    w.polygon((uint64_t)p.first, (uint64_t)p.second, pts.data(), pts.size());
-                }
-            }
+            write_region(w, D, ld);
         } else {
             for (auto& L : D.loops) {
                 pts.clear();
