@@ -72,21 +72,21 @@ static void kernel_case(const std::vector<Box>& A, const std::vector<Box>& B, in
     TopoParam P; P.lo = 20; P.hi = 900;
     const auto a = flat::merge_layer(to_flat(A)), b = flat::merge_layer(to_flat(B));
     std::vector<Box> am, bm; { detail::WorkerScope w; am = region_merge(A); bm = region_merge(B); }
-    check(same_region(a->box, am, true) && same_region(b->box, bm, true), !am.empty(), "kernel merge", 0, k);
+    check(same_region(a->box(), am, true) && same_region(b->box(), bm, true), !am.empty(), "kernel merge", 0, k);
     int np = 0; { detail::WorkerScope w; pnum_components(am, np); }
     check((size_t)np == a->npoly(), true, "kernel polygons", 0, k);
     for (int op : { OP_AND, OP_OR, OP_NOT, OP_XOR }) {
         std::vector<Box> r; { detail::WorkerScope w; r = region_op(A, B, op); }
-        check(same_region(flat::bool_op(*a, *b, op), r, true), !r.empty(), "kernel boolean", op, k);
+        check(same_region(flat::bool_op(*a, *b, op).take(), r, true), !r.empty(), "kernel boolean", op, k);
     }
     for (int op = 30; op < 90; ++op) if (flat::supported_topo(op)) {
         TopoOut s; { detail::WorkerScope w; s = topo_flat(A, topo_is_pred(op) ? std::vector<Box>() : B, op, P); }
-        uint64_t n = 0; const flat::Boxes f = flat::topo_op(*a, topo_is_pred(op) ? nullptr : b.get(), op, P, n);
+        uint64_t n = 0; const flat::Boxes f = flat::topo_op(*a, topo_is_pred(op) ? nullptr : b.get(), op, P, n).take();
         check(n == s.npoly && same_region(f, s.region, true), !s.region.empty(), "kernel selector", op, k);
     }
     for (int op : { D_WIDTH, D_SPACE, D_ENCL }) for (int64_t d : { 7, 11, 21, 15 }) {              // fresh, longer than kept, shorter than kept
         DimOut s; { detail::WorkerScope w; s = dim_flat(op, A, B, { d })[0]; s.h.insert(s.h.end(), s.v.begin(), s.v.end()); s.h = region_merge(s.h); }
-        check(same_region(flat::dim_op(*a, op == D_ENCL ? b.get() : nullptr, op, d), s.h, true), !s.h.empty(), "kernel dim", op, k);
+        check(same_region(flat::dim_op(*a, op == D_ENCL ? b.get() : nullptr, op, d).take(), s.h, true), !s.h.empty(), "kernel dim", op, k);
     }
     for (int64_t d : { 1, 3, 6 }) {      // erosion: A minus the complement grown by d
         const Box h{ -200000, -200000, 200000, 200000 };
@@ -94,9 +94,9 @@ static void kernel_case(const std::vector<Box>& A, const std::vector<Box>& B, in
         std::vector<Box> c = region_op({ h }, A, OP_NOT);
         for (auto& x : c) x = Box{ x.x1 - d, x.y1 - d, x.x2 + d, x.y2 + d };
         const std::vector<Box> r = region_op(A, c, OP_NOT);
-        check(same_region(flat::shrink_op(*a, d), r, true), !r.empty(), "kernel shrink", (int)d, k);
+        check(same_region(flat::shrink_op(*a, d).take(), r, true), !r.empty(), "kernel shrink", (int)d, k);
         std::vector<Box> g = A; for (auto& x : g) x = okb(x) ? Box{ x.x1 - d, x.y1 - d, x.x2 + d, x.y2 + d } : x;
-        check(same_region(flat::grow_op(*a, d), region_merge(g), false), true, "kernel grow", (int)d, k);
+        check(same_region(flat::grow_op(*a, d).take(), region_merge(g), false), true, "kernel grow", (int)d, k);
     }
 }
 

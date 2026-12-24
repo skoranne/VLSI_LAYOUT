@@ -30,18 +30,40 @@ template <class T> struct RawAlloc : std::allocator<T> {
 template <class T> using Raw = std::vector<T, RawAlloc<T>>;
 typedef Raw<B32> Boxes;
 
+// The answer of an operation: pieces in order.  Joining them, and then copying the whole to the
+// caller, held a large result three times; copy_to gives the memory back as it goes.
+class Result {
+public:
+    int64_t size() const { return n_; }
+    bool empty() const { return n_ == 0; }
+    void add(Boxes&& v);                                       // takes the boxes over
+    void add(std::shared_ptr<const Boxes> v);                  // boxes of a kept layer, not copied
+    void add(Result&& r);
+    void copy_to(B32* dst);                                    // all boxes, once: the pieces are used up
+    Boxes take();                                              // the same as a vector
+private:
+    friend class Sink;
+    struct Piece { const B32* p; size_t n; std::shared_ptr<const void> hold; };
+    std::vector<Piece> v_; int64_t n_ = 0;
+};
+
 // square cells of 2^sh over the layer; every box is listed in all cells its closed extent meets
 struct Grid {
     int64_t ox = 0, oy = 0, nx = 0, ny = 0; int sh = 0;
-    Raw<uint64_t> off; Raw<uint32_t> idx;
+    Raw<uint32_t> off, idx;
     void build(const Boxes& v, double per_cell);
 };
 struct FlatMerged {
-    Boxes box;                          // polygon q: box[off[q]] .. box[off[q+1])
-    Raw<uint32_t> off, poly;            // poly: the polygon of a box
+    std::shared_ptr<const Boxes> keep;  // the boxes; shared with results that contain all of them
+    const Boxes& box() const { return *keep; }
+    // polygon q: box[at(q)] .. box[at(q+1)).  No table when every polygon is one box (contacts).
+    Raw<uint32_t> off, mark;            // mark[k]: the polygon of box 16 k
     Grid grid;
     B32 hull{ 0, 0, 0, 0 };
-    size_t npoly() const { return off.empty() ? 0 : off.size() - 1; }
+    size_t np = 0;
+    size_t npoly() const { return np; }
+    uint32_t at(size_t q) const { return off.empty() ? (uint32_t)q : off[q]; }
+    uint32_t poly(size_t i) const { if (off.empty()) return (uint32_t)i; uint32_t q = mark[i >> 4]; while (off[q + 1] <= i) ++q; return q; }
     size_t bytes() const;
 };
 // merged form of a set of boxes (any overlap; boxes without area are dropped); raw is used up
@@ -50,14 +72,14 @@ std::shared_ptr<FlatMerged> merge_layer(Boxes&& raw);
 // what flat_op can run: Booleans (Op), most polygon selectors and predicates (TopoOp), DimOp
 bool supported_bool(int op);
 bool supported_topo(int op);
-Boxes bool_op(const FlatMerged& A, const FlatMerged& B, int op);
+Result bool_op(const FlatMerged& A, const FlatMerged& B, int op);
 // npoly: polygons selected
-Boxes topo_op(const FlatMerged& A, const FlatMerged* B, int op, const TopoParam& P, uint64_t& npoly);
-Boxes dim_op(const FlatMerged& A, const FlatMerged* B, int op, int64_t d);
+Result topo_op(const FlatMerged& A, const FlatMerged* B, int op, const TopoParam& P, uint64_t& npoly);
+Result dim_op(const FlatMerged& A, const FlatMerged* B, int op, int64_t d);
 // erosion by a square of half side d > 0
-Boxes shrink_op(const FlatMerged& A, int64_t d);
+Result shrink_op(const FlatMerged& A, int64_t d);
 // dilation by the same square; the boxes may overlap, and must fit 32 bits
-Boxes grow_op(const FlatMerged& A, int64_t d);
+Result grow_op(const FlatMerged& A, int64_t d);
 
 }  // namespace flat
 }  // namespace hb

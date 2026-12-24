@@ -9,6 +9,7 @@
 // one throws Parser::Dependent. Everything emitted before that point is exact. A block
 // that never throws is independent of what came before it; one that throws is decoded
 // again from its true start state, which the builder reconstructs in file order.
+#include "region_split.hpp"
 #include "layoutdb_internal.hpp"
 #include "nvcomp_support.hpp"
 #include "fracture.hpp"
@@ -332,6 +333,7 @@ struct Parser {
         ldb_extent_add_point(c.cell_ext, be.x1, be.y1); ldb_extent_add_point(c.cell_ext, be.x2, be.y2);
         if (low_memory && c.boxes.size() >= 65536) {
             ldb_low_memory_cell(c, (size_t)cur, low_memory_threshold);
+            c.boxes.reserve(65536);                 // a large cell: the next ones will fill it again
         }
     }
     void emit(Reader& s, const Repetition& rep, int kind, int64_t x1, int64_t y1, int64_t x2, int64_t y2) {
@@ -837,12 +839,18 @@ struct Parser {
                 // a dangling reference degrades to a placeholder, like '__cell_N' and 'propstring#N'
                 c.texts[tr.index].str = s ? *s : "textstring#" + std::to_string(tr.ref);
             }
-            c.instances.reserve(c.instances.size() + pc.insts.size());
-            for (auto& pi : pc.insts) {
-                LdbInstance inst; inst.ref_name = cell_name(pi.ref); inst.tr = pi.tr;
-                c.refs.insert(inst.ref_name);
-                c.instances.push_back(std::move(inst));
-            }
+            const size_t n0 = c.instances.size(), K = 1u << 14, np = (pc.insts.size() + K - 1) / K;
+            c.instances.resize(n0 + pc.insts.size());
+            std::vector<std::set<std::string>> refs(np);
+            hb::detail::par_for(np, true, 1, [&](size_t p) {
+                const std::string* last = nullptr;
+                for (size_t k = p * K; k < std::min(pc.insts.size(), (p + 1) * K); ++k) {
+                    LdbInstance& inst = c.instances[n0 + k]; inst.ref_name = cell_name(pc.insts[k].ref); inst.tr = pc.insts[k].tr;
+                    if (!last || *last != inst.ref_name) refs[p].insert(inst.ref_name);
+                    last = &inst.ref_name;
+                }
+            });
+            for (auto& r : refs) c.refs.insert(r.begin(), r.end());
             std::vector<PInst>().swap(pc.insts);
             if (f->cell_index.count(name)) throw ParseError{ "cell '" + name + "' is defined twice" };
             f->cell_index[name] = f->cells.size();

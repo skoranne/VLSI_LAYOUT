@@ -239,7 +239,8 @@ families), variant sharing and determinism. Environment switches:
   (`src/db/flat_kernel.cpp`) below x flat boxes per box the plan would handle (default 8 for Booleans,
   20 for selectors and checks; SIZE always; 0: never), from `HIERBOOL_KERNEL_MIN` (200,000) to
   `HIERBOOL_KERNEL_MAX` (150,000,000) flat boxes. `HIERBOOL_FLAT_CACHE_MB` (3072): memory for the
-  kept layers. `HIERBOOL_PREFETCH=0`: split the file into layers at the first operation, not in the
+  kept layers. `HIERBOOL_PREFETCH=1`: also for small files, so that a regression run covers the
+  operations on a stripped file; `HIERBOOL_PREFETCH=0`: split the file into layers at the first operation, not in the
   background after loading. `HIERBOOL_KERNEL_VERBOSE=1`: the route figures and the time of each step.
 - `HIERBOOL_FLAT_GAIN=x`: what the kernel does not take: a Boolean called from MAGPARSER runs flat below x flat boxes per box the plan
   would handle (default 3; 0: never), from 500,000 flat boxes on.

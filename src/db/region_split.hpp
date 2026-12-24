@@ -18,6 +18,10 @@
 #include <cstdlib>
 #include <exception>
 #include <mutex>
+#include <condition_variable>
+#ifdef __GLIBC__
+#include <malloc.h>
+#endif
 #include <thread>
 #include <utility>
 #include <vector>
@@ -106,6 +110,13 @@ struct RowSweep {
     }
 };
 
+// Threads leave what they free in arenas of their own, which the system never sees again.
+inline void trim_heap() {
+#ifdef __GLIBC__
+    malloc_trim(0);
+#endif
+}
+
 // true while the thread evaluates one of many parallel tasks: nested loops stay sequential
 inline bool& in_worker() { static thread_local bool f = false; return f; }
 struct WorkerScope { bool old; WorkerScope() : old(in_worker()) { in_worker() = true; } ~WorkerScope() { in_worker() = old; } };
@@ -135,6 +146,42 @@ template <class It, class Cmp> void par_sort(It b, It e, Cmp cmp) {
     }
 }
 
+// Threads that wait for the next loop.  A deck runs hundreds of short loops, and starting two dozen
+// threads costs a millisecond each time.  They are never joined: the object is left behind on exit,
+// and a forked child, which has none of them, runs its loops in the caller alone.
+class Pool {
+public:
+    static Pool& get() { static Pool* p = new Pool; return *p; }
+    // fn(arg) in the caller and in up to `helpers` other threads; back when all of them are done
+    void run(int helpers, void (*fn)(void*), void* arg) {
+        Job j{ fn, arg, helpers, 0 };
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            const int want = std::min(engine_threads() - 1, busy_ + helpers);
+            for (; made_ < want; ++made_) std::thread([this] { loop(); }).detach();
+            q_.push_back(&j);
+        }
+        if (helpers > 1) wake_.notify_all(); else wake_.notify_one();
+        fn(arg);
+        std::unique_lock<std::mutex> lk(mu_);
+        q_.erase(std::find(q_.begin(), q_.end(), &j));           // who has not come yet is not needed
+        done_.wait(lk, [&] { return j.running == 0; });
+    }
+private:
+    struct Job { void (*fn)(void*); void* arg; int free, running; };
+    void loop() {
+        std::unique_lock<std::mutex> lk(mu_);
+        for (;;) {
+            Job* j = nullptr; for (Job* x : q_) if (x->free > 0) { j = x; break; }
+            if (!j) { wake_.wait(lk); continue; }
+            --j->free; ++j->running; ++busy_; lk.unlock();
+            j->fn(j->arg);
+            lk.lock(); --busy_; if (--j->running == 0) done_.notify_all();
+        }
+    }
+    std::mutex mu_; std::condition_variable wake_, done_; std::vector<Job*> q_; int made_ = 0, busy_ = 0;
+};
+
 // f(0) .. f(n-1) in threads, `grain` at a time (sequential inside a worker, or when there is one piece)
 template <class Fn> void par_for(size_t n, bool par, size_t grain, Fn&& f) {
     const int nt = (int)std::min<size_t>((size_t)engine_threads(), (n + grain - 1) / std::max<size_t>(1, grain));
@@ -146,8 +193,7 @@ template <class Fn> void par_for(size_t n, bool par, size_t grain, Fn&& f) {
             for (;;) { const size_t i0 = nx.fetch_add(grain); if (i0 >= n) break; for (size_t i = i0; i < std::min(n, i0 + grain); ++i) f(i); }
         } catch (...) { std::lock_guard<std::mutex> lk(mu); if (!ep) ep = std::current_exception(); nx = n; }
     };
-    std::vector<std::thread> th; for (int t = 1; t < nt; ++t) th.emplace_back(work);
-    work(); for (auto& t : th) t.join();
+    Pool::get().run(nt - 1, [](void* w) { (*(decltype(work)*)w)(); }, &work);
     if (ep) std::rethrow_exception(ep);
 }
 

@@ -12,9 +12,61 @@
 #include <cstring>
 #include <stdexcept>
 
+#include <sys/mman.h>
+
 namespace hb {
 namespace flat {
 using namespace detail;
+
+// Where the threads of an operation put their boxes.  A task writes to a buffer of its thread and
+// hands it in when it is done; the boxes are packed into slabs, each filled by one thread.  Tasks
+// are taken in order, so a slab holds neighbouring pieces and is free again soon in copy_to.
+class Sink {
+public:
+    explicit Sink(size_t tasks) : at_(tasks) {}
+    static std::vector<B32>& buffer() { static thread_local std::vector<B32> b; b.clear(); return b; }
+    void put(size_t task, const std::vector<B32>& b) {
+        if (b.empty()) return;
+        const size_t n = b.size(); std::shared_ptr<Slab> s;
+        { std::lock_guard<std::mutex> lk(mu_); for (auto& x : open_) if (x->n + n <= x->cap) { s = std::move(x); x = std::move(open_.back()); open_.pop_back(); break; } }
+        if (!s) s = std::make_shared<Slab>(std::max(n, kSlab));
+        B32* p = s->p + s->n; std::memcpy(p, b.data(), n * sizeof(B32)); s->n += n;
+        at_[task] = Result::Piece{ p, n, s };
+        if (s->cap - s->n >= kSlab / 8) { std::lock_guard<std::mutex> lk(mu_); open_.push_back(std::move(s)); }
+    }
+    Result done() {
+        open_.clear(); Result r;
+        for (auto& p : at_) if (p.n) { r.n_ += (int64_t)p.n; r.v_.push_back(std::move(p)); }
+        at_.clear(); return r;
+    }
+private:
+    static constexpr size_t kSlab = (size_t)1 << 18;            // 4 MB: two huge pages
+    struct Slab {
+        B32* p; size_t cap, n = 0;
+        explicit Slab(size_t c) : cap(c) {
+            void* m = mmap(nullptr, cap * sizeof(B32), PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+            if (m == MAP_FAILED) throw std::bad_alloc();
+            p = (B32*)m;
+        }
+        ~Slab() { munmap(p, cap * sizeof(B32)); }               // back to the system at once
+        Slab(const Slab&) = delete; Slab& operator=(const Slab&) = delete;
+    };
+    std::mutex mu_; std::vector<std::shared_ptr<Slab>> open_; std::vector<Result::Piece> at_;
+};
+
+void Result::add(Boxes&& v) { if (!v.empty()) add(std::make_shared<const Boxes>(std::move(v))); }
+void Result::add(std::shared_ptr<const Boxes> v) {
+    // in parts, so that copy_to can share the work
+    for (size_t i = 0; i < v->size(); i += 1u << 16) v_.push_back(Piece{ v->data() + i, std::min<size_t>(1u << 16, v->size() - i), v });
+    n_ += (int64_t)v->size();
+}
+void Result::add(Result&& r) { n_ += r.n_; for (auto& p : r.v_) v_.push_back(std::move(p)); r.v_.clear(); r.n_ = 0; }
+void Result::copy_to(B32* dst) {
+    std::vector<size_t> o(v_.size() + 1, 0); for (size_t k = 0; k < v_.size(); ++k) o[k + 1] = o[k] + v_[k].n;
+    par_for(v_.size(), true, std::max<size_t>(1, v_.size() / 4096), [&](size_t k) { std::memcpy(dst + o[k], v_[k].p, v_[k].n * sizeof(B32)); v_[k].hold.reset(); });
+    v_.clear(); n_ = 0;
+}
+Boxes Result::take() { Boxes r; r.resize((size_t)n_); copy_to(r.data()); return r; }
 
 namespace {
 template <class T> std::atomic<T>& as_atomic(T& x) { static_assert(sizeof(std::atomic<T>) == sizeof(T), "layout"); return reinterpret_cast<std::atomic<T>&>(x); }
@@ -28,6 +80,23 @@ template <class T> T prefix(Raw<T>& v) {
     for (size_t b = 0; b < k; ++b) s[b + 1] += s[b];
     par_for(k, true, 1, [&](size_t b) { T t = s[b]; for (size_t i = b * G; i < std::min(n, (b + 1) * G); ++i) { const T x = v[i]; v[i] = t; t += x; } });
     return s[k];
+}
+// Pieces of the polygons 0 .. np with about as many boxes each: the rails of a design are numbered
+// one after the other and hold thousands of boxes, others one.  Piece k: [c[k], c[k+1]).
+template <class Off> std::vector<size_t> even(size_t np, Off&& off) {
+    const size_t G = 8192, n = np ? off(np) : 0; std::vector<size_t> c{ 0 };
+    for (size_t b = G; b < n; b += G) {
+        size_t lo = c.back(), hi = np; while (lo < hi) { const size_t m = (lo + hi) / 2; if (off(m) < b) lo = m + 1; else hi = m; }
+        if (lo > c.back() && lo < np) c.push_back(lo);
+    }
+    if (np) c.push_back(np);
+    return c;
+}
+// f(i0, i1, out) on pieces of [0, n)
+template <class Fn> Result gather(size_t n, size_t g, Fn&& f) {
+    Sink s((n + g - 1) / g);
+    blocks(n, g, [&](size_t i, size_t e) { std::vector<B32>& o = Sink::buffer(); f(i, e, o); s.put(i / g, o); });
+    return s.done();
 }
 // the parts one after the other
 Boxes join(std::vector<std::vector<B32>>& p) {
@@ -82,7 +151,7 @@ template <class F> inline void query(const Boxes& v, const Grid& g, int64_t x1, 
     const int64_t j0 = std::max<int64_t>(0, y1 - g.oy) >> g.sh, j1 = std::min(g.ny - 1, (y2 - g.oy) >> g.sh);
     for (int64_t j = j0; j <= j1; ++j) for (int64_t i = i0; i <= i1; ++i) {
         const size_t c = (size_t)(j * g.nx + i);
-        for (uint64_t k = g.off[c]; k < g.off[c + 1]; ++k) {
+        for (uint32_t k = g.off[c], z = g.off[c + 1]; k < z; ++k) {
             const uint32_t q = g.idx[k]; const B32& b = v[q];
             if (b.x1 > x2 || b.x2 < x1 || b.y1 > y2 || b.y2 < y1) continue;
             // listed in several cells: taken in the first one it shares with the window
@@ -132,60 +201,51 @@ void subtract(const B32& a, const B32* c, size_t n, std::vector<B32>& out) {
     for (auto& r : open) out.push_back(B32{ r.x1, r.y1, r.x2, a.y2 });
 }
 // A minus B: every box of A by itself (they are disjoint)
-Boxes minus(const Boxes& A, const Boxes& B, const Grid& g) {
-    const size_t G = 8192, n = A.size(); std::vector<std::vector<B32>> part((n + G - 1) / G);
-    blocks(n, G, [&](size_t i, size_t e) {
-        std::vector<B32>& o = part[i / G]; o.reserve((e - i) * 2); std::vector<B32> hit;
+Result minus(const Boxes& A, const Boxes& B, const Grid& g) {
+    return gather(A.size(), 8192, [&](size_t i, size_t e, std::vector<B32>& o) {
+        static thread_local std::vector<B32> hit;
         for (; i < e; ++i) {
             const B32& a = A[i]; hit.clear();
             query(B, g, a.x1, a.y1, a.x2, a.y2, [&](uint32_t, const B32& b) { if (b.x1 < a.x2 && a.x1 < b.x2 && b.y1 < a.y2 && a.y1 < b.y2) hit.push_back(b); });
             subtract(a, hit.data(), hit.size(), o);
         }
     });
-    return join(part);
 }
-Boxes minus(const FlatMerged& A, const FlatMerged& B) { return minus(A.box, B.box, B.grid); }
-Boxes both(const FlatMerged& A, const FlatMerged& B) {
-    if (A.box.size() > B.box.size()) return both(B, A);          // look up from the smaller side
-    const size_t G = 8192, n = A.box.size(); std::vector<std::vector<B32>> part((n + G - 1) / G);
-    blocks(n, G, [&](size_t i, size_t e) {
-        std::vector<B32>& o = part[i / G]; o.reserve((e - i) * 2);
+Result minus(const FlatMerged& A, const FlatMerged& B) { return minus(A.box(), B.box(), B.grid); }
+Result both(const FlatMerged& A, const FlatMerged& B) {
+    if (A.box().size() > B.box().size()) return both(B, A);      // look up from the smaller side
+    const Boxes &va = A.box(), &vb = B.box();
+    return gather(va.size(), 8192, [&](size_t i, size_t e, std::vector<B32>& o) {
         for (; i < e; ++i) {
-            const B32& a = A.box[i];
-            query(B.box, B.grid, a.x1, a.y1, a.x2, a.y2, [&](uint32_t, const B32& b) {
+            const B32& a = va[i];
+            query(vb, B.grid, a.x1, a.y1, a.x2, a.y2, [&](uint32_t, const B32& b) {
                 const B32 c{ std::max(a.x1, b.x1), std::max(a.y1, b.y1), std::min(a.x2, b.x2), std::min(a.y2, b.y2) };
                 if (c.x1 < c.x2 && c.y1 < c.y2) o.push_back(c);
             });
         }
     });
-    return join(part);
-}
-Boxes concat(const Boxes& a, const Boxes& b) {
-    Boxes r; r.resize(a.size() + b.size());
-    blocks(a.size(), 1u << 16, [&](size_t i, size_t e) { std::memcpy(r.data() + i, a.data() + i, (e - i) * sizeof(B32)); });
-    blocks(b.size(), 1u << 16, [&](size_t i, size_t e) { std::memcpy(r.data() + a.size() + i, b.data() + i, (e - i) * sizeof(B32)); });
-    return r;
 }
 // the boxes of the polygons with keep(q)
-template <class Keep> Boxes pick(const FlatMerged& A, Keep&& keep, uint64_t& npoly) {
+template <class Keep> Result pick(const FlatMerged& A, Keep&& keep, uint64_t& npoly) {
     const size_t G = 8192, n = A.npoly(), nb = (n + G - 1) / G; std::atomic<uint64_t> np(0);
     Raw<uint8_t> k; k.resize(n); Raw<uint64_t> at; at.resize(nb);
     blocks(n, G, [&](size_t q, size_t e) {
         uint64_t c = 0, t = 0; const size_t b = q / G;
-        for (; q < e; ++q) { k[q] = keep(q); if (k[q]) { ++c; t += A.off[q + 1] - A.off[q]; } }
+        for (; q < e; ++q) { k[q] = keep(q); if (k[q]) { ++c; t += A.at(q + 1) - A.at(q); } }
         np += c; at[b] = t;
     });
     npoly = np;
+    Result res; if (np == n) { res.add(A.keep); return res; }
     Boxes r; r.resize(prefix(at));
     blocks(n, G, [&](size_t q, size_t e) {
         B32* o = r.data() + at[q / G];
         while (q < e) {                                  // whole stretches of kept polygons
             if (!k[q]) { ++q; continue; }
-            const uint32_t a = A.off[q]; while (q < e && k[q]) ++q;
-            std::memcpy(o, A.box.data() + a, (A.off[q] - a) * sizeof(B32)); o += A.off[q] - a;
+            const uint32_t a = A.at(q); while (q < e && k[q]) ++q;
+            std::memcpy(o, A.box().data() + a, (A.at(q) - a) * sizeof(B32)); o += A.at(q) - a;
         }
     });
-    return r;
+    res.add(std::move(r)); return res;
 }
 inline uint64_t area(const B32& b) { return (uint64_t)((int64_t)b.x2 - b.x1) * (uint64_t)((int64_t)b.y2 - b.y1); }
 
@@ -194,21 +254,23 @@ struct RunPart { std::vector<B32> h, v; };
 // Their union.  The runs of one direction do not overlap each other.  A small answer is made
 // canonical; for millions of markers the sort that takes costs more than finding them, and only
 // what the two directions have in common is removed.
-Boxes runs_union(std::vector<RunPart>& part) {
+Result runs_union(std::vector<RunPart>& part) {
+    Result res;
     std::vector<std::vector<B32>> ph(part.size()), pv(part.size());
     for (size_t k = 0; k < part.size(); ++k) { ph[k].swap(part[k].h); pv[k].swap(part[k].v); }
     Boxes h = join(ph), v = join(pv);
     if (h.size() + v.size() > 100000) {
-        if (h.empty()) return v;
-        if (v.empty()) return h;
+        if (h.empty()) { res.add(std::move(v)); return res; }
+        if (v.empty()) { res.add(std::move(h)); return res; }
         Grid g; g.build(h, 4);
-        return concat(h, minus(v, h, g));
+        Result m = minus(v, h, g);
+        res.add(std::move(h)); res.add(std::move(m)); return res;
     }
     std::vector<Box> u; u.reserve(h.size() + v.size());
     for (const Boxes* x : { &h, &v }) for (auto& b : *x) u.push_back(Box{ b.x1, b.y1, b.x2, b.y2 });
     u = region_merge(u);
     Boxes r; r.resize(u.size()); for (size_t i = 0; i < u.size(); ++i) r[i] = to32(u[i]);
-    return r;
+    res.add(std::move(r)); return res;
 }
 // The gaps shorter than d above a (dir 1) or to its right (dir 0), up to the next box of the layer.
 // The boxes are disjoint, and maximal in x: right of a box is never another one, above it may be
@@ -316,10 +378,10 @@ void Grid::build(const Boxes& v, double per_cell) {
         if ((double)nx * (double)ny > 4.0 * (double)v.size() + 1024) continue;
         std::atomic<uint64_t> tot(0);
         blocks(v.size(), 1u << 16, [&](size_t i, size_t e) { uint64_t t = 0; for (; i < e; ++i) t += (uint64_t)((((v[i].x2 - ox) >> sh) - ((v[i].x1 - ox) >> sh) + 1) * (((v[i].y2 - oy) >> sh) - ((v[i].y1 - oy) >> sh) + 1)); tot += t; });
-        if (tot <= 5 * (uint64_t)v.size() + 1024 || (nx == 1 && ny == 1)) break;
+        if (tot <= 5 * (uint64_t)v.size() + 1024 || (nx == 1 && ny == 1)) { if (tot > UINT32_MAX) throw std::runtime_error("layer too large for the flat kernels"); break; }
     }
     const size_t nc = (size_t)(nx * ny);
-    par_fill<uint64_t>(off, nc + 1, 0);
+    par_fill<uint32_t>(off, nc + 1, 0);
     auto each = [&](const B32& b, auto&& f) {
         const int64_t i0 = (b.x1 - ox) >> sh, i1 = (b.x2 - ox) >> sh, j0 = (b.y1 - oy) >> sh, j1 = (b.y2 - oy) >> sh;
         for (int64_t j = j0; j <= j1; ++j) for (int64_t i = i0; i <= i1; ++i) f((size_t)(j * nx + i)); };
@@ -328,12 +390,12 @@ void Grid::build(const Boxes& v, double per_cell) {
     // filled from the front, which moves every offset to the next cell's; then sorted: the order of
     // a cell must not depend on the threads
     blocks(v.size(), 1u << 14, [&](size_t i, size_t e) { for (; i < e; ++i) each(v[i], [&](size_t c) { idx[as_atomic(off[c]).fetch_add(1, std::memory_order_relaxed)] = (uint32_t)i; }); });
-    std::memmove(off.data() + 1, off.data(), nc * sizeof(uint64_t)); off[0] = 0;
+    std::memmove(off.data() + 1, off.data(), nc * sizeof(uint32_t)); off[0] = 0;
     blocks(nc, 1u << 12, [&](size_t c, size_t e) { for (; c < e; ++c) std::sort(idx.begin() + (long)off[c], idx.begin() + (long)off[c + 1]); });
 }
 
 size_t FlatMerged::bytes() const {
-    return box.capacity() * sizeof(B32) + (off.capacity() + poly.capacity() + grid.idx.capacity()) * 4 + grid.off.capacity() * 8;
+    return box().capacity() * sizeof(B32) + (off.capacity() + mark.capacity() + grid.idx.capacity() + grid.off.capacity()) * 4;
 }
 
 std::shared_ptr<FlatMerged> merge_layer(Boxes&& raw_in) {
@@ -348,7 +410,7 @@ std::shared_ptr<FlatMerged> merge_layer(Boxes&& raw_in) {
         if (bad) raw.erase(std::remove_if(raw.begin(), raw.end(), [](const B32& b) { return b.x1 >= b.x2 || b.y1 >= b.y2; }), raw.end());
     }
     if (raw.size() >= UINT32_MAX) throw std::runtime_error("layer too large for the flat kernels");
-    if (raw.empty()) { M->off.assign(1, 0); return M; }
+    if (raw.empty()) { M->keep = std::make_shared<const Boxes>(); return M; }
     M->hull = hull_of(raw);
     {   // neighbours in the plane become neighbours in memory: by the cell of the lower left corner
         const int64_t w = (int64_t)M->hull.x2 - M->hull.x1, h = (int64_t)M->hull.y2 - M->hull.y1; int sh = 0;
@@ -361,9 +423,20 @@ std::shared_ptr<FlatMerged> merge_layer(Boxes&& raw_in) {
         Boxes s; s.resize(raw.size());
         blocks(raw.size(), 1u << 14, [&](size_t i, size_t e) { for (; i < e; ++i) s[as_atomic(off[cell(raw[i])]).fetch_add(1, std::memory_order_relaxed)] = raw[i]; });
         std::memmove(off.data() + 1, off.data(), (off.size() - 1) * sizeof(uint64_t)); off[0] = 0;
-        blocks(off.size() - 1, 16, [&](size_t c, size_t e) { for (; c < e; ++c) std::sort(s.begin() + (long)off[c], s.begin() + (long)off[c + 1], [](const B32& a, const B32& b) {
-            return a.y1 != b.y1 ? a.y1 < b.y1 : a.x1 != b.x1 ? a.x1 < b.x1 : a.y2 != b.y2 ? a.y2 < b.y2 : a.x2 < b.x2; }); });
-        raw.swap(s);
+        // a drawn box may be there many times (contacts of abutting cells): one copy of each
+        const size_t nc = off.size() - 1; Raw<uint64_t> cnt; cnt.resize(nc);
+        blocks(nc, 16, [&](size_t c, size_t e) { for (; c < e; ++c) {
+            B32 *b = s.data() + off[c], *z = s.data() + off[c + 1];
+            std::sort(b, z, [](const B32& a, const B32& b) {
+                return a.y1 != b.y1 ? a.y1 < b.y1 : a.x1 != b.x1 ? a.x1 < b.x1 : a.y2 != b.y2 ? a.y2 < b.y2 : a.x2 < b.x2; });
+            cnt[c] = (uint64_t)(std::unique(b, z, [](const B32& a, const B32& b) { return a.x1 == b.x1 && a.y1 == b.y1 && a.x2 == b.x2 && a.y2 == b.y2; }) - b);
+        } });
+        Raw<uint64_t> to(cnt); const uint64_t m = prefix(to);
+        if (m == s.size()) raw.swap(s);
+        else {
+            raw.resize(m);
+            blocks(nc, 16, [&](size_t c, size_t e) { for (; c < e; ++c) std::memcpy(raw.data() + to[c], s.data() + off[c], cnt[c] * sizeof(B32)); });
+        }
     }
     const size_t n = raw.size();
     lap("order");
@@ -403,10 +476,11 @@ std::shared_ptr<FlatMerged> merge_layer(Boxes&& raw_in) {
     Raw<uint32_t>().swap(num); Raw<uint32_t>().swap(root);
     lap("number");
     // merge every polygon
-    const size_t G = 4096; const size_t nb = (np + G - 1) / G;
-    std::vector<std::vector<B32>> part(nb); M->off.resize(np + 1);
-    blocks(np, G, [&](size_t q, size_t e) {
-        std::vector<B32>& o = part[q / G]; std::vector<B32> t;
+    const std::vector<size_t> cut = even(np, [&](size_t q) { return off[q]; });
+    std::vector<std::vector<B32>> part(cut.size() - 1); M->np = np; M->off.resize(np + 1);
+    par_for(part.size(), true, 1, [&](size_t k) {
+        size_t q = cut[k]; const size_t e = cut[k + 1];
+        std::vector<B32>& o = part[k]; std::vector<B32> t;
         o.reserve(off[e] - off[q]);
         for (; q < e; ++q) {
             const size_t o0 = o.size(); const uint32_t a = off[q], z = off[q + 1];
@@ -421,23 +495,30 @@ std::shared_ptr<FlatMerged> merge_layer(Boxes&& raw_in) {
     });
     M->off[np] = 0; const size_t nm = prefix(M->off);
     Boxes().swap(raw);
-    M->box = join(part);
-    if (M->box.size() != nm) throw std::runtime_error("flat kernels: box count");
+    M->keep = std::make_shared<const Boxes>(join(part));
+    if (M->box().size() != nm) throw std::runtime_error("flat kernels: box count");
     lap("merge");
-    M->poly.resize(nm);
-    blocks(np, 1u << 14, [&](size_t q, size_t e) { for (; q < e; ++q) std::fill(M->poly.begin() + (long)M->off[q], M->poly.begin() + (long)M->off[q + 1], (uint32_t)q); });
-    M->grid.build(M->box, 1);
+    Raw<uint32_t>().swap(list); Raw<uint32_t>().swap(off);
+    if (nm == np) Raw<uint32_t>().swap(M->off);                  // one box each: at(q) is q
+    else {
+        M->mark.resize((nm + 15) >> 4);
+        blocks(np, 1u << 14, [&](size_t q, size_t e) { for (; q < e; ++q) for (uint32_t k = (M->off[q] + 15) >> 4; k << 4 < M->off[q + 1]; ++k) M->mark[k] = (uint32_t)q; });
+    }
+    M->grid.build(M->box(), 1);
     lap("index");
+    if (n > 1000000) trim_heap();
+    lap("trim");
     return M;
 }
 
 bool supported_bool(int op) { return op == OP_AND || op == OP_OR || op == OP_NOT || op == OP_XOR; }
-Boxes bool_op(const FlatMerged& A, const FlatMerged& B, int op) {
+Result bool_op(const FlatMerged& A, const FlatMerged& B, int op) {
+    Result r;
     switch (op) {
     case OP_AND: return both(A, B);
     case OP_NOT: return minus(A, B);
-    case OP_OR: return A.box.size() >= B.box.size() ? concat(A.box, minus(B, A)) : concat(B.box, minus(A, B));
-    default: return concat(minus(A, B), minus(B, A));
+    case OP_OR: { const bool a = A.box().size() >= B.box().size(); const FlatMerged &x = a ? A : B, &y = a ? B : A; r.add(x.keep); r.add(minus(y, x)); return r; }
+    default: r = minus(A, B); r.add(minus(B, A)); return r;
     }
 }
 
@@ -449,13 +530,13 @@ bool supported_topo(int op) {
     default: return false;
     }
 }
-Boxes topo_op(const FlatMerged& A, const FlatMerged* B, int op, const TopoParam& P, uint64_t& npoly) {
+Result topo_op(const FlatMerged& A, const FlatMerged* B, int op, const TopoParam& P, uint64_t& npoly) {
     const int base = op & ~1; const bool neg = op & 1;
     if (topo_is_pred(op)) return pick(A, [&](size_t q) {
-        const uint32_t a = A.off[q], z = A.off[q + 1];
+        const uint32_t a = A.at(q), z = A.at(q + 1);
         if (base == T_RECT) return (z - a == 1) != neg;          // canonical: one box
-        B32 h = A.box[a]; uint64_t s = 0;
-        for (uint32_t k = a; k < z; ++k) { const B32& b = A.box[k]; s += area(b); h.x1 = std::min(h.x1, b.x1); h.y1 = std::min(h.y1, b.y1); h.x2 = std::max(h.x2, b.x2); h.y2 = std::max(h.y2, b.y2); }
+        B32 h = A.box()[a]; uint64_t s = 0;
+        for (uint32_t k = a; k < z; ++k) { const B32& b = A.box()[k]; s += area(b); h.x1 = std::min(h.x1, b.x1); h.y1 = std::min(h.y1, b.y1); h.x2 = std::max(h.x2, b.x2); h.y2 = std::max(h.y2, b.y2); }
         const int64_t w = (int64_t)h.x2 - h.x1, t = (int64_t)h.y2 - h.y1;
         const __int128 v = base == T_AREA ? (__int128)s : (__int128)(base == T_BBOX_MIN ? std::min(w, t) : std::max(w, t));
         return ((__int128)P.lo <= v && v < (__int128)P.hi) != neg;
@@ -473,49 +554,49 @@ Boxes topo_op(const FlatMerged& A, const FlatMerged* B, int op, const TopoParam&
         if ((s.load(std::memory_order_relaxed) & f) != f) s.fetch_or(f, std::memory_order_relaxed);
         if (in && (f & OVER)) as_atomic(cov[q]).fetch_add((uint64_t)dx * (uint64_t)dy, std::memory_order_relaxed);
     };
-    if (A.box.size() <= B->box.size())
-        blocks(A.box.size(), 4096, [&](size_t i, size_t e) { for (; i < e; ++i) {
-            const B32& a = A.box[i]; const uint32_t q = A.poly[i];
+    if (A.box().size() <= B->box().size())
+        blocks(A.box().size(), 4096, [&](size_t i, size_t e) { for (; i < e; ++i) {
+            const B32& a = A.box()[i]; const uint32_t q = A.poly(i);
             if (!in && (as_atomic(fl[q]).load(std::memory_order_relaxed) & full) == full) continue;
-            query(B->box, B->grid, a.x1, a.y1, a.x2, a.y2, [&](uint32_t, const B32& b) { hit(a, b, q); }); } });
+            query(B->box(), B->grid, a.x1, a.y1, a.x2, a.y2, [&](uint32_t, const B32& b) { hit(a, b, q); }); } });
     else
-        blocks(B->box.size(), 4096, [&](size_t i, size_t e) { for (; i < e; ++i) {
-            const B32& b = B->box[i];
-            query(A.box, A.grid, b.x1, b.y1, b.x2, b.y2, [&](uint32_t k, const B32& a) { hit(a, b, A.poly[k]); }); } });
+        blocks(B->box().size(), 4096, [&](size_t i, size_t e) { for (; i < e; ++i) {
+            const B32& b = B->box()[i];
+            query(A.box(), A.grid, b.x1, b.y1, b.x2, b.y2, [&](uint32_t k, const B32& a) { hit(a, b, A.poly(k)); }); } });
     return pick(A, [&](size_t q) {
         const uint8_t f = fl[q]; bool inside = false;
-        if (in && (f & OVER)) { uint64_t s = 0; for (uint32_t k = A.off[q]; k < A.off[q + 1]; ++k) s += area(A.box[k]); inside = s == cov[q]; }
+        if (in && (f & OVER)) { uint64_t s = 0; for (uint32_t k = A.at(q); k < A.at(q + 1); ++k) s += area(A.box()[k]); inside = s == cov[q]; }
         return topo_poly_select(op, f & OVER, f & EDGE, f & TOUCH, inside, false, false, false);
     }, npoly);
 }
 
-Boxes dim_op(const FlatMerged& A, const FlatMerged* B, int op, int64_t d) {
-    if (d <= 0 || A.box.empty()) return Boxes();
+Result dim_op(const FlatMerged& A, const FlatMerged* B, int op, int64_t d) {
+    if (d <= 0 || A.box().empty()) return Result();
     const size_t G = 1024;
     if (op == D_ENCL) {
-        if (!B || B->box.empty()) return Boxes();
-        const size_t n = B->box.size(); std::vector<RunPart> part((n + G - 1) / G);
+        if (!B || B->box().empty()) return Result();
+        const size_t n = B->box().size(); std::vector<RunPart> part((n + G - 1) / G);
         const int64_t w = d + 1;
         blocks(n, G, [&](size_t i, size_t e) { std::vector<Box> oc, ic; for (; i < e; ++i) {
-            const Box b{ B->box[i].x1, B->box[i].y1, B->box[i].x2, B->box[i].y2 }, q{ b.x1 - w, b.y1 - w, b.x2 + w, b.y2 + w };
+            const Box b{ B->box()[i].x1, B->box()[i].y1, B->box()[i].x2, B->box()[i].y2 }, q{ b.x1 - w, b.y1 - w, b.x2 + w, b.y2 + w };
             oc.clear(); ic.clear();
-            query(A.box, A.grid, q.x1, q.y1, q.x2, q.y2, [&](uint32_t, const B32& a) { const Box x = isect(Box{ a.x1, a.y1, a.x2, a.y2 }, q); if (okb(x)) oc.push_back(x); });
+            query(A.box(), A.grid, q.x1, q.y1, q.x2, q.y2, [&](uint32_t, const B32& a) { const Box x = isect(Box{ a.x1, a.y1, a.x2, a.y2 }, q); if (okb(x)) oc.push_back(x); });
             if (oc.empty()) continue;
             if (oc.size() == 1) {        // the usual case: every margin is 0 or long enough
                 const int64_t m[4] = { b.x1 - oc[0].x1, b.y1 - oc[0].y1, oc[0].x2 - b.x2, oc[0].y2 - b.y2 };
                 bool ok = true; for (int64_t x : m) ok = ok && (x == 0 || x >= d);
                 if (ok) continue;
             }
-            query(B->box, B->grid, q.x1, q.y1, q.x2, q.y2, [&](uint32_t, const B32& a) { const Box x = isect(Box{ a.x1, a.y1, a.x2, a.y2 }, q); if (okb(x)) ic.push_back(x); });
+            query(B->box(), B->grid, q.x1, q.y1, q.x2, q.y2, [&](uint32_t, const B32& a) { const Box x = isect(Box{ a.x1, a.y1, a.x2, a.y2 }, q); if (okb(x)) ic.push_back(x); });
             margins(b, oc, ic, d, part[i / G]);
         } });
         return runs_union(part);
     }
     if (op == D_SPACE) {
-        const size_t n = A.box.size(); std::vector<RunPart> part((n + G - 1) / G);
+        const size_t n = A.box().size(); std::vector<RunPart> part((n + G - 1) / G);
         blocks(n, G, [&](size_t i, size_t e) { RunPart& p = part[i / G]; std::vector<Col> right, above; for (; i < e; ++i) {
-            const B32& a = A.box[i]; right.clear(); above.clear();
-            query(A.box, A.grid, a.x1, a.y1, a.x2 + d - 1, a.y2 + d - 1, [&](uint32_t, const B32& b) {
+            const B32& a = A.box()[i]; right.clear(); above.clear();
+            query(A.box(), A.grid, a.x1, a.y1, a.x2 + d - 1, a.y2 + d - 1, [&](uint32_t, const B32& b) {
                 const int64_t y1 = std::max(a.y1, b.y1), y2 = std::min(a.y2, b.y2), x1 = std::max(a.x1, b.x1), x2 = std::min(a.x2, b.x2);
                 if (y1 < y2) { if (b.x1 >= a.x2) right.push_back(Col{ y1, y2, b.x1 }); }
                 else if (x1 < x2 && b.y1 >= a.y2) above.push_back(Col{ x1, x2, b.y1 });
@@ -525,14 +606,14 @@ Boxes dim_op(const FlatMerged& A, const FlatMerged* B, int op, int64_t d) {
         return runs_union(part);
     }
     // WIDTH: the maximal x intervals are the boxes; the maximal y intervals need a merge along y
-    const size_t np = A.npoly(); std::vector<RunPart> part((np + G - 1) / G);
-    blocks(np, G, [&](size_t q, size_t e) {
-        RunPart& p = part[q / G]; std::vector<B32> t, r;
+    const std::vector<size_t> cut = even(A.npoly(), [&](size_t q) { return A.at(q); }); std::vector<RunPart> part(cut.size() - 1);
+    par_for(part.size(), true, 1, [&](size_t j) {
+        size_t q = cut[j]; const size_t e = cut[j + 1]; RunPart& p = part[j]; std::vector<B32> t, r;
         for (; q < e; ++q) {
-            const uint32_t a = A.off[q], z = A.off[q + 1];
-            if (z - a == 1) { const B32& b = A.box[a]; if ((int64_t)b.x2 - b.x1 < d || (int64_t)b.y2 - b.y1 < d) p.h.push_back(b); continue; }
+            const uint32_t a = A.at(q), z = A.at(q + 1);
+            if (z - a == 1) { const B32& b = A.box()[a]; if ((int64_t)b.x2 - b.x1 < d || (int64_t)b.y2 - b.y1 < d) p.h.push_back(b); continue; }
             t.clear(); r.clear();
-            for (uint32_t k = a; k < z; ++k) { const B32& b = A.box[k]; if ((int64_t)b.x2 - b.x1 < d) p.h.push_back(b); t.push_back(B32{ b.y1, b.x1, b.y2, b.x2 }); }
+            for (uint32_t k = a; k < z; ++k) { const B32& b = A.box()[k]; if ((int64_t)b.x2 - b.x1 < d) p.h.push_back(b); t.push_back(B32{ b.y1, b.x1, b.y2, b.x2 }); }
             merge_boxes(t.data(), t.size(), r);
             for (auto& b : r) if ((int64_t)b.x2 - b.x1 < d) p.v.push_back(B32{ b.y1, b.x1, b.y2, b.x2 });
         }
@@ -540,27 +621,26 @@ Boxes dim_op(const FlatMerged& A, const FlatMerged* B, int op, int64_t d) {
     return runs_union(part);
 }
 
-Boxes grow_op(const FlatMerged& A, int64_t d) {
-    Boxes r; r.resize(A.box.size());
-    blocks(r.size(), 1u << 16, [&](size_t i, size_t e) { for (; i < e; ++i) { const B32& b = A.box[i]; r[i] = B32{ (int32_t)(b.x1 - d), (int32_t)(b.y1 - d), (int32_t)(b.x2 + d), (int32_t)(b.y2 + d) }; } });
-    return r;
+Result grow_op(const FlatMerged& A, int64_t d) {
+    Boxes r; r.resize(A.box().size());
+    blocks(r.size(), 1u << 16, [&](size_t i, size_t e) { for (; i < e; ++i) { const B32& b = A.box()[i]; r[i] = B32{ (int32_t)(b.x1 - d), (int32_t)(b.y1 - d), (int32_t)(b.x2 + d), (int32_t)(b.y2 + d) }; } });
+    Result res; res.add(std::move(r)); return res;
 }
 
-Boxes shrink_op(const FlatMerged& A, int64_t d) {
-    const size_t G = 4096, np = A.npoly(); std::vector<std::vector<B32>> part((np + G - 1) / G);
+Result shrink_op(const FlatMerged& A, int64_t d) {
     // a square is a horizontal segment plus a vertical one, and so is the erosion by it: maximal x
     // intervals lose d at both ends, then the maximal y intervals of what is left do
-    blocks(np, G, [&](size_t q, size_t e) {
-        std::vector<B32>& o = part[q / G]; std::vector<B32> t, r;
+    const std::vector<size_t> cut = even(A.npoly(), [&](size_t q) { return A.at(q); });
+    return gather(cut.size() - 1, 1, [&](size_t j, size_t, std::vector<B32>& o) {
+        std::vector<B32> t, r; size_t q = cut[j]; const size_t e = cut[j + 1];
         for (; q < e; ++q) {
             t.clear(); r.clear();
-            for (uint32_t k = A.off[q]; k < A.off[q + 1]; ++k) { const B32& b = A.box[k]; if (b.x1 + d < b.x2 - d) t.push_back(B32{ b.y1, (int32_t)(b.x1 + d), b.y2, (int32_t)(b.x2 - d) }); }
+            for (uint32_t k = A.at(q); k < A.at(q + 1); ++k) { const B32& b = A.box()[k]; if (b.x1 + d < b.x2 - d) t.push_back(B32{ b.y1, (int32_t)(b.x1 + d), b.y2, (int32_t)(b.x2 - d) }); }
             if (t.empty()) continue;
             merge_boxes(t.data(), t.size(), r);
             for (auto& b : r) if (b.x1 + d < b.x2 - d) o.push_back(B32{ b.y1, (int32_t)(b.x1 + d), b.y2, (int32_t)(b.x2 - d) });
         }
     });
-    return join(part);
 }
 
 }  // namespace flat

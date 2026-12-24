@@ -222,7 +222,7 @@ typedef struct ldb_hier_result ldb_hier_result_t;
 int ldb_hierop_mem(const char* in_path, const char* op, int a_layer, int a_dt, int b_layer, int b_dt,
                    int64_t lo, int64_t hi, ldb_hier_result_t** res, char* errbuf, size_t errbuf_sz);
 int64_t ldb_hier_result_count(const ldb_hier_result_t* r);
-int ldb_hier_result_fill(const ldb_hier_result_t* r, int32_t* xyxy, int64_t cap);
+int ldb_hier_result_fill(ldb_hier_result_t* r, int32_t* xyxy, int64_t cap);   /* once */
 void ldb_hier_result_free(ldb_hier_result_t* r);
 int ldb_poly_pred_flat(const char* op, const int64_t* a, int64_t na, int64_t lo, int64_t hi,
                        ldb_box_cb cb, void* ud, int64_t* npoly);

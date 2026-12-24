@@ -129,6 +129,8 @@ void ldb_low_memory_cell(LdbCell& c, size_t i, uint64_t thr){
     if(c.boxes.empty()) return;
     // encode current expanded boxes as a chunk and append (lossless)
     std::vector<uint8_t> chunk = compact::encode_boxes(c.boxes);
+    if(c.boxes_compact.empty()){ c.compact_chunk.clear(); c.compact_chunk_bytes=0; }
+    if(c.compact_chunk_bytes==c.boxes_compact.size()){ c.compact_chunk.push_back(c.boxes_compact.size()); c.compact_chunk_bytes+=chunk.size(); }
     if(c.boxes_compact.empty()) c.boxes_compact.swap(chunk);
     else { c.boxes_compact.insert(c.boxes_compact.end(), chunk.begin(), chunk.end()); }
     std::vector<LdbBoxElem>().swap(c.boxes);

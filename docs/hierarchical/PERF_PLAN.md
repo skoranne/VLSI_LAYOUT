@@ -49,13 +49,25 @@ includes merging mcon for the first time) and via NOT met1 (0.08 s against 0.10 
 
 The last two set the limits: from 8 flat boxes per box a plan handles, a Boolean stays with the plan.
 
+6. Loading decoded the boxes of the file four times (statistics, flatten plan, layer split, plan
+   operations) and kept the reader's model. Now they are decoded once, in threads, into layers all
+   four share (`src/db/cell_split.hpp`), and the model is emptied once its placements are copied
+   in 32 bytes each instead of 200.
+7. The result of an operation existed three times on its way to MAGPARSER. Now it is handed over in
+   pieces that are given back as they are copied (`flat::Result`). Loops share kept threads.
+
+Items 6 and 7, MICROWATT, 41 operations, the two programs run in turn on the shared host
+(before / after): operations 7.1 / 4.8 s, whole run
+11.8 / 7.1 s, peak memory 2.8 / 1.8 GB. Four copies of the design, 11 operations: 15.1 / 10.1 s,
+8.1 / 4.4 GB.
+
 ## Still to do, in this order
 
 | # | what | evidence | plan |
 |---|---|---|---|
 | 1 | Only layers as loaded are kept merged | the result of an operation goes through the Fortran flat path when it is an operand again (heal, 3 to 6 s for a large layer) | keep the result of a kernel operation as a merged layer under the MAGPARSER layer's identity and version; merge other layers from their boxes |
 | 2 | PERIMETER, the edge selectors, EQUAL / CONTAINS / COVERS / OVERLAPS | still `hier_flat.cpp` | on the merged form, with the polygons of B |
-| 3 | A polygon is merged by one thread | 1500 x 1500 array: 1 s for one net of 9M boxes | cut large polygons into bands |
+| 3 | A polygon is merged by one thread (many large ones are now spread evenly) | 1500 x 1500 array: 1 s for one net of 9M boxes | cut large polygons into bands |
 | 4 | Results of the plan are plain box arrays | MW4x4, 8 Booleans: 13.2 GB peak against 8.0 GB flat | encode compact in `HierHookTry` |
 | 5 | Flat OR / XOR of 100,000 to 500,000 boxes is one serial sweep | flat mode, SDT_16 met2 XOR met3 0.9 s; 0.03 s with `MAGPARSER_XOR_VIA_NOT=1` | lower the limit; golden digests need a review first |
 
