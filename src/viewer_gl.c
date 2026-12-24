@@ -62,6 +62,12 @@ extern void glTexImage2D(GLenum target, GLint level, GLint ifmt, GLsizei w, GLsi
                          GLenum fmt, GLenum type, const void* data);
 extern void glTexParameteri(GLenum target, GLenum p, GLint v);
 extern void glLineWidth(GLfloat w);
+extern void glStencilFunc(GLenum f, GLint ref, GLuint mask);
+extern void glStencilOp(GLenum sfail, GLenum zfail, GLenum pass);
+extern void glStencilMask(GLuint mask);
+extern void glClearStencil(GLint s);
+extern void glColorMask(GLboolean r, GLboolean g, GLboolean b, GLboolean a);
+extern void glCullFace(GLenum f);
 /* fixed-function (legacy back end) */
 extern void glRasterPos2f(GLfloat x, GLfloat y);
 extern void glBitmap(GLsizei w, GLsizei h, GLfloat xo, GLfloat yo, GLfloat xm, GLfloat ym, const GLubyte* b);
@@ -160,6 +166,16 @@ static int load_core_functions(void) {
 #define GL_INT 0x1404
 #define GL_FLOAT 0x1406
 #define GL_BACK 0x0405
+#define GL_FRONT 0x0404
+#define GL_STENCIL_BUFFER_BIT 0x00000400
+#define GL_STENCIL_TEST 0x0B90
+#define GL_CULL_FACE 0x0B44
+#define GL_ALWAYS 0x0207
+#define GL_NOTEQUAL 0x0205
+#define GL_KEEP 0x1E00
+#define GL_INCR_WRAP 0x8507
+#define GL_DECR_WRAP 0x8508
+#define GL_LINES 0x0001
 #define GL_COLOR_BUFFER_BIT 0x00004000
 #define GL_DEPTH_TEST 0x0B71
 #define GL_BLEND 0x0BE2
@@ -264,6 +280,7 @@ static int use_core = 1;           /* 1: core back end, 0: legacy */
 
 static void base_hints(void) {
     glfwDefaultWindowHints();
+    glfwWindowHint(GLFW_STENCIL_BITS, 8);          /* viewer_gfx_fill_winding */
 #ifdef __APPLE__
     /* the viewer works in window pixels throughout: no 2x framebuffer on Retina displays */
     glfwWindowHint(GLFW_COCOA_RETINA_FRAMEBUFFER, GLFW_FALSE);
@@ -782,6 +799,42 @@ void viewer_gfx_draw_triangles(const double* xy, int ntri) {
     if (!xy || ntri <= 0) return;
     if (use_core) core_draw_xy(GL_TRIANGLES, xy, 3 * ntri);
     LEGACY(legacy_draw_xy(GL_TRIANGLES, xy, 3 * ntri))
+}
+/* Fill, inside the view (x1,y1)-(x2,y2), every point with a non-zero winding number: +1 for each anticlockwise
+   and -1 for each clockwise triangle that covers it.  Fans of polygon rings (any vertex as the apex, holes
+   the other way round) thus give the polygon without a triangulation, and overlaps are blended once. */
+void viewer_gfx_fill_winding(const double* xy, int ntri, double x1, double y1, double x2, double y2) {
+    if (!xy || ntri <= 0) return;
+    const int chunk = 1 << 20;
+    const double q[12] = { x1, y1, x2, y1, x2, y2, x1, y1, x2, y2, x1, y2 };
+    glClearStencil(0);
+    glStencilMask(0xff);
+    glClear(GL_STENCIL_BUFFER_BIT);
+    glEnable(GL_STENCIL_TEST);
+    glColorMask(0, 0, 0, 0);
+    glStencilFunc(GL_ALWAYS, 0, 0xff);
+    glEnable(GL_CULL_FACE);
+    for (int back = 0; back < 2; ++back) {
+        glCullFace(back ? GL_FRONT : GL_BACK);
+        glStencilOp(GL_KEEP, GL_KEEP, back ? GL_DECR_WRAP : GL_INCR_WRAP);
+        for (int i = 0; i < ntri; i += chunk) viewer_gfx_draw_triangles(xy + 6 * (size_t)i, ntri - i < chunk ? ntri - i : chunk);
+    }
+    glDisable(GL_CULL_FACE);
+    glColorMask(1, 1, 1, 1);
+    glStencilFunc(GL_NOTEQUAL, 0, 0xff);
+    glStencilOp(GL_KEEP, GL_KEEP, GL_KEEP);
+    viewer_gfx_draw_triangles(q, 2);
+    glDisable(GL_STENCIL_TEST);
+}
+/* n separate lines, one pixel wide. */
+void viewer_gfx_draw_segments(const double* xy, int n) {
+    const int chunk = 1 << 20;
+    if (!xy) return;
+    for (int i = 0; i < n; i += chunk) {
+        const int m = n - i < chunk ? n - i : chunk;
+        if (use_core) core_draw_xy(GL_LINES, xy + 4 * (size_t)i, 2 * m);
+        LEGACY(legacy_draw_xy(GL_LINES, xy + 4 * (size_t)i, 2 * m))
+    }
 }
 /* width in pixels; the core profile only has 1-pixel lines, so wider loops are triangles there. */
 void viewer_gfx_draw_line_loop(const double* xy, int n, float width) {

@@ -14,6 +14,7 @@
 #include "nvcomp_support.hpp"
 #include "fracture.hpp"
 #include "oasis_codec.hpp"
+#include "multigon.hpp"
 #include "ldb_guard.hpp"
 #include <climits>
 #include <cstring>
@@ -71,6 +72,7 @@ struct Modal {
     CellRef place_cell;
     Repetition rep;
     std::vector<Pt> polygon_pts, path_pts;
+    multigon::Modal mg;
     bool text_by_ref = false; uint64_t text_ref = 0; std::string text_str;   // modal text-string
     bool prop_by_number = false; uint64_t prop_number = 0; std::string prop_name;
     std::vector<PVal> values;
@@ -233,6 +235,7 @@ struct Parser {
     void note_approx() { ++approximated; approx_layers.insert({ (int)m.layer, (int)m.datatype }); }
     bool saw_end = false, want_props = false;
     bool keep_polys = false;                 // also store exact non-rectangle shapes (LdbCell::polys)
+    bool keep_curves = false;                // MULTIGONs as they are (LdbCell::curves), nothing for them in the box view
     bool keep_texts = false;                 // store TEXT elements (LdbCell::texts)
     bool geometry_only = false;              // LDB_OPEN_GEOMETRY_ONLY: no properties at all
     double unit = 0;                         // START unit: grid steps per micron
@@ -641,6 +644,33 @@ struct Parser {
         emit_polygon(s, rep);
     }
 
+    multigon::Shape mg_shape;                // scratch
+    std::vector<std::vector<Pt>> mg_polys;
+    void curves(Reader& s) {                                            // MULTIGON
+        const uint8_t info = s.u8();
+        if (info & 0xe0) s.fail("MULTIGON info-byte with reserved bits");
+        if (track) throw Dependent{};                                  // its modal variables are not tracked
+        read_layer(s, info);
+        multigon::read(s, m.mg, mg_shape);
+        read_xy(s, info, m.geom_x, m.geom_y);
+        const Repetition& rep = read_rep(s, info);
+        if (scan_only) return;
+        if (cur < 0) s.fail("geometry outside a cell");
+        if (keep_curves) {
+            charge(s, 1, rep);
+            rep_range(s, rep, m.geom_x, m.geom_y, m.geom_x, m.geom_y);
+            cells[(size_t)cur].cell.curves.push_back({ (int)m.layer, (int)m.datatype, m.geom_x, m.geom_y, rep, mg_shape });
+            return;
+        }
+        const std::string err = multigon::polygons(mg_shape, multigon::tolerance(), mg_polys);
+        if (!err.empty()) s.fail(err);
+        for (auto& p : mg_polys) {
+            verts.clear();
+            for (auto& q : p) verts.push_back({ s.add(m.geom_x, q.x), s.add(m.geom_y, q.y) });
+            emit_polygon(s, rep);
+        }
+    }
+
     void property(Reader& s) {
         uint8_t info = s.u8();
         if (info & 0x04) {
@@ -745,7 +775,7 @@ struct Parser {
         while (!s.eof() && !saw_end) {
             if (top_hook && cblock_depth == 0) top_hook(top_hook_ud, s.off, s.p[s.off]);
             uint8_t id = s.u8();
-            const bool element = (id >= 19 && id <= 27) || id == 33;
+            const bool element = (id >= 19 && id <= 27) || id == 33 || id == 35;
             size_t nb = 0, np = 0, nt = 0;
             if (element && cur >= 0 && !scan_only && !stream_cb) {
                 const LdbCell& c0 = cells[(size_t)cur].cell; nb = c0.boxes.size(); np = c0.polys.size(); nt = c0.texts.size();
@@ -798,6 +828,7 @@ struct Parser {
                 read_xy(s, info, m.geom_x, m.geom_y); (void)read_rep(s, info);
             } break;
             case 34: cblock(s); break;
+            case 35: curves(s); break;
             default: --s.off; s.fail("unknown OASIS record " + std::to_string((int)id));
             }
             if (element && cur >= 0 && !scan_only && !stream_cb) {
@@ -814,7 +845,7 @@ struct Parser {
             case 4: ptarget = 4; ptarget_cellname = last_cellname_ref; break;
             case 13: case 14: ptarget = 1; break;
             case 17: case 18: ptarget = 3; break;
-            case 19: case 20: case 21: case 22: case 23: case 24: case 25: case 26: case 27: case 33: ptarget = 2; break;
+            case 19: case 20: case 21: case 22: case 23: case 24: case 25: case 26: case 27: case 33: case 35: ptarget = 2; break;
             case 0: case 15: case 16: case 28: case 29: case 34: break;
             default: ptarget = 5; break;
             }

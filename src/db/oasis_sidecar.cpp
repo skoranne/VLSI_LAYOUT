@@ -318,7 +318,9 @@ extern "C" int ldb_mvi_build(const char* oas_path, const char* mvi_path, int gri
     std::string es;
     Mapped f;
     if (!f.open(oas_path, es)) { set_err(err, errn, es); return -1; }
-    if (f.n < 13 || std::memcmp(f.p, "%SEMI-OASIS\r\n", 13) != 0) { set_err(err, errn, "not an OASIS file"); return -1; }
+    const size_t magic = oasis_codec::magic_length(f.p, f.n);
+    if (!magic) { set_err(err, errn, "not an OASIS file"); return -1; }
+    if (magic != sizeof oasis_codec::kMagic - 1) { set_err(err, errn, "curvilinear OASIS: no sidecar, its boxes would replace the curves"); return -1; }
 
     Builder b; b.file = f.p; b.size = f.n;
     // Unit and bbox from the strict tables when present.

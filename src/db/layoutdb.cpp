@@ -58,7 +58,7 @@ static bool map_file(LdbFile* f, const char* path, char* errbuf, size_t errbuf_s
 
 static int detect_format(const uint8_t* p, size_t n) {
     if (n >= 4 && p[0]==0x00 && p[1]==0x06 && p[2]==0x00 && p[3]==0x02) return 1; // GDSII HEADER
-    if (n >= 13 && memcmp(p, "%SEMI-OASIS\r\n", 13)==0) return 2;
+    if (oasis_codec::magic_length(p, n)) return 2;
     return 0;
 }
 

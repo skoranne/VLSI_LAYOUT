@@ -77,7 +77,7 @@ python3 regress/regress.py run --only sdt_oasis --modes gpu,cpu      # one case
     \texttt{topo\_*} selector CTRs, \texttt{ovlp\_sq\_gds}, \texttt{hier\_ovlp},
     \texttt{hier\_fft16}, \texttt{sdt\_oasis}, \texttt{db\_\allowbreak{}xor\_\allowbreak{}quick}, \texttt{oasis\_extent},
     \texttt{snapround\_\allowbreak{}quick}, \texttt{dxf\_mems}, \texttt{dxf\_engine}, \texttt{persian\_\allowbreak{}quick},
-    \texttt{persian\_c2} and \texttt{wafer\_ilt}.
+    \texttt{persian\_c2}, \texttt{multigon} and \texttt{wafer\_ilt}.
     The full tier adds the larger Magic and OASIS designs and the full snap-round and database
     suites; the large tier adds timing runs.
   \item Known failures at the time of writing: \texttt{ovlp\_sq\_gds}, \texttt{hier\_ovlp} and
@@ -149,6 +149,8 @@ See \texttt{src/\allowbreak{}db/\allowbreak{}regressions/\allowbreak{}README.md}
   \texttt{curvi/\allowbreak{}rational/\allowbreak{}run\_\allowbreak{}rational.sh} & Morphology on curved shapes. \\
 \texttt{wafer\_ilt/\allowbreak{}run\_\allowbreak{}wafer\_\allowbreak{}ilt.sh [--chip-mm 10]} & A 100\,mm$^2$ curvilinear ILT mask: MRC, OPC and
   mask data checks through \texttt{decl isodesign}, against KLayout. \\
+\texttt{multigon/\allowbreak{}run\_\allowbreak{}multigon.sh} & Curvilinear OASIS: records and curves against an independent
+  reader and scipy, a Persian rose of C2 B-splines through CTR and MAGVIEWER, against KLayout. \\
 \texttt{dxf/\allowbreak{}run\_\allowbreak{}dxf\_\allowbreak{}regression.sh [--no-klayout]}, \texttt{dxf/\allowbreak{}run\_\allowbreak{}dxf\_\allowbreak{}engine.sh} & DXF reader
   and DXF through the engine. \\
 \texttt{stress/\allowbreak{}accept.sh [quick|full|rot400|large|all] [exe] [outdir]} & Acceptance stress suite;

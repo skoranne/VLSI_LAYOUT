@@ -89,6 +89,7 @@ extern "C" int ldb_write_oasis_opts(const ldb_file_t* fh, const char* out_path, 
     wo.validation = o.validation;
     wo.independent_cblocks = o.independent_cblocks != 0;
     wo.deflate_level = o.deflate_level > 0 ? o.deflate_level : 6;
+    for (auto& c : f->cells) wo.curves = wo.curves || !c.curves.empty();
     Writer w;
     auto fail = [&]() { if (errbuf) snprintf(errbuf, errbuf_sz, "%s", w.error().c_str()); return -1; };
     if (!w.open(out_path, wo)) return fail();
@@ -103,6 +104,11 @@ extern "C" int ldb_write_oasis_opts(const ldb_file_t* fh, const char* out_path, 
                 Repetition r = Repetition::lattice(inst.tr.cols, inst.tr.dx, inst.tr.dy, inst.tr.rows, inst.tr.row_dx, inst.tr.row_dy);
                 w.placement(inst.ref_name, t, &r);
             } else w.placement(inst.ref_name, t);
+        }
+        for (auto& e : c.curves) {
+            Repetition r = Repetition::lattice(e.rep.cols, e.rep.dx, e.rep.dy, e.rep.rows, e.rep.rdx, e.rep.rdy);
+            r.regular = e.rep.regular; r.offs = e.rep.offs;
+            w.multigon((uint64_t)e.layer, (uint64_t)e.datatype, e.x, e.y, e.shape, r.count() > 1 ? &r : nullptr);
         }
         if (!c.polys.empty()) {                                  // exact source shapes
             std::vector<Pt> pts;

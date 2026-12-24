@@ -122,9 +122,45 @@ module DrawUsingOpenGL
   integer, public :: net_cur = 0
   character(len=512), public :: net_file = ''
 
-  integer, parameter, public :: K_MAX_OPENGL_CAPACITY = 500000
+  integer, parameter, public :: K_MAX_OPENGL_CAPACITY = 4000000   ! boxes of one layer in one view
+  real(c_double) :: dbu_per_px = 1.0_c_double                      ! of the view being prepared
+  logical :: limit_told = .false.
   real(c_double), parameter  :: K_AUTO_LOD_ZOOM_RATIO = 0.015_c_double
 
+
+  ! Layers with polygons and curves, drawn as they are (viewer_curves.cpp)
+  interface
+     integer(c_int) function viewer_curves_open(path, err, errn) bind(C, name="viewer_curves_open")
+       import :: c_int, c_char
+       character(kind=c_char), intent(in)    :: path(*)
+       character(kind=c_char), intent(inout) :: err(*)
+       integer(c_int), value :: errn
+     end function viewer_curves_open
+     subroutine viewer_curves_root(cell, depth) bind(C, name="viewer_curves_root")
+       import :: c_int, c_char
+       character(kind=c_char), intent(in) :: cell(*)
+       integer(c_int), value :: depth
+     end subroutine viewer_curves_root
+     integer(c_int) function viewer_curves_slot(layer, dt) bind(C, name="viewer_curves_slot")
+       import :: c_int
+       integer(c_int), value :: layer, dt
+     end function viewer_curves_slot
+     integer(c_int) function viewer_curves_query(slot, x1, y1, x2, y2, px) bind(C, name="viewer_curves_query")
+       import :: c_int, c_double
+       integer(c_int), value :: slot
+       real(c_double), value :: x1, y1, x2, y2, px
+     end function viewer_curves_query
+     subroutine viewer_curves_draw(slot, r, g, b, a, outline) bind(C, name="viewer_curves_draw")
+       import :: c_int, c_float
+       integer(c_int), value :: slot, outline
+       real(c_float), value  :: r, g, b, a
+     end subroutine viewer_curves_draw
+     integer(c_int) function viewer_curves_full(slot) bind(C, name="viewer_curves_full")
+       import :: c_int
+       integer(c_int), value :: slot
+     end function viewer_curves_full
+  end interface
+  public :: viewer_curves_open, viewer_curves_root, viewer_curves_slot
 
   ! Renderer (viewer_gl.c): OpenGL 3.3 core on macOS, fixed-function GL elsewhere
   interface
@@ -556,6 +592,7 @@ module DrawUsingOpenGL
      logical                                :: cache_valid = .false.
      logical                                :: density     = .false.  ! drawn from the density image
      logical                                :: outline_only = .false. ! placement outlines (cell view)
+     integer(c_int)                         :: curves      = -1       ! slot in viewer_curves.cpp, -1: boxes
    contains
      procedure :: destroy => drawn_layer_destroy
   end type DrawnLayer
@@ -818,13 +855,19 @@ contains
        return
     end if
     !$omp parallel do default(none) &
-    !$omp shared(n_layers, layers, current_view, tree_mode, target_depth, min_span) &
+    !$omp shared(n_layers, layers, current_view, tree_mode, target_depth, min_span, dbu_per_px) &
     !$omp private(i) schedule(dynamic, 1)
     do i = 1, n_layers
        if (.not. layers(i)%visible) cycle
        if (layers(i)%cache_valid) cycle
        if (.not. associated(layers(i)%index)) then
           layers(i)%vbo_count   = 0
+          layers(i)%cache_valid = .true.
+          cycle
+       end if
+       if (layers(i)%curves >= 0 .and. .not. tree_mode) then
+          layers(i)%vbo_count   = viewer_curves_query(layers(i)%curves, real(current_view%x1, c_double), &
+               real(current_view%y1, c_double), real(current_view%x2, c_double), real(current_view%y2, c_double), dbu_per_px)
           layers(i)%cache_valid = .true.
           cycle
        end if
@@ -844,6 +887,19 @@ contains
        layers(i)%vbo_gen = layers(i)%vbo_gen + 1
     end do
     !$omp end parallel do
+    if (limit_told) return
+    do i = 1, n_layers
+       if (.not. layers(i)%visible) cycle
+       if (layers(i)%curves >= 0) then
+          if (viewer_curves_full(layers(i)%curves) == 0) cycle
+       else if (layers(i)%vbo_count < K_MAX_OPENGL_CAPACITY) then
+          cycle
+       end if
+       write(*,'(A,A,A)') 'WARNING: MAGVIEWER: too many shapes of ', trim(layers(i)%label), &
+            ' in this view, some are not drawn; zoom in to see all'
+       limit_told = .true.
+       exit
+    end do
   end subroutine UpdateVisibleLayerCaches
 
   !> Sidecar mode: density pyramid when the view holds more boxes than the frame budget,
@@ -904,6 +960,11 @@ contains
     end if
     do i = 1, n_layers
        if (.not. layers(i)%visible) cycle
+       if (layers(i)%curves >= 0 .and. .not. tree_mode) then
+          call viewer_curves_draw(layers(i)%curves, layers(i)%color(1), layers(i)%color(2), layers(i)%color(3), &
+               layers(i)%alpha, merge(1_c_int, 0_c_int, outlines))
+          cycle
+       end if
        if (layers(i)%vbo_count <= 0 .or. .not. allocated(layers(i)%vbo_verts)) cycle
 
        nb = int(layers(i)%vbo_count, c_int)
@@ -2149,6 +2210,7 @@ contains
           dirty = .false.
        end if
        min_span = int(max(0.0_c_double, cam%zoom * 0.5_c_double), kind=K_COORDINATE_KIND)
+       dbu_per_px = cam%zoom
        call UpdateVisibleLayerCaches(n_layers, layers, current_view, tree_mode, target_depth, min_span)
        tq = since_ms(tq0)
        vstats%boxes_drawn = drawn_boxes(n_layers, layers)
@@ -2377,6 +2439,7 @@ program magviewer
                                           vstats, PrintKeyMap, wall_seconds, tiled, placements, LoadErrorMarkers, LoadNets, &
                                           cell_list, n_cells_total, cur_cell_idx, cur_cell, view_depth, reload_req, have_cell_list, &
                                           cell_disp, cell_disp_idx, cell_disp_depth, n_cell_disp, &
+                                          viewer_curves_open, viewer_curves_root, viewer_curves_slot, &
                                           is_datalake, dl_design, dl_writer, dl_schema, show_props, K_CELL_W
   use LayoutFilesModule,            only: OasisTables, SidecarLayer
   use ViewerTileSourceModule,       only: TiledLayout
@@ -2421,7 +2484,8 @@ program magviewer
   character(len=512)   :: errors_path
   integer, allocatable :: order(:)
   type(CompressedSpatialIndex), allocatable, target :: empty_idx(:)
-  integer :: n_extra, n_total, ia, ib
+  integer :: n_extra, n_total, ia, ib, n_curves
+  character(kind=c_char, len=512) :: curves_err
   integer(K_COORDINATE_KIND) :: cx, cy, qw, qh, min_span
 
   call system_clock(count_rate=clock_rate)
@@ -2558,6 +2622,15 @@ program magviewer
      vstats%format = 'Magic'
   end if
 
+  n_curves = 0
+  if (is_layoutdb .and. .not. headless_info) then
+     curves_err = ''
+     n_curves = int(viewer_curves_open(trim(filename) // c_null_char, curves_err, int(len(curves_err), c_int)))
+     j = index(curves_err, c_null_char)
+     if (n_curves < 0 .and. j > 1) write(*,'(A,A)') 'INFO: MAGVIEWER ', curves_err(1:j-1)
+     if (n_curves > 0) write(*,'(A,I0,A)') 'INFO: MAGVIEWER draws ', n_curves, ' layer(s) as polygons and curves'
+  end if
+
   cur_cell = view_cell
   if (is_layoutdb .and. .not. use_hier) call BuildCellList(trim(filename))
   if (n_cells_total > 0 .and. len_trim(cur_cell) > 0) then
@@ -2600,7 +2673,7 @@ program magviewer
   call global_mbr%reset_to_infinity()
 
   ! Flat OASIS: open through the sidecar index (density pyramid + on-demand CBLOCK decode).
-  use_sidecar = vstats%format == 'OASIS' .and. .not. use_hier .and. len_trim(view_cell) == 0
+  use_sidecar = vstats%format == 'OASIS' .and. .not. use_hier .and. len_trim(view_cell) == 0 .and. n_curves <= 0
   call get_environment_variable('MAGVIEWER_SIDECAR', envv, envl, envs)
   if (envs == 0 .and. envl > 0) use_sidecar = use_sidecar .and. envv(1:1) /= '0'
   if (use_sidecar) then
@@ -2754,6 +2827,14 @@ program magviewer
      call fill_row(ia, i)
   end do
   num_layers = n_total
+  if (n_curves > 0) then
+     j = view_depth                                    ! of the view without --flatten: the cell's own shapes
+     if (j < 0 .and. vinfo%hierarchical .and. .not. vinfo%flattened) j = 0
+     call viewer_curves_root(trim(vinfo%cell) // c_null_char, int(j, c_int))
+     do i = 1, num_layers
+        if (parse_ld(drawn_layers(i)%name, ll, dd)) drawn_layers(i)%curves = viewer_curves_slot(int(ll, c_int), int(dd, c_int))
+     end do
+  end if
 
   if (associated(tiled)) global_mbr = tiled%mbr()
   if (total_comp_b > 0_int64) then

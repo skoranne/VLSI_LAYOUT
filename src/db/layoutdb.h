@@ -28,6 +28,7 @@ typedef struct {
                                      names), texts or exact polygons. For consumers that only
                                      flatten boxes (the MAGPARSER loader); overrides PROPERTY,
                                      SHAPES and the OASIS strict-mode property retention. */
+#define LDB_OPEN_CURVES      32u  /* OASIS: MULTIGONs as curves only (LdbCell::curves), not in boxes and polygons */
 
 typedef struct {
     uint32_t flags;

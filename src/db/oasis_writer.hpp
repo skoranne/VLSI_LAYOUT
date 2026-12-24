@@ -28,6 +28,7 @@
 // elements (each optionally followed by property()), end_cell; finally close.
 #include "fracture.hpp"
 #include "oasis_codec.hpp"
+#include "multigon.hpp"
 #include <algorithm>
 #include <cstdint>
 #include <cstdio>
@@ -43,6 +44,7 @@ using ldbgeom::Pt;
 
 struct Options {
     double unit = 1000.0;              // grid steps per micron (START unit)
+    bool curves = false;               // the magic of files with MULTIGON records; multigon() needs it
     bool strict = true;                // strict name tables, everything by reference number
     size_t cblock_bytes = 4u << 20;    // uncompressed CBLOCK size; 0 = no compression
     int deflate_level = 6;
@@ -89,7 +91,7 @@ struct Transform { int64_t x = 0, y = 0; double mag = 1.0, angle = 0.0; bool mir
 
 struct Stats {
     uint64_t bytes = 0, record_bytes = 0, cblocks = 0;
-    uint64_t cells = 0, rectangles = 0, polygons = 0, trapezoids = 0, ctrapezoids = 0, paths = 0, circles = 0, texts = 0;
+    uint64_t cells = 0, rectangles = 0, polygons = 0, trapezoids = 0, ctrapezoids = 0, paths = 0, circles = 0, multigons = 0, texts = 0;
     uint64_t placements = 0, properties = 0, repetitions = 0, shapes_in_repetitions = 0;
     uint64_t degenerate = 0;           // polygons with < 3 distinct vertices, dropped
     uint64_t top_cells = 0;
@@ -128,6 +130,9 @@ public:
     void path(uint64_t layer, uint64_t datatype, const Pt* pts, size_t n, int64_t half_width,
               int64_t ext_start, int64_t ext_end, const Repetition* rep = nullptr);
     void circle(uint64_t layer, uint64_t datatype, int64_t x, int64_t y, int64_t radius, const Repetition* rep = nullptr);
+    // Curved polygon (multigon.hpp) at (x, y); the exterior may have an offset, it is moved into x and y.
+    void multigon(uint64_t layer, uint64_t datatype, int64_t x, int64_t y, const multigon::Shape& g,
+                  const Repetition* rep = nullptr);
     void text(uint64_t textlayer, uint64_t texttype, int64_t x, int64_t y, const std::string& s,
               const Repetition* rep = nullptr);
     void placement(const std::string& cell, const Transform& t, const Repetition* rep = nullptr);

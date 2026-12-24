@@ -1,8 +1,8 @@
 // File   : dxf_reader.hpp
 // Author : Sandeep Koranne (C) 2026. All rights reserved.
 // Purpose: Rudimentary ASCII DXF reader (AutoCAD 2012 DXF Reference) for curvilinear and
-//          all-angle test geometry (MEMS, photonics, ...). OASIS has no curve records that we
-//          support (no MULTIGON), so DXF is the curve-carrying input format.
+//          all-angle test geometry (MEMS, photonics, ...).  The other input format with curves is
+//          OASIS with MULTIGON records (multigon.hpp); multigons() below converts to it.
 //
 // Supported (2D, Z ignored): LINE, LWPOLYLINE (bulge, constant width), POLYLINE/VERTEX/SEQEND
 // (2D, bulge), CIRCLE, ARC, ELLIPSE, SPLINE (rational, clamped/closed), HATCH (polyline and
@@ -19,6 +19,7 @@
 // oriented CCW (even) / CW (odd), so the non-zero winding of the oriented loops is the region,
 // and partially overlapping loops of equal depth are united.
 #pragma once
+#include "multigon.hpp"
 #include <cstdint>
 #include <map>
 #include <string>
@@ -122,6 +123,11 @@ bool read_hier(const std::string& path, const Options& o, std::vector<HierCell>&
 // the form L<n>_D<m>, <n>/<m> or <n> map to themselves and other names get the next free layer, dt 0.
 bool layer_numbers(const std::string& layermap, const std::vector<std::string>& names,
                    std::map<std::string, std::pair<int, int>>& m, std::string& err);
+
+// The loops of one layer as MULTIGONs (multigon.hpp) in dbu: every filled loop with the holes directly inside it.
+// A uniform periodic cubic B-spline stays one, other cubic curves become Beziers, both exact but for rounding
+// the control points to the grid; rational curves, higher degrees and conics are fitted to 0.1 dbu.
+void multigons(const Drawing& D, const std::string& layer, std::vector<multigon::Shape>& out);
 
 // Exact pieces as rational NURBS records (lines: degree 1; conics: degree-2 rational spans of
 // at most 90 degrees; splines as given), in dbu, oriented like the loop. Text format:

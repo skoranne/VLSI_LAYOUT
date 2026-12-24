@@ -36,6 +36,7 @@
 //   merged=filled.oas (flat copy of the input + fill)  merged_drawn=1 (fill on the drawn L/20,
 //          for DRC/density sign-off runs of the merged file)
 //   report=file  csv=prefix (per-layer window densities)  threads=N  quiet=1
+#include "oasis_codec.hpp"
 #include "metal_fill.hpp"
 #include "fracture.hpp"
 #include "layoutdb.h"
@@ -294,8 +295,8 @@ static bool load_input(const char* path, Input& in, std::string& err) {
     {
         FILE* fp = fopen(path, "rb");
         if (!fp) { err = std::string("cannot open ") + path; return false; }
-        char m[13] = {0}; size_t n = fread(m, 1, 13, fp); fclose(fp);
-        is_oas = n == 13 && memcmp(m, "%SEMI-OASIS\r\n", 13) == 0;
+        char m[32] = {0}; size_t n = fread(m, 1, sizeof m, fp); fclose(fp);
+        is_oas = oasis_codec::magic_length(m, n) != 0;
     }
     if (is_oas) {
         ldb_oas_info_t* info = ldb_oas_info_open(path, eb, sizeof eb);

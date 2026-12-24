@@ -5,6 +5,7 @@
 //          per-rule dispatch with the sky130A_mr.drc values, and the reports (console, CSV,
 //          marker OASIS). The geometric checks live in drc_checks.cpp, behind the interface in
 //          drc_checks.hpp; see SPEC_edge_checks.md and DRC_SKY130.md.
+#include "oasis_codec.hpp"
 #include "drc_engine.hpp"
 #include "drc_checks.hpp"
 #include "layoutdb.h"
@@ -575,9 +576,8 @@ static double oasis_start_unit(const char* path) {
     unsigned char b[256];
     size_t n = fread(b, 1, sizeof b, fp);
     fclose(fp);
-    static const char magic[] = "%SEMI-OASIS\r\n";
-    if (n < 16 || memcmp(b, magic, 13) != 0) return 0;
-    size_t p = 13;
+    size_t p = oasis_codec::magic_length(b, n);
+    if (n < 16 || !p) return 0;
     auto uv = [&](uint64_t& v) {
         v = 0; int sh = 0;
         while (p < n) { unsigned char c = b[p++]; v |= (uint64_t)(c & 0x7f) << sh; sh += 7; if (!(c & 0x80)) return true; if (sh > 63) return false; }

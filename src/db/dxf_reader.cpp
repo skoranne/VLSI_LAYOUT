@@ -1006,6 +1006,128 @@ void view_entity(const std::vector<std::pair<int, std::string>>& rec, double tol
     for (auto& w : B.wide) open_path(w.p, w.closed);
 }
 
+namespace {
+// Hermite fit of a smooth curve: ev gives point and derivative at t.  Halved until 7 points agree to tol.
+typedef std::function<Vec(double, Vec*)> Curve;
+void fit_cubics(const Curve& ev, double a, double b, double tol, int depth, std::vector<multigon::Cubic>& out) {
+    Vec da, db;
+    const Vec A = ev(a, &da), B = ev(b, &db);
+    const double h = (b - a) / 3;
+    const multigon::Cubic c{{A.x, A.x + h * da.x, B.x - h * db.x, B.x}, {A.y, A.y + h * da.y, B.y - h * db.y, B.y}, false};
+    double e = 0;
+    for (int k = 1; k < 8; ++k) {
+        const double t = k / 8.0, u = 1 - t, w[4] = {u * u * u, 3 * u * u * t, 3 * u * t * t, t * t * t};
+        const Vec P = ev(a + t * (b - a), nullptr);
+        double x = -P.x, y = -P.y;
+        for (int i = 0; i < 4; ++i) { x += w[i] * c.x[i]; y += w[i] * c.y[i]; }
+        e = std::max(e, std::hypot(x, y));
+    }
+    if (e <= tol || depth >= 24) { out.push_back(c); return; }
+    fit_cubics(ev, a, (a + b) / 2, tol, depth + 1, out);
+    fit_cubics(ev, (a + b) / 2, b, tol, depth + 1, out);
+}
+
+void piece_cubics(const Drawing& D, const Piece& p, std::vector<multigon::Cubic>& out) {
+    const double s = D.scale, tol = 0.1;
+    const size_t first = out.size();
+    if (p.kind == Piece::LINE) {
+        out.push_back({{p.p0.x * s, p.p0.x * s, p.p1.x * s, p.p1.x * s}, {p.p0.y * s, p.p0.y * s, p.p1.y * s, p.p1.y * s}, true});
+        return;
+    }
+    if (p.kind == Piece::CONIC) {
+        const int n = std::max(1, (int)std::ceil(std::fabs(p.t1 - p.t0) / (PI / 2) - 1e-12));
+        const Curve ev = [&](double t, Vec* d) {
+            const double c = std::cos(t), q = std::sin(t);
+            if (d) *d = Vec{s * (p.v.x * c - p.u.x * q), s * (p.v.y * c - p.u.y * q)};
+            return Vec{s * (p.c.x + p.u.x * c + p.v.x * q), s * (p.c.y + p.u.y * c + p.v.y * q)};
+        };
+        for (int k = 0; k < n; ++k) fit_cubics(ev, p.t0 + (p.t1 - p.t0) * k / n, p.t0 + (p.t1 - p.t0) * (k + 1) / n, tol, 0, out);
+    } else {
+        const SplineSpans S(D.splines[(size_t)p.spline], s);
+        const int n = S.p;
+        bool plain = n <= 3;
+        for (auto& h : S.b) plain = plain && std::fabs(h.w - S.b[0].w) <= 1e-12 * std::fabs(S.b[0].w);
+        for (size_t k = 0; k < S.spans(); ++k) {
+            const SplineSpans::H* b = &S.b[k * ((size_t)n + 1)];
+            auto P = [&](int i) { return Vec{b[i].x / b[i].w, b[i].y / b[i].w}; };
+            auto mix = [](Vec u, Vec v, double t) { return Vec{u.x + t * (v.x - u.x), u.y + t * (v.y - u.y)}; };
+            if (plain) {
+                const Vec A = P(0), B = P(n);
+                const Vec C1 = n == 1 ? A : n == 2 ? mix(A, P(1), 2.0 / 3) : P(1), C2 = n == 1 ? B : n == 2 ? mix(B, P(1), 2.0 / 3) : P(2);
+                out.push_back({{A.x, C1.x, C2.x, B.x}, {A.y, C1.y, C2.y, B.y}, n == 1});
+                continue;
+            }
+            const Curve ev = [&](double t, Vec* d) {
+                std::vector<SplineSpans::H> q(b, b + n + 1);
+                SplineSpans::H e{0, 0, 0};
+                for (int r = n; r >= 1; --r) {
+                    if (r == 1) e = {n * (q[1].x - q[0].x), n * (q[1].y - q[0].y), n * (q[1].w - q[0].w)};
+                    for (int i = 0; i < r; ++i)
+                        q[(size_t)i] = {(1 - t) * q[(size_t)i].x + t * q[(size_t)i + 1].x, (1 - t) * q[(size_t)i].y + t * q[(size_t)i + 1].y,
+                                        (1 - t) * q[(size_t)i].w + t * q[(size_t)i + 1].w};
+                }
+                const Vec R{q[0].x / q[0].w, q[0].y / q[0].w};
+                if (d) *d = Vec{(e.x - e.w * R.x) / q[0].w, (e.y - e.w * R.y) / q[0].w};
+                return R;
+            };
+            fit_cubics(ev, 0, 1, tol, 0, out);
+        }
+    }
+    if (p.rev && p.kind == Piece::SPLINE) {
+        std::reverse(out.begin() + (long)first, out.end());
+        for (size_t k = first; k < out.size(); ++k) { std::reverse(out[k].x, out[k].x + 4); std::reverse(out[k].y, out[k].y + 4); }
+    }
+}
+}  // namespace
+
+void multigons(const Drawing& D, const std::string& layer, std::vector<multigon::Shape>& out) {
+    struct Item { const Loop* L; int64_t x1, y1, x2, y2; size_t shape; };
+    std::vector<Item> fill, holes;
+    out.clear();
+    auto perimeter = [&](const Loop& L) {
+        std::vector<multigon::Cubic> c;
+        if (L.solid_add || L.pieces.empty()) {
+            for (size_t k = 0; k < L.xs.size(); ++k) {
+                const size_t j = (k + 1) % L.xs.size();
+                const double a = (double)L.xs[k], b = (double)L.ys[k], u = (double)L.xs[j], v = (double)L.ys[j];
+                c.push_back({{a, a, u, u}, {b, b, v, v}, true});
+            }
+        } else {
+            std::vector<Piece> ps = L.pieces;
+            if (L.reversed) { std::reverse(ps.begin(), ps.end()); for (auto& p : ps) p.reverse(); }
+            for (auto& p : ps) piece_cubics(D, p, c);
+        }
+        return multigon::from_cubics(c, 1e-3 + 1e-5 * D.scale);   // drawings have six decimals
+    };
+    for (auto& L : D.loops) {
+        if (L.layer != layer || L.xs.size() < 3) continue;
+        Item it{&L, L.xs[0], L.ys[0], L.xs[0], L.ys[0], 0};
+        for (size_t k = 0; k < L.xs.size(); ++k) {
+            it.x1 = std::min(it.x1, L.xs[k]); it.x2 = std::max(it.x2, L.xs[k]);
+            it.y1 = std::min(it.y1, L.ys[k]); it.y2 = std::max(it.y2, L.ys[k]);
+        }
+        if (!L.solid_add && L.depth % 2) { holes.push_back(it); continue; }
+        multigon::Perimeter p = perimeter(L);
+        if (p.sections.empty()) continue;            // smaller than the grid
+        it.shape = out.size();
+        out.emplace_back();
+        out.back().perimeters.push_back(std::move(p));
+        if (!L.solid_add) fill.push_back(it);
+    }
+    std::sort(fill.begin(), fill.end(), [](const Item& a, const Item& b) { return a.x1 < b.x1; });
+    for (auto& h : holes) {
+        multigon::Perimeter p = perimeter(*h.L);
+        if (p.sections.empty()) continue;
+        for (auto& f : fill) {
+            if (f.x1 > h.x1) break;
+            if (f.L->depth != h.L->depth - 1 || f.x2 < h.x2 || f.y1 > h.y1 || f.y2 < h.y2) continue;
+            int in = 0;                              // the first vertex that is not on the boundary decides
+            for (size_t k = 0; !in && k < h.L->xs.size(); ++k) in = pip(h.L->xs[k], h.L->ys[k], f.L->xs, f.L->ys);
+            if (in > 0) { out[f.shape].perimeters.push_back(p); break; }
+        }
+    }
+}
+
 bool write_curvi(const Drawing& D, const std::string& path, std::string& err) {
     FILE* f = std::fopen(path.c_str(), "w");
     if (!f) { err = "cannot write " + path; return false; }
