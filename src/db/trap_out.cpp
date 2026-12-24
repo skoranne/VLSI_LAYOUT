@@ -341,6 +341,52 @@ struct GroupPoly {
     std::vector<int> os2, ol2, nx2;
     std::vector<char> seen2;
 
+    // The splits of count_holes from a grid instead of the lines: an outline of a curve has about as many
+    // directions as vertices, so trying every direction at every vertex is quadratic.  false (nothing
+    // done): the segments fill too many cells.
+    bool split_by_cell() {
+        const size_t ns = seg.size();
+        auto xd = [&](int v) { return (double)vk[(size_t)v].n / (double)vk[(size_t)v].d; };
+        double x0 = xd(0), x1 = x0, y0 = (double)vk[0].y, y1 = y0;
+        for (size_t v = 0; v < vk.size(); ++v) {
+            x0 = std::min(x0, xd((int)v)); x1 = std::max(x1, xd((int)v));
+            y0 = std::min(y0, (double)vk[v].y); y1 = std::max(y1, (double)vk[v].y);
+        }
+        const double s = std::max(1.0, std::sqrt((x1 - x0 + 3) * (y1 - y0 + 3) / (double)ns));
+        const int64_t nx = (int64_t)((x1 - x0 + 2) / s) + 1;
+        auto cx = [&](double x) { return std::min(nx - 1, std::max<int64_t>(0, (int64_t)std::floor((x - x0) / s))); };
+        auto cy = [&](double y) { return std::max<int64_t>(0, (int64_t)std::floor((y - y0) / s)); };
+        std::vector<std::pair<int64_t, int>> reg;                    // (cell, segment)
+        for (size_t i = 0; i < ns; ++i) {
+            double ax = xd(seg[i].a), ay = (double)vk[(size_t)seg[i].a].y, bx = xd(seg[i].b), by = (double)vk[(size_t)seg[i].b].y;
+            if (ay > by) { std::swap(ax, bx); std::swap(ay, by); }
+            for (int64_t r = cy(ay - 1); r <= cy(by + 1); ++r) {     // one dbu of margin all around
+                const double u0 = std::max(ay, y0 + (double)r * s - 1), u1 = std::min(by, y0 + (double)(r + 1) * s + 1);
+                const double k = by > ay ? (bx - ax) / (by - ay) : 0;
+                double p = by > ay ? ax + (u0 - ay) * k : ax, q = by > ay ? ax + (u1 - ay) * k : bx;
+                if (p > q) std::swap(p, q);
+                for (int64_t c = cx(p - 1); c <= cx(q + 1); ++c) reg.push_back({ r * nx + c, (int)i });
+            }
+            if (reg.size() > 64 * ns + 1024) return false;
+        }
+        std::sort(reg.begin(), reg.end());
+        for (int v = 0; v < (int)vk.size(); ++v) {
+            const VKey& p = vk[(size_t)v];
+            if (p.n % p.d != 0) continue;
+            const int64_t x = (int64_t)(p.n / p.d), y = p.y;
+            const int64_t cell = cy((double)y) * nx + cx((double)x);
+            for (auto it = std::lower_bound(reg.begin(), reg.end(), std::make_pair(cell, -1)); it != reg.end() && it->first == cell; ++it) {
+                const Seg& sg = seg[(size_t)it->second];
+                if (sg.a == v || sg.b == v) continue;
+                const VKey& a = vk[(size_t)sg.a]; const VKey& b = vk[(size_t)sg.b];
+                if (sg.dy != 0 ? (y <= std::min(a.y, b.y) || y >= std::max(a.y, b.y))
+                               : (y != a.y || qcmp_int(Q{ a.n, a.d }, x) * qcmp_int(Q{ b.n, b.d }, x) >= 0)) continue;
+                if ((i128)sg.dy * ((i128)x * a.d - a.n) == (i128)sg.dx * (y - a.y) * a.d) splits.push_back({ it->second, v });
+            }
+        }
+        return true;
+    }
+
     int64_t count_holes(Stats& st) {
         const int ns = (int)seg.size(), nv = (int)vk.size();
         auto norm = [](int64_t dx, int64_t dy, int64_t& ndx, int64_t& ndy) {
@@ -371,7 +417,8 @@ struct GroupPoly {
         std::sort(dirs_tmp.begin(), dirs_tmp.end());
         dirs_tmp.erase(std::unique(dirs_tmp.begin(), dirs_tmp.end()), dirs_tmp.end());
         splits.clear();
-        for (int v = 0; v < nv; ++v) {
+        const bool by_cell = (double)nv * (double)dirs_tmp.size() > 2e4 && split_by_cell();
+        for (int v = 0; v < nv && !by_cell; ++v) {
             if (!vx_is_int(v)) continue;
             const int64_t x = (int64_t)(vk[(size_t)v].n / vk[(size_t)v].d), y = vk[(size_t)v].y;
             for (auto& d : dirs_tmp) {

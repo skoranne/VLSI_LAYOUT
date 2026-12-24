@@ -30,6 +30,7 @@ module SlabPairsModule
   integer(int64), parameter :: KB = 1073741824_int64        ! 2**30, key bias
   integer(int64), parameter :: K31 = 2147483648_int64       ! 2**31
   integer(int64), parameter :: K_SMALL = 24                 !< test all pairs up to this many edges
+  real(real64), parameter :: K_FEPS = 1.0e-14_real64          !< relative error bound of a comparison
 
   type :: I64Buf
      integer(int64) :: n = 0
@@ -419,9 +420,38 @@ contains
     type(SlabCell), intent(in) :: C
     integer(int64), intent(in) :: i, j, y
     integer(int64) :: di, dj
+    real(real64) :: ti, tj, d
     di = C%by(i) - C%ay(i); dj = C%by(j) - C%ay(j)
+    ! in floating point first: every rounding is below 2**-52 of a term, there are fewer than 16
+    if (di > 0 .and. dj > 0) then
+       ti = real(y - 2*C%ay(i), real64)*real(C%bx(i) - C%ax(i), real64)/real(di, real64)
+       tj = real(y - 2*C%ay(j), real64)*real(C%bx(j) - C%ax(j), real64)/real(dj, real64)
+       d = real(2*(C%ax(i) - C%ax(j)), real64) + (ti - tj)
+       if (abs(d) > K_FEPS*(abs(ti) + abs(tj) + abs(d) + 1.0_real64)) then
+          s = merge(1, -1, d > 0.0_real64)
+          return
+       end if
+    end if
     s = i128_cmp(i128_mul_i64(num(C, i, y), dj), i128_mul_i64(num(C, j, y), di))
   end function cmp_edges
+
+  !> x of edge i on the doubled row y minus the doubled x: sign.
+  pure integer(int32) function cmp_point(C, i, x, y) result(s)
+    type(SlabCell), intent(in) :: C
+    integer(int64), intent(in) :: i, x, y
+    integer(int64) :: di
+    real(real64) :: t, d
+    di = C%by(i) - C%ay(i)
+    if (di > 0) then
+       t = real(y - 2*C%ay(i), real64)*real(C%bx(i) - C%ax(i), real64)/real(di, real64)
+       d = real(2*C%ax(i) - x, real64) + t
+       if (abs(d) > K_FEPS*(abs(t) + abs(d) + 1.0_real64)) then
+          s = merge(1, -1, d > 0.0_real64)
+          return
+       end if
+    end if
+    s = i128_cmp(num(C, i, y), i128_mul64(x, di))
+  end function cmp_point
 
   !> 2 x dy on the doubled row y.
   pure function num(C, i, y) result(v)
@@ -460,7 +490,7 @@ contains
     lo = 0; hi = n
     do while (lo < hi)
        mid = (lo + hi + 1)/2
-       s = i128_cmp(num(C, chain(mid), y), i128_mul64(x, C%by(chain(mid)) - C%ay(chain(mid))))
+       s = cmp_point(C, chain(mid), x, y)
        if (s < 0 .or. (on .and. s == 0)) then
           lo = mid
        else
