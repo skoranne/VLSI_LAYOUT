@@ -86,7 +86,9 @@ def cases():
     c.append(("persian_quick", "quick", "cmd", {"cmd": ["bash", str(SRC / "regress/curvi/run_persian.sh"), "--quick"]}))
     c.append(("persian_c2", "quick", "cmd", {"cmd": ["bash", str(SRC / "regress/curvi/run_persian.sh"), "--quick", "--c2", "--rot", "7.3"]}))
     c.append(("persian_full", "full", "cmd", {"cmd": ["bash", str(SRC / "regress/curvi/run_persian.sh")]}))
+    c.append(("wafer_ilt", "quick", "cmd", {"cmd": ["bash", str(SRC / "regress/wafer_ilt/run_wafer_ilt.sh"), "--chip-mm", "1"]}))
     # full tier
+    c.append(("wafer_ilt_10mm", "full", "cmd", {"cmd": ["bash", str(SRC / "regress/wafer_ilt/run_wafer_ilt.sh")]}))
     c.append(("mw4x4_hier_oasis", "full", "ctr", {"ctr": SRC / "db/regressions/MW4x4_HIER_oasis.ctr", "max_layers": 64}))
     c.append(("sdt_mag", "full", "ctr", {"ctr": SRC / "SDT.ctr", "max_layers": 64}))
     c.append(("mw4x4_selftest", "full", "ctr", {"ctr": SRC / "MW_4x4_SELFTEST.ctr", "max_layers": 64}))

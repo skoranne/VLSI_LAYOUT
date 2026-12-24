@@ -102,6 +102,11 @@ so a design is loaded at its \texttt{decl} line.
   bounding box plus \texttt{GAP} (dbu); the wrapper defaults to
   \texttt{\textit{temp\_\allowbreak{}folder}\textit{d}\_\allowbreak{}array.oas}. The extent is checked against the 32-bit
   box range and, with \texttt{var anyangle 1}, against the trapezoid range $|c|\le 2^{30}-1$. \\
+\texttt{decl isodesign \textit{d} = \textit{CHIP.oas} REACH \textit{um} [WRITE \textit{reduced.oas}]} &
+  A chip of cells repeated in isolation, reduced: of the placements of a cell in one orientation that have nothing
+  within \texttt{REACH} of their bounding box, only the first is kept, at its place; all other placements and shapes
+  stay. Loaded like \texttt{decl design}. \texttt{REACH} must cover the distances of the whole chain of operations. Use
+  \texttt{exec isoout} for results of the whole chip; other commands see the reduced layout. \\
 \texttt{decl output \textit{o} = \textit{file}} & Output database. If the file exists it is read
   first: a Magic \texttt{.mag} \emph{template} names the backing file of every output layer
   (Chapter~\ref{ch:ug-io}). If the file is an \texttt{.oas}/\texttt{.oasis} name, \texttt{flush}
@@ -215,6 +220,10 @@ Each \texttt{var} takes effect from its line onwards.
 \texttt{exec hierinfo \textit{db}} & Prints the layer count and extent. \\
 \texttt{exec oasout \textit{db}|\textit{db}:\textit{layer} \textit{file.oas} [\dots]} & Writes OASIS
   with per-polygon properties (Chapter~\ref{ch:ug-io}). \\
+\texttt{exec isoout \textit{db}:\textit{layer} \textit{d} [\textit{file.oas} \textit{layer} \textit{datatype}]} & A
+  result on the reduced layout of \texttt{decl isodesign \textit{d}}: prints \texttt{ISOOUT \dots{} polygons= chip= area\_um2=
+  chip\_um2=} (reduced layout and whole chip) and writes it with a cell for every repeated one, placed as in the chip. An
+  error if a polygon comes further than half the \texttt{REACH} out of a repeated cell. \\
 \texttt{exec propinfo \textit{db}:\textit{layer}} & Summary of the layer's property table. \\
 \texttt{exec propdump \textit{db}:\textit{layer} \textit{file.csv}} & Writes the property table as
   CSV. \\

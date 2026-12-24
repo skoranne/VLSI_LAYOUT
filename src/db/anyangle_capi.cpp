@@ -9,9 +9,7 @@
 #include "oasis_writer.hpp"
 #include "dxf_reader.hpp"
 #include <fstream>
-#include <regex>
 #include <set>
-#include <sstream>
 #include <cstdio>
 #include <cstring>
 #include <algorithm>
@@ -122,8 +120,7 @@ extern "C" void ldb_polys_get(void* h, int k, int64_t* poff, int64_t* xs, int64_
 // ldb_dxf_load: rudimentary DXF (db/dxf_reader.hpp) as a PolySet, one selection per DXF layer
 // that carries loops. Loops are flattened to chord sagitta <= tol_dbu and oriented by the
 // nesting rule (CCW filled, CW holes): use the oriented (non-normalised) winding when merging.
-// Layer numbers: `layermap` lines "NAME L D" (or "NAME L/D"); otherwise names of the form
-// L<n>_D<m>, <n>/<m> or <n> map to themselves and other names get the next free layer, dt 0.
+// Layer numbers: dxf::layer_numbers.
 extern "C" void* ldb_dxf_load(const char* path, double tol_dbu, double dbu_um, double unit_um,
                               const char* layermap, char* err, size_t errsz) {
     dxf::Options o;
@@ -138,34 +135,9 @@ extern "C" void* ldb_dxf_load(const char* path, double tol_dbu, double dbu_um, d
     }
     for (auto& w : D.st.warnings) std::fprintf(stderr, "DXF warning: %s\n", w.c_str());
     std::map<std::string, std::pair<int, int>> m;
-    if (layermap && *layermap) {
-        std::ifstream f(layermap);
-        if (!f) {
-            if (err && errsz) std::snprintf(err, errsz, "ldb_dxf_load: cannot open layer map %s", layermap);
-            return nullptr;
-        }
-        std::string line;
-        while (std::getline(f, line)) {
-            for (auto& ch : line) if (ch == '/') ch = ' ';
-            std::istringstream is(line);
-            std::string nm; int l, d = 0;
-            if (is >> nm >> l) { if (!(is >> d)) d = 0; m[nm] = {l, d}; }
-        }
-    }
-    std::set<int> taken;
-    std::regex r1("^L([0-9]+)_D([0-9]+)$"), r2("^([0-9]+)/([0-9]+)$"), r3("^([0-9]+)$");
-    for (auto& nm : D.layers) {
-        std::smatch sm;
-        if (m.count(nm)) continue;
-        if (std::regex_match(nm, sm, r1) || std::regex_match(nm, sm, r2)) m[nm] = {std::stoi(sm[1]), std::stoi(sm[2])};
-        else if (std::regex_match(nm, sm, r3)) m[nm] = {std::stoi(sm[1]), 0};
-    }
-    for (auto& kv : m) taken.insert(kv.second.first);
-    int next = 1;
-    for (auto& nm : D.layers) {
-        if (m.count(nm)) continue;
-        while (taken.count(next)) ++next;
-        m[nm] = {next, 0}; taken.insert(next);
+    if (!dxf::layer_numbers(layermap ? layermap : "", D.layers, m, e)) {
+        if (err && errsz) std::snprintf(err, errsz, "ldb_dxf_load: %s", e.c_str());
+        return nullptr;
     }
     auto* P = new PolySet();
     P->unit = 1.0 / o.dbu_um;

@@ -99,6 +99,30 @@ struct Drawing {
 // Parse, expand INSERTs, assemble and flatten loops, compute nesting depths and orientation.
 bool read(const std::string& path, const Options& o, Drawing& D, std::string& err);
 
+// The same drawing with its hierarchy: one Drawing per BLOCK that is placed, and one for ENTITIES
+// (last, named TOP or the first free TOP_n).  An INSERT becomes a placement when that is exact on the dbu grid: scale
+// +-1, rotation a multiple of 90 degrees, origin and array steps on the grid.  Any other INSERT, and
+// one whose block has shapes on layer 0 (they take the layer of the INSERT), is expanded where it is.
+// The nesting rule works within a cell: give every cell its own region (keyholes), not depths.
+struct Placement {
+    std::string cell;
+    int64_t x = 0, y = 0;         // dbu
+    int quarter = 0;              // rotation in quarter turns, after the mirror
+    bool mirror = false;          // y -> -y first
+    int64_t cols = 1, rows = 1, dx = 0, dy = 0, rdx = 0, rdy = 0;
+};
+struct HierCell {
+    std::string name;
+    Drawing D;
+    std::vector<Placement> places;
+};
+bool read_hier(const std::string& path, const Options& o, std::vector<HierCell>& cells, std::string& err);
+
+// Layer and datatype per layer name: `layermap` lines "NAME L D" (or "NAME L/D"); otherwise names of
+// the form L<n>_D<m>, <n>/<m> or <n> map to themselves and other names get the next free layer, dt 0.
+bool layer_numbers(const std::string& layermap, const std::vector<std::string>& names,
+                   std::map<std::string, std::pair<int, int>>& m, std::string& err);
+
 // Exact pieces as rational NURBS records (lines: degree 1; conics: degree-2 rational spans of
 // at most 90 degrees; splines as given), in dbu, oriented like the loop. Text format:
 //   CURVI v1 / LAYER name / LOOP npieces depth / N deg nctrl / K knots... / C x y w (nctrl)

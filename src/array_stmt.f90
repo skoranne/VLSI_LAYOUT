@@ -1,7 +1,8 @@
 ! File   : array_stmt.f90
 ! Author : Sandeep Koranne (C) 2026. All rights reserved.
 ! Purpose: CTR `decl arraydesign`: replicate a cell of a library file COLS x ROWS times,
-!          optionally rotated, and load the result exactly like `decl hierdesign`.
+!          optionally rotated, and load the result exactly like `decl hierdesign`; and
+!          `decl isodesign` / `exec isoout`: check one copy of what is repeated in isolation.
 !
 !   decl arraydesign d = LIB.oas [CELL name] COLS c ROWS r [STEP sx sy] [GAP g] [ROT deg]
 !                        [ORIGIN x y] [MIRROR] [WRITE wrapper.oas] [DRYRUN]
@@ -12,16 +13,56 @@
 !     the design is then loaded as `decl hierdesign d = LIB.oas wrapper.oas`;
 !   * the arrayed extent is checked against the int32 Box range and, when the any-angle
 !     engine is on, against the exact-predicate trapezoid range (|c| <= 2^30-1).
+!
+!   decl isodesign d = CHIP.oas REACH um [WRITE reduced.oas]
+!   exec isoout m:layer d [OUT.oas layer datatype]
+!
+!   * the design keeps one copy of every cell that is placed many times with nothing within REACH
+!     (db/iso_cells.cpp has the exact rule); the operations of the file then run on that reduced
+!     layout. REACH must cover the distances of the whole chain of operations, twice the sum of
+!     the sizings for example;
+!   * isoout counts a result, and writes it with a cell for every repeated one, for the whole
+!     chip. It is an error when a result comes further than REACH/2 out of a repeated cell.
 module ArrayStmtModule
   use iso_fortran_env, only: int64, real64
   use iso_c_binding
   implicit none
   private
-  public :: ArrayDeclToHier
+  public :: ArrayDeclToHier, IsoDeclToDesign, IsoExpand
 
   integer(int64), parameter :: K_TRAP_COORD_MAX = 1073741823_int64   !< 2^30 - 1 (exact_predicates)
 
+  integer, parameter :: K_MAX_ISO = 16
+  type(c_ptr), save :: iso_handle(K_MAX_ISO) = c_null_ptr
+  character(len=256), save :: iso_name(K_MAX_ISO) = ''
+
   interface
+     function ldb_iso_open(path, outp, reach_um, info, err, errsz) result(h) bind(c, name='ldb_iso_open')
+       import :: c_ptr, c_char, c_int64_t, c_double, c_size_t
+       character(kind=c_char), intent(in) :: path(*), outp(*)
+       real(c_double), value :: reach_um
+       integer(c_int64_t), intent(out) :: info(4)
+       character(kind=c_char), intent(inout) :: err(*)
+       integer(c_size_t), value :: errsz
+       type(c_ptr) :: h
+     end function ldb_iso_open
+     subroutine ldb_iso_free(h) bind(c, name='ldb_iso_free')
+       import :: c_ptr
+       type(c_ptr), value :: h
+     end subroutine ldb_iso_free
+     integer(c_int) function ldb_iso_expand(h, np, poff, xs, ys, nc, cbox, carea2, outp, layer, dt, counts, area2, err, errsz) &
+          bind(c, name='ldb_iso_expand')
+       import :: c_ptr, c_char, c_int, c_int64_t, c_double, c_size_t
+       type(c_ptr), value :: h
+       integer(c_int64_t), value :: np, nc
+       integer(c_int64_t), intent(in) :: poff(*), xs(*), ys(*), cbox(4, *), carea2(*)
+       character(kind=c_char), intent(in) :: outp(*)
+       integer(c_int), value :: layer, dt
+       integer(c_int64_t), intent(out) :: counts(2)
+       real(c_double), intent(out) :: area2(2)
+       character(kind=c_char), intent(inout) :: err(*)
+       integer(c_size_t), value :: errsz
+     end function ldb_iso_expand
      integer(c_int) function ldb_array_write(lib, cell, outp, top, cols, rows, sx, sy, gap, ang, &
           ox, oy, mirror, ext, info, err, errsz) bind(c, name='ldb_array_write')
        import :: c_char, c_int, c_int64_t, c_double, c_size_t
@@ -125,6 +166,75 @@ contains
       end if
     end subroutine chk
   end subroutine ArrayDeclToHier
+
+  !> spec: text after `isodesign` ("d = CHIP.oas REACH 0.2"); reduced: the file to load as `decl design`.
+  subroutine IsoDeclToDesign(spec, temp_folder, reduced)
+    character(len=*), intent(in) :: spec, temp_folder
+    character(len=*), intent(out) :: reduced
+    character(len=1024) :: tok(32)
+    character(kind=c_char) :: err(1024)
+    integer(c_int64_t) :: info(4)
+    real(real64) :: reach
+    integer :: nt, i, k, ios
+    call split_tokens(spec, tok, nt)
+    if (nt < 3 .or. trim(tok(2)) /= '=') error stop 'isodesign: expected  d = CHIP.oas REACH um'
+    reach = -1.0_real64; reduced = trim(temp_folder)//trim(tok(1))//'_iso.oas'
+    do i = 4, nt - 1, 2
+       select case (upper(tok(i)))
+       case ('REACH')
+          read(tok(i + 1), *, iostat=ios) reach
+          if (ios /= 0) reach = -1.0_real64
+       case ('WRITE'); reduced = tok(i + 1)
+       case default
+          write(*, '(A,A)') 'ERROR: isodesign: unknown keyword ', trim(tok(i))
+          error stop 'isodesign: unknown keyword'
+       end select
+    end do
+    if (reach < 0.0_real64 .or. mod(nt, 2) == 0) error stop 'isodesign: REACH <um> is required (>= 0)'
+    k = iso_find(tok(1))
+    if (k == 0) k = iso_find('')
+    if (k == 0) error stop 'isodesign: too many isodesigns'
+    if (c_associated(iso_handle(k))) call ldb_iso_free(iso_handle(k))
+    iso_name(k) = tok(1); err = c_null_char
+    iso_handle(k) = ldb_iso_open(cstr(tok(3)), cstr(reduced), real(reach, c_double), info, err, size(err, kind=c_size_t))
+    if (.not. c_associated(iso_handle(k))) then
+       iso_name(k) = ''
+       write(*, '(A,A)') 'ERROR: isodesign: ', trim(fstr(err))
+       error stop 'isodesign: cannot reduce the layout'
+    end if
+    write(*, '(5A,F0.4,4(A,I0))') 'INFO: isodesign ', trim(tok(1)), ': ', trim(tok(3)), ' reach ', reach, ' um, placements ', info(1), &
+         ', isolated ', info(2), ' in ', info(3), ' classes, other shapes ', info(4)
+  end subroutine IsoDeclToDesign
+
+  !> A result on the reduced layout of `name` for the whole chip: np interior-disjoint pieces, and the
+  !> boxes and doubled areas of its nc connected polygons; outp = '' only counts them.
+  !> n(1:2) polygons and area2(1:2) doubled areas in the reduced layout and in the chip.
+  subroutine IsoExpand(name, np, poff, xs, ys, nc, cbox, carea2, outp, layer, dt, n, area2, status, msg)
+    character(len=*), intent(in) :: name, outp
+    integer(int64), intent(in) :: np, poff(:), xs(:), ys(:), nc, cbox(:, :), carea2(:)
+    integer, intent(in) :: layer, dt
+    integer(int64), intent(out) :: n(2)
+    real(real64), intent(out) :: area2(2)
+    integer, intent(out) :: status
+    character(len=:), allocatable, intent(out) :: msg
+    character(kind=c_char) :: err(1024)
+    integer :: k
+    n = 0; area2 = 0.0_real64; status = 1; msg = trim(name)//' is not an isodesign'
+    k = iso_find(name)
+    if (k == 0 .or. len_trim(name) == 0) return
+    err = c_null_char
+    status = ldb_iso_expand(iso_handle(k), np, poff, xs, ys, nc, cbox, carea2, cstr(outp), int(layer, c_int), int(dt, c_int), n, area2, &
+         err, size(err, kind=c_size_t))
+    msg = trim(fstr(err))
+  end subroutine IsoExpand
+
+  integer function iso_find(name) result(k)
+    character(len=*), intent(in) :: name
+    do k = 1, K_MAX_ISO
+       if (iso_name(k) == name) return
+    end do
+    k = 0
+  end function iso_find
 
   subroutine split_tokens(s, tok, nt)
     character(len=*), intent(in) :: s

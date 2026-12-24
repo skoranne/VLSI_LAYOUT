@@ -9,6 +9,8 @@
 #include <cstring>
 #include <fstream>
 #include <functional>
+#include <regex>
+#include <set>
 #include <sstream>
 #include <unordered_map>
 
@@ -610,7 +612,10 @@ int pip(int64_t px, int64_t py, const std::vector<int64_t>& xs, const std::vecto
 
 }  // namespace
 
-bool read(const std::string& path, const Options& o, Drawing& D, std::string& err) {
+namespace {
+struct Parsed { std::map<std::string, Block> blocks; std::vector<Ent> ents; double unit_um = 1.0; };
+
+bool parse(const std::string& path, const Options& o, Parsed& P, std::string& err) {
     std::ifstream f(path, std::ios::binary);
     if (!f) { err = "cannot open " + path; return false; }
     {
@@ -625,10 +630,9 @@ bool read(const std::string& path, const Options& o, Drawing& D, std::string& er
         if (!std::getline(f, b)) break;
         all.push_back({inum(trim(a)), trim(b)});
     }
-    Builder B(o, D);
     // ---- sections
     int insunits = 0;
-    std::vector<Ent> ents;
+    std::vector<Ent>& ents = P.ents;
     size_t i = 0;
     auto read_entities = [&](size_t& k, std::vector<Ent>& out, const char* stop) {
         // k points at a (0, TYPE) record; read until (0, stop)
@@ -671,7 +675,7 @@ bool read(const std::string& path, const Options& o, Drawing& D, std::string& er
                         ++i;
                         while (i < all.size() && all[i].first != 0) ++i;
                     }
-                    B.blocks[bname] = std::move(blk);
+                    P.blocks[bname] = std::move(blk);
                 } else {
                     ++i;
                 }
@@ -682,12 +686,15 @@ bool read(const std::string& path, const Options& o, Drawing& D, std::string& er
             while (i < all.size() && !(all[i].first == 0 && all[i].second == "ENDSEC")) ++i;
         }
     }
-    D.unit_um = o.unit_um > 0 ? o.unit_um : unit_from_insunits(insunits);
-    if (D.unit_um <= 0) D.unit_um = 1.0;
-    D.scale = D.unit_um / o.dbu_um;
-    Affine I;
-    for (auto& e : ents) B.entity(e, I, "", 0);
+    P.unit_um = o.unit_um > 0 ? o.unit_um : unit_from_insunits(insunits);
+    if (P.unit_um <= 0) P.unit_um = 1.0;
+    return true;
+}
 
+// The loops of the pieces in B: stitched, flattened, nested and oriented.
+void assemble(Builder& B) {
+    const Options& o = B.o;
+    Drawing& D = B.D;
     // ---- stitch open pieces into loops, per layer, on the dbu grid
     {
         auto key = [&](Vec p) { return std::make_pair(q(p.x * D.scale), q(p.y * D.scale)); };
@@ -835,6 +842,132 @@ bool read(const std::string& path, const Options& o, Drawing& D, std::string& er
     for (auto& L : D.loops) names[L.layer]++;
     for (auto& kv : names) D.layers.push_back(kv.first);
     D.st.loops = (int)D.loops.size();
+}
+}  // namespace
+
+bool read(const std::string& path, const Options& o, Drawing& D, std::string& err) {
+    Parsed P;
+    if (!parse(path, o, P, err)) return false;
+    D.unit_um = P.unit_um; D.scale = P.unit_um / o.dbu_um;
+    Builder B(o, D);
+    B.blocks.swap(P.blocks);
+    Affine I;
+    for (auto& e : P.ents) B.entity(e, I, "", 0);
+    assemble(B);
+    return true;
+}
+
+namespace {
+// does a block have shapes on layer 0, itself or below?
+bool on_layer0(const std::map<std::string, Block>& blocks, const std::string& name, std::map<std::string, bool>& memo) {
+    auto m = memo.find(name);
+    if (m != memo.end()) return m->second;
+    memo[name] = false;
+    auto it = blocks.find(name);
+    bool r = false;
+    if (it != blocks.end())
+        for (auto& e : it->second.ents)
+            r = r || (e.type == "INSERT" ? on_layer0(blocks, gs(e.g, 2, ""), memo) : gs(e.g, 8, "0") == "0");
+    return memo[name] = r;
+}
+
+// the INSERT as a placement, when that is exact
+bool as_placement(const Ent& e, const Block& b, double scale, Placement& p) {
+    const double sx = gd(e.g, 41, 1), sy = gd(e.g, 42, 1), rot = gd(e.g, 50, 0) / 90.0;
+    if (std::fabs(sx) != 1 || std::fabs(sy) != 1 || rot != std::floor(rot) || gd(e.g, 230, 1) != 1) return false;
+    const int turn = (int)(((long long)rot % 4 + 4) % 4);
+    const double c[4] = {1, 0, -1, 0}, s[4] = {0, 1, 0, -1};
+    auto grid = [&](double v, int64_t& out) { v *= scale; out = q(v); return std::fabs(v - (double)out) < 1e-4; };
+    const double bx = sx * b.base.x, by = sy * b.base.y;
+    p.cols = std::max(1, (int)gd(e.g, 70, 1)); p.rows = std::max(1, (int)gd(e.g, 71, 1));
+    const double cs = p.cols > 1 ? gd(e.g, 44, 0) : 0, rs = p.rows > 1 ? gd(e.g, 45, 0) : 0;
+    p.cell = gs(e.g, 2, "");
+    p.mirror = sx * sy < 0;
+    p.quarter = (turn + (sx < 0 ? 2 : 0)) % 4;
+    return grid(gd(e.g, 10, 0) - (c[turn] * bx - s[turn] * by), p.x) && grid(gd(e.g, 20, 0) - (s[turn] * bx + c[turn] * by), p.y) &&
+           grid(c[turn] * cs, p.dx) && grid(s[turn] * cs, p.dy) && grid(-s[turn] * rs, p.rdx) && grid(c[turn] * rs, p.rdy);
+}
+}  // namespace
+
+bool read_hier(const std::string& path, const Options& o, std::vector<HierCell>& cells, std::string& err) {
+    Parsed P;
+    if (!parse(path, o, P, err)) return false;
+    std::map<std::string, bool> memo;
+    cells.clear();
+    std::set<std::string> known;
+    std::vector<std::string> todo;
+    auto cell = [&](const std::string& name, const std::vector<Ent>& ents) {
+        cells.emplace_back();
+        HierCell& H = cells.back();
+        H.name = name; H.D.unit_um = P.unit_um; H.D.scale = P.unit_um / o.dbu_um;
+        Builder B(o, H.D);
+        B.blocks.swap(P.blocks);
+        Affine I;
+        for (auto& e : ents) {
+            Placement p;
+            if (e.type == "INSERT") {
+                auto it = B.blocks.find(gs(e.g, 2, ""));
+                if (it != B.blocks.end() && !on_layer0(B.blocks, it->first, memo) && as_placement(e, it->second, H.D.scale, p)) {
+                    H.D.st.entities["INSERT"]++;
+                    if (known.insert(p.cell).second) todo.push_back(p.cell);
+                    H.places.push_back(p);
+                    continue;
+                }
+            }
+            B.entity(e, I, "", 0);
+        }
+        B.blocks.swap(P.blocks);
+        assemble(B);
+    };
+    std::string top = "TOP";
+    for (int k = 1; P.blocks.count(top); ++k) top = "TOP_" + std::to_string(k);
+    cell(top, P.ents);
+    for (size_t k = 0; k < todo.size(); ++k) cell(todo[k], P.blocks[todo[k]].ents);
+    std::rotate(cells.begin(), cells.begin() + 1, cells.end());
+    // a block that places itself has no layout
+    std::map<std::string, int> state;                    // 1 open, 2 done
+    std::map<std::string, const HierCell*> by;
+    for (auto& c : cells) by[c.name] = &c;
+    std::function<bool(const std::string&)> ok = [&](const std::string& n) {
+        int& s = state[n];
+        if (s) return s == 2;
+        s = 1;
+        for (auto& p : by[n]->places) if (!ok(p.cell)) return false;
+        state[n] = 2;
+        return true;
+    };
+    for (auto& c : cells) if (!ok(c.name)) { err = "BLOCK " + c.name + " contains itself"; return false; }
+    return true;
+}
+
+bool layer_numbers(const std::string& layermap, const std::vector<std::string>& names,
+                   std::map<std::string, std::pair<int, int>>& m, std::string& err) {
+    if (!layermap.empty()) {
+        std::ifstream f(layermap);
+        if (!f) { err = "cannot open layer map " + layermap; return false; }
+        std::string line;
+        while (std::getline(f, line)) {
+            for (auto& ch : line) if (ch == '/') ch = ' ';
+            std::istringstream is(line);
+            std::string nm; int l, d = 0;
+            if (is >> nm >> l) { if (!(is >> d)) d = 0; m[nm] = {l, d}; }
+        }
+    }
+    std::set<int> taken;
+    std::regex r1("^L([0-9]+)_D([0-9]+)$"), r2("^([0-9]+)/([0-9]+)$"), r3("^([0-9]+)$");
+    for (auto& nm : names) {
+        std::smatch sm;
+        if (m.count(nm)) continue;
+        if (std::regex_match(nm, sm, r1) || std::regex_match(nm, sm, r2)) m[nm] = {std::stoi(sm[1]), std::stoi(sm[2])};
+        else if (std::regex_match(nm, sm, r3)) m[nm] = {std::stoi(sm[1]), 0};
+    }
+    for (auto& kv : m) taken.insert(kv.second.first);
+    int next = 1;
+    for (auto& nm : names) {
+        if (m.count(nm)) continue;
+        while (taken.count(next)) ++next;
+        m[nm] = {next, 0}; taken.insert(next);
+    }
     return true;
 }
 

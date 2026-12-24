@@ -55,7 +55,9 @@ module TrapMergeModule
   integer(int32), parameter, public :: TOP_NONZERO = 0, TOP_OR = 1, TOP_AND = 2, TOP_NOT = 3, &
        TOP_XOR = 4, TOP_BNOTA = 5, TOP_SELF2 = 6, TOP_A = 7, TOP_B = 8, TOP_POSITIVE = 9
   integer(int64), parameter :: K32 = 4294967296_int64       ! 2**32, operand B weight
+  real(real64), parameter :: K_LOAD = 32.0_real64             !< edges in a cell: try a finer grid
   integer(int64), parameter :: K_CROWDED = 256                !< edges in one cell: look for overlaps
+  integer(int64), parameter :: K_DEEP = 8                     !< edges on one another worth cutting
   integer, parameter :: MAXOPS = 8                            !< ops per multi-op sweep
   !> Element counts of one call that int32 ids (edges, hot pixels, fragments, raw trapezoids)
   !> can index; larger calls are refused with an anomaly instead of wrapping silently.
@@ -331,6 +333,9 @@ contains
     end if
     call free_set(F)
     st%t_total = omp_get_wtime() - t0
+    if (sweep_profile()) write(*, '(a,i0,9(a,f0.3))') 'SWEEPPROFILE edges=', st%edges, ' build=', st%t_edges, &
+         ' grid=', st%t_grid, ' cross=', st%t_cross, ' hot=', st%t_hot, ' hits=', st%t_hits, ' frag=', st%t_frag, &
+         ' sweep=', st%t_sweep, ' stitch=', st%t_stitch, ' total=', st%t_total
   end subroutine TrapBooleanPolygons
 
   !> Band-local snap rounding (plan D3): the same Booleans as TrapBooleanPolygons with seam
@@ -1267,10 +1272,46 @@ contains
     end if
   end subroutine cross_pair
 
+  !> cut_collinear for the edges marked in crowd, the others after them as they are.
+  subroutine cut_crowded(E, crowd, C, cut)
+    type(FragSet), intent(in) :: E
+    logical, intent(in) :: crowd(:)
+    type(FragSet), intent(inout) :: C
+    logical, intent(out) :: cut
+    type(FragSet) :: S, T
+    integer(int64) :: i, m
+    m = count(crowd, kind=int64)
+    call alloc_set(S, m)
+    m = 0
+    do i = 1, E%n
+       if (crowd(i)) call copy(E, i, S, m)
+    end do
+    call cut_collinear(S, T, cut)
+    if (.not. cut) return
+    call alloc_set(C, T%n + E%n - S%n)
+    m = 0
+    do i = 1, T%n
+       call copy(T, i, C, m)
+    end do
+    do i = 1, E%n
+       if (.not. crowd(i)) call copy(E, i, C, m)
+    end do
+  contains
+    subroutine copy(A, k, B, m)
+      type(FragSet), intent(in) :: A
+      integer(int64), intent(in) :: k
+      type(FragSet), intent(inout) :: B
+      integer(int64), intent(inout) :: m
+      m = m + 1
+      B%x1(m) = A%x1(k); B%y1(m) = A%y1(k); B%x2(m) = A%x2(k); B%y2(m) = A%y2(k); B%w(m) = A%w(k)
+    end subroutine copy
+  end subroutine cut_crowded
+
   !> Edges that overlap on one line, cut at each other's ends into pieces that are disjoint or
   !> identical, identical pieces merged (windings added; pieces with winding 0 are kept, their ends
   !> and crossings still make hot pixels). The ends are hot pixels of the line anyway, so the snap
-  !> rounded fragments do not change, but each is made once. cut = .false. (C empty): no overlap.
+  !> rounded fragments do not change, but each is made once. cut = .false. (C empty): no more than K_DEEP
+  !> edges overlap anywhere, not worth a cut.
   subroutine cut_collinear(E, C, cut)
     type(FragSet), intent(in) :: E
     type(FragSet), intent(inout) :: C
@@ -1315,7 +1356,7 @@ contains
              if (pass == 2) call put_piece(m, merge(a, a - n, a <= n), lk(4, a), lk(4, j), w)
           end if
           b = b + merge(1, -1, j <= n); w = w + wt(j)
-          if (b > 1) cut = .true.
+          if (b > K_DEEP) cut = .true.
           a = j
        end do
        if (.not. cut) return
@@ -2564,7 +2605,9 @@ contains
     logical, intent(in), optional :: dev
     integer, intent(out), optional :: devrc
     integer(int64) :: ks, ksn, ksd, kq, kr, npt_e, klo, khi, nbad
-    type(CellGrid) :: g
+    type(CellGrid) :: g, g2
+    integer :: pass
+    real(real64) :: load, last
     integer(int64) :: xmin, xmax, ymin, ymax, i, j, nr, nu, nhu, nhot0, nhot, ncross, ninexact
     integer(int64) :: u, p, q, ea, eb, h, cnt, tot, npairs, maxc, wbox, hbox, target
     integer(int64), allocatable :: nreg(:), roff(:), rkey(:), ucell(:), ustart(:)
@@ -2580,6 +2623,7 @@ contains
     type(FragSet) :: Ec
     type(SlabCell) :: cell
     logical :: cut
+    logical, allocatable :: crowd(:)
     real(real64) :: t0, tg(3)
 
     t0 = omp_get_wtime()
@@ -2633,33 +2677,66 @@ contains
 
     ! ---- registrations, sorted by cell
     allocate(nreg(E%n), roff(E%n + 1))
-    allocate(rkey(1))
-    !$omp parallel do schedule(dynamic, 4096) private(cnt)
-    do i = 1, E%n
-       call edge_cells(g, E%x1(i), E%y1(i), E%x2(i), E%y2(i), cnt, .false., rkey, 0_int64)
-       nreg(i) = cnt
-    end do
-    !$omp end parallel do
-    roff(1) = 0
-    do i = 1, E%n
-       roff(i + 1) = roff(i) + nreg(i)
-    end do
-    nr = roff(E%n + 1)
-    deallocate(rkey)
-    allocate(rkey(nr), rval(nr))
-    !$omp parallel do schedule(dynamic, 4096) private(cnt, j)
-    do i = 1, E%n
-       call edge_cells(g, E%x1(i), E%y1(i), E%x2(i), E%y2(i), cnt, .true., rkey, roff(i))
-       do j = roff(i) + 1, roff(i) + cnt
-          rval(j) = int(i, int32)
+    load = huge(load)
+    do pass = 1, 4
+       if (allocated(rkey)) deallocate(rkey)
+       if (allocated(rval)) deallocate(rval)
+       allocate(rkey(1))
+       !$omp parallel do schedule(dynamic, 4096) private(cnt)
+       do i = 1, E%n
+          call edge_cells(g, E%x1(i), E%y1(i), E%x2(i), E%y2(i), cnt, .false., rkey, 0_int64)
+          nreg(i) = cnt
        end do
+       !$omp end parallel do
+       roff(1) = 0
+       do i = 1, E%n
+          roff(i + 1) = roff(i) + nreg(i)
+       end do
+       nr = roff(E%n + 1)
+       deallocate(rkey)
+       allocate(rkey(nr), rval(nr))
+       !$omp parallel do schedule(dynamic, 4096) private(cnt, j)
+       do i = 1, E%n
+          call edge_cells(g, E%x1(i), E%y1(i), E%x2(i), E%y2(i), cnt, .true., rkey, roff(i))
+          do j = roff(i) + 1, roff(i) + cnt
+             rval(j) = int(i, int32)
+          end do
+       end do
+       !$omp end parallel do
+       tg(1) = omp_get_wtime()
+       call CompactSortPairs(rkey, rval, nr)
+       tg(2) = omp_get_wtime()
+       call run_starts(rkey, nr, ucell, ustart, nu)
+       tg(3) = omp_get_wtime()
+       ! Shapes in clusters far apart (tiles of a chip with nothing between) crowd into few cells of
+       ! a grid made for the bounding box. What the grid is does not change the result.
+       if (capt .or. nr == 0) exit
+       last = load
+       load = 0
+       do u = 1, nu
+          load = load + real(ustart(u + 1) - ustart(u), real64)**2
+       end do
+       load = load/real(nr, real64)                         ! edges in the cell of an average edge
+       if (pass == 4 .or. load < K_LOAD .or. load > 0.7_real64*last .or. g%s <= 16) exit
+       g2 = g
+       g2%s = max(16_int64, int(real(g%s, real64)*sqrt(K_LOAD/(4*load)), int64))
+       do while (g2%s < g%s)                                ! long edges must not fill too many cells
+          g2%ncx = wbox/g2%s + 1; g2%ncy = hbox/g2%s + 1
+          cnt = 0
+          if (real(g2%ncx, real64)*real(g2%ncy, real64) < 4.0e18_real64) then
+             !$omp parallel do schedule(dynamic, 4096) private(p) reduction(+:cnt)
+             do i = 1, E%n
+                call edge_cells(g2, E%x1(i), E%y1(i), E%x2(i), E%y2(i), p, .false., rkey, 0_int64)
+                cnt = cnt + p
+             end do
+             !$omp end parallel do
+             if (cnt <= max(nr, 4*E%n)) exit
+          end if
+          g2%s = g2%s*2
+       end do
+       if (g2%s >= g%s) exit
+       g = g2
     end do
-    !$omp end parallel do
-    tg(1) = omp_get_wtime()
-    call CompactSortPairs(rkey, rval, nr)
-    tg(2) = omp_get_wtime()
-    call run_starts(rkey, nr, ucell, ustart, nu)
-    tg(3) = omp_get_wtime()
     if (capt) then
        cc%rkey = rkey(1:nr); cc%rval = rval(1:nr)
     end if
@@ -2671,7 +2748,13 @@ contains
     end do
     if (maxc > K_CROWDED .and. .not. capt) then
        ! n edges overlapping on one line would each be cut at all ends on it: n**2 fragments
-       call cut_collinear(E, Ec, cut)
+       allocate(crowd(E%n))
+       crowd = .false.
+       do u = 1, nu
+          if (ustart(u + 1) - ustart(u) > K_CROWDED) crowd(rval(ustart(u):ustart(u + 1) - 1)) = .true.
+       end do
+       call cut_crowded(E, crowd, Ec, cut)
+       deallocate(crowd)
        if (cut) then
           deallocate(roff, rval, ucell, ustart)
           call snap_core(Ec, F, st, sg, wlo, whi, windowed, 0)

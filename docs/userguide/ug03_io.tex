@@ -189,7 +189,8 @@ print.
 \texttt{db\_\allowbreak{}rotcheck [--mode poly|box] [--angle A] BASE ROTATED} & Checks that the flattened shapes
   of a rotated file equal those of the base file rotated by $A$ (rotation regression). \\
 \texttt{db\_\allowbreak{}dxf2oas IN.dxf [OUT.oas] [--tol dbu] [--dbu um] [--unit um] [--layermap f] [--curvi OUT]
-  [--loops OUT]} & DXF to OASIS through the DXF reader used by \texttt{MAGPARSER}. \\
+  [--loops OUT] [--keyhole] [--hier]} & DXF to OASIS through the DXF reader used by \texttt{MAGPARSER}.
+  \texttt{--hier} keeps blocks as cells and \texttt{INSERT} arrays as placements; \texttt{--unit} also magnifies. \\
 \texttt{db\_\allowbreak{}mvi build|info|check|bench file.oas} & Builds and tests the \texttt{.mvi} sidecar index
   used by MAGVIEWER. \\
 \texttt{db\_\allowbreak{}oasis\_\allowbreak{}selftest OUTDIR} & OASIS conformance self-test (codec, CRC, every record type). \\
