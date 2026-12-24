@@ -6,18 +6,22 @@
 #      OR/AND/NOT/XOR of overlapping layer pairs vs KLayout within 2 dbu
 #   4. MAGPARSER on NAME.oas (var anyangle 1): the same Booleans vs KLayout within 2 dbu
 #   5. RICTCMP: TRAP vs RICT canonical trapezoids bit-identical (2 insertion orders)
-#   run_persian.sh [--quick] [--fold 6,8] [--rot 0,7.3] [--out DIR] [--gen "extra gen_persian.py args"]
-# Env: MAGPARSER_EXE, DXF2OAS_EXE, RICTCMP_EXE. Exit status = number of failed checks.
+#   --c2: the same on the designs as C2 cubic NURBS (C2CURVE.exe, corners rounded), written as DXF SPLINEs;
+#         gen_c2_persian.py checks continuity and distance with scipy and makes the reference data
+#   run_persian.sh [--quick] [--c2] [--fold 6,8] [--rot 0,7.3] [--out DIR] [--gen "extra gen_persian.py args"]
+# Env: MAGPARSER_EXE, DXF2OAS_EXE, RICTCMP_EXE, C2CURVE_EXE. Exit status = number of failed checks.
 set -u
 HERE="$(cd "$(dirname "$0")" && pwd)"
 SRC="$(cd "$HERE/../.." && pwd)"
 MP="${MAGPARSER_EXE:-$SRC/MAGPARSER.exe}"
 D2O="${DXF2OAS_EXE:-$SRC/db/db_dxf2oas}"
 RC="${RICTCMP_EXE:-$SRC/RICTCMP.exe}"
-FOLD=5,6,7,8,10,12,16; ROT=0,7.3; OUT=""; GEN=""
+C2="${C2CURVE_EXE:-$SRC/C2CURVE.exe}"
+FOLD=5,6,7,8,10,12,16; ROT=0,7.3; OUT=""; GEN=""; CURVES=""
 while [ $# -gt 0 ]; do
   case "$1" in
     --quick) FOLD=6,7; ROT=0,7.3 ;;
+    --c2) CURVES=1 ;;
     --fold) FOLD="$2"; shift ;;
     --rot) ROT="$2"; shift ;;
     --out) OUT="$2"; shift ;;
@@ -31,7 +35,19 @@ if [ -z "$OUT" ]; then OUT="$(mktemp -d)"; trap 'rm -rf -- "${OUT:?}"' EXIT; els
 PAIRS="1:2 1:8 2:8 3:4 4:5 2:5 6:7 6:8 3:7 2:4 5:8 2:9 9:3 9:8"
 python3 "$HERE/gen_persian.py" "$OUT" --fold "$FOLD" --rot "$ROT" $GEN || { echo "[FAIL] gen_persian"; exit 1; }
 fails=0
-for dxf in "$OUT"/persian_*.dxf; do
+designs=("$OUT"/persian_*.dxf)
+if [ -n "$CURVES" ]; then
+  [ -x "$C2" ] || { echo "[FAIL] persian: $C2 not built"; exit 1; }
+  n=0
+  for dxf in "${designs[@]}"; do
+    base="${dxf%.dxf}"; case "$base" in *_c2) continue ;; esac
+    if r="$(python3 "$HERE/gen_c2_persian.py" "$base" "$C2" "$D2O" 2>&1)"; then
+      echo "[PASS] $(basename "$base") as C2 curves:$(echo "$r" | sed -n '1s/^C2//p')"; c2[n]="${base}_c2.dxf"; n=$((n + 1))
+    else echo "[FAIL] $(basename "$base") as C2 curves"; echo "$r" | tail -5; fails=$((fails + 1)); fi
+  done
+  designs=("${c2[@]}")
+fi
+for dxf in "${designs[@]}"; do
   base="${dxf%.dxf}"; name="$(basename "$base")"
   r="$(klayout -b -r "$HERE/kl_persian_oas.py" -rd base="$base" 2>&1)"
   echo "$r" | grep -q "KLPERSIAN RESULT PASS" || { echo "[FAIL] $name generator"; echo "$r" | grep BAD; fails=$((fails + 1)); continue; }

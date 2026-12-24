@@ -42,7 +42,47 @@ Overlaps occur only between layers.
 5. **RICTCMP.** TRAP and RICT must produce bit-identical results on every pair, with 2 insertion orders.
 
 Environment variables: `MAGPARSER_EXE`, `DXF2OAS_EXE`, `RICTCMP_EXE`. The exit status is the number of failures.
-Tiers: `persian_quick` (folds 6 and 7 at 0° and 7.3°) in quick, `persian_full` in full.
+Tiers: `persian_c2` (`--c2`, below) and `persian_quick` (folds 6 and 7 at 0° and 7.3°) in quick, `persian_full` in full.
+
+## Curvature-continuous (C2) curves
+
+`c2_nurbs.f90` (`C2NurbsModule`) stores a closed smooth curve as a periodic cubic NURBS with simple knots:
+one control point and one knot interval per span, 12 bytes (16 rational). Position, tangent and curvature
+are continuous for any control points, so rounding them to 2^-q dbu cannot break it. A Bezier chain has
+that property only until its points are rounded.
+
+- `c2_fit`: lines and arcs (`--curvi` output of `db_dxf2oas`) to C2 curves within a tolerance. A corner
+  cannot be C2, so it is rounded with radius `-round` first; with `-round 0` a corner is refused.
+- `c2_flatten`: polygon with a given chord error and evenly spread vertices.
+- `c2_write_dxf`: one clamped SPLINE per loop (KLayout does not read periodic splines, flag 11).
+
+    db_dxf2oas IN.dxf X.oas --curvi IN.curvi
+    C2CURVE.exe IN.curvi [-tol 0.25] [-round 100] [-flat 1] [-dxf OUT.dxf] [-compare]
+
+`run_persian.sh --c2` rounds and refits every design, checks continuity and distance with scipy
+(`gen_c2_persian.py`), and runs the checks above on the result. Unit test: `test_c2_nurbs.exe`.
+
+Fold 8, 7.3 deg, 50 loops, corners rounded to 100 dbu, tolerance 0.25 dbu, one thread (`-compare`):
+
+| method | segments | bytes | max error, dbu | largest kink, rad | curvature jump, 1/um | time, ms |
+|---|---|---|---|---|---|---|
+| PostScript arcs, one per quadrant | 596 | 14304 | 222 | 1e-4 | 10 | 0.03 |
+| PostScript arcs, split to tolerance | 1164 | 27936 | 0.21 | 1e-4 | 10 | 0.2 |
+| Schneider fit (Inkscape's algorithm) | 6261 | 150264 | 1.9 | 4e-4 | 10 | 80 |
+| C2 NURBS | 9024 | 108696 | 0.24 | 1e-11 | 2e-9 | 180 |
+
+| flattening, chord error 1 dbu | vertices | time, ms |
+|---|---|---|
+| Ghostscript 2^k steps | 150736 | 1.2 - 2.3 |
+| cairo halving | 146408 | 7 - 8 |
+| C2, even density | 81509 | 5 - 8 |
+
+Times are averages of three runs on a shared, busy machine, good to about a factor of 1.5. These rows are Fortran versions of the published algorithms. `compare_tracers.py` runs the real programs:
+Ghostscript's `arc` makes 4 segments and is off by 227 dbu on an 833 um circle; potrace is off by about one pixel
+(100 - 200 dbu at 8000 x 8000).
+
+**When not to use it.** Arcs split to tolerance need a quarter of the memory and no fit. C2 is worth it only
+where the curvature must be continuous. The fit costs far more than either PostScript method.
 
 ## Morphology and BBOX NOT curve (`run_morph.sh`)
 

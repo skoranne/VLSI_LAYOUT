@@ -74,9 +74,12 @@ Vec Nurbs::eval(double t) const {
     // de Boor in homogeneous coordinates
     const int p = degree, n = (int)cp.size();
     t = std::min(std::max(t, tmin()), tmax());
-    int k = p;
-    while (k < n - 1 && !(t < knots[k + 1])) ++k;
-    std::vector<double> X(p + 1), Y(p + 1), W(p + 1);
+    // the last span that starts at or before t; a curve can have very many
+    const int k = std::max(p, (int)(std::upper_bound(knots.begin() + p + 1, knots.begin() + n, t) - knots.begin()) - 1);
+    double small[3 * 8];
+    std::vector<double> large;
+    if (p >= 8) large.resize(3 * ((size_t)p + 1));
+    double *X = p < 8 ? small : large.data(), *Y = X + p + 1, *W = Y + p + 1;
     for (int j = 0; j <= p; ++j) {
         int i = k - p + j;
         double wi = w.empty() ? 1.0 : w[i];
@@ -406,6 +409,147 @@ struct Builder {
 // ---- flattening
 int64_t q(double v) { return (int64_t)std::llround(v); }
 
+// Polygon of a spline: interior vertices only.  A chord over a parameter step dt is off by about
+// dt^2 |C' x C''| / (8 |C'|).  The largest step that keeps tol is continuous over smooth knots, so the
+// vertices are spread evenly over the whole curve instead of being rounded up span by span (the rule
+// of c2_flatten in c2_nurbs.f90).  Every chord is then checked, and halved where the rule was too
+// optimistic.  Knots of full multiplicity, where the curve may have a corner, are vertices.
+struct SplineSpans {
+    struct H { double x, y, w; };
+    int p; bool rational;
+    std::vector<double> u;                               // distinct knots
+    std::vector<char> hard;                              // corner possible at u[i]
+    std::vector<H> b;                                    // p + 1 homogeneous Bezier points per span
+    SplineSpans(const Nurbs& N, double scale) : p(N.degree), rational(!N.w.empty()) {
+        const size_t n = N.cp.size();
+        std::vector<H> d((size_t)p + 1);
+        for (size_t k = (size_t)p; k < n; ++k) {
+            const double a = N.knots[k], z = N.knots[k + 1];
+            if (!(z > a)) continue;
+            if (u.empty()) { u.push_back(a); hard.push_back(1); }
+            for (int j = 0; j <= p; ++j) {               // blossom at a (p - j times) and z (j times)
+                for (int i = 0; i <= p; ++i) {
+                    const Vec& c = N.cp[k - (size_t)p + (size_t)i]; const double w = rational ? N.w[k - (size_t)p + (size_t)i] : 1.0;
+                    d[(size_t)i] = H{c.x * scale * w, c.y * scale * w, w};
+                }
+                for (int r = 1; r <= p; ++r) {
+                    const double t = r <= p - j ? a : z;
+                    for (int i = p; i >= r; --i) {
+                        const double lo = N.knots[k - (size_t)p + (size_t)i], hi = N.knots[k + (size_t)(i - r) + 1];
+                        const double f = hi > lo ? (t - lo) / (hi - lo) : 0.0;
+                        H &q = d[(size_t)i]; const H& o = d[(size_t)i - 1];
+                        q.x = (1 - f) * o.x + f * q.x; q.y = (1 - f) * o.y + f * q.y; q.w = (1 - f) * o.w + f * q.w;
+                    }
+                }
+                b.push_back(d[(size_t)p]);
+            }
+            size_t e = k + 1, m = 0;
+            while (e < N.knots.size() && N.knots[e] == z) { ++e; ++m; }
+            u.push_back(z); hard.push_back((int)m >= p);
+        }
+        if (!hard.empty()) hard.back() = 1;
+    }
+    size_t spans() const { return u.empty() ? 0 : u.size() - 1; }
+    // point at fraction f of span s; step2: 8 |C'| / |C' x C''|, whose product with tol is the largest dt^2
+    Vec at(size_t s, double f, double* step2 = nullptr) const {
+        H q[16]; std::vector<H> big; H* c = q;
+        if (p > 15) { big.resize((size_t)p + 1); c = big.data(); }
+        std::copy_n(&b[s * ((size_t)p + 1)], (size_t)p + 1, c);
+        H d1{0, 0, 0}, d2{0, 0, 0};
+        for (int r = p; r >= 1; --r) {
+            if (r == 2) d2 = H{c[2].x - 2 * c[1].x + c[0].x, c[2].y - 2 * c[1].y + c[0].y, c[2].w - 2 * c[1].w + c[0].w};
+            if (r == 1) d1 = H{c[1].x - c[0].x, c[1].y - c[0].y, c[1].w - c[0].w};
+            for (int i = 0; i < r; ++i)
+                c[i] = H{(1 - f) * c[i].x + f * c[i + 1].x, (1 - f) * c[i].y + f * c[i + 1].y, (1 - f) * c[i].w + f * c[i + 1].w};
+        }
+        const Vec P{c[0].x / c[0].w, c[0].y / c[0].w};
+        if (step2) {
+            const double h = u[s + 1] - u[s], m1 = p / h, m2 = p * (p - 1) / (h * h);
+            const double dx = m1 * (d1.x - d1.w * P.x) / c[0].w, dy = m1 * (d1.y - d1.w * P.y) / c[0].w;
+            const double ex = (m2 * (d2.x - d2.w * P.x) - 2 * m1 * d1.w * dx) / c[0].w, ey = (m2 * (d2.y - d2.w * P.y) - 2 * m1 * d1.w * dy) / c[0].w;
+            const double cr = std::fabs(dx * ey - dy * ex);
+            *step2 = cr > 0 ? 8 * std::hypot(dx, dy) / cr : 1e300;
+        }
+        return P;
+    }
+    // near is any span; vertices come in order, so it is usually the right one or the next
+    Vec at_knot(double t, size_t& near) const {
+        while (near + 1 < spans() && t >= u[near + 1]) ++near;
+        while (near > 0 && t < u[near]) --near;
+        return at(near, (t - u[near]) / (u[near + 1] - u[near]));
+    }
+};
+
+void flat_spline(const Nurbs& N, double scale, double tol, std::vector<Vec>& out) {
+    const SplineSpans S(N, scale);
+    const int M = 4;                                     // nodes per span
+    size_t near = 0;
+    std::vector<double> st, t;
+    std::function<void(double, Vec, double, Vec, int)> chord = [&](double a, Vec A, double b, Vec B, int depth) {
+        const double dx = B.x - A.x, dy = B.y - A.y, L2 = dx * dx + dy * dy;
+        double e = 0, longest = 0, total = 0; Vec Mid{};
+        auto sample = [&](int m) {
+          Vec O = A;
+          for (int k = 1; k <= m; ++k) {
+            const Vec P = k < m ? S.at_knot(a + (b - a) * k / m, near) : B;
+            if (2 * k == m) Mid = P;
+            const double g = std::hypot(P.x - O.x, P.y - O.y);
+            longest = std::max(longest, g); total += g; O = P;
+            const double f = L2 > 0 ? std::min(1.0, std::max(0.0, ((P.x - A.x) * dx + (P.y - A.y) * dy) / L2)) : 0.0;
+            const double ex = P.x - A.x - f * dx, ey = P.y - A.y - f * dy;
+            e = std::max(e, ex * ex + ey * ey);
+          }
+        };
+        sample(8);
+        // unevenly spaced samples: the largest distance could lie between two of them
+        if (e <= 0.9 * tol * tol && 8 * longest > 1.5 * total) sample(64);
+        if (e > 0.9 * tol * tol && depth < 40) {
+            chord(a, A, (a + b) / 2, Mid, depth + 1);
+            chord((a + b) / 2, Mid, b, B, depth + 1);
+        } else {
+            out.push_back(B);
+        }
+    };
+    for (size_t s0 = 0; s0 < S.spans();) {               // from corner to corner
+        size_t s1 = s0 + 1;
+        while (!S.hard[s1]) ++s1;
+        const double len = S.u[s1] - S.u[s0];
+        st.assign((s1 - s0) * M + 1, len);
+        for (size_t i = 0; i < st.size(); ++i) {
+            const size_t s = std::min(s0 + i / M, s1 - 1);
+            double d2; S.at(s, (double)(i - (s - s0) * M) / M, &d2);
+            st[i] = std::max(1e-9 * len, std::min(len, std::sqrt(0.93 * tol * d2)));
+        }
+        auto dt = [&](size_t i) { const size_t s = s0 + (i - 1) / M; return (S.u[s + 1] - S.u[s]) / M; };   // node i-1 to i
+        for (size_t i = 1; i < st.size(); ++i) st[i] = std::min(st[i], st[i - 1] + dt(i));
+        for (size_t i = st.size() - 1; i > 0; --i) st[i - 1] = std::min(st[i - 1], st[i] + dt(i));
+        double total = 0;
+        for (size_t i = 1; i < st.size(); ++i) total += 0.5 * dt(i) * (1 / st[i - 1] + 1 / st[i]);
+        const double n = std::max(1.0, std::ceil(total - 1e-9)), step = total / n;
+        t.assign(1, S.u[s0]);
+        double acc = 0, x = S.u[s0];
+        for (size_t i = 1; i < st.size(); ++i) {
+            const double r0 = 1 / st[i - 1], r1 = 1 / st[i], d = dt(i), area = 0.5 * d * (r0 + r1);
+            for (double goal; (double)t.size() < n && (goal = (double)t.size() * step) < acc + area;) {
+                const double z = goal - acc;
+                t.push_back(x + std::min(d, 2 * z / (r0 + std::sqrt(std::max(0.0, r0 * r0 + 2 * z * (r1 - r0) / d)))));
+            }
+            acc += area; x = i % M == 0 ? S.u[s0 + i / M] : x + d;
+        }
+        Vec A = S.at(s0, 0.0);
+        const Vec E = S.at(s1 - 1, 1.0);
+        for (size_t k = 0; k < t.size(); ++k) {
+            const bool last = k + 1 == t.size();
+            const double b = last ? S.u[s1] : t[k + 1];
+            const Vec B = last ? E : S.at_knot(b, near);
+            chord(t[k], A, b, B, 0);
+            A = B;
+        }
+        s0 = s1;
+    }
+    if (!out.empty()) out.pop_back();                    // the end point is the next piece's start
+}
+
 void flat_piece(const Drawing& D, const Piece& p, double scale, double tol, std::vector<Vec>& out) {
     out.push_back({p.p0.x * scale, p.p0.y * scale});
     if (p.kind == Piece::LINE) return;
@@ -426,43 +570,12 @@ void flat_piece(const Drawing& D, const Piece& p, double scale, double tol, std:
         }
         return;
     }
-    const Nurbs& N = D.splines[(size_t)p.spline];
-    auto at = [&](double t) { Vec v = N.eval(t); return Vec{v.x * scale, v.y * scale}; };
-    std::vector<std::pair<double, Vec>> pts;
-    std::function<void(double, Vec, double, Vec, int)> rec = [&](double a, Vec A, double b, Vec B, int depth) {
-        double m = (a + b) / 2;
-        Vec Mv = at(m);
-        double dev = 0;
-        double dx = B.x - A.x, dy = B.y - A.y, L = std::hypot(dx, dy);
-        for (double f : {0.25, 0.5, 0.75}) {
-            Vec P = (f == 0.5) ? Mv : at(a + (b - a) * f);
-            double d = L > 0 ? std::fabs((P.x - A.x) * dy - (P.y - A.y) * dx) / L : std::hypot(P.x - A.x, P.y - A.y);
-            dev = std::max(dev, d);
-        }
-        if ((dev <= tol && depth >= 1) || depth >= 24) { pts.push_back({b, B}); return; }
-        rec(a, A, m, Mv, depth + 1);
-        rec(m, Mv, b, B, depth + 1);
-    };
-    // knot spans, each split into degree+1 initial pieces
-    std::vector<double> brk;
-    for (size_t i = (size_t)N.degree; i <= N.cp.size(); ++i)
-        if (brk.empty() || N.knots[i] > brk.back()) brk.push_back(N.knots[i]);
-    std::vector<double> ts;
-    for (size_t i = 0; i + 1 < brk.size(); ++i)
-        for (int k = 0; k <= N.degree; ++k) ts.push_back(brk[i] + (brk[i + 1] - brk[i]) * k / (N.degree + 1));
-    ts.push_back(brk.back());
-    Vec A = at(ts[0]);
-    for (size_t i = 0; i + 1 < ts.size(); ++i) {
-        Vec B = at(ts[i + 1]);
-        rec(ts[i], A, ts[i + 1], B, 0);
-        A = B;
-    }
-    pts.pop_back();                                      // the end point is the next piece's start
+    std::vector<Vec> pts;                                // interior vertices from tmin to tmax
+    flat_spline(D.splines[(size_t)p.spline], scale, tol, pts);
     if (p.rev) {
-        // pts hold interior points in forward order (excluding tmin and tmax); reverse them
         std::reverse(pts.begin(), pts.end());
     }
-    for (auto& x : pts) out.push_back(x.second);
+    out.insert(out.end(), pts.begin(), pts.end());
 }
 
 double area2_of(const std::vector<int64_t>& xs, const std::vector<int64_t>& ys) {
