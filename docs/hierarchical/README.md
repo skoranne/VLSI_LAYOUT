@@ -71,9 +71,9 @@ layers are kept between operations (`HIERBOOL_PLAN_CACHE_MB`, `HIERBOOL_DAG_CACH
 Before any of these rules, an operation on layers as loaded that is large (200,000 flat boxes) and shares
 little runs on the kept merged layers (`src/db/flat_kernel.cpp`): below 8 flat boxes per box a plan would
 handle for Booleans, 20 for selectors and checks, always for SIZE (`HIERBOOL_KERNEL_GAIN`, 0: never). It
-takes AND, OR, NOT, XOR, SIZE, DIM_WIDTH / SPACE / ENCLOSURE, POLY_INTERACT / INSIDE / OUTSIDE / TOUCH / CUT /
-DISJOINT / COVEREDBY / MEET, AREA, BBOX_* and RECT, and leaves the rest, and layers of more than 150 million
-flat boxes or half the free memory, to what follows. The region is the same; the boxes it is cut into may
+takes AND, OR, NOT, XOR, SIZE, uniform GROW, DIM_WIDTH / SPACE / ENCLOSURE and every POLY_ selector, and leaves
+layers of more than 150 million flat boxes or half the free memory to what follows. Operands that are results of
+earlier operations, or layers of different files, are merged from their boxes and take the same path. The region is the same; the boxes it is cut into may
 differ. Figures: `PERF_PLAN.md`.
 
 A third rule sends a Boolean of hardly shared layers to the flat path: when the two layers have at

@@ -242,6 +242,9 @@ families), variant sharing and determinism. Environment switches:
   kept layers. `HIERBOOL_PREFETCH=1`: also for small files, so that a regression run covers the
   operations on a stripped file; `HIERBOOL_PREFETCH=0`: split the file into layers at the first operation, not in the
   background after loading. `HIERBOOL_KERNEL_VERBOSE=1`: the route figures and the time of each step.
+- `MAGPARSER_BOX_KERNEL_MIN=n`: the box by box selectors (INTERACT, CUT, INSIDE_EDGE, ...) use
+  `src/db/box_select.cpp` from n boxes on (default 100,000; negative: never). Same boxes either way.
+  `HIERBOOL_GRID_CACHE_MB` (512): memory for the grids kept between them.
 - `HIERBOOL_FLAT_GAIN=x`: what the kernel does not take: a Boolean called from MAGPARSER runs flat below x flat boxes per box the plan
   would handle (default 3; 0: never), from 500,000 flat boxes on.
 - `HIERBOOL_FLAT_PASS=n`: the largest flat operand size (boxes, default 48,000,000; 0 or

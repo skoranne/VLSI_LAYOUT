@@ -1,7 +1,7 @@
 // flat_kernel.cpp -- see flat_kernel.hpp.  Every loop over a layer runs in threads, and no result
 // depends on their number: parts are cut by content and joined in order.
 #include "flat_kernel.hpp"
-#include "region_split.hpp"
+#include "kernel_util.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -12,47 +12,9 @@
 #include <cstring>
 #include <stdexcept>
 
-#include <sys/mman.h>
-
 namespace hb {
 namespace flat {
 using namespace detail;
-
-// Where the threads of an operation put their boxes.  A task writes to a buffer of its thread and
-// hands it in when it is done; the boxes are packed into slabs, each filled by one thread.  Tasks
-// are taken in order, so a slab holds neighbouring pieces and is free again soon in copy_to.
-class Sink {
-public:
-    explicit Sink(size_t tasks) : at_(tasks) {}
-    static std::vector<B32>& buffer() { static thread_local std::vector<B32> b; b.clear(); return b; }
-    void put(size_t task, const std::vector<B32>& b) {
-        if (b.empty()) return;
-        const size_t n = b.size(); std::shared_ptr<Slab> s;
-        { std::lock_guard<std::mutex> lk(mu_); for (auto& x : open_) if (x->n + n <= x->cap) { s = std::move(x); x = std::move(open_.back()); open_.pop_back(); break; } }
-        if (!s) s = std::make_shared<Slab>(std::max(n, kSlab));
-        B32* p = s->p + s->n; std::memcpy(p, b.data(), n * sizeof(B32)); s->n += n;
-        at_[task] = Result::Piece{ p, n, s };
-        if (s->cap - s->n >= kSlab / 8) { std::lock_guard<std::mutex> lk(mu_); open_.push_back(std::move(s)); }
-    }
-    Result done() {
-        open_.clear(); Result r;
-        for (auto& p : at_) if (p.n) { r.n_ += (int64_t)p.n; r.v_.push_back(std::move(p)); }
-        at_.clear(); return r;
-    }
-private:
-    static constexpr size_t kSlab = (size_t)1 << 18;            // 4 MB: two huge pages
-    struct Slab {
-        B32* p; size_t cap, n = 0;
-        explicit Slab(size_t c) : cap(c) {
-            void* m = mmap(nullptr, cap * sizeof(B32), PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-            if (m == MAP_FAILED) throw std::bad_alloc();
-            p = (B32*)m;
-        }
-        ~Slab() { munmap(p, cap * sizeof(B32)); }               // back to the system at once
-        Slab(const Slab&) = delete; Slab& operator=(const Slab&) = delete;
-    };
-    std::mutex mu_; std::vector<std::shared_ptr<Slab>> open_; std::vector<Result::Piece> at_;
-};
 
 void Result::add(Boxes&& v) { if (!v.empty()) add(std::make_shared<const Boxes>(std::move(v))); }
 void Result::add(std::shared_ptr<const Boxes> v) {
@@ -69,18 +31,6 @@ void Result::copy_to(B32* dst) {
 Boxes Result::take() { Boxes r; r.resize((size_t)n_); copy_to(r.data()); return r; }
 
 namespace {
-template <class T> std::atomic<T>& as_atomic(T& x) { static_assert(sizeof(std::atomic<T>) == sizeof(T), "layout"); return reinterpret_cast<std::atomic<T>&>(x); }
-template <class T> void par_fill(Raw<T>& v, size_t n, T x) { v.resize(n); par_for((n + 65535) >> 16, true, 1, [&](size_t k) { std::fill(v.begin() + (long)(k << 16), v.begin() + (long)std::min(n, (k + 1) << 16), x); }); }
-// f(i0, i1) on pieces of [0, n)
-template <class Fn> void blocks(size_t n, size_t g, Fn&& f) { par_for((n + g - 1) / g, true, 1, [&](size_t k) { f(k * g, std::min(n, (k + 1) * g)); }); }
-// v[i] = sum of v[0 .. i)
-template <class T> T prefix(Raw<T>& v) {
-    const size_t n = v.size(), G = 1u << 16, k = (n + G - 1) / G; std::vector<T> s(k + 1, 0);
-    par_for(k, true, 1, [&](size_t b) { T t = 0; for (size_t i = b * G; i < std::min(n, (b + 1) * G); ++i) t += v[i]; s[b + 1] = t; });
-    for (size_t b = 0; b < k; ++b) s[b + 1] += s[b];
-    par_for(k, true, 1, [&](size_t b) { T t = s[b]; for (size_t i = b * G; i < std::min(n, (b + 1) * G); ++i) { const T x = v[i]; v[i] = t; t += x; } });
-    return s[k];
-}
 // Pieces of the polygons 0 .. np with about as many boxes each: the rails of a design are numbered
 // one after the other and hold thousands of boxes, others one.  Piece k: [c[k], c[k+1]).
 template <class Off> std::vector<size_t> even(size_t np, Off&& off) {
@@ -92,12 +42,6 @@ template <class Off> std::vector<size_t> even(size_t np, Off&& off) {
     if (np) c.push_back(np);
     return c;
 }
-// f(i0, i1, out) on pieces of [0, n)
-template <class Fn> Result gather(size_t n, size_t g, Fn&& f) {
-    Sink s((n + g - 1) / g);
-    blocks(n, g, [&](size_t i, size_t e) { std::vector<B32>& o = Sink::buffer(); f(i, e, o); s.put(i / g, o); });
-    return s.done();
-}
 // the parts one after the other
 Boxes join(std::vector<std::vector<B32>>& p) {
     std::vector<size_t> o(p.size() + 1, 0); for (size_t k = 0; k < p.size(); ++k) o[k + 1] = o[k] + p[k].size();
@@ -106,7 +50,8 @@ Boxes join(std::vector<std::vector<B32>>& p) {
     return r;
 }
 B32 to32(const Box& b) { return B32{ (int32_t)b.x1, (int32_t)b.y1, (int32_t)b.x2, (int32_t)b.y2 }; }
-B32 hull_of(const Boxes& v) {
+struct View { const B32* p; size_t n; size_t size() const { return n; } bool empty() const { return n == 0; } const B32& operator[](size_t i) const { return p[i]; } };
+template <class V> B32 hull_of(const V& v) {
     if (v.empty()) return B32{ 0, 0, 0, 0 };
     const size_t G = 1u << 16; std::vector<B32> h((v.size() + G - 1) / G);
     auto add = [](B32& a, const B32& b) { a.x1 = std::min(a.x1, b.x1); a.y1 = std::min(a.y1, b.y1); a.x2 = std::max(a.x2, b.x2); a.y2 = std::max(a.y2, b.y2); };
@@ -144,23 +89,6 @@ inline bool joined(const B32& a, const B32& b) {
     return dx >= 0 && dy >= 0 && (dx > 0 || dy > 0);
 }
 
-// f(i, box i) once for every box of the layer that meets the closed window
-template <class F> inline void query(const Boxes& v, const Grid& g, int64_t x1, int64_t y1, int64_t x2, int64_t y2, F&& f) {
-    if (g.nx == 0 || x2 < g.ox || y2 < g.oy) return;
-    const int64_t i0 = std::max<int64_t>(0, x1 - g.ox) >> g.sh, i1 = std::min(g.nx - 1, (x2 - g.ox) >> g.sh);
-    const int64_t j0 = std::max<int64_t>(0, y1 - g.oy) >> g.sh, j1 = std::min(g.ny - 1, (y2 - g.oy) >> g.sh);
-    for (int64_t j = j0; j <= j1; ++j) for (int64_t i = i0; i <= i1; ++i) {
-        const size_t c = (size_t)(j * g.nx + i);
-        for (uint32_t k = g.off[c], z = g.off[c + 1]; k < z; ++k) {
-            const uint32_t q = g.idx[k]; const B32& b = v[q];
-            if (b.x1 > x2 || b.x2 < x1 || b.y1 > y2 || b.y2 < y1) continue;
-            // listed in several cells: taken in the first one it shares with the window
-            if (std::max(i0, (b.x1 - g.ox) >> g.sh) != i || std::max(j0, (b.y1 - g.oy) >> g.sh) != j) continue;
-            f(q, b);
-        }
-    }
-}
-
 // a minus the boxes c[0 .. n) (each overlaps a), cut into maximal rows
 void subtract(const B32& a, const B32* c, size_t n, std::vector<B32>& out) {
     if (n == 0) { out.push_back(a); return; }
@@ -185,7 +113,8 @@ void subtract(const B32& a, const B32* c, size_t n, std::vector<B32>& out) {
         size_t m = 0; for (uint32_t i : act) if (s[i].y2 > y) act[m++] = i;
         act.resize(m);
         for (; nx < s.size() && s[nx].y1 <= y; ++nx) if (s[nx].y2 > y) act.push_back((uint32_t)nx);
-        std::sort(act.begin(), act.end(), [&](uint32_t p, uint32_t q) { return s[p].x1 < s[q].x1; });
+        const auto left = [&](uint32_t p, uint32_t q) { return s[p].x1 < s[q].x1; };
+        std::sort(act.begin() + (long)m, act.end(), left); std::inplace_merge(act.begin(), act.begin() + (long)m, act.end(), left);
         cur.clear(); int32_t x = a.x1; size_t p = 0;
         // a strip goes on upwards while its ends stay the same: a strap over many holes would
         // otherwise be cut at every row of every hole
@@ -200,25 +129,67 @@ void subtract(const B32& a, const B32* c, size_t n, std::vector<B32>& out) {
     }
     for (auto& r : open) out.push_back(B32{ r.x1, r.y1, r.x2, a.y2 });
 }
+// a minus the boxes of B, for one box a with a very large number of them: in bands of grid rows, in
+// threads.  What goes on over the edge of a band is joined again, so the answer is that of subtract.
+void subtract_wide(const B32& a, const Boxes& B, const Grid& g, std::vector<B32>& out) {
+    const Window w(g, a.x1, a.y1, a.x2, a.y2); const int64_t rows = std::max<int64_t>(1, wide_cells() / 4 / (w.i1 - w.i0 + 1));
+    std::vector<int32_t> y{ a.y1 };
+    for (int64_t j = w.j0 + rows; j <= w.j1; j += rows) { const int64_t t = g.oy + (j << g.sh); if (t > y.back() && t < a.y2) y.push_back((int32_t)t); }
+    y.push_back(a.y2);
+    std::vector<std::vector<B32>> part(y.size() - 1);
+    par_for(part.size(), true, 1, [&](size_t k) {
+        static thread_local std::vector<B32> hit; hit.clear(); const B32 s{ a.x1, y[k], a.x2, y[k + 1] };
+        query(B, g, s.x1, s.y1, s.x2, s.y2, [&](uint32_t, const B32& b) { if (b.x1 < s.x2 && s.x1 < b.x2 && b.y1 < s.y2 && s.y1 < b.y2) hit.push_back(b); });
+        subtract(s, hit.data(), hit.size(), part[k]);
+    });
+    std::vector<B32> open, low, next; const auto left = [](const B32& p, const B32& q) { return p.x1 < q.x1; };
+    for (size_t k = 0; k < part.size(); ++k) {               // open: boxes that end at the lower edge of band k
+        low.clear(); next.clear(); size_t p = 0;
+        for (auto& b : part[k]) if (b.y1 == y[k]) low.push_back(b); else if (b.y2 == y[k + 1]) next.push_back(b); else out.push_back(b);
+        std::sort(low.begin(), low.end(), left);
+        for (auto& b : low) {
+            for (; p < open.size() && open[p].x1 < b.x1; ++p) out.push_back(open[p]);
+            if (p < open.size() && open[p].x1 == b.x1) { if (open[p].x2 == b.x2) b.y1 = open[p].y1; else out.push_back(open[p]); ++p; }
+            if (b.y2 == y[k + 1]) next.push_back(b); else out.push_back(b);
+        }
+        for (; p < open.size(); ++p) out.push_back(open[p]);
+        open.swap(next); std::sort(open.begin(), open.end(), left);
+        std::vector<B32>().swap(part[k]);
+    }
+    out.insert(out.end(), open.begin(), open.end());
+}
 // A minus B: every box of A by itself (they are disjoint)
 Result minus(const Boxes& A, const Boxes& B, const Grid& g) {
-    return gather(A.size(), 8192, [&](size_t i, size_t e, std::vector<B32>& o) {
-        static thread_local std::vector<B32> hit;
-        for (; i < e; ++i) {
+    const std::vector<Chunk> c = chunks(A, A.size(), g);
+    Sink s(c.size());
+    for (size_t k = 0; k < c.size(); ++k) if (c[k].wide) { std::vector<B32> o; subtract_wide(A[c[k].i], B, g, o); s.put(k, o); }
+    par_for(c.size(), true, 1, [&](size_t k) {
+        if (c[k].wide) return;
+        static thread_local std::vector<B32> hit; std::vector<B32>& o = Sink::buffer();
+        for (size_t i = c[k].i; i < c[k].e; ++i) {
             const B32& a = A[i]; hit.clear();
             query(B, g, a.x1, a.y1, a.x2, a.y2, [&](uint32_t, const B32& b) { if (b.x1 < a.x2 && a.x1 < b.x2 && b.y1 < a.y2 && a.y1 < b.y2) hit.push_back(b); });
             subtract(a, hit.data(), hit.size(), o);
         }
+        s.put(k, o);
     });
+    return s.done();
 }
 Result minus(const FlatMerged& A, const FlatMerged& B) { return minus(A.box(), B.box(), B.grid); }
 Result both(const FlatMerged& A, const FlatMerged& B) {
     if (A.box().size() > B.box().size()) return both(B, A);      // look up from the smaller side
     const Boxes &va = A.box(), &vb = B.box();
-    return gather(va.size(), 8192, [&](size_t i, size_t e, std::vector<B32>& o) {
-        for (; i < e; ++i) {
+    struct Task { size_t i, e; int64_t r0, r1; };
+    std::vector<Task> t;
+    for (auto& c : chunks(va, va.size(), B.grid)) {
+        if (!c.wide) { t.push_back({ c.i, c.e, 0, INT64_MAX }); continue; }
+        const B32& a = va[c.i]; const Window w(B.grid, a.x1, a.y1, a.x2, a.y2); const int64_t rows = std::max<int64_t>(1, wide_cells() / (w.i1 - w.i0 + 1));
+        for (int64_t r = w.j0; r <= w.j1; r += rows) t.push_back({ c.i, c.e, r, r + rows });
+    }
+    return gather(t.size(), 1, [&](size_t k, size_t, std::vector<B32>& o) {
+        for (size_t i = t[k].i; i < t[k].e; ++i) {
             const B32& a = va[i];
-            query(vb, B.grid, a.x1, a.y1, a.x2, a.y2, [&](uint32_t, const B32& b) {
+            query(vb, B.grid, a.x1, a.y1, a.x2, a.y2, t[k].r0, t[k].r1, [&](uint32_t, const B32& b) {
                 const B32 c{ std::max(a.x1, b.x1), std::max(a.y1, b.y1), std::min(a.x2, b.x2), std::min(a.y2, b.y2) };
                 if (c.x1 < c.x2 && c.y1 < c.y2) o.push_back(c);
             });
@@ -366,7 +337,8 @@ void margins(const Box& b, const std::vector<Box>& oc, const std::vector<Box>& i
 }
 }  // namespace
 
-void Grid::build(const Boxes& v, double per_cell) {
+void Grid::build(const B32* p, size_t n, double per_cell) {
+    const View v{ p, n };
     nx = ny = 0; if (v.empty()) return;
     const B32 h = hull_of(v); ox = h.x1; oy = h.y1;
     const int64_t w = (int64_t)h.x2 - h.x1, ht = (int64_t)h.y2 - h.y1;
@@ -522,19 +494,117 @@ Result bool_op(const FlatMerged& A, const FlatMerged& B, int op) {
     }
 }
 
-// not: PERIMETER, the edge selectors, and the selectors that need the polygons of B one by one
-bool supported_topo(int op) {
-    switch (op & ~1) {
-    case T_INTERACT: case T_INSIDE: case T_OUTSIDE: case T_TOUCH: case T_CUT: case T_DISJOINT: case T_COVEREDBY: case T_MEET:
-    case T_AREA: case T_BBOX_MIN: case T_BBOX_MAX: case T_RECT: return true;
-    default: return false;
+bool supported_topo(int op) { return topo_is_edge(op) || topo_is_poly(op); }
+
+namespace {
+// The selectors that compare with the polygons of B one by one: EQUAL, CONTAINS, COVERS, OVERLAPS.
+// What a polygon of A shares with each polygon of B, by area.
+Result pick_pairs(const FlatMerged& A, const FlatMerged& B, int op, uint64_t& npoly) {
+    auto size_of = [](const FlatMerged& M, size_t q) { uint64_t s = 0; for (uint32_t k = M.at(q); k < M.at(q + 1); ++k) s += area(M.box()[k]); return s; };
+    Raw<uint64_t> aq; aq.resize(B.npoly());
+    blocks(B.npoly(), 1u << 14, [&](size_t q, size_t e) { for (; q < e; ++q) aq[q] = size_of(B, q); });
+    Raw<uint8_t> sel; sel.resize(A.npoly());
+    const std::vector<size_t> cut = even(A.npoly(), [&](size_t q) { return A.at(q); });
+    par_for(cut.size() - 1, true, 1, [&](size_t c) {
+        std::vector<std::pair<uint32_t, uint64_t>> v;
+        for (size_t q = cut[c]; q < cut[c + 1]; ++q) {
+            v.clear(); bool edge = false, touch = false; uint64_t in = 0;
+            for (uint32_t k = A.at(q); k < A.at(q + 1); ++k) {
+                const B32& a = A.box()[k];
+                query(B.box(), B.grid, a.x1, a.y1, a.x2, a.y2, [&](uint32_t i, const B32& b) {
+                    const int64_t dx = (int64_t)std::min(a.x2, b.x2) - std::max(a.x1, b.x1), dy = (int64_t)std::min(a.y2, b.y2) - std::max(a.y1, b.y1);
+                    touch = true; if (dx > 0 || dy > 0) edge = true;
+                    if (dx > 0 && dy > 0) { v.push_back({ B.poly(i), (uint64_t)dx * (uint64_t)dy }); in += v.back().second; } });
+            }
+            const uint64_t ap = size_of(A, q); bool cont = false, eq = false, part = false;
+            if (v.size() > 1) std::sort(v.begin(), v.end());
+            for (size_t k = 0; k < v.size();) {
+                const uint32_t b = v[k].first; uint64_t s = 0; while (k < v.size() && v[k].first == b) s += v[k++].second;
+                if (s == aq[b]) { cont = true; if (s == ap) eq = true; } else if (s < ap) part = true;
+            }
+            sel[q] = topo_poly_select(op, !v.empty(), edge, touch, in == ap, cont, eq, part);
+        }
+    });
+    return pick(A, [&](size_t q) { return sel[q]; }, npoly);
+}
+// The perimeter of polygon q.  Its boxes are maximal in x, so they meet only along horizontal lines.
+uint64_t perimeter(const FlatMerged& A, size_t q) {
+    uint64_t s = 0; const uint32_t a = A.at(q), z = A.at(q + 1);
+    for (uint32_t k = a; k < z; ++k) {
+        const B32& b = A.box()[k]; s += 2 * (uint64_t)(((int64_t)b.x2 - b.x1) + ((int64_t)b.y2 - b.y1));
+        if (z - a > 1) query(A.box(), A.grid, b.x1, b.y2, b.x2, b.y2, [&](uint32_t, const B32& c) { if (c.y1 == b.y2) s -= 2 * (uint64_t)std::max<int64_t>(0, (int64_t)std::min(b.x2, c.x2) - std::max(b.x1, c.x1)); });
+    }
+    return s;
+}
+// f(side, c, lo, hi) for the edges of the merged layer that start at its box k, each as long as it
+// goes: side 0 bottom, 1 top (y = c, x from lo to hi), 2 left, 3 right (x = c, y from lo to hi).
+template <class F> void edges_of(const FlatMerged& A, uint32_t k, std::vector<std::pair<int32_t, int32_t>>& t, F&& f) {
+    const Boxes& v = A.box(); const B32 a = v[k];
+    for (int side = 0; side < 2; ++side) {                   // what the boxes below / above leave free
+        const int32_t y = side ? a.y2 : a.y1; t.clear();
+        query(v, A.grid, a.x1, y, a.x2, y, [&](uint32_t, const B32& c) { if ((side ? c.y1 : c.y2) == y && c.x1 < a.x2 && c.x2 > a.x1) t.push_back({ c.x1, c.x2 }); });
+        if (t.size() > 1) std::sort(t.begin(), t.end());
+        int32_t x = a.x1; for (auto& c : t) { if (c.first > x) f(side, y, x, c.first); x = std::max(x, c.second); }
+        if (x < a.x2) f(side, y, x, a.x2);
+    }
+    for (int side = 2; side < 4; ++side) {                   // goes on in the box above when that has the same end
+        const int32_t x = side == 2 ? a.x1 : a.x2; bool first = true;
+        auto end = [&](const B32& c) { return side == 2 ? c.x1 : c.x2; };
+        query(v, A.grid, x, a.y1, x, a.y1, [&](uint32_t, const B32& c) { if (c.y2 == a.y1 && end(c) == x) first = false; });
+        if (!first) continue;
+        int32_t y = a.y2;
+        for (bool more = true; more;) { more = false; int32_t n = y; query(v, A.grid, x, y, x, y, [&](uint32_t, const B32& c) { if (c.y1 == y && end(c) == x) n = c.y2; }); if (n != y) { y = n; more = true; } }
+        f(side, x, a.y1, y);
     }
 }
+// the edge as a strip one unit wide on the side of the layer
+B32 strip_of(int side, int32_t c, int32_t lo, int32_t hi) {
+    switch (side) {
+    case 0: return B32{ lo, c, hi, c + 1 };
+    case 1: return B32{ lo, c - 1, hi, c };
+    case 2: return B32{ c, lo, c + 1, hi };
+    default: return B32{ c - 1, lo, c, hi };
+    }
+}
+Result edge_op(const FlatMerged& A, const FlatMerged* B, int op, const TopoParam& P) {
+    const bool len = topo_is_pred(op), neg = op & 1;
+    struct Cover { int32_t s1, s2; bool in, out; };         // B on the inner / the outer side of the edge
+    return gather(A.box().size(), 4096, [&](size_t i, size_t e, std::vector<B32>& o) {
+        std::vector<std::pair<int32_t, int32_t>> t; std::vector<Cover> cv;
+        for (; i < e; ++i) edges_of(A, (uint32_t)i, t, [&](int side, int32_t c, int32_t lo, int32_t hi) {
+            if (len) { const int64_t n = (int64_t)hi - lo; if ((P.lo <= n && n < P.hi) != neg) o.push_back(strip_of(side, c, lo, hi)); return; }
+            const bool flat = side < 2, up = side == 0 || side == 2;       // the layer lies above / right of the edge
+            cv.clear();
+            query(B->box(), B->grid, flat ? lo : c, flat ? c : lo, flat ? hi : c, flat ? c : hi, [&](uint32_t, const B32& b) {
+                const int32_t s1 = flat ? b.x1 : b.y1, s2 = flat ? b.x2 : b.y2, c1 = flat ? b.y1 : b.x1, c2 = flat ? b.y2 : b.x2;
+                if (s1 < hi && s2 > lo) cv.push_back(Cover{ s1, s2, up ? c < c2 : c > c1, up ? c > c1 : c < c2 }); });
+            if (cv.size() > 1) std::sort(cv.begin(), cv.end(), [](const Cover& p, const Cover& q) { return p.s1 < q.s1; });
+            int32_t p = lo, rin = lo, rout = lo, from = lo; bool on = false; size_t k = 0;
+            while (p < hi) {
+                for (; k < cv.size() && cv[k].s1 <= p; ++k) { if (cv[k].in) rin = std::max(rin, cv[k].s2); if (cv[k].out) rout = std::max(rout, cv[k].s2); }
+                const bool in = rin > p, out = rout > p, s = topo_edge_select(op, in, out);
+                if (s && !on) from = p;
+                if (!s && on) o.push_back(strip_of(side, c, from, p));
+                on = s;
+                int32_t n = hi; if (k < cv.size()) n = std::min(n, cv[k].s1);
+                if (in) n = std::min(n, rin);
+                if (out) n = std::min(n, rout);
+                p = n;
+            }
+            if (on) o.push_back(strip_of(side, c, from, hi));
+        });
+    });
+}
+}  // namespace
+
 Result topo_op(const FlatMerged& A, const FlatMerged* B, int op, const TopoParam& P, uint64_t& npoly) {
     const int base = op & ~1; const bool neg = op & 1;
+    if (topo_is_edge(op)) { npoly = 0; return edge_op(A, B, op, P); }
+    if (base == T_EQUAL || base == T_CONTAINS || base == T_COVERS || base == T_OVERLAPS) return pick_pairs(A, *B, op, npoly);
     if (topo_is_pred(op)) return pick(A, [&](size_t q) {
         const uint32_t a = A.at(q), z = A.at(q + 1);
         if (base == T_RECT) return (z - a == 1) != neg;          // canonical: one box
+        if (base == T_PERIMETER) { const __int128 v = perimeter(A, q); return ((__int128)P.lo <= v && v < (__int128)P.hi) != neg; }
         B32 h = A.box()[a]; uint64_t s = 0;
         for (uint32_t k = a; k < z; ++k) { const B32& b = A.box()[k]; s += area(b); h.x1 = std::min(h.x1, b.x1); h.y1 = std::min(h.y1, b.y1); h.x2 = std::max(h.x2, b.x2); h.y2 = std::max(h.y2, b.y2); }
         const int64_t w = (int64_t)h.x2 - h.x1, t = (int64_t)h.y2 - h.y1;

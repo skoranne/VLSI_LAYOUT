@@ -61,15 +61,31 @@ Items 6 and 7, MICROWATT, 41 operations, the two programs run in turn on the sha
 11.8 / 7.1 s, peak memory 2.8 / 1.8 GB. Four copies of the design, 11 operations: 15.1 / 10.1 s,
 8.1 / 4.4 GB.
 
+8. An operation on the result of another one went back to the Fortran flat path. Now its boxes are
+   merged like a loaded layer (`ldb_flat_op_mem`), and kept, found again by their content, while a
+   later line reads the layer. Layers of two files, and operations the plan refuses, go the same way.
+9. INTERACT, CUT, INSIDE_EDGE, ... (the selectors that go box by box) built a tree per operation.
+   Now both layers get a grid (`src/db/box_select.cpp`), kept for the next selector. They still
+   use the boxes the layer is cut into and return the same boxes.
+10. PERIMETER, EDGE_LENGTH, the POLY_ edge selectors, EQUAL / CONTAINS / COVERS / OVERLAPS and
+   uniform GROW also run on the merged form.
+11. A box over very many others (power straps) was cut by one thread. Now it is cut in bands.
+
+Items 8 to 11, MICROWATT, 24 threads (before / after):
+
+| deck | time | peak memory |
+|---|---:|---:|
+| sky130, 854 operations | 299 / 59 s | 5.7 / 3.9 GB |
+| 15 operations, each on results of others | 92 / 18 s | 13.1 / 5.2 GB |
+| the 41 operations above | unchanged | 1.8 / 1.6 GB |
+
 ## Still to do, in this order
 
 | # | what | evidence | plan |
 |---|---|---|---|
-| 1 | Only layers as loaded are kept merged | the result of an operation goes through the Fortran flat path when it is an operand again (heal, 3 to 6 s for a large layer) | keep the result of a kernel operation as a merged layer under the MAGPARSER layer's identity and version; merge other layers from their boxes |
-| 2 | PERIMETER, the edge selectors, EQUAL / CONTAINS / COVERS / OVERLAPS | still `hier_flat.cpp` | on the merged form, with the polygons of B |
-| 3 | A polygon is merged by one thread (many large ones are now spread evenly) | 1500 x 1500 array: 1 s for one net of 9M boxes | cut large polygons into bands |
-| 4 | Results of the plan are plain box arrays | MW4x4, 8 Booleans: 13.2 GB peak against 8.0 GB flat | encode compact in `HierHookTry` |
-| 5 | Flat OR / XOR of 100,000 to 500,000 boxes is one serial sweep | flat mode, SDT_16 met2 XOR met3 0.9 s; 0.03 s with `MAGPARSER_XOR_VIA_NOT=1` | lower the limit; golden digests need a review first |
+| 1 | A polygon is merged by one thread (many large ones are now spread evenly) | 1500 x 1500 array: 1 s for one net of 9M boxes | cut large polygons into bands |
+| 2 | Results of the plan are plain box arrays | MW4x4, 8 Booleans: 13.2 GB peak against 8.0 GB flat | encode compact in `HierHookTry` |
+| 3 | Flat OR / XOR of 100,000 to 500,000 boxes is one serial sweep | flat mode, SDT_16 met2 XOR met3 0.9 s; 0.03 s with `MAGPARSER_XOR_VIA_NOT=1` | lower the limit; golden digests need a review first |
 
 Each step: exact XOR against the previous build, the hierbool / hiertopo / hierdim regressions, the
 quick tier, and the table above again.

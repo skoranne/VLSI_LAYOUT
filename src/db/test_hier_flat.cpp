@@ -7,15 +7,20 @@
 //   4. flat_kernel (kept merged layers) == the sequential forms, on sparse, crowded and abutting
 //      layers, with corner-only contacts, duplicates and boxes without area; its Booleans, sizes
 //      and merged layers are disjoint
+//   5. box_select == every box of A against every box of B, edges unit by unit
+//   6. boxes over many grid cells, whose work is shared between threads, give the same boxes
 // Shapes: crowded small boxes, long wires that cross every tile, abutting rows, coordinates on
 // both sides of zero.  Every case asserts a result that is not empty where one is expected.
-// usage: test_hier_flat [seed [4]]    4: section 4 only
+// usage: test_hier_flat [seed [4]]    any second argument: sections 4 to 6 only
 #include "hier_flat.hpp"
 #include "hier_topo.hpp"
-#include "flat_kernel.hpp"
+#include "kernel_util.hpp"
+#include "box_select.hpp"
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <random>
+#include <tuple>
 using namespace hb;
 static std::mt19937_64 rng;
 static int64_t R(int64_t lo, int64_t hi) { return std::uniform_int_distribution<int64_t>(lo, hi)(rng); }
@@ -68,6 +73,72 @@ static std::vector<Box> lattice(size_t n, int64_t span, int64_t maxw) {
     for (size_t i = 0; i < n; ++i) { const int64_t x = 10 * R(-span, span), y = 10 * R(-span, span); v.push_back(Box{ x, y, x + 10 * R(1, maxw), y + 10 * R(1, maxw) }); if (i % 50 == 0) { v.push_back(v.back()); v.push_back(Box{ x, y, x, y + 40 }); } }
     return v;
 }
+static bool same_boxes(flat::Boxes a, flat::Boxes b) {
+    auto lt = [](const flat::B32& p, const flat::B32& q) { return std::tie(p.x1, p.y1, p.x2, p.y2) < std::tie(q.x1, q.y1, q.x2, q.y2); };
+    std::sort(a.begin(), a.end(), lt); std::sort(b.begin(), b.end(), lt);
+    return a.size() == b.size() && (a.empty() || !memcmp(a.data(), b.data(), a.size() * sizeof a[0]));
+}
+// ---- 5: the relations as design_topo_impl.f90 and edge_cover.f90 state them
+static bool brute_box(int base, const flat::B32& a, const flat::Boxes& B) {
+    bool over = false, side = false, point = false, inside = false, holds = false, same = false, covers = false, covered = false, proper = false;
+    for (auto& b : B) {
+        const int64_t dx = std::min(a.x2, b.x2) - (int64_t)std::max(a.x1, b.x1), dy = std::min(a.y2, b.y2) - (int64_t)std::max(a.y1, b.y1);
+        if (dx < 0 || dy < 0) continue;
+        const bool in = b.x1 <= a.x1 && a.x2 <= b.x2 && b.y1 <= a.y1 && a.y2 <= b.y2, ho = a.x1 <= b.x1 && b.x2 <= a.x2 && a.y1 <= b.y1 && b.y2 <= a.y2;
+        const bool rim = a.x1 == b.x1 || a.x2 == b.x2 || a.y1 == b.y1 || a.y2 == b.y2, ov = dx > 0 && dy > 0, sd = !ov && (dx > 0 || dy > 0);
+        inside |= in; holds |= ho; same |= in && ho; over |= ov; side |= sd; point |= !ov && !sd; proper |= ov && !in && !ho;
+        covered |= in && (rim || sd); covers |= ho && (rim || sd);
+    }
+    switch (base) {
+    case 101: return over;
+    case 103: return over && !inside;
+    case 105: return side && !over;
+    case 107: return inside;
+    case 109: case 121: return !over && !side && !point;
+    case 119: return same;
+    case 123: return (side || point) && !over;
+    case 125: return proper;
+    case 127: return covers;
+    case 129: return covered;
+    default: return holds;
+    }
+}
+static bool brute_edge(int base, const flat::B32& a, int e, const flat::Boxes& B) {     // e: 0 bottom, 1 top, 2 left, 3 right
+    auto cov = [&](int64_t x, int64_t y) { for (auto& b : B) if (b.x1 <= x && x < b.x2 && b.y1 <= y && y < b.y2) return true; return false; };   // the unit square at x, y
+    const bool h = e < 2; const int64_t c = e == 0 ? a.y1 : e == 1 ? a.y2 : e == 2 ? a.x1 : a.x2;
+    bool all = true, ci = false, co = false, touch = false;
+    for (int64_t t = h ? a.x1 : a.y1; t < (h ? a.x2 : a.y2); ++t) {
+        const bool up = h ? cov(t, c) : cov(c, t), dn = h ? cov(t, c - 1) : cov(c - 1, t), in = e == 0 || e == 2 ? up : dn, out = e == 0 || e == 2 ? dn : up;
+        all &= up && dn; ci |= in && !out; co |= out && !in;
+    }
+    for (auto& b : B) touch |= h ? b.y1 <= c && c <= b.y2 && b.x1 <= a.x2 && b.x2 >= a.x1 : b.x1 <= c && c <= b.x2 && b.y1 <= a.y2 && b.y2 >= a.y1;
+    return base == 111 ? all : base == 113 ? !touch : base == 115 ? ci : co;
+}
+static void select_case(const std::vector<Box>& A, const std::vector<Box>& B, int k) {
+    const flat::Boxes a = to_flat(A), b = to_flat(B);
+    for (int op = 101; op <= 132; ++op) {
+        const int base = op - (op - 101) % 2; const bool neg = op != base; flat::Boxes r;
+        const bool edges = base >= 111 && base <= 117;
+        for (auto& x : a) {
+            if (!edges) { if (brute_box(base, x, b) != neg) r.push_back(x); continue; }
+            for (int e = 0; e < 4; ++e) if (brute_edge(base, x, e, b) != neg) {
+                flat::B32 s = e == 0 ? flat::B32{ x.x1, x.y1, x.x2, x.y1 + 1 } : e == 1 ? flat::B32{ x.x1, x.y2, x.x2, x.y2 + 1 } : e == 2 ? flat::B32{ x.x1, x.y1, x.x1 + 1, x.y2 } : flat::B32{ x.x2, x.y1, x.x2 + 1, x.y2 };
+                if (e < 2) { if (s.x2 - s.x1 > 2) { ++s.x1; --s.x2; } } else if (s.y2 - s.y1 > 2) { ++s.y1; --s.y2; }
+                r.push_back(s);
+            }
+        }
+        flat::Result f; const bool ok = flat::box_select(a.data(), a.size(), b.data(), b.size(), op, f);
+        check(ok && same_boxes(f.take(), r), !r.empty(), "box select", op, k);
+    }
+}
+// ---- 6
+static void wide_case(const std::vector<Box>& A, const std::vector<Box>& B, int k) {
+    const auto a = flat::merge_layer(to_flat(A)), b = flat::merge_layer(to_flat(B)); const int64_t lim = flat::wide_cells();
+    for (int op : { OP_AND, OP_OR, OP_NOT, OP_XOR }) for (int64_t w : { 4, 40, 400 }) {
+        const flat::Boxes one = flat::bool_op(*a, *b, op).take(); flat::wide_cells() = w; const flat::Boxes many = flat::bool_op(*a, *b, op).take(); flat::wide_cells() = lim;
+        check(same_boxes(one, many), !one.empty(), "wide boxes", op, k);
+    }
+}
 static void kernel_case(const std::vector<Box>& A, const std::vector<Box>& B, int k) {
     TopoParam P; P.lo = 20; P.hi = 900;
     const auto a = flat::merge_layer(to_flat(A)), b = flat::merge_layer(to_flat(B));
@@ -79,10 +150,11 @@ static void kernel_case(const std::vector<Box>& A, const std::vector<Box>& B, in
         std::vector<Box> r; { detail::WorkerScope w; r = region_op(A, B, op); }
         check(same_region(flat::bool_op(*a, *b, op).take(), r, true), !r.empty(), "kernel boolean", op, k);
     }
-    for (int op = 30; op < 90; ++op) if (flat::supported_topo(op)) {
+    for (int op = 30; op < 92; ++op) if (flat::supported_topo(op)) {
         TopoOut s; { detail::WorkerScope w; s = topo_flat(A, topo_is_pred(op) ? std::vector<Box>() : B, op, P); }
         uint64_t n = 0; const flat::Boxes f = flat::topo_op(*a, topo_is_pred(op) ? nullptr : b.get(), op, P, n).take();
-        check(n == s.npoly && same_region(f, s.region, true), !s.region.empty(), "kernel selector", op, k);
+        if (topo_is_edge(op)) check(same_boxes(f, to_flat(edges_to_boxes(s.edges))), !s.edges.empty(), "kernel edges", op, k);
+        else check(n == s.npoly && same_region(f, s.region, true), !s.region.empty(), "kernel selector", op, k);
     }
     for (int op : { D_WIDTH, D_SPACE, D_ENCL }) for (int64_t d : { 7, 11, 21, 15 }) {              // fresh, longer than kept, shorter than kept
         DimOut s; { detail::WorkerScope w; s = dim_flat(op, A, B, { d })[0]; s.h.insert(s.h.end(), s.v.begin(), s.v.end()); s.h = region_merge(s.h); }
@@ -164,6 +236,18 @@ int main(int argc, char** argv) {
     kernel_case(lattice(3000, 200, 3), lattice(9000, 200, 6), kc++);
     kernel_case({ Box{ 0, 0, 40, 40 } }, { Box{ 10, 10, 20, 20 } }, kc++);
     kernel_case(lattice(500, 60, 3), {}, kc++);
+    // ---- 5
+    kc = 0;
+    { std::vector<Box> s = lattice(700, 12, 3), t = lattice(500, 12, 5); for (auto* v : { &s, &t }) v->erase(std::remove_if(v->begin(), v->end(), [](const Box& b) { return !okb(b); }), v->end());
+      s.insert(s.end(), t.begin(), t.begin() + 40);                                  // equal boxes
+      select_case(s, t, kc++); select_case(t, s, kc++); }
+    select_case(field(500, 150, 25, 6), field(400, 150, 40, 6), kc++);
+    select_case(field(300, 400, 9, 2), field(300, 400, 9, 8), kc++);
+    select_case(field(60, 60, 9, 2), {}, kc++);
+    // ---- 6
+    wide_case(field(200, 1500, 900, 40), field(9000, 1500, 25, 6), 0);
+    wide_case({ Box{ -900, -900, 900, 900 }, Box{ -900, 1000, 900, 1100 } }, lattice(3000, 100, 3), 1);
+    wide_case(lattice(3000, 100, 3), { Box{ -900, -900, 900, 900 }, Box{ -900, 1000, 900, 1100 } }, 2);
     printf("%s test_hier_flat: %ld checks, %ld with a result, %ld failures\n", fails || nonempty < checks / 2 ? "FAIL" : "PASS", checks, nonempty, fails);
     return fails || nonempty < checks / 2;
 }

@@ -221,6 +221,22 @@ int ldb_hierop_file2(const char* in_path, const char* out_path, const char* op,
 typedef struct ldb_hier_result ldb_hier_result_t;
 int ldb_hierop_mem(const char* in_path, const char* op, int a_layer, int a_dt, int b_layer, int b_dt,
                    int64_t lo, int64_t hi, ldb_hier_result_t** res, char* errbuf, size_t errbuf_sz);
+/* The same operation on boxes instead of layers of the file (flat_kernel.hpp): a / b hold na / nb
+   boxes of four int32, or are null for the layer a_layer:a_dt / b_layer:b_dt of in_path.  keep_*: 0
+   when nothing will use that operand again.  6: not run (operation, size, memory). */
+int ldb_flat_op_mem(const char* in_path, const char* op, int a_layer, int a_dt, const int32_t* a, int64_t na, int keep_a,
+                    int b_layer, int b_dt, const int32_t* b, int64_t nb, int keep_b, int64_t lo, int64_t hi, ldb_hier_result_t** res);
+/* 1: worth a call of ldb_flat_op_mem for operands of n boxes together */
+int ldb_flat_op_wanted(const char* op, int64_t n);
+/* 1: the file is open for these operations */
+int ldb_hier_file_kept(const char* in_path);
+/* Drops the kept merged form of a layer of the open file. */
+void ldb_flat_forget(int layer, int dt);
+/* Box-level selector or edge selector (op: K_TOPO_* of commonmodule.f90) of A against B, box by
+   box as given.  6: not such an operation. */
+int ldb_box_select(const int32_t* a, int64_t na, const int32_t* b, int64_t nb, int op, ldb_hier_result_t** res);
+/* 1: no two boxes of the result overlap (0: not known) */
+int ldb_hier_result_disjoint(const ldb_hier_result_t* r);
 int64_t ldb_hier_result_count(const ldb_hier_result_t* r);
 int ldb_hier_result_fill(ldb_hier_result_t* r, int32_t* xyxy, int64_t cap);   /* once */
 void ldb_hier_result_free(ldb_hier_result_t* r);

@@ -51,7 +51,8 @@ private:
 struct Grid {
     int64_t ox = 0, oy = 0, nx = 0, ny = 0; int sh = 0;
     Raw<uint32_t> off, idx;
-    void build(const Boxes& v, double per_cell);
+    void build(const B32* v, size_t n, double per_cell);
+    void build(const Boxes& v, double per_cell) { build(v.data(), v.size(), per_cell); }
 };
 struct FlatMerged {
     std::shared_ptr<const Boxes> keep;  // the boxes; shared with results that contain all of them
