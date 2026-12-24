@@ -280,6 +280,12 @@ test_nurbs.exe: test_nurbs.o $(LIBRARY) db/liblayoutdb.a
 test_nurbs_offset.exe: test_nurbs_offset.o $(LIBRARY) db/liblayoutdb.a
 	$(FORTRAN_COMPILER) $(FCFLAGS) test_nurbs_offset.o $(LIBRARY) -o $@ $(LDFLAGS) $(LDLIBS)
 
+test_c2_nurbs.exe: test_c2_nurbs.o curve_reference.o $(LIBRARY) db/liblayoutdb.a
+	$(FORTRAN_COMPILER) $(FCFLAGS) test_c2_nurbs.o curve_reference.o $(LIBRARY) -o $@ $(LDFLAGS) $(LDLIBS)
+
+C2CURVE.exe: c2curve_main.o curve_reference.o $(LIBRARY) db/liblayoutdb.a
+	$(FORTRAN_COMPILER) $(FCFLAGS) c2curve_main.o curve_reference.o $(LIBRARY) -o $@ $(LDFLAGS) $(LDLIBS)
+
 TRAPMERGE.exe: trapmerge_main.o $(LIBRARY) db/liblayoutdb.a
 	$(FORTRAN_COMPILER) $(FCFLAGS) trapmerge_main.o $(LIBRARY) -o $@ $(LDFLAGS) $(LDLIBS)
 
