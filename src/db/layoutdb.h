@@ -206,9 +206,40 @@ int ldb_is_dim_op(const char* op);
 /* The hierarchical operations (ldb_hierbool_ex, ldb_hiertopo_ex, ldb_hierdim_ex, ldb_hierop_file2)
  * keep their last input file open between calls (HIERBOOL_FILE_CACHE=0 disables).  This frees it. */
 void ldb_hier_cache_clear(void);
+/* Let a loader hand its open file to the hierarchical operations instead of closing it:
+   ldb_hier_adopt_want(1) once, then per file ldb_hier_adopt_ok(f) before ldb_flat_plan_create
+   (1: call it with consume = 0) and ldb_hier_adopt(f) in place of ldb_close(f). */
+void ldb_hier_adopt_want(int on);
+int ldb_hier_adopt_ok(ldb_file_t* f);
+void ldb_hier_adopt(ldb_file_t* f);
 int ldb_hierop_file2(const char* in_path, const char* out_path, const char* op,
                      int a_layer, int a_dt, int b_layer, int b_dt, int out_layer, int out_dt,
                      int64_t lo, int64_t hi, char* errbuf, size_t errbuf_sz);
+/* The same operation with its result in memory instead of in a file: the flat boxes of the result as
+   int32 x1,y1,x2,y2.  rc as ldb_hierop_file2; 6: only the file form can do this (legacy operations,
+   HIERBOOL_OPTS that write a plan or verify).  Free the result with ldb_hier_result_free. */
+typedef struct ldb_hier_result ldb_hier_result_t;
+int ldb_hierop_mem(const char* in_path, const char* op, int a_layer, int a_dt, int b_layer, int b_dt,
+                   int64_t lo, int64_t hi, ldb_hier_result_t** res, char* errbuf, size_t errbuf_sz);
+/* The same operation on boxes instead of layers of the file (flat_kernel.hpp): a / b hold na / nb
+   boxes of four int32, or are null for the layer a_layer:a_dt / b_layer:b_dt of in_path.  keep_*: 0
+   when nothing will use that operand again.  6: not run (operation, size, memory). */
+int ldb_flat_op_mem(const char* in_path, const char* op, int a_layer, int a_dt, const int32_t* a, int64_t na, int keep_a,
+                    int b_layer, int b_dt, const int32_t* b, int64_t nb, int keep_b, int64_t lo, int64_t hi, ldb_hier_result_t** res);
+/* 1: worth a call of ldb_flat_op_mem for operands of n boxes together */
+int ldb_flat_op_wanted(const char* op, int64_t n);
+/* 1: the file is open for these operations */
+int ldb_hier_file_kept(const char* in_path);
+/* Drops the kept merged form of a layer of the open file. */
+void ldb_flat_forget(int layer, int dt);
+/* Box-level selector or edge selector (op: K_TOPO_* of commonmodule.f90) of A against B, box by
+   box as given.  6: not such an operation. */
+int ldb_box_select(const int32_t* a, int64_t na, const int32_t* b, int64_t nb, int op, ldb_hier_result_t** res);
+/* 1: no two boxes of the result overlap (0: not known) */
+int ldb_hier_result_disjoint(const ldb_hier_result_t* r);
+int64_t ldb_hier_result_count(const ldb_hier_result_t* r);
+int ldb_hier_result_fill(ldb_hier_result_t* r, int32_t* xyxy, int64_t cap);   /* once */
+void ldb_hier_result_free(ldb_hier_result_t* r);
 int ldb_poly_pred_flat(const char* op, const int64_t* a, int64_t na, int64_t lo, int64_t hi,
                        ldb_box_cb cb, void* ud, int64_t* npoly);
 /* 1 if op names a polygon / edge topological selector, else 0. */

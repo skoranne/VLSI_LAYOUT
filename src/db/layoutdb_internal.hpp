@@ -2,6 +2,7 @@
 #include "layoutdb.h"
 #include <string>
 #include <unordered_set>
+#include <memory>
 #include <vector>
 #include <unordered_map>
 #include <map>
@@ -80,6 +81,8 @@ struct LdbCell {
     std::set<std::string> refs;
     std::vector<LdbBoxElem> boxes; // element bboxes (local), may be cleared after compaction
     std::vector<uint8_t> boxes_compact; // delta+varint entropy-encoded box stream
+    std::vector<uint64_t> compact_chunk;    // where its independent chunks start ...
+    uint64_t compact_chunk_bytes = 0;       // ... valid while the stream has this size
     std::string boxes_spill_path;       // low-memory mode: disk-backed compact box storage
     bool boxes_on_disk = false;
     std::vector<LdbPolyElem> polys; // polygon/path vertices (local), optional
@@ -133,6 +136,7 @@ struct LdbFile {
     // ldb_flat_plan_create(consume=1) took the cells' geometry and placements apart: the model
     // can no longer be iterated (the iterators then fail instead of returning nothing).
     bool cells_consumed = false;
+    std::shared_ptr<struct CellSplit> split;     // cell_split.hpp: left by the plan for ldb_hier_adopt
 };
 
 static inline bool ldb_hier_rejected(const LdbFile* f, int layer, int dt) {
@@ -200,7 +204,7 @@ int ldb_known_geometry_flat(const std::string& path);
 // boxes of every layer in the top cells and in the flat design, and how much of each layer
 // below the top lies under the top's own boxes (sampled).  See ldb_hier_stats_decide.
 // geometry_flat (if given) receives what ldb_geometry_is_flat would return.
-bool ldb_note_hier_stats(struct LdbFile* f, bool* geometry_flat = nullptr);
+bool ldb_note_hier_stats(struct LdbFile* f, bool* geometry_flat = nullptr, const struct CellSplit* split = nullptr);
 // op_class: 0 AND, 1 OR, 2 NOT, 3 XOR, 4 polygon / edge / dimension operation, 5 anything else.
 // 1: run flat (why says so), 0: run hierarchically, -1: no statistics for this file.
 int ldb_hier_stats_decide(const std::string& path, int la, int da, int lb, int db, int op_class,

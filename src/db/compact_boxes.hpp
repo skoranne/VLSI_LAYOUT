@@ -68,30 +68,27 @@ inline std::vector<uint8_t> encode_boxes(const std::vector<LdbBoxElem>& boxes){
     return out;
 }
 
-inline std::vector<LdbBoxElem> decode_boxes(const std::vector<uint8_t>& in){
-    std::vector<LdbBoxElem> boxes;
-    if(in.empty()) return boxes;
-    const uint8_t* p = in.data();
-    const uint8_t* end = p + in.size();
+// begin(n) before every chunk, then f(box) for each of its boxes
+template <class Begin, class F> void for_boxes(const uint8_t* p, const uint8_t* end, Begin&& begin, F&& f){
     while(p < end){
-        uint64_t n = dec_uvar(p,end);
-        size_t base = boxes.size();
-        boxes.resize(base + (size_t)n);
-        int64_t px1=0, py1=0, px2=0, py2=0;
-        int pl=0, pd=0, pk=0;
-        for(size_t i=0;i<(size_t)n && p<end;i++){
-            pl = (int)((uint32_t)pl + (uint32_t)dec_svar(p,end));
-            pd = (int)((uint32_t)pd + (uint32_t)dec_svar(p,end));
-            pk = (int)((uint32_t)pk + (uint32_t)dec_svar(p,end));
-            px1 = wadd(px1, dec_svar(p,end));
-            py1 = wadd(py1, dec_svar(p,end));
-            px2 = wadd(px2, dec_svar(p,end));
-            py2 = wadd(py2, dec_svar(p,end));
-            auto& b = boxes[base+i];
-            b.layer=pl; b.datatype=pd; b.kind=pk;
-            b.x1=px1; b.y1=py1; b.x2=px2; b.y2=py2;
+        const uint64_t n = dec_uvar(p,end);
+        begin((size_t)n);
+        LdbBoxElem b; b.layer=0; b.datatype=0; b.kind=0; b.x1=b.y1=b.x2=b.y2=0;
+        for(uint64_t i=0;i<n && p<end;i++){
+            b.layer = (int)((uint32_t)b.layer + (uint32_t)dec_svar(p,end));
+            b.datatype = (int)((uint32_t)b.datatype + (uint32_t)dec_svar(p,end));
+            b.kind = (int)((uint32_t)b.kind + (uint32_t)dec_svar(p,end));
+            b.x1 = wadd(b.x1, dec_svar(p,end));
+            b.y1 = wadd(b.y1, dec_svar(p,end));
+            b.x2 = wadd(b.x2, dec_svar(p,end));
+            b.y2 = wadd(b.y2, dec_svar(p,end));
+            f(b);
         }
     }
+}
+inline std::vector<LdbBoxElem> decode_boxes(const std::vector<uint8_t>& in){
+    std::vector<LdbBoxElem> boxes; size_t at = 0;
+    for_boxes(in.data(), in.data() + in.size(), [&](size_t n){ boxes.resize(at + n); }, [&](const LdbBoxElem& b){ boxes[at++] = b; });
     return boxes;
 }
 

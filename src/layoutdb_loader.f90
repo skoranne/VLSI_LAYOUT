@@ -315,7 +315,7 @@ contains
     character(kind=c_char), intent(in) :: topc(:)
     type(ldb_load_ctx), intent(inout), target :: ctx
     type(c_ptr) :: plan
-    integer(c_int) :: nl, i, ln, dt, rc, consumed
+    integer(c_int) :: nl, i, ln, dt, rc, consumed, keep
     integer(c_int64_t) :: n, ext(4), bad(5)
     integer :: layer_idx
     integer(int32) :: slot, probes
@@ -325,7 +325,9 @@ contains
     tp = PhaseBegin('load.plan')
     !> consume: the model is freed cell by cell as the plan takes it over (the file is closed
     !> right after anyway), so the model and the plan are not both held in full
-    plan = ldb_flat_plan_create_c(fh, topc, 1_c_int, consumed)
+    !> unless the hierarchical operations will want the model: then they get it as it is
+    keep = ldb_hier_adopt_ok_c(fh)
+    plan = ldb_flat_plan_create_c(fh, topc, 1_c_int - keep, consumed)
     call PhaseEnd('load.plan', tp)
     if (.not. c_associated(plan)) then
        if (consumed /= 0_c_int) then
@@ -336,7 +338,11 @@ contains
        return
     end if
     done = .true.
-    call ldb_close_c(fh)          ! the plan holds everything the flatten needs
+    if (keep /= 0_c_int) then     ! the plan holds everything the flatten needs
+       call ldb_hier_adopt_c(fh)
+    else
+       call ldb_close_c(fh)
+    end if
     fh = c_null_ptr
     ctx%fh = c_null_ptr
     tp = PhaseBegin('load.flatten')

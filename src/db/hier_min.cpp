@@ -42,6 +42,8 @@
 // foreign geometry (Lean contact_union), so it is matched in bounded pieces and never held whole.
 #include "hier_topo.hpp"
 #include "hier_prune.hpp"
+#include "hier_flat.hpp"
+#include "region_split.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -60,107 +62,125 @@ using namespace detail;
 namespace {
 
 const Box kNone{ 1, 1, 0, 0 };
-inline Box grow(const Box& b, int64_t d) { return Box{ b.x1 - d, b.y1 - d, b.x2 + d, b.y2 + d }; }
 const Box kAll{ INT64_MIN / 8, INT64_MIN / 8, INT64_MAX / 8, INT64_MAX / 8 };
 
-int n_threads() {
-    static int n = [] { const char* e = getenv("HIERBOOL_THREADS"); int t = e ? atoi(e) : (int)std::thread::hardware_concurrency();
-                        return std::max(1, std::min(t, 64)); }();
-    return n;
-}
+int n_threads() { return engine_threads(); }
 double now() { return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
 
 thread_local uint64_t tl_gathers = 0, tl_view = 0;
 
-// sort [b, e): chunks sorted in threads, then merged pairwise (large inputs only)
-template <class It, class Cmp> void par_sort(It b, It e, Cmp cmp) {
-    const size_t n = (size_t)(e - b);
-    const size_t T = std::min<size_t>((size_t)n_threads(), 16);
-    if (n < (1u << 18) || T < 2) { std::sort(b, e, cmp); return; }
-    std::vector<size_t> cut(T + 1);
-    for (size_t i = 0; i <= T; ++i) cut[i] = n * i / T;
-    {
-        std::vector<std::thread> th;
-        for (size_t i = 1; i < T; ++i) th.emplace_back([&, i] { std::sort(b + cut[i], b + cut[i + 1], cmp); });
-        std::sort(b + cut[0], b + cut[1], cmp);
-        for (auto& t : th) t.join();
-    }
-    for (size_t w = 1; w < T; w *= 2) {
-        std::vector<std::thread> th;
-        for (size_t i = 0; i + w < T; i += 2 * w)
-            th.emplace_back([&, i] { std::inplace_merge(b + cut[i], b + cut[i + w], b + cut[std::min(T, i + 2 * w)], cmp); });
-        for (auto& t : th) t.join();
-    }
-}
-
 // ---------------------------------------------------------------------------- static R-tree
 // Sort-tile-recursive packing over a fixed box array; closed-box queries; no mutable state, so
 // concurrent queries are safe.  Unlike a uniform grid it stays logarithmic for long wires.
+// The boxes are packed by SIZE CLASS, one tree per class: one tree over everything puts a power
+// rail and the contacts around its centre into the same leaf, whose hull is then as long as the
+// rail, and a layer with a few thousand rails made every query visit hundreds of leaves (measured
+// on routing metal: 14 us per query with 2 hits).  Inside a class the tiles have the
+// proportions of its average box, which minimises the leaves a query meets.
 struct RT {
     static constexpr uint32_t F = 16;
+    struct Group { size_t b = 0, e = 0; std::vector<std::vector<Box>> lv; };   // perm[b, e)
     const std::vector<Box>* it = nullptr;
-    std::vector<uint32_t> perm;           // item indices in leaf order
-    std::vector<std::vector<Box>> lv;     // lv[0][g]: hull of perm[g*F ..]; lv[k+1][g]: hull of lv[k][g*F ..]
+    std::vector<uint32_t> perm;           // item indices in leaf order, group after group
+    std::vector<Group> gs;                // lv[0][g]: hull of perm[b + g*F ..]; lv[k+1][g]: hull of lv[k][g*F ..]
     // strict: index only boxes with positive area; otherwise every box with x1 <= x2, y1 <= y2
     void build(const std::vector<Box>& v, bool strict) {
-        it = &v; perm.clear(); lv.clear();
+        it = &v; perm.clear(); gs.clear();
         for (uint32_t i = 0; i < v.size(); ++i)
             if (strict ? okb(v[i]) : (v[i].x1 <= v[i].x2 && v[i].y1 <= v[i].y2)) perm.push_back(i);
         const size_t n = perm.size();
         if (n <= F) return;
-        // ties broken by index: the tree, and with it every query order, is deterministic
-        par_sort(perm.begin(), perm.end(), [&](uint32_t a, uint32_t b) {
-            const int64_t ca = v[a].x1 + v[a].x2, cb = v[b].x1 + v[b].x2; return ca != cb ? ca < cb : a < b; });
+        if (n <= 256) { gs.push_back(Group()); gs[0].e = n; pack(gs[0]); return; }
+        // size classes: width and height against the median of a fixed sample
+        std::vector<int64_t> sw, sh;
+        for (size_t k = 0, st = std::max<size_t>(1, n / 1024); k < n; k += st) { const Box& b = v[perm[k]]; sw.push_back(b.x2 - b.x1); sh.push_back(b.y2 - b.y1); }
+        std::nth_element(sw.begin(), sw.begin() + sw.size() / 2, sw.end()); std::nth_element(sh.begin(), sh.begin() + sh.size() / 2, sh.end());
+        const int64_t mw = std::max<int64_t>(1, sw[sw.size() / 2]), mh = std::max<int64_t>(1, sh[sh.size() / 2]);
+        auto lvl = [](int64_t d, int64_t m) { return d / 8 <= m ? 0 : d / 64 <= m ? 1 : 2; };
+        std::vector<uint8_t> cls(n);
+        size_t cnt[10] = {};
+        for (size_t k = 0; k < n; ++k) {
+            const Box& b = v[perm[k]];
+            cls[k] = (uint8_t)(3 * lvl(b.x2 - b.x1, mw) + lvl(b.y2 - b.y1, mh)); ++cnt[cls[k] + 1];
+        }
+        for (int c = 0; c < 9; ++c) cnt[c + 1] += cnt[c];
+        for (int c = 0; c < 9; ++c) if (cnt[c + 1] > cnt[c]) { gs.push_back(Group()); gs.back().b = cnt[c]; gs.back().e = cnt[c + 1]; }
+        if (gs.size() > 1) {
+            std::vector<uint32_t> q(n);
+            for (size_t k = 0; k < n; ++k) q[cnt[cls[k]]++] = perm[k];
+            perm.swap(q);
+        }
+        for (Group& g : gs) pack(g);
+    }
+    void pack(Group& g) {
+        const std::vector<Box>& v = *it;
+        const size_t n = g.e - g.b;
+        if (n <= F) return;                    // scanned
+        uint32_t* const pm = perm.data() + g.b;
+        double w = 0, h = 0; Box ext = v[pm[0]];
+        for (size_t i = 0; i < n; ++i) { const Box& b = v[pm[i]]; w += (double)(b.x2 - b.x1); h += (double)(b.y2 - b.y1); ext = hull(ext, b); }
         const size_t nleaf = (n + F - 1) / F;
-        const size_t slab = (size_t)std::ceil(std::sqrt((double)nleaf)) * F;
-        auto ysort = [&](size_t s) {
-            std::sort(perm.begin() + s, perm.begin() + std::min(n, s + slab), [&](uint32_t a, uint32_t b) {
-                const int64_t ca = v[a].y1 + v[a].y2, cb = v[b].y1 + v[b].y2; return ca != cb ? ca < cb : a < b; });
-        };
+        // tiles across and up in the ratio of the extents counted in average boxes
+        const double rx = (double)(ext.x2 - ext.x1) / (w / (double)n + 1) + 1, ry = (double)(ext.y2 - ext.y1) / (h / (double)n + 1) + 1;
+        const size_t ns = (size_t)std::max(1.0, std::min((double)nleaf, std::ceil(std::sqrt((double)nleaf * rx / ry))));
+        const size_t slab = (nleaf + ns - 1) / ns * F;
+        // Keys are sorted, not indices: a sort through the box array missed the cache at every
+        // comparison.  Ties are broken by index: the tree, and with it every query order, is
+        // deterministic.
+        typedef std::pair<int64_t, uint32_t> KI;
+        std::vector<KI> key(n);
+        const bool par = n >= (1u << 16) && !in_worker();
         const size_t nslab = (n + slab - 1) / slab;
-        if (n < (1u << 18) || n_threads() < 2) { for (size_t i = 0; i < nslab; ++i) ysort(i * slab); }
-        else {
-            std::atomic<size_t> nx(0);
-            auto work = [&] { for (;;) { const size_t i = nx.fetch_add(1); if (i >= nslab) break; ysort(i * slab); } };
-            std::vector<std::thread> th; for (int t = 1; t < std::min(n_threads(), 16); ++t) th.emplace_back(work);
-            work(); for (auto& t : th) t.join();
+        auto lt = [](const KI& p, const KI& q) { return p < q; };
+        if (nslab > 1) {
+            par_for(n, par, 1u << 15, [&](size_t i) { const Box& b = v[pm[i]]; key[i] = { b.x1 + b.x2, pm[i] }; });
+            par_sort(key.begin(), key.end(), lt);
+            par_for(n, par, 1u << 15, [&](size_t i) { pm[i] = key[i].second; });
         }
+        par_for(n, par, 1u << 15, [&](size_t i) { const Box& b = v[pm[i]]; key[i] = { b.y1 + b.y2, pm[i] }; });
+        if (nslab == 1) par_sort(key.begin(), key.end(), lt);
+        else par_for(nslab, par, 1, [&](size_t i) { std::sort(key.begin() + (long)(i * slab), key.begin() + (long)std::min(n, (i + 1) * slab), lt); });
+        par_for(n, par, 1u << 15, [&](size_t i) { pm[i] = key[i].second; });
         std::vector<Box> cur(nleaf);
-        for (size_t gi = 0; gi < nleaf; ++gi) {
-            Box h = v[perm[gi * F]];
-            for (size_t j = gi * F + 1; j < std::min(n, (gi + 1) * F); ++j) h = hull(h, v[perm[j]]);
-            cur[gi] = h;
-        }
-        lv.push_back(std::move(cur));
-        while (lv.back().size() > F) {
-            const std::vector<Box>& lo = lv.back();
+        par_for(nleaf, par, 1u << 12, [&](size_t gi) {
+            Box hb = v[pm[gi * F]];
+            for (size_t j = gi * F + 1; j < std::min(n, (gi + 1) * F); ++j) hb = hull(hb, v[pm[j]]);
+            cur[gi] = hb;
+        });
+        g.lv.push_back(std::move(cur));
+        while (g.lv.back().size() > F) {
+            const std::vector<Box>& lo = g.lv.back();
             std::vector<Box> up((lo.size() + F - 1) / F);
             for (size_t gi = 0; gi < up.size(); ++gi) {
-                Box h = lo[gi * F];
-                for (size_t j = gi * F + 1; j < std::min(lo.size(), (gi + 1) * F); ++j) h = hull(h, lo[j]);
-                up[gi] = h;
+                Box hb = lo[gi * F];
+                for (size_t j = gi * F + 1; j < std::min(lo.size(), (gi + 1) * F); ++j) hb = hull(hb, lo[j]);
+                up[gi] = hb;
             }
-            lv.push_back(std::move(up));
+            g.lv.push_back(std::move(up));
         }
     }
     bool empty() const { return perm.empty(); }
     template <class Fn> void query(const Box& w, Fn&& f) const {
         if (perm.empty()) return;
         const std::vector<Box>& v = *it;
-        if (lv.empty()) { for (uint32_t i : perm) if (covl(v[i], w)) f(i); return; }
+        if (gs.empty()) { for (uint32_t i : perm) if (covl(v[i], w)) f(i); return; }
         struct S { uint32_t l, i; };
-        S st[(8 + 2) * F]; int sp = 0;
-        const uint32_t top = (uint32_t)lv.size() - 1;
-        for (uint32_t i = 0; i < lv[top].size(); ++i) if (covl(lv[top][i], w)) st[sp++] = S{ top, i };
-        while (sp > 0) {
-            const S s = st[--sp];
-            if (s.l == 0) {
-                const size_t e = std::min(perm.size(), (size_t)(s.i + 1) * F);
-                for (size_t j = (size_t)s.i * F; j < e; ++j) if (covl(v[perm[j]], w)) f(perm[j]);
-            } else {
-                const std::vector<Box>& lo = lv[s.l - 1];
-                const size_t e = std::min(lo.size(), (size_t)(s.i + 1) * F);
-                for (size_t j = (size_t)s.i * F; j < e; ++j) if (covl(lo[j], w)) st[sp++] = S{ s.l - 1, (uint32_t)j };
+        for (const Group& g : gs) {
+            const uint32_t* const pm = perm.data() + g.b; const size_t n = g.e - g.b;
+            if (g.lv.empty()) { for (size_t j = 0; j < n; ++j) if (covl(v[pm[j]], w)) f(pm[j]); continue; }
+            S st[(8 + 2) * F]; int sp = 0;
+            const uint32_t top = (uint32_t)g.lv.size() - 1;
+            for (uint32_t i = 0; i < g.lv[top].size(); ++i) if (covl(g.lv[top][i], w)) st[sp++] = S{ top, i };
+            while (sp > 0) {
+                const S s = st[--sp];
+                if (s.l == 0) {
+                    const size_t e = std::min(n, (size_t)(s.i + 1) * F);
+                    for (size_t j = (size_t)s.i * F; j < e; ++j) if (covl(v[pm[j]], w)) f(pm[j]);
+                } else {
+                    const std::vector<Box>& lo = g.lv[s.l - 1];
+                    const size_t e = std::min(lo.size(), (size_t)(s.i + 1) * F);
+                    for (size_t j = (size_t)s.i * F; j < e; ++j) if (covl(lo[j], w)) st[sp++] = S{ s.l - 1, (uint32_t)j };
+                }
             }
         }
     }
@@ -250,6 +270,65 @@ struct MCell {
 };
 
 struct OCell { std::string name; int src = -1; Res res; std::vector<TopoInst> inst; bool used = false; };
+
+// What planning produced, for one owner layer and one conflict relation.  The plan does not depend
+// on the operation: every operation with the same relation on the same Dag has the same plan.
+struct PlanKey {
+    uint64_t uid = 0; bool swap = false, box = false, useA = true, useB = false; int lvlB = 0; int64_t halo = 0;
+    bool same_family(const PlanKey& o) const { return uid == o.uid && swap == o.swap && box == o.box && useA == o.useA && useB == o.useB; }
+};
+struct Plan {
+    std::vector<MCell> mc; std::vector<int> topo, roots; std::vector<Var> vars; TopoStats st;
+    size_t bytes() const {
+        size_t n = 0;
+        auto rt = [&](const RT& t) { n += t.perm.capacity() * 4; for (auto& g : t.gs) for (auto& l : g.lv) n += l.capacity() * sizeof(Box); };
+        for (auto& m : mc) {
+            rt(m.ia); rt(m.ib); rt(m.ipa); rt(m.ipb); rt(m.irb);
+            n += (m.phA.capacity() + m.phB.capacity() + m.rb.capacity()) * sizeof(Box) + m.eoff.capacity() * 8 +
+                 (m.rpoly.capacity() + m.poff.capacity() + m.pbox.capacity() + m.evar.capacity()) * 4 + sizeof(MCell);
+        }
+        for (auto& v : vars) n += sizeof(Var) + v.removed.capacity() * 4 + v.over.capacity() * 16;
+        return n;
+    }
+};
+// Plans of cached Dags, most recently used last, within HIERBOOL_PLAN_CACHE_MB (default 2048, 0:
+// off).  A deck runs width, spacing, area, ... on the same layer one after the other, and planning
+// (which polygon is complete in which cell) was most of each of them.
+// Reuse is exact for the same relation.  A plan made with a larger SPACE halo also serves a smaller
+// one, and a plan that conflicts at corner contact with B one that asks for overlap only:
+// promoting a polygon that is not in conflict only evaluates it higher up, where its view is
+// a superset (Lean held_exact needs no minimality).  It is taken when it does not hold much more.
+struct PlanCache {
+    struct Ent { PlanKey k; Plan p; size_t bytes; };
+    std::mutex mu; std::vector<Ent> v;
+    static size_t limit() { static const size_t l = [] { const char* e = getenv("HIERBOOL_PLAN_CACHE_MB"); return (size_t)std::max(0LL, e ? atoll(e) : 2048LL) << 20; }(); return l; }
+    bool take(const PlanKey& k, Plan& out, PlanKey& got, uint64_t local) {
+        std::lock_guard<std::mutex> lk(mu);
+        size_t best = v.size();
+        for (size_t i = 0; i < v.size(); ++i) {
+            if (!v[i].k.same_family(k) || v[i].k.halo < k.halo || v[i].k.lvlB < k.lvlB) continue;
+            if (v[i].k.halo > k.halo && v[i].k.halo > 2 * k.halo && v[i].p.st.residual_a > 3 * local) continue;
+            if (best == v.size() || v[i].k.halo < v[best].k.halo) best = i;
+        }
+        if (best == v.size()) return false;
+        out = std::move(v[best].p); got = v[best].k;
+        v.erase(v.begin() + (long)best);
+        return true;
+    }
+    void put(const PlanKey& k, Plan&& p) {
+        const size_t b = p.bytes();
+        if (b > limit()) return;
+        std::lock_guard<std::mutex> lk(mu);
+        size_t tot = b; for (auto& e : v) tot += e.bytes;
+        while (tot > limit() && !v.empty()) { tot -= v.front().bytes; v.erase(v.begin()); }
+        v.push_back(Ent{ k, std::move(p), b });
+    }
+    void drop(uint64_t uid) {
+        std::lock_guard<std::mutex> lk(mu);
+        v.erase(std::remove_if(v.begin(), v.end(), [&](const Ent& e) { return uid == 0 || e.k.uid == uid; }), v.end());
+    }
+};
+PlanCache& plan_cache() { static PlanCache c; return c; }
 
 enum Fam { F_POLY, F_EDGE, F_PRED, F_WIDTH, F_SPACE, F_ENCL, F_BOOL };
 
@@ -359,6 +438,7 @@ struct ME {
         if (grain == 0) grain = std::max<size_t>(1, n / ((size_t)nt * 16));
         std::atomic<size_t> next(0); std::exception_ptr ep; std::mutex emu;
         auto work = [&] {
+            WorkerScope ws;
             try {
                 for (;;) { size_t j0 = next.fetch_add(grain); if (j0 >= n) break; for (size_t j = j0; j < std::min(n, j0 + grain); ++j) f(j); }
             } catch (...) { std::lock_guard<std::mutex> lk(emu); if (!ep) ep = std::current_exception(); next = n; }
@@ -435,7 +515,7 @@ struct ME {
             if (k == 0) M.ia.build(LA(C), true); else if (k == 1) { if (useB) M.ib.build(LB(C), true); }
             else if (k == 2) M.ipa.build(M.phA, false); else if (useB) M.ipb.build(M.phB, false);
         };
-        for (int c : big) pfor(4, true, 1, [&](size_t k) { build(c, (int)k); });
+        for (int c : big) for (int k = 0; k < 4; ++k) build(c, k);      // each in threads itself
         pfor(small.size(), small.size() > 2000, 0, [&](size_t j) { for (int k = 0; k < 4; ++k) build(small[j], k); });
     }
 
@@ -679,6 +759,14 @@ struct ME {
         const std::vector<Box>& rb = M.rb;
         double tq0 = now();
         M.irb.build(rb, true);
+        // the held boxes in leaf order: neighbours in the plane are then neighbours in memory, for
+        // the queries below and for every later one.  Their order carries no meaning (plan_cell
+        // keeps only boxes with area, so the index holds all of them)
+        if (M.irb.perm.size() == n) {
+            std::vector<Box> t(n);
+            par_for(n, n >= (1u << 16), 1u << 15, [&](size_t i) { t[i] = rb[M.irb.perm[i]]; M.irb.perm[i] = (uint32_t)i; });
+            M.rb.swap(t);
+        }
         double tq1 = now();
         if (boxAtoms) {      // every box is its own atom
             M.rpoly.resize(n); M.poff.resize(n + 1); M.pbox.resize(n);
@@ -687,7 +775,7 @@ struct ME {
             return;
         }
         UF uf(n);
-        const bool par = n > 200000;
+        const bool par = n > 20000;
         const size_t nb = par ? (size_t)n_threads() * 8 : 1;
         std::vector<std::vector<std::pair<uint32_t, uint32_t>>> prs(nb);
         pfor(nb, par, 1, [&](size_t b) {
@@ -773,11 +861,34 @@ struct ME {
     }
 
     // ------------------------------------------------------------------ evaluation of held polygons
+    // The view of layer L within d of the boxes `own`, through windows that each cover a run of
+    // neighbouring boxes: one query per box returned the same neighbours again for every box (six
+    // view boxes per held box on routing metal).  A window is let grow while it stays at most
+    // twice the area its boxes ask for.  It may show more of the layer than was asked, never less.
+    void view(int c, int L, const std::vector<Box>& own, int64_t d, std::vector<Box>& out) const {
+        auto area = [](const Box& b) { return (double)(b.x2 - b.x1) * (double)(b.y2 - b.y1); };
+        Box w{}; double asked = 0; bool any = false;
+        for (auto& b : own) {
+            const Box g1 = grow(b, d); const double ag = area(g1);
+            if (any) {
+                const Box h = hull(w, g1);
+                if (area(h) <= 2 * (asked + ag)) { w = h; asked = std::min(asked + ag, area(h)); continue; }
+                gather(c, Xf{}, L, w, out);
+            }
+            w = g1; asked = ag; any = true;
+        }
+        if (any) gather(c, Xf{}, L, w, out);
+    }
     Res eval_polys(int c, const uint32_t* q, size_t nq) const {
         const MCell& M = mc[c];
         std::vector<Box> own, Bv;
         for (size_t i = 0; i < nq; ++i) for (uint32_t j = M.poff[q[i]]; j < M.poff[q[i] + 1]; ++j) own.push_back(M.rb[M.pbox[j]]);
-        if (useB) { for (auto& b : own) gather(c, Xf{}, 1, grow(b, hBv), Bv); tl_view += Bv.size(); }
+        if (useB) {
+            // selectors compare whole B polygons with A, so they keep the tight view
+            if (fam == F_BOOL || fam == F_ENCL) view(c, 1, own, hBv, Bv);
+            else for (auto& b : own) gather(c, Xf{}, 1, grow(b, hBv), Bv);
+            tl_view += Bv.size();
+        }
         Res r; r.parts = 1;
         switch (fam) {
         case F_BOOL:  r.region = bop == OP_OR ? region_merge(own) : region_op(own, Bv, bop); break;
@@ -785,10 +896,7 @@ struct ME {
         case F_ENCL:  r.dim = dim_flat(D_ENCL, own, Bv, ds); break;
         case F_SPACE: {
             std::vector<Box> Av = own;      // everything a straight run of length < dmax from an own pixel can reach
-            for (auto& b : own) {
-                gather(c, Xf{}, 0, Box{ b.x1 - vhalo, b.y1, b.x2 + vhalo, b.y2 }, Av);
-                gather(c, Xf{}, 0, Box{ b.x1, b.y1 - vhalo, b.x2, b.y2 + vhalo }, Av);
-            }
+            view(c, 0, own, vhalo, Av);
             tl_view += Av.size() - own.size();
             r.dim = dim_flat_own(Av, own, ds); break;
         }
@@ -831,6 +939,26 @@ struct ME {
         }
     }
 
+    // Order the polygons of a cell by square tiles of about `chunk` boxes (serpentine), so that a
+    // task is a compact window.  In polygon-number order (by y) a task was a row as wide as the
+    // chip, and the sweep of its kernel met every box of that row.  Results do not depend on it.
+    void tile_order(const MCell& M, std::vector<uint32_t>& ps) const {
+        const size_t nt = M.rb.size() / chunk;
+        if (nt < 2 || ps.size() < 2) return;
+        auto at = [&](uint32_t q) -> const Box& { return M.rb[M.pbox[M.poff[q]]]; };
+        Box h = at(ps[0]);
+        for (uint32_t q : ps) { const Box& b = at(q); h = hull(h, Box{ b.x1, b.y1, b.x1, b.y1 }); }
+        const double side = std::max(1.0, std::sqrt(((double)(h.x2 - h.x1) + 1) * ((double)(h.y2 - h.y1) + 1) / (double)nt));
+        std::vector<std::pair<uint64_t, uint32_t>> key(ps.size());
+        for (size_t i = 0; i < ps.size(); ++i) {
+            const Box& b = at(ps[i]);
+            const uint32_t ty = (uint32_t)((double)(b.y1 - h.y1) / side), tx = (uint32_t)((double)(b.x1 - h.x1) / side);
+            key[i] = { (uint64_t)ty << 32 | (ty & 1 ? 0xffffffffu - tx : tx), ps[i] };
+        }
+        par_sort(key.begin(), key.end(), [](const std::pair<uint64_t, uint32_t>& a, const std::pair<uint64_t, uint32_t>& b) { return a < b; });
+        for (size_t i = 0; i < ps.size(); ++i) ps[i] = key[i].second;
+    }
+
     // ------------------------------------------------------------------ liveness, evaluation, emission
     void finish(std::vector<OCell>& oc) {
         const size_t nc = g.cells.size();
@@ -869,6 +997,7 @@ struct ME {
             CE& E = ce[c];
             for (uint32_t q = 0; q < np; ++q) { if (cnt[q] == 0) E.corep.push_back(q); else if (cnt[q] < nl) E.ncp.push_back(q); }
             st.eval_polys += E.corep.size() + E.ncp.size();
+            tile_order(M, E.corep);
             uint32_t i0 = 0; size_t nb = 0;
             for (uint32_t i = 0; i < E.corep.size(); ++i) {
                 nb += M.poff[E.corep[i] + 1] - M.poff[E.corep[i]];
@@ -993,15 +1122,32 @@ struct ME {
 
     void run(std::vector<OCell>& oc) {
         double t0 = now();
-        order(); statics();
-        st.t_index = now() - t0; t0 = now();
-        for (int c : topo) plan_cell(c);
-        st.variants = vars.size();
-        st.t_plan = now() - t0;
+        PlanKey key; key.uid = g.uid; key.swap = swap; key.box = boxAtoms; key.useA = useA; key.useB = useB; key.lvlB = useB ? lvlB : 0; key.halo = halo;
+        // tests (mutations, forced chunks) always plan afresh
+        const bool cacheable = g.uid != 0 && mutate == 0 && !getenv("HB_DIM_MUTATE") && PlanCache::limit() > 0;
+        Plan pl; uint64_t local = 0;
+        if (cacheable) for (auto& c : g.cells) local += LA(c).size();
+        if (cacheable && plan_cache().take(key, pl, key, local)) {
+            mc = std::move(pl.mc); topo = std::move(pl.topo); roots = std::move(pl.roots); vars = std::move(pl.vars); st = pl.st;
+            for (auto& m : mc) m.live.clear();
+            st.t_plan = now() - t0;
+        } else {
+            order(); statics();
+            st.t_index = now() - t0; t0 = now();
+            for (int c : topo) plan_cell(c);
+            st.variants = vars.size();
+            st.t_plan = now() - t0;
+        }
+        const TopoStats planned = st;
         finish(oc);
         flush_tls();
         st.gathers = a_gathers; st.residual_b = a_view;
         st.dirty_occurrences = st.partial + st.inlined; st.i1 = st.partial;
+        if (cacheable) {
+            pl.mc = std::move(mc); pl.topo = std::move(topo); pl.roots = roots; pl.vars = std::move(vars); pl.st = planned;
+            pl.st.t_index = pl.st.t_plan = 0;
+            plan_cache().put(key, std::move(pl));
+        }
     }
 };
 
@@ -1031,6 +1177,8 @@ void add_stats(TopoStats& a, const TopoStats& b) {
 }
 }  // namespace
 
+void plan_cache_drop(uint64_t uid) { plan_cache().drop(uid); if (uid == 0) flat_cache_drop(); }
+
 TopoResult hier_topo(const Dag& g, int op, size_t max_elements, const TopoParam& P) {
     if (legacy_engine()) return hier_topo_legacy(g, op, max_elements, P);
     TopoResult R;
@@ -1038,6 +1186,8 @@ TopoResult hier_topo(const Dag& g, int op, size_t max_elements, const TopoParam&
     if (!topo_is_poly(op) && !topo_is_edge(op)) { R.error = "not a topological selector"; return R; }
     const double t0 = now();
     try {
+        const int fr = flat_root(g, !topo_is_pred(op));
+        if (fr >= 0) { flat_topo(g, fr, op, P, R); R.st.t_eval = now() - t0; return R; }
         ME e(g, 0, op, P, {}, max_elements);
         std::vector<OCell> oc;
         e.run(oc);
@@ -1115,6 +1265,8 @@ DimResult hier_dim(const Dag& g, int op, const std::vector<int64_t>& ds, size_t 
     for (auto d : ds) if (d < 1) { R.error = "thresholds must be >= 1 dbu"; return R; }
     const double t0 = now();
     try {
+        const int fr = flat_root(g, op == D_ENCL);
+        if (fr >= 0) { flat_dim(g, fr, op, ds, R); R.st.t_eval = now() - t0; return R; }
         ME e(g, 1, op, TopoParam(), ds, max_elements);
         std::vector<OCell> oc;
         e.run(oc);

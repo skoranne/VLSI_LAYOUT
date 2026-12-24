@@ -69,7 +69,11 @@ contains
     integer(kind=int32) :: gpu_overflow
     integer(kind=int64) :: numNodesB, kept_count
 
+    logical :: done
+
     call EnsureLayerHealed( input_layer_A )
+    call box_kernel_select( input_layer_A, input_layer_B, output_layer, topo_op, done )
+    if( done ) return
     call EnsureLayerRTree( input_layer_B )
     numA = input_layer_A%n_used
     numB = input_layer_B%n_used
@@ -328,6 +332,87 @@ contains
        output_layer%layerState = LAYER_STATE_HEAL
     end if
   end subroutine topo_select_body
+
+  !> The same selection by lookups in a grid over B that is kept between operations
+  !> (db/box_select.cpp), for operands of MAGPARSER_BOX_KERNEL_MIN boxes together (default 100000,
+  !> negative: never).  Same boxes as below, in the order of A.  Left to the GPU where that is used.
+  subroutine box_kernel_select( A, B, C, topo_op, done )
+    use iso_c_binding, only: c_int, c_int64_t, c_ptr, c_loc, c_null_ptr
+    type(Layer), intent(inout), target :: A, B
+    type(Layer), intent(inout), target :: C
+    integer(kind=int64), intent(in) :: topo_op
+    logical, intent(out) :: done
+    interface
+       function ldb_box_select_c(a, na, b, nb, op, res) bind(C, name="ldb_box_select")
+         import :: c_int, c_int64_t, c_ptr
+         integer(c_int) :: ldb_box_select_c
+         type(c_ptr), value :: a, b
+         integer(c_int64_t), value :: na, nb
+         integer(c_int), value :: op
+         type(c_ptr), intent(out) :: res
+       end function ldb_box_select_c
+       function ldb_hier_result_count_c(res) bind(C, name="ldb_hier_result_count")
+         import :: c_int64_t, c_ptr
+         integer(c_int64_t) :: ldb_hier_result_count_c
+         type(c_ptr), value :: res
+       end function ldb_hier_result_count_c
+       function ldb_hier_result_fill_c(res, xyxy, cap) bind(C, name="ldb_hier_result_fill")
+         import :: c_int, c_int64_t, c_ptr
+         integer(c_int) :: ldb_hier_result_fill_c
+         type(c_ptr), value :: res, xyxy
+         integer(c_int64_t), value :: cap
+       end function ldb_hier_result_fill_c
+       subroutine ldb_hier_result_free_c(res) bind(C, name="ldb_hier_result_free")
+         import :: c_ptr
+         type(c_ptr), value :: res
+       end subroutine ldb_hier_result_free_c
+    end interface
+    integer(kind=int64), save :: nmin = -2_int64
+    integer(kind=int64) :: n, lim
+    character(len=32) :: ev
+    integer :: l, st
+    integer(c_int) :: rc
+    type(c_ptr) :: res, pb
+    done = .false.
+    !$omp atomic read
+    lim = nmin
+    if( lim == -2_int64 ) then
+       lim = 100000_int64
+       call get_environment_variable( 'MAGPARSER_BOX_KERNEL_MIN', ev, l, st )
+       if( st == 0 .and. l > 0 ) then
+          read(ev, *, iostat=st) lim
+          if( st /= 0 ) lim = 100000_int64
+          lim = max( lim, -1_int64 )
+       end if
+       !$omp atomic write
+       nmin = lim
+    end if
+    if( lim < 0_int64 .or. A%n_used == 0 .or. A%n_used + B%n_used < lim ) return
+    if( gpu_offload_enabled( A%n_used ) ) return
+    call EnsureLayerHealed( B )
+    pb = c_null_ptr
+    if( B%n_used > 0 ) pb = c_loc( B%layer_boxes(1) )
+    res = c_null_ptr
+    if( ldb_box_select_c( c_loc( A%layer_boxes(1) ), int(A%n_used,c_int64_t), pb, int(B%n_used,c_int64_t), &
+         int(topo_op,c_int), res ) /= 0 ) return
+    n = ldb_hier_result_count_c( res )
+    call LayerDeviceRelease( C )
+    call ClearLayer( C )
+    rc = 0
+    if( n > 0 ) then
+       allocate( C%layer_boxes( n ) )
+       rc = ldb_hier_result_fill_c( res, c_loc( C%layer_boxes(1) ), int(n,c_int64_t) )
+       if( rc /= 0 ) error stop "box selector: the result could not be read"
+       C%n_used = n
+       C%n_alloc = n
+       C%device_resident = .false.
+       C%layerState = LAYER_STATE_HEAL
+    else
+       call LayerMark( C, LAYER_STATE_HEAL )
+    end if
+    call ldb_hier_result_free_c( res )
+    done = .true.
+  end subroutine box_kernel_select
 
   !-----------------------------------------------------------------
   ! Edge-selection topological ops (DE-9IM based for rectilinear layouts).

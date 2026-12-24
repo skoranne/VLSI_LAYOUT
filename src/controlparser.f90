@@ -27,7 +27,7 @@ module ControlModule
   use hash_mod
   use DesignModule
   use RTreeBuilder, only: RTreeNode
-  use layoutdb_f_api, only: fdef_layout_dbu
+  use layoutdb_f_api, only: fdef_layout_dbu, ldb_hier_adopt_want_c
   use BandExecModule
   use SystemInformationModule
   use MagicVLSILayoutParser
@@ -51,7 +51,7 @@ module ControlModule
   use HierTopoDE9IMModule
   use DataStructuresModule, only: UnionFind
   use TrapCompactModule, only: TrapColdBytes
-  use CompactLayerModule, only: CompactLayer, CompactDecodeBlocks, CompactBytes, K_CL_BLOCK
+  use CompactLayerModule, only: CompactLayer, CompactDecodeBlocks, CompactDecodeColdInto, CompactBytes, K_CL_BLOCK
   use CompactEntropyModule, only: CompactFreeze, CompactThaw, CompactPayloadBytes
   use GeometryModule, only: Box
   use iso_fortran_env, only: int32, int64, real64
@@ -109,124 +109,231 @@ contains
   end subroutine hier_hook_box_cb
 
   !> HPLAN hierarchical Boolean hook (var hier_bool_run 1), shared by the single-character and
-  !> the text-operator paths.  Runs `op` through ldb_hierop_file on the operands' source OASIS and
-  !> loads the flattened result into lhs.  Eligible only when both operands are layers of the same
+  !> the text-operator paths.  Runs `op` through ldb_hierop_mem on the operands' source OASIS and
+  !> takes the flattened result into lhs (in memory: writing it as OASIS and reading that back took
+  !> nine tenths of a Boolean on a large design).  Eligible only when both operands are layers of the same
   !> OASIS design, are still exactly as loaded (not written by an earlier exec run, no any-angle
   !> trapezoid geometry), and are named L<layer>_D<datatype>.  On any failure lhs is untouched and
   !> applied = .false., so the caller runs the flat operation.
-  subroutine HierHookTry( design_dbs, d1, l1, d2, l2, op_str, lhs_layer, line_no, tmp_dir, tmp_tag, dirty, applied, &
-                          lo, hi )
-    use iso_c_binding, only: c_char, c_int, c_int64_t, c_size_t, c_null_char, c_ptr, c_funptr, &
-                             c_null_ptr, c_funloc, c_associated
-    use layoutdb_f_api, only: ldb_open_c, ldb_close_c
+  subroutine HierHookTry( design_dbs, d1, l1, d2, l2, op_str, lhs_layer, dirty, applied, &
+                          lo, hi, line )
+    use iso_c_binding, only: c_char, c_int, c_int32_t, c_int64_t, c_size_t, c_null_char, c_ptr, c_null_ptr, c_loc
     type(Design), intent(inout), target :: design_dbs(:)
-    integer, intent(in) :: d1, l1, d2, l2, line_no
-    character(len=*), intent(in) :: op_str, tmp_dir, tmp_tag
+    integer, intent(in) :: d1, l1, d2, l2
+    character(len=*), intent(in) :: op_str
     type(Layer), pointer :: lhs_layer
     type(hash_type), intent(inout) :: dirty
     logical, intent(out) :: applied
     !> value range: DIM_* threshold (lo, dbu); POLY_ predicates select [lo, hi) (dbu / dbu^2)
     integer(kind=int64), intent(in), optional :: lo, hi
+    !> next CTR line: operands no line from here on reads need not be kept
+    integer, intent(in), optional :: line
     interface
-       function ldb_hierop_file2_c(in_path, out_path, op, a_layer, a_dt, b_layer, b_dt, out_layer, out_dt, &
-                                   lo, hi, errbuf, errbuf_sz) bind(C, name="ldb_hierop_file2")
-         import :: c_int, c_int64_t, c_char, c_size_t
-         integer(c_int) :: ldb_hierop_file2_c
-         character(kind=c_char), dimension(*), intent(in) :: in_path, out_path, op
-         integer(c_int), value :: a_layer, a_dt, b_layer, b_dt, out_layer, out_dt
+       function ldb_hierop_mem_c(in_path, op, a_layer, a_dt, b_layer, b_dt, lo, hi, res, errbuf, errbuf_sz) &
+            bind(C, name="ldb_hierop_mem")
+         import :: c_int, c_int64_t, c_char, c_size_t, c_ptr
+         integer(c_int) :: ldb_hierop_mem_c
+         character(kind=c_char), intent(in) :: in_path(*), op(*)
+         integer(c_int), value :: a_layer, a_dt, b_layer, b_dt
          integer(c_int64_t), value :: lo, hi
-         character(kind=c_char), dimension(*), intent(inout) :: errbuf
+         type(c_ptr), intent(out) :: res
+         character(kind=c_char), intent(out) :: errbuf(*)
          integer(c_size_t), value :: errbuf_sz
-       end function ldb_hierop_file2_c
-       function ldb_iterate_boxes_flat_c(f, cb, ud) bind(C, name="ldb_iterate_boxes_flat")
-         import :: c_ptr, c_funptr, c_int
-         integer(c_int) :: ldb_iterate_boxes_flat_c
-         type(c_ptr), value :: f
-         type(c_funptr), value :: cb
-         type(c_ptr), value :: ud
-       end function ldb_iterate_boxes_flat_c
+       end function ldb_hierop_mem_c
+       function ldb_hier_result_count_c(res) bind(C, name="ldb_hier_result_count")
+         import :: c_int64_t, c_ptr
+         integer(c_int64_t) :: ldb_hier_result_count_c
+         type(c_ptr), value :: res
+       end function ldb_hier_result_count_c
+       function ldb_hier_result_fill_c(res, xyxy, cap) bind(C, name="ldb_hier_result_fill")
+         import :: c_int, c_int64_t, c_ptr
+         integer(c_int) :: ldb_hier_result_fill_c
+         type(c_ptr), value :: res, xyxy
+         integer(c_int64_t), value :: cap
+       end function ldb_hier_result_fill_c
+       function ldb_flat_op_mem_c(in_path, op, a_layer, a_dt, a, na, keep_a, b_layer, b_dt, b, nb, keep_b, lo, hi, res) &
+            bind(C, name="ldb_flat_op_mem")
+         import :: c_int, c_int64_t, c_char, c_ptr
+         integer(c_int) :: ldb_flat_op_mem_c
+         character(kind=c_char), intent(in) :: in_path(*), op(*)
+         integer(c_int), value :: a_layer, a_dt, keep_a, b_layer, b_dt, keep_b
+         integer(c_int64_t), value :: na, nb, lo, hi
+         type(c_ptr), value :: a, b
+         type(c_ptr), intent(out) :: res
+       end function ldb_flat_op_mem_c
+       function ldb_flat_op_wanted_c(op, n) bind(C, name="ldb_flat_op_wanted")
+         import :: c_int, c_int64_t, c_char
+         integer(c_int) :: ldb_flat_op_wanted_c
+         character(kind=c_char), intent(in) :: op(*)
+         integer(c_int64_t), value :: n
+       end function ldb_flat_op_wanted_c
+       function ldb_hier_file_kept_c(in_path) bind(C, name="ldb_hier_file_kept")
+         import :: c_int, c_char
+         integer(c_int) :: ldb_hier_file_kept_c
+         character(kind=c_char), intent(in) :: in_path(*)
+       end function ldb_hier_file_kept_c
+       subroutine ldb_flat_forget_c(l, d) bind(C, name="ldb_flat_forget")
+         import :: c_int
+         integer(c_int), value :: l, d
+       end subroutine ldb_flat_forget_c
+       function ldb_hier_result_disjoint_c(res) bind(C, name="ldb_hier_result_disjoint")
+         import :: c_int, c_ptr
+         integer(c_int) :: ldb_hier_result_disjoint_c
+         type(c_ptr), value :: res
+       end function ldb_hier_result_disjoint_c
+       subroutine ldb_hier_result_free_c(res) bind(C, name="ldb_hier_result_free")
+         import :: c_ptr
+         type(c_ptr), value :: res
+       end subroutine ldb_hier_result_free_c
     end interface
-    character(len=:), allocatable :: fn1, fn2, ext
-    character(len=1024) :: out_tmp
+    character(len=:), allocatable :: fn1, fn2
     character(kind=c_char, len=1024) :: c_err
-    character(len=32) :: k1, k2
-    integer :: aL, aD, bL, bD, rc, dv, dpos
+    integer :: aL, aD, bL, bD, rc
     integer(c_int64_t) :: vlo, vhi
-    logical :: f1, f2
-    type(c_ptr) :: fh
+    logical :: f1, f2, keep1, keep2, same
+    integer(int64) :: n
+    type(c_ptr) :: res, dst
     applied = .false.
     vlo = 0_c_int64_t; vhi = huge(vhi)
     if( present(lo) ) vlo = int(lo, c_int64_t)
     if( present(hi) ) vhi = int(hi, c_int64_t)
     if( .not. associated(lhs_layer) ) return
     if( d1 <= 0 .or. d2 <= 0 .or. l1 <= 0 .or. l2 <= 0 ) return
-    if( .not. allocated(design_dbs(d1)%fileName) .or. .not. allocated(design_dbs(d2)%fileName) ) return
-    fn1 = trim(design_dbs(d1)%fileName); fn2 = trim(design_dbs(d2)%fileName)
-    if( len(fn1) == 0 .or. fn1 /= fn2 ) return
-    dpos = index(fn1, '.', back=.true.)
-    if( dpos == 0 ) return
-    ext = lower_f(fn1(dpos+1:))
-    if( ext /= 'oas' .and. ext /= 'oasis' ) return
-    !> operands must be the geometry of the file: not rewritten by the CTR, no any-angle traps
-    write(k1,'(I0,A,I0)') d1, ':', l1; write(k2,'(I0,A,I0)') d2, ':', l2
-    call hash_get( dirty, trim(k1), dv, f1 ); call hash_get( dirty, trim(k2), dv, f2 )
-    write(k1,'(I0,A)') d1, ':*'; write(k2,'(I0,A)') d2, ':*'
-    if( .not. f1 ) call hash_get( dirty, trim(k1), dv, f1 )
-    if( .not. f2 ) call hash_get( dirty, trim(k2), dv, f2 )
-    if( f1 .or. f2 ) then
-       write(*,*) 'INFO: hier_bool_run=1 operand modified since load, flat path: ', trim(op_str)
-       return
-    end if
     if( design_dbs(d1)%layers(l1)%n_traps > 0 .or. design_dbs(d2)%layers(l2)%n_traps > 0 ) return
-    if( .not. parse_ld_name( design_dbs(d1)%layerNames(l1), aL, aD ) .or. &
-        .not. parse_ld_name( design_dbs(d2)%layerNames(l2), bL, bD ) ) then
-       write(*,*) 'INFO: hier_bool_run=1 cannot parse layer ids, flat path: ', &
-            trim(design_dbs(d1)%layerNames(l1)), ' ', trim(design_dbs(d2)%layerNames(l2))
-       return
+    same = d1 == d2 .and. l1 == l2
+    keep1 = .true.; keep2 = .true.
+    if( present(line) ) then
+       keep1 = dag_next_use( design_dbs(d1), l1, line ) < huge(1)
+       keep2 = dag_next_use( design_dbs(d2), l2, line ) < huge(1)
     end if
-    !> per-run temp file in temp_folder (the input directory may be read-only, and concurrent
-    !> runs would collide); removed at exit via TempFileRegister
-    write(out_tmp,'(A,I0,A,A)') 'hierbool_l', line_no, trim(tmp_tag), '.oas'
-    out_tmp = path_join( tmp_dir, trim(out_tmp) )
-    call TempFileRegister( trim(out_tmp) )
+    !> operands that are still the geometry of the file go by their name
+    f1 = as_loaded( d1, l1, fn1, aL, aD )
+    f2 = as_loaded( d2, l2, fn2, bL, bD )
     c_err = c_null_char
-    rc = ldb_hierop_file2_c( trim(fn1)//c_null_char, trim(out_tmp)//c_null_char, trim(op_str)//c_null_char, &
-         int(aL,c_int), int(aD,c_int), int(bL,c_int), int(bD,c_int), int(aL,c_int), int(aD,c_int), &
-         vlo, vhi, c_err, int(len(c_err),c_size_t) )
-    if( rc /= 0 ) then
-       write(*,*) 'INFO: hier_bool_run=1 hierarchical boolean fallback (rc=', rc, '): ', &
+    res = c_null_ptr
+    rc = 1
+    if( f1 .and. f2 .and. fn1 == fn2 ) then
+       rc = ldb_hierop_mem_c( fn1//c_null_char, trim(op_str)//c_null_char, int(aL,c_int), int(aD,c_int), &
+            int(bL,c_int), int(bD,c_int), vlo, vhi, res, c_err, int(len(c_err),c_size_t) )
+       if( rc /= 0 ) write(*,*) 'INFO: hier_bool_run=1 hierarchical boolean fallback (rc=', rc, '): ', &
             trim(c_err(1:max(1,index(c_err, c_null_char)-1)))
-       return
     end if
-    c_err = c_null_char
-    fh = ldb_open_c( trim(out_tmp)//c_null_char, c_err, int(len(c_err),c_size_t) )
-    if( .not. c_associated(fh) ) then
-       write(*,*) 'INFO: hier_bool_run=1 hierarchical result open failed, flat path: ', trim(out_tmp)
-       return
-    end if
-    !> the result is hierarchical: read it flattened (placements applied), result layer aL:aD
-    call ClearLayer( lhs_layer )
-    hook_collect_layer => lhs_layer
-    hook_collect_layer_id = aL
-    hook_collect_datatype = aD
-    rc = ldb_iterate_boxes_flat_c( fh, c_funloc(hier_hook_box_cb), c_null_ptr )
-    call ldb_close_c( fh )
-    nullify( hook_collect_layer )
-    hook_collect_layer_id = -1
-    hook_collect_datatype = -1
+    if( rc /= 0 ) call on_boxes( design_dbs(d1)%layers(l1), design_dbs(d2)%layers(l2) )
     if( rc /= 0 ) then
-       write(*,*) 'INFO: hier_bool_run=1 flat read of the result failed, flat path: ', trim(out_tmp)
+       if( .not. ( f1 .and. f2 ) ) write(*,*) 'INFO: hier_bool_run=1 operand not a layer as loaded, flat path: ', trim(op_str)
+       return
+    end if
+    n = ldb_hier_result_count_c( res )
+    call ClearLayer( lhs_layer )
+    dst = c_null_ptr
+    if( n > 0 ) then
+       call LayerReserve( lhs_layer, n )
+       dst = c_loc( lhs_layer%layer_boxes(1) )      !> type Box is four consecutive int32
+       rc = ldb_hier_result_fill_c( res, dst, int(n,c_int64_t) )
+    end if
+    lhs_layer%layerState = LAYER_STATE_NONE
+    !> what the check of a layer this large for overlaps would find; a smaller one is merged again
+    if( n >= K_FRAME_THRESHOLD ) then
+       if( ldb_hier_result_disjoint_c( res ) == 1 ) lhs_layer%layerState = LAYER_STATE_HEAL
+    end if
+    call ldb_hier_result_free_c( res )
+    if( rc /= 0 ) then
+       write(*,*) 'INFO: hier_bool_run=1 hierarchical result could not be read, flat path: ', trim(op_str)
        call ClearLayer( lhs_layer )
        return
     end if
-    lhs_layer%n_alloc = 0
-    if( allocated(lhs_layer%layer_boxes) ) lhs_layer%n_alloc = size(lhs_layer%layer_boxes, kind=int64)
-    lhs_layer%layerState = LAYER_STATE_NONE
+    lhs_layer%n_used = n
     lhs_layer%is_compact = .false.
     applied = .true.
+    if( f1 .and. .not. keep1 ) call ldb_flat_forget_c( int(aL,c_int), int(aD,c_int) )
+    if( f2 .and. .not. keep2 ) call ldb_flat_forget_c( int(bL,c_int), int(bD,c_int) )
     write(*,'(A,A,A,I0,A,A)') ' INFO: hier_bool_run=1 hierarchical boolean applied: op=', trim(op_str), &
          ' boxes=', lhs_layer%n_used, ' src=', trim(fn1)
+
+  contains
+
+    !> Layer l of design d is what its OASIS file holds: not written by an exec run, and named L<layer>_D<datatype>.
+    logical function as_loaded( d, l, fn, la, da )
+      integer, intent(in) :: d, l
+      character(len=:), allocatable, intent(out) :: fn
+      integer, intent(out) :: la, da
+      character(len=:), allocatable :: ext
+      character(len=32) :: key
+      integer :: dv, dpos
+      logical :: hit
+      as_loaded = .false.; la = 0; da = 0; fn = ''
+      if( .not. allocated( design_dbs(d)%fileName ) ) return
+      fn = trim(design_dbs(d)%fileName)
+      dpos = index(fn, '.', back=.true.)
+      if( dpos == 0 ) return
+      ext = lower_f(fn(dpos+1:))
+      if( ext /= 'oas' .and. ext /= 'oasis' ) return
+      write(key,'(I0,A,I0)') d, ':', l
+      call hash_get( dirty, trim(key), dv, hit )
+      if( hit ) return
+      write(key,'(I0,A)') d, ':*'
+      call hash_get( dirty, trim(key), dv, hit )
+      if( hit ) return
+      as_loaded = parse_ld_name( design_dbs(d)%layerNames(l), la, da )
+    end function as_loaded
+
+    !> The operation on the merged form of the operands' boxes (db/flat_kernel.cpp): results of
+    !> earlier operations, and layers of other files.  Sets rc and res.
+    subroutine on_boxes( A, B )
+      type(Layer), intent(inout), target :: A, B
+      type(Box), allocatable, target :: ta(:), tb(:)
+      type(c_ptr) :: pa, pb
+      integer(int64) :: na, nb, nsum
+      character(len=:), allocatable :: src
+      na = LayerBoxCount( A ); nb = LayerBoxCount( B )
+      nsum = na; if( .not. same ) nsum = nsum + nb
+      if( ldb_flat_op_wanted_c( trim(op_str)//c_null_char, int(nsum,c_int64_t) ) == 0 ) return
+      pa = c_null_ptr; pb = c_null_ptr; src = ''
+      !> a layer of the file that is open anyway needs no copy; two layers of it had their chance above
+      if( f1 .neqv. f2 ) then
+         if( f1 ) src = fn1
+         if( f2 ) src = fn2
+         if( ldb_hier_file_kept_c( src//c_null_char ) == 0 ) src = ''
+      end if
+      if( .not. ( f1 .and. len(src) > 0 ) ) pa = boxes_of( A, ta, na )
+      if( same ) then
+         pb = pa
+      else if( .not. ( f2 .and. len(src) > 0 ) ) then
+         pb = boxes_of( B, tb, nb )
+      end if
+      rc = ldb_flat_op_mem_c( src//c_null_char, trim(op_str)//c_null_char, int(aL,c_int), int(aD,c_int), pa, &
+           int(na,c_int64_t), merge(1_c_int,0_c_int,keep1), int(bL,c_int), int(bD,c_int), pb, int(nb,c_int64_t), &
+           merge(1_c_int,0_c_int,keep2), vlo, vhi, res )
+    end subroutine on_boxes
   end subroutine HierHookTry
+
+  !> The boxes of a layer in memory: its own array, or a compact one decoded into tmp.  Never null:
+  !> null means a layer of the file in the calls above.
+  function boxes_of( L, tmp, n ) result(p)
+    use iso_c_binding, only: c_ptr, c_loc
+    type(Layer), intent(in), target :: L
+    type(Box), allocatable, intent(inout), target :: tmp(:)
+    integer(int64), intent(in) :: n
+    type(c_ptr) :: p
+    integer(int64) :: off
+    integer :: ip
+    if( n > 0 .and. .not. L%is_compact ) then
+       p = c_loc( L%layer_boxes(1) )
+       return
+    end if
+    allocate( tmp( max( 1_int64, n ) ) )
+    if( L%is_compact ) then
+       call CompactDecodeColdInto( L%compact, tmp )
+       off = L%compact%n
+       if( allocated( L%cextra ) ) then
+          do ip = 1, size( L%cextra )
+             call CompactDecodeColdInto( L%cextra(ip), tmp( off+1: ) )
+             off = off + L%cextra(ip)%n
+          end do
+       end if
+    end if
+    p = c_loc( tmp(1) )
+  end function boxes_of
 
   !> Exact POLYGON / EDGE topological selector (POLY_INTERACT, POLY_INSIDE, ..., POLY_INSIDE_EDGE,
   !> POLY_NOT_*): polygons are the 4-connected components of the layer (PNUM), independent of how
@@ -335,6 +442,7 @@ contains
     integer(c_int64_t), allocatable :: ba(:), bb(:)
     integer(c_int64_t) :: na, nb, i, ds(1)
     integer(c_int) :: rc
+    logical :: any_angle
     if( .not. associated(A) .or. .not. associated(C) ) error stop "DIM_ check: missing layer"
     if( d < 1 ) then
        ctr_errors = ctr_errors + 1
@@ -343,7 +451,10 @@ contains
     end if
     na = A%n_used; nb = 0
     if( associated(B) .and. trim(op) == 'DIM_ENCLOSURE' ) nb = B%n_used
-    if( A%n_traps > 0 .or. ( nb > 0 .and. B%n_traps > 0 ) ) then
+    !> B is not associated for DIM_WIDTH / DIM_SPACE and .and. does not short-circuit: test it apart
+    any_angle = A%n_traps > 0
+    if( nb > 0 ) any_angle = any_angle .or. B%n_traps > 0
+    if( any_angle ) then
        ctr_errors = ctr_errors + 1
        write(*,'(A,I0,A)') 'ERROR: line ', line_no, ': '//trim(op)//' needs rectilinear (box) layers'
        error stop "DIM_ check on any-angle layer"
@@ -452,6 +563,8 @@ contains
     filtered = present(filter_ht) .and. present(filter_prefix)
     if(lower_ext == 'gds' .or. lower_ext == 'gdsii' .or. lower_ext == 'oas' .or. lower_ext == 'oasis') then
        write(*,*) 'INFO: CTR loading GDSII/OASIS design (hierarchical flatten): ', trim(fn)
+       !> the hierarchical operations then take the loader's model instead of parsing the file again
+       call ldb_hier_adopt_want_c( merge( 1, 0, hier_bool_run == 1 ) )
        if( present(view_cell) ) then
           write(*,*) 'INFO: CTR cell-scoped extraction below cell ', trim(view_cell)
           call LoadLayoutDBFileHier(load_design, MAX_LAYERS, view_cell=trim(view_cell))
@@ -716,6 +829,7 @@ contains
        !> digest describes the geometry whatever its representation (it used to print n=0)
        call compact_digest( lyr, n, area, hsum, hxor )
     else if( n > 0 .and. allocated( lyr%layer_boxes ) ) then
+       !$omp parallel do private(h) reduction(+:area,hsum) reduction(ieor:hxor) schedule(static) if( n > 65536_int64 )
        do i = 1, n
           associate( b => lyr%layer_boxes(i) )
             area = area + (int(b%x2,int64) - int(b%x1,int64)) * (int(b%y2,int64) - int(b%y1,int64))
@@ -729,6 +843,7 @@ contains
           hsum = iand( hsum + h, int(z'FFFFFFFFFFFF', int64) )
           hxor = ieor( hxor, h )
        end do
+       hsum = iand( hsum, int(z'FFFFFFFFFFFF', int64) )     !> the threads' parts were added up
     end if
     write(*,'(A,I0,A,A,A,I0,A,I0,A,I0,A,I0)') 'LAYER_DIGEST line=', line_no, ' layer=', lname, &
          ' n=', n, ' area=', area, ' hsum=', hsum, ' hxor=', hxor
@@ -2879,7 +2994,7 @@ contains
       if( .not. banded_done .and. hier_bool_run == 1 .and. index('+*@~!^', operator_char) > 0 ) then
          !> HPLAN hierarchical boolean hook (safe fallback to the flat path)
          call HierHookTry( design_dbs, rhs1_db_index, rhs1_layer_index, rhs2_db_index, rhs2_layer_index, &
-              operator_char, lhs_layer, line_number, TEMPORARY_FOLDER, spill_suffix, hier_dirty, hier_applied )
+              operator_char, lhs_layer, hier_dirty, hier_applied, line=line_number )
          if( hier_applied ) banded_done = .true.
       end if
       if( .not. banded_done .and. index('+*@~!^', operator_char) > 0 ) then
@@ -3166,7 +3281,24 @@ contains
             banded_done = .true.
          end if
       end if
-      if( associated( rhs1_layer ) .and. associated( lhs_layer ) .and. &
+      if( .not. banded_done .and. hier_bool_run == 1 .and. associated( rhs1_layer ) .and. &
+          associated( lhs_layer ) .and. is_nothing_ref( rhs2_source_name ) ) then
+         !> SIZE, and GROW / SHRINK by the same amount on all sides: from the kept merged layer
+         !> (db/flat_kernel.cpp).  vr_lo > 0: smaller.
+         vr_lo = 0_int64
+         if( primary_operator == 'SIZE' ) then
+            vr_lo = nint( -rvar(1)*used_precision, kind=int64 )
+         else if( ( primary_operator == 'GROW' .or. primary_operator == 'SHRINK' ) .and. rvar(1) > 0.0_real64 ) then
+            if( all( nint( used_precision*rvar(2:4), kind=int64 ) == nint( used_precision*rvar(1), kind=int64 ) ) ) &
+                 vr_lo = nint( used_precision*rvar(1), kind=int64 ) * merge( -1_int64, 1_int64, primary_operator == 'GROW' )
+         end if
+         if( vr_lo /= 0_int64 ) then
+            call HierHookTry( design_dbs, rhs1_db_index, rhs1_layer_index, rhs1_db_index, rhs1_layer_index, &
+                 'SIZE', lhs_layer, hier_dirty, hier_applied, vr_lo, vr_lo, line=line_number )
+            if( hier_applied ) banded_done = .true.
+         end if
+      end if
+      if( .not. banded_done .and. associated( rhs1_layer ) .and. associated( lhs_layer ) .and. &
           ( primary_operator == 'GROW' .or. primary_operator == 'SHRINK' .or. &
             primary_operator == 'SIZE' ) ) then
          if( BandedEligible( rhs1_layer ) ) then
@@ -3204,7 +3336,7 @@ contains
          select case (trim(primary_operator))
          case('OR2','OR','JOIN','PLUS','|','AND2','NOT','MINUS','SUBTRACT','XOR')
             call HierHookTry( design_dbs, rhs1_db_index, rhs1_layer_index, rhs2_db_index, rhs2_layer_index, &
-                 trim(primary_operator), lhs_layer, line_number, TEMPORARY_FOLDER, spill_suffix, hier_dirty, hier_applied )
+                 trim(primary_operator), lhs_layer, hier_dirty, hier_applied, line=line_number )
             if( hier_applied ) banded_done = .true.
          case default
             !> exact POLY_* selectors: the hierarchical engine (hier_topo) is proven equal
@@ -3215,17 +3347,17 @@ contains
                call value_range( primary_operator, rvar, run_nargs, real(used_precision,real64), vr_lo, vr_hi )
                if( is_nothing_ref( rhs2_source_name ) .or. trim(primary_operator) /= 'DIM_ENCLOSURE' ) then
                   call HierHookTry( design_dbs, rhs1_db_index, rhs1_layer_index, rhs1_db_index, rhs1_layer_index, &
-                       trim(primary_operator), lhs_layer, line_number, TEMPORARY_FOLDER, spill_suffix, hier_dirty, &
-                       hier_applied, vr_lo, vr_hi )
+                       trim(primary_operator), lhs_layer, hier_dirty, &
+                       hier_applied, vr_lo, vr_hi, line=line_number )
                else
                   call HierHookTry( design_dbs, rhs1_db_index, rhs1_layer_index, rhs2_db_index, rhs2_layer_index, &
-                       trim(primary_operator), lhs_layer, line_number, TEMPORARY_FOLDER, spill_suffix, hier_dirty, &
-                       hier_applied, vr_lo, vr_hi )
+                       trim(primary_operator), lhs_layer, hier_dirty, &
+                       hier_applied, vr_lo, vr_hi, line=line_number )
                end if
                if( hier_applied ) banded_done = .true.
             else if( index( primary_operator, 'POLY_' ) == 1 ) then
                call HierHookTry( design_dbs, rhs1_db_index, rhs1_layer_index, rhs2_db_index, rhs2_layer_index, &
-                    trim(primary_operator), lhs_layer, line_number, TEMPORARY_FOLDER, spill_suffix, hier_dirty, hier_applied )
+                    trim(primary_operator), lhs_layer, hier_dirty, hier_applied, line=line_number )
                if( hier_applied ) banded_done = .true.
             end if
          end select

@@ -1,3 +1,5 @@
+#include "cell_split.hpp"
+#include "region_split.hpp"
 #include "layoutdb_internal.hpp"
 #include <mutex>
 #include "ldb_guard.hpp"
@@ -256,6 +258,7 @@ namespace {
 struct HierStats {
     std::map<std::pair<int,int>, int> lidx;
     std::vector<double> root_own, flat;                       // per layer: boxes in the tops / in the flat design
+    std::vector<double> stored, elems;                        // per layer: boxes as stored (each cell once) / boxes the plan may promote
     struct RP { double weight; std::vector<float> cov; std::vector<double> sub; };
     std::vector<RP> rp;                                       // placements of the tops over geometry
 };
@@ -266,49 +269,47 @@ struct HBB { int64_t x1 = 0, y1 = 0, x2 = 0, y2 = 0; bool any = false;
 HBB placed_hull(const LdbTransform& tr, int64_t col, int64_t row, const HBB& h){
     HBB o; if(!h.any) return o;
     const ldbflat::Affine a = ldbflat::from_placement(tr, col, row);
+    int64_t m[4], tx, ty;
+    if(a.orthogonal(m, tx, ty)){                              // nearly always: two corners, no rounding
+        const int64_t x1 = m[0]*h.x1 + m[1]*h.y1 + tx, y1 = m[2]*h.x1 + m[3]*h.y1 + ty, x2 = m[0]*h.x2 + m[1]*h.y2 + tx, y2 = m[2]*h.x2 + m[3]*h.y2 + ty;
+        o.add(std::min(x1, x2), std::min(y1, y2), std::max(x1, x2), std::max(y1, y2)); return o;
+    }
     const int64_t xs[2] = { h.x1, h.x2 }, ys[2] = { h.y1, h.y2 };
     for(int i=0;i<2;++i) for(int j=0;j<2;++j){ int64_t x, y; a.apply(xs[i], ys[j], x, y); o.add(x, y, x, y); }
     return o;
 }
 }
-bool ldb_note_hier_stats(LdbFile* f, bool* geometry_flat){
+bool ldb_note_hier_stats(LdbFile* f, bool* geometry_flat, const CellSplit* split){
     if(!f || f->path.empty() || !f->external_libs.empty() || f->cells_consumed) return false;
     const size_t nc = f->cells.size();
     const auto t_start = std::chrono::steady_clock::now();
     auto lap = [&](const char* what){ if(const char* v = std::getenv("LDB_HIER_STATS_VERBOSE")) if(*v && *v != '0')
         fprintf(stderr, "LDB_HIER_STATS %-10s %.2f s\n", what, std::chrono::duration<double>(std::chrono::steady_clock::now() - t_start).count()); };
+    std::shared_ptr<CellSplit> mine;
+    if(!split){ mine = ldb_split_cells(f); split = mine.get(); }
+    if(!split) return false;                                  // a coordinate beyond 32 bits
     auto S = std::make_shared<HierStats>();
-    auto L = [&](int l, int d){ auto it = S->lidx.find({l,d}); if(it != S->lidx.end()) return it->second;
-                                const int k = (int)S->lidx.size(); S->lidx[{l,d}] = k; return k; };
+    for(size_t k=0;k<split->layer.size();++k) S->lidx[split->layer[k]] = (int)k;
     std::unordered_map<std::string,int> id; id.reserve(nc * 2);
     for(size_t i=0;i<nc;++i) id[f->cells[i].name] = (int)i;
     // own boxes per layer, own bounding box, child ids
-    std::vector<std::vector<double>> own(nc);
+    std::vector<std::vector<double>> own(nc, std::vector<double>(S->lidx.size(), 0.0));
     std::vector<HBB> hull(nc);
     std::vector<std::vector<int>> cid(nc);
-    // the boxes of the top cells are read again for the coverage: a compact cell is decoded once
-    std::vector<char> is_top(nc, 0);
-    for(auto& t : ldb_default_tops(f)){ auto it = id.find(t); if(it != id.end()) is_top[(size_t)it->second] = 1; }
-    std::vector<std::vector<LdbBoxElem>> held(nc);
-    std::vector<const std::vector<LdbBoxElem>*> top_boxes(nc, nullptr);
     for(size_t i=0;i<nc;++i){
-        LdbCell& c = f->cells[i]; std::vector<LdbBoxElem> scratch;
-        const std::vector<LdbBoxElem>& cb = cell_boxes(c, scratch);
-        if(is_top[i]){ if(&cb == &scratch){ held[i].swap(scratch); top_boxes[i] = &held[i]; } else top_boxes[i] = &cb; }
-        for(auto& b : (is_top[i] ? *top_boxes[i] : cb)){
-            const size_t k = (size_t)L(b.layer, b.datatype);
-            if(own[i].size() <= k) own[i].resize(k + 1, 0.0);
-            own[i][k] += 1; hull[i].add(b.x1, b.y1, b.x2, b.y2);
-        }
-        cid[i].reserve(c.instances.size());
-        const std::string* last = nullptr; int last_id = -1;
-        for(auto& in : c.instances){
-            if(!last || *last != in.ref_name){ auto it = id.find(in.ref_name); last = &in.ref_name; last_id = it == id.end() ? -1 : it->second; }
-            cid[i].push_back(last_id);
-        }
+        for(auto& o : split->own[i]) own[i][(size_t)o.k] += (double)(o.e - o.b);
+        for(auto& t : split->thin[i]) own[i][(size_t)t.first] += (double)t.second;
+        const CellSplit::Hull& h = split->hull[i]; if(h.any) hull[i].add(h.x1, h.y1, h.x2, h.y2);
+        const auto& in = f->cells[i].instances; cid[i].resize(in.size());
+        const size_t K = 1u << 14;
+        hb::detail::par_for((in.size() + K - 1) / K, true, 1, [&](size_t p){
+            const std::string* last = nullptr; int last_id = -1;
+            for(size_t k=p*K;k<std::min(in.size(), (p+1)*K);++k){
+                if(!last || *last != in[k].ref_name){ auto it = id.find(in[k].ref_name); last = &in[k].ref_name; last_id = it == id.end() ? -1 : it->second; }
+                cid[i][k] = last_id;
+            } });
     }
     const size_t nl = S->lidx.size();
-    for(auto& o : own) o.resize(nl, 0.0);
     lap("cells");
     // flat boxes per layer and hull of every subtree (children first)
     std::vector<std::vector<double>> sub(nc);
@@ -320,18 +321,19 @@ bool ldb_note_hier_stats(LdbFile* f, bool* geometry_flat){
         state[c] = 1; sub[c] = own[c];
         if(depth < 256){
             LdbCell& cell = f->cells[(size_t)c];
+            std::unordered_map<int,double> times;             // elements per child
+            int last = -1; double* mult = nullptr;
             for(size_t k=0;k<cell.instances.size();++k){
                 const int ch = cid[c][k]; if(ch < 0) continue;
-                visit(ch, depth + 1);
-                if(shapes[ch]) shapes[c] = 1;
+                if(ch != last){ visit(ch, depth + 1); if(shapes[ch]) shapes[c] = 1; last = ch; mult = &times[ch]; }
                 if(state[ch] != 2 || below[ch] == 0) continue;
                 const LdbTransform& tr = cell.instances[k].tr;
                 const int64_t cols = std::max<int64_t>(1, tr.cols), rows = std::max<int64_t>(1, tr.rows);
-                const double n = (double)cols * (double)rows;
-                for(size_t l=0;l<nl;++l) sub[c][l] += n * sub[ch][l];
-                for(int64_t kc : { (int64_t)0, cols - 1 }) for(int64_t kr : { (int64_t)0, rows - 1 }){
+                *mult += (double)cols * (double)rows;
+                for(int64_t kc=0; kc<cols; kc+=std::max<int64_t>(1, cols - 1)) for(int64_t kr=0; kr<rows; kr+=std::max<int64_t>(1, rows - 1)){
                     const HBB e = placed_hull(tr, kc, kr, hull[ch]); if(e.any) hull[c].add(e.x1, e.y1, e.x2, e.y2); }
             }
+            for(auto& t : times) if(t.second > 0) for(size_t l=0;l<nl;++l) sub[c][l] += t.second * sub[t.first][l];
         }
         for(size_t l=0;l<nl;++l) below[c] += sub[c][l];
         state[c] = 2;
@@ -339,6 +341,18 @@ bool ldb_note_hier_stats(LdbFile* f, bool* geometry_flat){
     std::vector<int> tops;
     for(auto& t : ldb_default_tops(f)){ auto it = id.find(t); if(it != id.end()){ visit(it->second, 0); tops.push_back(it->second); } }
     S->root_own.assign(nl, 0.0); S->flat.assign(nl, 0.0);
+    S->stored.assign(nl, 0.0); S->elems.assign(nl, 0.0);
+    for(size_t c=0;c<nc;++c){
+        if(state[c] != 2) continue;                           // not below a top
+        for(size_t l=0;l<nl;++l) S->stored[l] += own[c][l];
+        std::map<int,double> w;                               // per child: what its placements weigh
+        for(size_t k=0;k<cid[c].size();++k){
+            const int ch = cid[c][k]; if(ch < 0 || state[ch] != 2 || below[ch] == 0) continue;
+            const LdbTransform& tr = f->cells[c].instances[k].tr;
+            w[ch] += 0.9 + 0.1 * (double)std::max<int64_t>(1, tr.cols) * (double)std::max<int64_t>(1, tr.rows);
+        }
+        for(auto& t : w) for(size_t l=0;l<nl;++l) if(sub[t.first][l] > 0) S->elems[l] += t.second * std::min(sub[t.first][l], 32.0);
+    }
     struct Ref { int top; size_t k; };
     std::vector<Ref> refs;
     if(geometry_flat){            // as ldb_geometry_is_flat: nothing drawn below the placements of the tops
@@ -374,12 +388,11 @@ bool ldb_note_hier_stats(LdbFile* f, bool* geometry_flat){
         auto cx = [&](int64_t x){ return (int)std::min<double>(G - 1, std::max<double>(0, std::floor((double)(x - rb.x1) / cw))); };
         auto cy = [&](int64_t y){ return (int)std::min<double>(G - 1, std::max<double>(0, std::floor((double)(y - rb.y1) / chh))); };
         struct RB { int64_t x1, y1, x2, y2; };
-        for(size_t l=0;l<nl;++l){
-            if(S->root_own[l] == 0) continue;
-            int lay = 0, dt = 0; for(auto& kv : S->lidx) if((size_t)kv.second == l){ lay = kv.first.first; dt = kv.first.second; }
+        hb::detail::par_for(nl, true, 1, [&](size_t l){
+            if(S->root_own[l] == 0) return;
             std::vector<RB> bx; bx.reserve((size_t)S->root_own[l]);
             for(int t : tops)
-                for(auto& b : *top_boxes[(size_t)t]) if(b.layer == lay && b.datatype == dt && b.x2 > b.x1 && b.y2 > b.y1) bx.push_back({b.x1, b.y1, b.x2, b.y2});
+                for(auto& o : split->own[(size_t)t]) if((size_t)o.k == l) for(uint64_t i=o.b;i<o.e;++i){ const auto& b = (*split->box[l])[i]; bx.push_back({b.x1, b.y1, b.x2, b.y2}); }
             std::vector<uint32_t> start((size_t)G * G + 1, 0);
             std::vector<uint32_t> big;                          // boxes over many cells: tested against every sample
             auto span = [&](const RB& b, int& x0, int& x1, int& y0, int& y1){ x0 = cx(b.x1); x1 = cx(b.x2 - 1); y0 = cy(b.y1); y1 = cy(b.y2 - 1);
@@ -410,10 +423,19 @@ bool ldb_note_hier_stats(LdbFile* f, bool* geometry_flat){
                 }
                 S->rp[r].cov[l] = n ? (float)(acc / (double)n) : 0.f;
             }
-        }
+        });
     }
     lap("coverage");
     std::lock_guard<std::mutex> lk(g_hs_mu); g_hs[f->path] = S;
+    return true;
+}
+// The boxes of a layer as the loader counted them: in the flat design, and as a plan would handle
+// them (stored ones, and what the placements may promote).  false: file or layer not known.
+bool ldb_hier_stats_layer(const std::string& path, int l, int d, double& flat, double& handled){
+    std::shared_ptr<HierStats> S;
+    { std::lock_guard<std::mutex> lk(g_hs_mu); auto it = g_hs.find(path); if(it == g_hs.end()) return false; S = it->second; }
+    auto it = S->lidx.find({l,d}); if(it == S->lidx.end()) return false;
+    flat = S->flat[(size_t)it->second]; handled = S->stored[(size_t)it->second] + S->elems[(size_t)it->second];
     return true;
 }
 int ldb_hier_stats_decide(const std::string& path, int la, int da, int lb, int db, int op_class, double min_boxes, std::string& why){
@@ -447,6 +469,28 @@ int ldb_hier_stats_decide(const std::string& path, int la, int da, int lb, int d
             for(auto& kv : S->lidx){ if(kv.second == ps.first){ l = kv.first.first; d = kv.first.second; } if(kv.second == ps.second){ l2 = kv.first.first; d2 = kv.first.second; } }
             snprintf(b, sizeof b, "the top cell's own %d/%d boxes lie over %.0f of the %.0f boxes of %d/%d in the cells below (%.0f%%), its evaluation is the flat one: flat path",
                      l, d, v, below, l2, d2, below > 0 ? 100 * v / below : 100.0);
+            why = b; return 1;
+        }
+    }
+    // 3: a Boolean of layers that are hardly shared.  The caller holds both layers flat and compact
+    //    and wants the result flat, so the plan pays only when it handles far fewer boxes than the
+    //    banded flat operation.  It handles every stored box once, and for every placement the boxes
+    //    in conflict with foreign geometry: of a small cell (a standard cell) that is most of them,
+    //    of a large one its rim, hence at most 32 per placement here;
+    //    the elements of a regular array share their variants and count a tenth.  Counting a placement as one
+    //    box made li1 look shared seven times where the plan was no faster than flat.  Below about
+    //    three flat boxes per handled one the flat operations won on every layer pair measured
+    //    (docs/hierarchical/README.md).  One limit for all four operations: each path has a one-time
+    //    cost per layer (healing it / indexing and planning it), and a limit per operation made a
+    //    deck pay both.  HIERBOOL_FLAT_GAIN sets the limit, 0: never.  Under 500,000 boxes the flat
+    //    OR and XOR are one serial Boost sweep (design_impl.f90), slower than the plan.
+    if(op_class >= 0 && op_class <= 3){
+        const char* e = std::getenv("HIERBOOL_FLAT_GAIN");
+        const double gain = e ? std::atof(e) : 3.0;
+        auto at = [&](const std::vector<double>& v, int k){ return k < 0 ? 0.0 : v[(size_t)k]; };
+        const double visit = at(S->stored, A) + at(S->stored, B) + at(S->elems, A) + (B == A ? 0.0 : at(S->elems, B));
+        if(total >= 500000 && total < gain * visit){
+            snprintf(b, sizeof b, "%.0f flat operand boxes against %.0f stored or promoted ones, too little shared: flat path", total, visit);
             why = b; return 1;
         }
     }

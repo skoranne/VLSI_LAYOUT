@@ -61,8 +61,43 @@ cells below: the top's evaluation then needs the flat geometry anyway. Power str
 million via pads are the case (`met4 NOT met4` on a lake with a grid: 25 s hierarchical, under a
 second flat on the GPU).
 
-Both rules are decided from statistics taken when the loader reads the file (boxes per layer in
+MAGPARSER keeps layers flat, so it asks the engine for the flat boxes of a result
+(`ldb_hierop_mem`) and takes them from memory. For the selectors, predicates and dimensional checks
+the engine may then skip the plan: when the flat operands are at most 48,000,000 boxes and less than
+ten times the stored ones, one flat, tiled pass (`src/db/hier_flat.cpp`) costs less than finding out
+which polygon is complete in which cell. The region is the same. Plans, polygons and extracted
+layers are kept between operations (`HIERBOOL_PLAN_CACHE_MB`, `HIERBOOL_DAG_CACHE_MB`).
+
+Before any of these rules, an operation on layers as loaded that is large (200,000 flat boxes) and shares
+little runs on the kept merged layers (`src/db/flat_kernel.cpp`): below 8 flat boxes per box a plan would
+handle for Booleans, 20 for selectors and checks, always for SIZE (`HIERBOOL_KERNEL_GAIN`, 0: never). It
+takes AND, OR, NOT, XOR, SIZE, uniform GROW, DIM_WIDTH / SPACE / ENCLOSURE and every POLY_ selector, and leaves
+layers of more than 150 million flat boxes or half the free memory to what follows. Operands that are results of
+earlier operations, or layers of different files, are merged from their boxes and take the same path. The region is the same; the boxes it is cut into may
+differ. Figures: `PERF_PLAN.md`.
+
+A third rule sends a Boolean of hardly shared layers to the flat path: when the two layers have at
+least 500,000 flat boxes and fewer than 3 of them per box the plan would handle. MAGPARSER has loaded
+both layers flat and compact, and wants the result flat, so there the plan is extra work. The boxes
+handled are the stored ones, each cell once, plus for every placement the boxes of the cell, at most
+32 (the conflicts of a small cell reach all of it, those of a large one its rim); the elements of an
+array after the first count a tenth, they share their variants. `HIERBOOL_FLAT_GAIN=<x>` sets the
+limit (0: never). A deck of 14 Booleans on li1 / met1 / met2 / met3 / via with 24 threads on a shared
+host (single runs, same path within about 15%):
+
+(these figures are without the merged layers, `HIERBOOL_KERNEL_GAIN=0`)
+
+| design | flat boxes per handled box | plan always | flat always | with the rule |
+|---|---|---:|---:|---:|
+| MICROWATT | 1.1 to 1.2 | 38.6 s | 20.0 s | 20.0 s (flat) |
+| MICROWATT array 2 x 1 | 2.2 to 2.4 | 42.4 s | 35.2 s | 38.9 s (flat) |
+| MICROWATT array 2 x 2 | over 3 | 39.7 s | 74.1 s | 45.9 s (plan) |
+| 1500 x 1500 array of an 8-box cell, 4 Booleans | over 3 | 0.6 s | 8.6 s | 0.7 s (plan) |
+
+All rules are decided from statistics taken when the loader reads the file (boxes per layer in
 the tops and in the flat design, and the sampled share of each placement under the tops' boxes of
 each layer), so a declined operation does not open the file a second time; reading a
 35M-component lake takes about a minute. `LDB_HIER_STATS_VERBOSE=1` prints what the statistics
 cost (6 s on that lake).
+
+Slow operations that are left, and the plan for them: `PERF_PLAN.md`.

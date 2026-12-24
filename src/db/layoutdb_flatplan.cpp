@@ -25,6 +25,8 @@
 #include "ldb_guard.hpp"
 #include "flat_xform.hpp"
 #include "compact_boxes.hpp"
+#include "cell_split.hpp"
+#include "region_split.hpp"
 #include <atomic>
 #include <memory>
 #include <cstdlib>
@@ -82,18 +84,99 @@ struct Task {
 
 } // namespace
 
+std::shared_ptr<CellSplit> ldb_split_cells(LdbFile* f) {
+    std::vector<LdbCell*> v; for (auto& c : f->cells) v.push_back(&c);
+    return ldb_split_cells(v);
+}
+std::shared_ptr<CellSplit> ldb_split_cells(const std::vector<LdbCell*>& cells) {
+    using hb::flat::B32;
+    // boxes of one piece of a cell on one layer; first: when its first box with an area came
+    struct Group { int l, d; int first; uint64_t thin; std::vector<B32> v; int32_t k; uint64_t to; };
+    struct Piece { size_t cell; const LdbBoxElem *b, *e; const uint8_t *p, *q; std::vector<Group> g; CellSplit::Hull h; };
+    std::vector<Piece> ps; const size_t K = 1u << 16;
+    for (size_t i = 0; i < cells.size(); ++i) {
+        const LdbCell& c = *cells[i]; const uint8_t* p = c.boxes_compact.data();
+        if (!c.boxes.empty()) for (size_t k = 0; k < c.boxes.size(); k += K) ps.push_back({ i, c.boxes.data() + k, c.boxes.data() + std::min(c.boxes.size(), k + K), nullptr, nullptr, {}, {} });
+        else if (!c.boxes_compact.empty()) {
+            std::vector<uint64_t> at{ 0 }; if (c.compact_chunk_bytes == c.boxes_compact.size() && !c.compact_chunk.empty()) at = c.compact_chunk;
+            for (size_t k = 0; k < at.size(); ++k) ps.push_back({ i, nullptr, nullptr, p + at[k], p + (k + 1 < at.size() ? at[k + 1] : c.boxes_compact.size()), {}, {} });
+        } else if (c.boxes_on_disk) ps.push_back({ i, nullptr, nullptr, nullptr, nullptr, {}, {} });
+    }
+    std::atomic<bool> wide(false);
+    hb::detail::par_for(ps.size(), true, 1, [&](size_t j) {
+        Piece& q = ps[j]; size_t at = 0; int seq = 0;
+        auto fits = [](int64_t v) { return v >= INT32_MIN && v <= INT32_MAX; };
+        auto add = [&](const LdbBoxElem& b) {
+            CellSplit::Hull& h = q.h;
+            if (!h.any) { h.x1 = b.x1; h.y1 = b.y1; h.x2 = b.x2; h.y2 = b.y2; h.any = true; }
+            else { h.x1 = std::min(h.x1, b.x1); h.y1 = std::min(h.y1, b.y1); h.x2 = std::max(h.x2, b.x2); h.y2 = std::max(h.y2, b.y2); }
+            if (at >= q.g.size() || q.g[at].l != b.layer || q.g[at].d != b.datatype) {
+                for (at = 0; at < q.g.size() && (q.g[at].l != b.layer || q.g[at].d != b.datatype); ++at) {}
+                if (at == q.g.size()) q.g.push_back({ b.layer, b.datatype, -1, 0, {}, 0, 0 });
+            }
+            Group& g = q.g[at];
+            if (b.x1 == b.x2 || b.y1 == b.y2) { ++g.thin; return; }
+            if (!fits(b.x1) || !fits(b.y1) || !fits(b.x2) || !fits(b.y2)) { wide = true; return; }
+            if (g.first < 0) g.first = seq++;
+            g.v.push_back(B32{ (int32_t)b.x1, (int32_t)b.y1, (int32_t)b.x2, (int32_t)b.y2 });
+        };
+        if (q.b) for (const LdbBoxElem* b = q.b; b < q.e; ++b) add(*b);
+        else if (q.p) compact::for_boxes(q.p, q.q, [](size_t) {}, add);
+        else for (auto& b : ldb_load_boxes_on_demand(*cells[q.cell])) add(b);
+        std::sort(q.g.begin(), q.g.end(), [](const Group& x, const Group& y) { return x.first < y.first; });
+    });
+    if (wide) return nullptr;
+    auto S = std::make_shared<CellSplit>();
+    S->own.resize(cells.size()); S->thin.resize(cells.size()); S->hull.resize(cells.size());
+    std::vector<uint64_t> n; std::vector<Group*> gs;
+    for (auto& q : ps) {
+        CellSplit::Hull& h = S->hull[q.cell];
+        if (!h.any) h = q.h;
+        else if (q.h.any) { h.x1 = std::min(h.x1, q.h.x1); h.y1 = std::min(h.y1, q.h.y1); h.x2 = std::max(h.x2, q.h.x2); h.y2 = std::max(h.y2, q.h.y2); }
+        for (Group& g : q.g) {
+            int k = S->find(g.l, g.d); if (k < 0) { k = (int)S->layer.size(); S->layer.push_back({ g.l, g.d }); n.push_back(0); }
+            if (g.thin) { auto& t = S->thin[q.cell]; size_t i = 0; while (i < t.size() && t[i].first != k) ++i; if (i == t.size()) t.push_back({ k, 0 }); t[i].second += g.thin; }
+            if (g.v.empty()) continue;
+            auto& o = S->own[q.cell]; size_t i = 0; while (i < o.size() && o[i].k != k) ++i;
+            g.k = k; g.to = n[(size_t)k]; n[(size_t)k] += g.v.size();
+            if (i == o.size()) o.push_back({ k, g.to, g.to });
+            o[i].e = n[(size_t)k]; gs.push_back(&g);
+        }
+    }
+    std::vector<hb::flat::Boxes> box(n.size());
+    for (size_t k = 0; k < n.size(); ++k) box[k].resize(n[k]);
+    hb::detail::par_for(gs.size(), true, 1, [&](size_t i) { Group& g = *gs[i]; std::memcpy(box[(size_t)g.k].data() + g.to, g.v.data(), g.v.size() * sizeof(B32)); std::vector<B32>().swap(g.v); });
+    for (auto& b : box) S->box.push_back(std::make_shared<const hb::flat::Boxes>(std::move(b)));
+    return S;
+}
+
 struct ldb_flat_plan {
     std::vector<PCell> cells;
     std::vector<PInst> insts;
     std::vector<PArr> arrs;
-    // own boxes of all cells, per slot (4 int32 per box, local coordinates); a slot's vector is
-    // released once its layer has been filled
-    std::vector<std::vector<int32_t>> sboxes;
+    // own boxes of all cells, per slot (local coordinates; a layer of the CellSplit): let go once
+    // the layer has been filled
+    std::vector<std::shared_ptr<const hb::flat::Boxes>> sboxes;
     std::vector<uint8_t> filled;
     std::vector<int32_t> topo;                         // children before parents
     std::vector<int32_t> tops;
     std::vector<std::pair<int, int>> slots;            // (layer, datatype), first-appearance order
     std::vector<uint64_t> totals;                      // flattened boxes per slot
+    std::vector<std::vector<std::pair<int32_t, uint64_t>>> kids;   // of a cell: (child, elements placed)
+
+    void sum_kids() {
+        kids.resize(cells.size());
+        std::vector<uint64_t> n(cells.size(), 0); std::vector<int32_t> met;
+        for (size_t c = 0; c < cells.size(); ++c) {
+            met.clear();
+            for (uint64_t k = cells[c].inst_begin; k < cells[c].inst_end; ++k) {
+                const PInst& in = insts[k]; uint64_t& x = n[(size_t)in.child]; const uint64_t m = mult(in);
+                if (!x) met.push_back(in.child);
+                if (!m || __builtin_add_overflow(x, m, &x)) throw Unsupported("flattened box count overflows 64 bits");
+            }
+            for (int32_t ch : met) { kids[c].push_back({ ch, n[(size_t)ch] }); n[(size_t)ch] = 0; }
+        }
+    }
 
     int64_t cols(const PInst& in) const { return in.arr < 0 ? 1 : arrs[(size_t)in.arr].cols; }
     int64_t rows(const PInst& in) const { return in.arr < 0 ? 1 : arrs[(size_t)in.arr].rows; }
@@ -114,10 +197,9 @@ struct ldb_flat_plan {
         for (int32_t ci : topo) {
             const PCell& c = cells[(size_t)ci];
             uint64_t n = c.own_count(slot);
-            for (uint64_t k = c.inst_begin; k < c.inst_end; ++k) {
-                const PInst& in = insts[k];
+            for (auto& k : kids[(size_t)ci]) {
                 uint64_t p = 0;
-                if (__builtin_mul_overflow(mult(in), cnt[(size_t)in.child], &p) || __builtin_add_overflow(n, p, &n))
+                if (__builtin_mul_overflow(k.second, cnt[(size_t)k.first], &p) || __builtin_add_overflow(n, p, &n))
                     throw Unsupported("flattened box count overflows 64 bits");
             }
             cnt[(size_t)ci] = n;
@@ -140,17 +222,38 @@ bool ortho_of(const LdbTransform& tr, int8_t m[4]) {
     return true;
 }
 
+// The cells of a file and of the libraries it takes missing ones from, one after the other.
+struct CellList {
+    std::vector<LdbCell*> v; std::vector<std::pair<const LdbFile*, size_t>> at;
+    explicit CellList(LdbFile* f) {
+        std::vector<LdbFile*> fs{ f }; for (LdbFile* l : f->external_libs) if (l && std::find(fs.begin(), fs.end(), l) == fs.end()) fs.push_back(l);
+        for (LdbFile* x : fs) { at.push_back({ x, v.size() }); for (auto& c : x->cells) v.push_back(&c); }
+    }
+    size_t index(const LdbCell* c) const {
+        for (auto& a : at) if (!a.first->cells.empty() && c >= a.first->cells.data() && c < a.first->cells.data() + a.first->cells.size()) return a.second + (size_t)(c - a.first->cells.data());
+        throw Unsupported("cell outside the file and its libraries");
+    }
+};
+// Neighbouring placements mostly name the same cell and have the same orientation.
+struct Resolver {
+    LdbFile* f; const std::string* name = nullptr; LdbCell* cell = nullptr;
+    LdbTransform t; int8_t m[4] = { 0, 0, 0, 0 }; bool known = false, ok = false;
+    LdbCell* find(const std::string& n) { if (!name || *name != n) { cell = ldb_find_cell_with_libs(f, n); name = &n; } return cell; }
+    bool ortho(const LdbTransform& tr, int8_t o[4]) {
+        if (!known || tr.angle_deg != t.angle_deg || tr.mirror_x != t.mirror_x || tr.mag != t.mag) { ok = ortho_of(tr, m); t = tr; known = true; }
+        std::memcpy(o, m, 4); return ok;
+    }
+};
+
 // Non-destructive check of everything the build can reject, so that the build may then take
 // the cells apart as it goes (consume). Resolves every placement once (`kids`, in instance
 // order, nullptr for a missing cell) for the build to reuse.
 struct Validator {
-    LdbFile* f;
+    LdbFile* f; const CellSplit* S; const CellList* L;
     std::unordered_map<const LdbCell*, uint8_t> st;          // 1 on the DFS path, 2 done
     std::unordered_map<const LdbCell*, uint64_t> bound;      // flattened boxes, upper bound
     std::unordered_map<const LdbCell*, std::vector<LdbCell*>> kids;
     bool can_consume = true;
-
-    static bool fits(int64_t v) { return v >= INT32_MIN && v <= INT32_MAX; }
 
     uint64_t visit(LdbCell* cp, size_t depth) {
         auto it = st.find(cp);
@@ -160,23 +263,16 @@ struct Validator {
         }
         ldb_limits::check_depth(depth, "flatten", cp->name);
         st[cp] = 1;
-        uint64_t n = 0;
-        if (!cp->boxes.empty()) n = cp->boxes.size();
-        else if (!cp->boxes_compact.empty()) {
-            const uint8_t* q = cp->boxes_compact.data();
-            n = compact::dec_uvar(q, q + cp->boxes_compact.size());
-        } else if (cp->boxes_on_disk) can_consume = false;                  // count unknown here
-        if (n && (!cp->cell_ext.valid || !fits(cp->cell_ext.xmin) || !fits(cp->cell_ext.ymin) ||
-                  !fits(cp->cell_ext.xmax) || !fits(cp->cell_ext.ymax)))
-            can_consume = false;                                             // the build decides
+        uint64_t n = S->boxes(L->index(cp));
         std::vector<LdbCell*> ks;
         ks.reserve(cp->instances.size());
+        Resolver R{ f };
         for (const auto& in : cp->instances) {
-            LdbCell* ch = ldb_find_cell_with_libs(f, in.ref_name);
+            LdbCell* ch = R.find(in.ref_name);
             ks.push_back(ch);
             if (!ch) continue;
             int8_t m[4];
-            if (!ortho_of(in.tr, m)) throw Unsupported("non-orthogonal placement of '" + in.ref_name + "' in '" + cp->name + "'");
+            if (!R.ortho(in.tr, m)) throw Unsupported("non-orthogonal placement of '" + in.ref_name + "' in '" + cp->name + "'");
             const uint64_t cb = visit(ch, depth + 1);
             const uint64_t mult = (uint64_t)std::max<int64_t>(1, in.tr.cols) * (uint64_t)std::max<int64_t>(1, in.tr.rows);
             uint64_t p = 0;
@@ -194,29 +290,16 @@ struct Builder {
     ldb_flat_plan* P;
     std::unordered_map<const LdbCell*, int32_t> id;
     std::vector<uint8_t> state;                        // 1 on the DFS path, 2 done
-    std::unordered_map<uint64_t, int32_t> slot_of;
-    Validator* V = nullptr;     // placements already resolved
-    bool consume = false;       // free each cell's boxes and placements once copied
+    std::vector<int32_t> slot_of;
+    const Validator* V;         // placements already resolved
+    bool consume = false;       // free each cell's placements once copied
 
-    int last_layer = 0, last_dt = 0; int32_t last_slot = -1;
-    int32_t slot(int layer, int dt) {
-        if (last_slot >= 0 && layer == last_layer && dt == last_dt) return last_slot;
-        last_layer = layer; last_dt = dt;
-        last_slot = slot_lookup(layer, dt);
-        return last_slot;
-    }
-    int32_t slot_lookup(int layer, int dt) {
-        const uint64_t k = ((uint64_t)(uint32_t)layer << 32) | (uint32_t)dt;
-        auto it = slot_of.find(k);
-        if (it != slot_of.end()) return it->second;
-        const int32_t s = (int32_t)P->slots.size();
-        P->slots.push_back({ layer, dt });
-        P->sboxes.emplace_back();
-        slot_of.emplace(k, s);
+    int32_t slot(int32_t k) {                          // of a layer of the split
+        if (slot_of.empty()) slot_of.assign(V->S->layer.size(), -1);
+        int32_t& s = slot_of[(size_t)k];
+        if (s < 0) { s = (int32_t)P->slots.size(); P->slots.push_back(V->S->layer[(size_t)k]); P->sboxes.push_back(V->S->box[(size_t)k]); }
         return s;
     }
-
-    static bool fits(int64_t v) { return v >= INT32_MIN && v <= INT32_MAX; }
 
     // Depth-first in the order of ldb_iterate_boxes_hier: own boxes, then placements in order.
     // A cell met again adds no new layer, so it is not walked twice (O(cells + placements)).
@@ -231,59 +314,23 @@ struct Builder {
         id.emplace(cp, ci);
         P->cells.emplace_back();
         state.push_back(1);
-        {   // own boxes: non-degenerate ones, grouped by slot (stable), slots in first-appearance order
-            std::vector<LdbBoxElem> scratch;
-            const std::vector<LdbBoxElem>* bs = &cp->boxes;
-            if (cp->boxes.empty() && (!cp->boxes_compact.empty() || cp->boxes_on_disk)) {
-                scratch = ldb_load_boxes_on_demand(*cp); bs = &scratch;
-            }
-            std::vector<int32_t> bslot; bslot.reserve(bs->size());
-            std::vector<std::pair<int32_t, uint64_t>> cnt;   // (slot, count) in first-appearance order
-            size_t cj = 0;                                    // entry of the previous box
-            for (const auto& b : *bs) {
-                if (b.x1 == b.x2 || b.y1 == b.y2) { bslot.push_back(-1); continue; }
-                if (!fits(b.x1) || !fits(b.y1) || !fits(b.x2) || !fits(b.y2))
-                    throw Unsupported("cell '" + cp->name + "' has a box coordinate outside 32 bits");
-                const int32_t s = slot(b.layer, b.datatype);
-                bslot.push_back(s);
-                if (cj < cnt.size() && cnt[cj].first == s) { ++cnt[cj].second; continue; }
-                cj = 0;
-                while (cj < cnt.size() && cnt[cj].first != s) ++cj;
-                if (cj == cnt.size()) cnt.push_back({ s, 0 });
-                ++cnt[cj].second;
-            }
-            std::sort(cnt.begin(), cnt.end());
-            std::vector<SlotRange> own; own.reserve(cnt.size());
-            for (auto& sc : cnt) {
-                std::vector<int32_t>& sb = P->sboxes[(size_t)sc.first];
-                const uint64_t b0 = sb.size() / 4;
-                own.push_back({ sc.first, b0, b0 + sc.second });
-                sb.resize((size_t)(b0 + sc.second) * 4);
-            }
-            std::vector<uint64_t> fill(own.size());
-            for (size_t j = 0; j < own.size(); ++j) fill[j] = own[j].begin;
-            size_t j = 0;
-            for (size_t i = 0; i < bs->size(); ++i) {
-                const int32_t s = bslot[i];
-                if (s < 0) continue;
-                if (own[j].slot != s) { j = 0; while (own[j].slot != s) ++j; }
-                int32_t* q = &P->sboxes[(size_t)s][(size_t)fill[j]++ * 4];
-                const auto& b = (*bs)[i];
-                q[0] = (int32_t)b.x1; q[1] = (int32_t)b.y1; q[2] = (int32_t)b.x2; q[3] = (int32_t)b.y2;
-            }
+        {   // own boxes: non-degenerate ones; slots in the order of their first box
+            std::vector<SlotRange> own;
+            for (auto& o : V->S->own[V->L->index(cp)]) own.push_back({ slot(o.k), o.b, o.e });
+            std::sort(own.begin(), own.end(), [](const SlotRange& x, const SlotRange& y) { return x.slot < y.slot; });
             P->cells[(size_t)ci].own = std::move(own);
         }
         // placements: resolve and check them all before recursing (insts stay contiguous per cell)
         std::vector<std::pair<LdbCell*, PInst>> pl;
         pl.reserve(cp->instances.size());
-        const std::vector<LdbCell*>* ks = nullptr;
-        if (V) { auto kt = V->kids.find(cp); if (kt != V->kids.end()) ks = &kt->second; }
+        const std::vector<LdbCell*>& ks = V->kids.at(cp);
+        Resolver R{ f };
         for (size_t k = 0; k < cp->instances.size(); ++k) {
             const LdbInstance& in = cp->instances[k];
-            LdbCell* ch = ks ? (*ks)[k] : ldb_find_cell_with_libs(f, in.ref_name);
+            LdbCell* ch = ks[k];
             if (!ch) continue;                                        // missing cell: skipped
             int8_t om[4];
-            if (!ortho_of(in.tr, om))
+            if (!R.ortho(in.tr, om))
                 throw Unsupported("non-orthogonal placement of '" + in.ref_name + "' in '" + cp->name + "'");
             PInst p{};
             p.child = -1; p.arr = -1;
@@ -296,11 +343,7 @@ struct Builder {
             }
             pl.push_back({ ch, p });
         }
-        if (consume) {                     // everything of this cell is in the plan now
-            std::vector<LdbBoxElem>().swap(cp->boxes);
-            std::vector<uint8_t>().swap(cp->boxes_compact);
-            std::vector<LdbInstance>().swap(cp->instances);
-        }
+        if (consume) std::vector<LdbInstance>().swap(cp->instances);      // everything of this cell is in the plan now
         for (auto& e : pl) e.second.child = visit(e.first, depth + 1);
         PCell& c = P->cells[(size_t)ci];
         c.inst_begin = P->insts.size();
@@ -395,10 +438,10 @@ struct Sink {
     void own(int32_t ci, const Map& m) {
         const SlotRange* r = P->cells[(size_t)ci].own_range(slot);
         if (!r) return;
-        const int32_t* q = P->sboxes[(size_t)slot].data() + r->begin * 4;
-        const int32_t* qe = P->sboxes[(size_t)slot].data() + r->end * 4;
-        for (; q < qe; q += 4) {
-            const int64_t x1 = q[0], y1 = q[1], x2 = q[2], y2 = q[3];
+        const hb::flat::B32* q = P->sboxes[(size_t)slot]->data() + r->begin;
+        const hb::flat::B32* qe = P->sboxes[(size_t)slot]->data() + r->end;
+        for (; q < qe; ++q) {
+            const int64_t x1 = q->x1, y1 = q->y1, x2 = q->x2, y2 = q->y2;
             const int64_t ax = m.a * x1 + m.b * y1, ay = m.c * x1 + m.d * y1;
             const int64_t bx = m.a * x2 + m.b * y2, by = m.c * x2 + m.d * y2;
             const int64_t X1 = m.tx + std::min(ax, bx), Y1 = m.ty + std::min(ay, by);
@@ -445,20 +488,24 @@ extern "C" ldb_flat_plan_t* ldb_flat_plan_create(ldb_file_t* fh, const char* top
     std::unique_ptr<ldb_flat_plan> P(new ldb_flat_plan());
     try {
         const std::vector<LdbCell*> tops = plan_tops(f, top_cell);
-        if (!(top_cell && top_cell[0])) { bool gf = true; if (!ldb_note_hier_stats(f, &gf)) gf = ldb_geometry_is_flat(f); ldb_note_geometry_flat(f->path, gf); }
-        Validator V{ f, {}, {}, {} };
+        const CellList L(f);
+        std::shared_ptr<CellSplit> S = ldb_split_cells(L.v);
+        if (!S) throw Unsupported("a box coordinate does not fit 32 bits");
+        if (!(top_cell && top_cell[0])) { bool gf = true; if (!ldb_note_hier_stats(f, &gf, S.get())) gf = ldb_geometry_is_flat(f); ldb_note_geometry_flat(f->path, gf); }
+        Validator V{ f, S.get(), &L, {}, {}, {} };
         for (LdbCell* t : tops) V.visit(t, 0);
-        Builder B{ f, P.get(), {}, {}, {} };
-        B.V = &V;
+        Builder B{ f, P.get(), {}, {}, {}, &V };
         // taking the cells apart is safe only when no build step can fail any more, and when
         // no external library resolves a name by whether the local cell is empty
         B.consume = consume && V.can_consume && f->external_libs.empty();
-        if (B.consume && consumed) *consumed = 1;
-        for (LdbCell* t : tops) P->tops.push_back(B.visit(t, 0));
-        if (B.consume) {
-            for (auto& c : f->cells) { std::vector<LdbBoxElem>().swap(c.boxes); std::vector<uint8_t>().swap(c.boxes_compact); }
+        if (B.consume) {                                  // the boxes are in the split
+            if (consumed) *consumed = 1;
             f->cells_consumed = true;
+            for (auto& c : f->cells) { std::vector<LdbBoxElem>().swap(c.boxes); std::vector<uint8_t>().swap(c.boxes_compact); }
         }
+        for (LdbCell* t : tops) P->tops.push_back(B.visit(t, 0));
+        if (!consume && f->external_libs.empty()) f->split = S;
+        P->sum_kids();
         P->totals.resize(P->slots.size());
         for (size_t s = 0; s < P->slots.size(); ++s) {
             const std::vector<uint64_t> cnt = P->counts((int32_t)s);
@@ -471,7 +518,6 @@ extern "C" ldb_flat_plan_t* ldb_flat_plan_create(ldb_file_t* fh, const char* top
         ldb_set_last_error((std::string("ldb_flat_plan_create: ") + e.what()).c_str());
         return nullptr;
     }
-    for (auto& sb : P->sboxes) sb.shrink_to_fit();
     P->insts.shrink_to_fit();
     P->filled.assign(P->slots.size(), 0);
     return P.release();
@@ -533,7 +579,7 @@ extern "C" int ldb_flat_plan_fill_i32(ldb_flat_plan_t* p, int i, int32_t* dst, i
         for (auto& t : th) t.join();
     }
     p->filled[(size_t)i] = 1;
-    std::vector<int32_t>().swap(p->sboxes[(size_t)slot]);   // this layer's own boxes are done
+    p->sboxes[(size_t)slot].reset();                        // this layer's own boxes are done
     if (mismatch) { ldb_set_last_error("ldb_flat_plan_fill_i32: internal count mismatch"); return -1; }
     Part all;
     for (auto& pt : parts) {
