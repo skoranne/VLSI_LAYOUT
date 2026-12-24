@@ -6,6 +6,7 @@
 #include "hier_topo.hpp"
 #include "hier_prune.hpp"
 #include "hier_flat.hpp"
+#include "flat_kernel.hpp"
 #include "region_split.hpp"
 #include <atomic>
 #include <memory>
@@ -20,6 +21,7 @@
 #include <cstring>
 #include <map>
 #include <mutex>
+#include <future>
 #include <set>
 #include <string>
 #include <tuple>
@@ -757,7 +759,9 @@ static struct timespec file_time(const struct stat& st){
     return st.st_mtim;
 #endif
 }
+static void prefetch_wait(); static void prefetch_start(LdbFile* f);
 static ldb_file_t* hier_file_open(const char* in, const ldb_open_opts_t* o, char* eb, size_t n){
+    prefetch_wait();
     const char* e=getenv("HIERBOOL_FILE_CACHE");
     struct stat st;
     if((e && *e=='0') || (o->flags & LDB_OPEN_LOW_MEMORY) || !in || stat(in,&st)!=0) return ldb_open_opts(in,o,eb,n);
@@ -765,15 +769,7 @@ static ldb_file_t* hier_file_open(const char* in, const ldb_open_opts_t* o, char
     std::lock_guard<std::mutex> lk(g_hfc.mu);
     if(g_hfc.busy) return ldb_open_opts(in,o,eb,n);        // in use by another call: a private handle
     if(g_hfc.fh && g_hfc.path==in && g_hfc.flags==o->flags && g_hfc.size==(long long)st.st_size &&
-       g_hfc.mtime==st_msec && g_hfc.mnsec==st_mnsec && g_hfc.ino==(long long)st.st_ino){
-        // a model taken over from the loader has its cells encoded: decode them once, at the first
-        // operation that uses it, not at every extraction of a layer
-        if(g_hfc.encoded){
-            auto& C=((LdbFile*)g_hfc.fh)->cells;
-            hb::detail::par_for(C.size(),true,1,[&](size_t i){ LdbCell& c=C[i];
-                if(c.boxes.empty() && !c.boxes_compact.empty()){ c.boxes=ldb_load_boxes_on_demand(c); std::vector<uint8_t>().swap(c.boxes_compact); } });
-            g_hfc.encoded=false;
-        }
+       g_hfc.mtime==(long long)file_time(st).tv_sec && g_hfc.mnsec==(long long)file_time(st).tv_nsec && g_hfc.ino==(long long)st.st_ino){
         g_hfc.busy=true; return g_hfc.fh;
     }
     dag_cache_clear();
@@ -805,6 +801,7 @@ extern "C" int ldb_hier_adopt_ok(ldb_file_t* fh){ LDB_API_TRY
 // Takes fh over (the caller must not use or close it any more); closes it when it cannot be kept.
 extern "C" void ldb_hier_adopt(ldb_file_t* fh){
     if(!fh) return;
+    prefetch_wait();
     auto* f=(LdbFile*)fh; struct stat st;
     std::unique_lock<std::mutex> lk(g_hfc.mu);
     if(g_hfc.busy || f->cells_consumed || stat(f->path.c_str(),&st)!=0){ lk.unlock(); ldb_close(fh); return; }
@@ -812,6 +809,7 @@ extern "C" void ldb_hier_adopt(ldb_file_t* fh){
     if(g_hfc.fh) ldb_close(g_hfc.fh);
     g_hfc.path=f->path; g_hfc.flags=hier_open_flags(f->path.c_str()); g_hfc.size=(long long)st.st_size; g_hfc.mtime=(long long)file_time(st).tv_sec;
     g_hfc.mnsec=(long long)file_time(st).tv_nsec; g_hfc.ino=(long long)st.st_ino; g_hfc.fh=fh; g_hfc.encoded=true;
+    lk.unlock(); prefetch_start(f);
 }
 static void hier_file_close(ldb_file_t* fh){
     { std::lock_guard<std::mutex> lk(g_hfc.mu); if(fh && fh==g_hfc.fh){ g_hfc.busy=false; return; } }
@@ -824,10 +822,30 @@ struct DagEnt { int la, da, lb, db; std::shared_ptr<hb::Dag> g; size_t bytes; bo
 static std::mutex g_dag_mu;
 static std::vector<DagEnt> g_dags;
 static std::map<std::pair<int,int>,uint64_t> g_layer_ids;      // of the cached file
+// its layers in merged flat form (flat_kernel.hpp), most recently used last
+struct FlatEnt { int l, d; std::shared_ptr<hb::flat::FlatMerged> m; };
+static std::vector<FlatEnt> g_flats;
+// The placements of the kept file, and its boxes by layer: one pass over the file for all layers.
+struct FileParts {
+    struct Part { int cell; hb::flat::Boxes v; };
+    std::map<std::pair<int,int>,std::vector<Part>> layer;       // parts in the order of the cells
+    std::vector<std::vector<hb::Place>> pl; std::vector<int> roots;
+    std::vector<int> bad;                                        // children of placements that are not orthogonal
+    bool ok=false;                                               // false: undefined cells, wide coordinates
+};
+static std::shared_ptr<FileParts> g_parts;
 static void dag_cache_clear(){
     std::lock_guard<std::mutex> lk(g_dag_mu);
     hb::plan_cache_drop(0);
-    g_dags.clear(); g_layer_ids.clear();
+    g_dags.clear(); g_layer_ids.clear(); g_flats.clear(); g_parts.reset();
+}
+// A model taken over from the loader has its cells encoded: decoded once, when the first operation
+// needs a Dag, not at every extraction of a layer.  The caller has the file open (busy).
+static void hier_file_decode(ldb_file_t* fh){
+    { std::lock_guard<std::mutex> lk(g_hfc.mu); if(fh!=g_hfc.fh || !g_hfc.encoded) return; g_hfc.encoded=false; }
+    auto& C=((LdbFile*)fh)->cells;
+    hb::detail::par_for(C.size(),true,1,[&](size_t i){ LdbCell& c=C[i];
+        if(c.boxes.empty() && !c.boxes_compact.empty()){ c.boxes=ldb_load_boxes_on_demand(c); std::vector<uint8_t>().swap(c.boxes_compact); } });
 }
 constexpr int kNoLayer = INT32_MIN;      // operand b of a one-layer operation
 static std::shared_ptr<hb::Dag> dag_open(ldb_file_t* fh,int la,int da,int lb,int db, std::string& err){
@@ -840,6 +858,7 @@ static std::shared_ptr<hb::Dag> dag_open(ldb_file_t* fh,int la,int da,int lb,int
             return g_dags.back().g;
         }
     }
+    hier_file_decode(fh);
     auto g=std::make_shared<hb::Dag>();
     err=build_dag((LdbFile*)fh,la,da,lb,db,*g);
     if(!err.empty() || !keep) return g;
@@ -871,6 +890,7 @@ static long dag_selfcheck(const hb::Dag& g){
 // nine tenths of a Boolean on a large design (array detection sorts the boxes of every cell).
 // ---------------------------------------------------------------------------------------------
 struct ldb_hier_result {
+    hb::flat::Boxes flat; bool is_flat=false;     // the flat boxes themselves (flat_kernel_op), no cells
     struct C { std::vector<hb::Box> box; std::vector<hb::TopoInst> inst; int64_t n=-1; bool has=false; hb::Box bb; };
     std::vector<C> cells; std::vector<int> roots; int64_t n=0;
     // flat box count and hull of cell c, children first
@@ -1298,6 +1318,176 @@ extern "C" int ldb_hierop_file2(const char* in, const char* outp, const char* op
     return ldb_hierop_file(in,outp,op_s,la,da,lb,db,outl,outd,lo,errbuf,errbuf_sz);
  LDB_API_CATCH_EB(-1, errbuf, errbuf_sz) }
 
+bool ldb_hier_stats_layer(const std::string& path, int l, int d, double& flat, double& handled);    // layoutdb_hier.cpp
+namespace {
+double env_num(const char* name, double def){ const char* e=getenv(name); return e? atof(e) : def; }
+std::shared_ptr<FileParts> file_parts(LdbFile* f){
+    { std::lock_guard<std::mutex> lk(g_dag_mu); if(g_parts) return g_parts; }
+    auto P=std::make_shared<FileParts>(); const size_t nc=f->cells.size();
+    std::atomic<bool> bad(false);
+    static const bool verbose=getenv("HIERBOOL_KERNEL_VERBOSE")!=nullptr;
+    auto t0=std::chrono::steady_clock::now(); auto lap=[&](const char* w){ const auto t=std::chrono::steady_clock::now(); if(verbose) fprintf(stderr,"[flatkernel]   %-9s %.3f s\n",w,std::chrono::duration<double>(t-t0).count()); t0=t; };
+    {   // boxes: pieces of a cell in threads; the layers of a piece are few
+        struct Piece { size_t cell; const LdbBoxElem *b,*e; std::vector<std::pair<std::pair<int,int>,std::vector<hb::flat::B32>>> l; };
+        std::vector<std::vector<LdbBoxElem>> dec(nc);
+        hb::detail::par_for(nc,true,1,[&](size_t i){ LdbCell& c=f->cells[i]; if(c.boxes.empty() && (!c.boxes_compact.empty() || c.boxes_on_disk)) dec[i]=ldb_load_boxes_on_demand(c); });
+        lap("decode");
+        std::vector<Piece> ps; const size_t K=1u<<16;
+        for(size_t i=0;i<nc;++i){ const auto& v= f->cells[i].boxes.empty()? dec[i] : f->cells[i].boxes;
+            for(size_t k=0;k<v.size();k+=K){ Piece q; q.cell=i; q.b=v.data()+k; q.e=v.data()+std::min(v.size(),k+K); ps.push_back(std::move(q)); } }
+        hb::detail::par_for(ps.size(),true,1,[&](size_t k){
+            Piece& q=ps[k]; size_t at=0;
+            for(const LdbBoxElem* b=q.b;b<q.e;++b){
+                if(b->x1<INT32_MIN || b->y1<INT32_MIN || b->x2>INT32_MAX || b->y2>INT32_MAX) bad=true;
+                const std::pair<int,int> ld(b->layer,b->datatype);
+                if(at>=q.l.size() || q.l[at].first!=ld){ for(at=0;at<q.l.size() && q.l[at].first!=ld;++at){} if(at==q.l.size()) q.l.push_back({ld,{}}); }
+                q.l[at].second.push_back(hb::flat::B32{(int32_t)b->x1,(int32_t)b->y1,(int32_t)b->x2,(int32_t)b->y2});
+            }
+        });
+        for(auto& q:ps) for(auto& x:q.l){ FileParts::Part t; t.cell=(int)q.cell; t.v.assign(x.second.begin(),x.second.end()); std::vector<hb::flat::B32>().swap(x.second); P->layer[x.first].push_back(std::move(t)); }
+    }
+    lap("split");
+    // placements, as build_dag reads them
+    std::unordered_map<std::string,int> id; id.reserve(2*nc); for(size_t i=0;i<nc;++i) id[f->cells[i].name]=(int)i;
+    P->pl.resize(nc); std::vector<char> ref(nc,0); std::vector<std::vector<int>> odd(nc); std::mutex mu;
+    hb::detail::par_for(nc,true,1,[&](size_t i){
+        const LdbCell& c=f->cells[i]; auto& v=P->pl[i]; v.resize(c.instances.size()); std::atomic<bool> undef(false);
+        auto some=[&](size_t k,size_t e){
+            const std::string* last=nullptr; int last_id=-1; std::vector<int> o;
+            for(;k<e;++k){
+                const auto& in=c.instances[k];
+                if(!last || *last!=in.ref_name){ auto it=id.find(in.ref_name); last=&in.ref_name; last_id= it==id.end()? -1 : it->second; if(last_id<0) undef=true; }
+                bool ok=false; hb::Place& p=v[k]; p.child=last_id;
+                p.t=hb::Xf::from_ldb(in.tr.angle_deg,in.tr.mirror_x,in.tr.mag,in.tr.ox,in.tr.oy,ok);
+                p.cols=std::max<int64_t>(1,in.tr.cols); p.rows=std::max<int64_t>(1,in.tr.rows);
+                p.ux=in.tr.dx; p.uy=in.tr.dy; p.vx=in.tr.row_dx; p.vy=in.tr.row_dy;
+                if(!ok) o.push_back(last_id);
+            }
+            if(!o.empty()){ std::lock_guard<std::mutex> lk(mu); odd[i].insert(odd[i].end(),o.begin(),o.end()); }
+        };
+        some(0,v.size());
+        if(undef) bad=true;
+    });
+    if(!bad) for(auto& v:P->pl) for(auto& p:v) ref[(size_t)p.child]=1;
+    for(size_t i=0;i<nc;++i) if(!ref[i]) P->roots.push_back((int)i);
+    // the file's own tops when it declares them (S_TOP_CELL): a data lake also holds unplaced
+    // library views (<macro>$LEF), which are roots of the cell graph but not of the design
+    { std::vector<int> r;
+      for(auto& t: ldb_default_tops(f)){ auto it=id.find(t); if(it!=id.end()) r.push_back(it->second); }
+      if(!r.empty()) P->roots = r; }
+    for(size_t i=0;i<nc;++i) P->bad.insert(P->bad.end(),odd[i].begin(),odd[i].end());
+    if(!bad){   // a cell below itself: left to the operations that report it
+        std::vector<char> st(nc,0); std::function<void(int)> dfs=[&](int c){ st[(size_t)c]=1; int last=-1;
+            for(auto& p:P->pl[(size_t)c]){ if(p.child==last) continue; last=p.child; if(st[(size_t)last]==1) bad=true; else if(!st[(size_t)last]) dfs(last); } st[(size_t)c]=2; };
+        for(size_t i=0;i<nc;++i) if(!st[i]) dfs((int)i);
+    }
+    P->ok=!bad;
+    lap("places");
+    std::lock_guard<std::mutex> lk(g_dag_mu);
+    { std::lock_guard<std::mutex> lf(g_hfc.mu); if((ldb_file_t*)f==g_hfc.fh) g_parts=P; }
+    return P;
+}
+// Splitting the file into its layers takes about half a second on a large design and needs nothing
+// the loader still works on, so it starts when the loader hands the file over (HIERBOOL_PREFETCH=0:
+// at the first operation).  Every use of the file waits for it.  The future is destroyed before
+// the caches above, and waits then too.
+std::future<void> g_prefetch;
+struct OneLayer {        // a layer of the file, for FlatWalk
+    const FileParts& f; std::vector<std::vector<hb::Box>> b;
+    const std::vector<hb::Box>& boxes(int c) const { return b[(size_t)c]; }
+    size_t places(int c) const { return f.pl[(size_t)c].size(); }
+    const hb::Place& place(int c,size_t q) const { return f.pl[(size_t)c][q]; }
+};
+// a layer of the open file in merged flat form, kept (HIERBOOL_FLAT_CACHE_MB, default 3072); null: not possible
+std::shared_ptr<hb::flat::FlatMerged> flat_layer(ldb_file_t* fh,int l,int d){
+    { std::lock_guard<std::mutex> lk(g_dag_mu);
+      for(size_t i=0;i<g_flats.size();++i) if(g_flats[i].l==l && g_flats[i].d==d){ std::rotate(g_flats.begin()+(long)i,g_flats.begin()+(long)i+1,g_flats.end()); return g_flats.back().m; } }
+    static const bool verbose=getenv("HIERBOOL_KERNEL_VERBOSE")!=nullptr;
+    const auto t0=std::chrono::steady_clock::now(); auto sec=[&]{ return std::chrono::duration<double>(std::chrono::steady_clock::now()-t0).count(); };
+    const auto P=file_parts((LdbFile*)fh); if(!P->ok) return nullptr;
+    const double t_parts=sec();
+    hb::flat::Boxes raw;
+    {
+        OneLayer src{*P,{}}; src.b.resize(P->pl.size());
+        auto it=P->layer.find({l,d});
+        if(it!=P->layer.end()){
+            std::vector<FileParts::Part>& ps=it->second; std::vector<size_t> at(ps.size());
+            std::vector<size_t> n(P->pl.size(),0); for(size_t k=0;k<ps.size();++k){ at[k]=n[(size_t)ps[k].cell]; n[(size_t)ps[k].cell]+=ps[k].v.size(); }
+            hb::detail::par_for(n.size(),true,16,[&](size_t c){ src.b[c].resize(n[c]); });
+            hb::detail::par_for(ps.size(),true,4,[&](size_t k){ hb::Box* o=src.b[(size_t)ps[k].cell].data()+at[k]; for(auto& b:ps[k].v) *o++=hb::Box{b.x1,b.y1,b.x2,b.y2}; });
+        }
+        hb::detail::FlatWalk<OneLayer> w(src,P->pl.size());
+        int64_t n=0; for(int r:P->roots) n+=w.count(r);
+        // accuracy guard, as in build_dag: such a placement matters if there is something of the layer below it
+        for(int c:P->bad) if(w.count(c)>0) return nullptr;
+        raw.resize((size_t)n); std::atomic<bool> wide(false);
+        w.run(P->roots,[&](int64_t i,const hb::Box& b){
+            if(b.x1<INT32_MIN || b.y1<INT32_MIN || b.x2>INT32_MAX || b.y2>INT32_MAX) wide=true;
+            raw[(size_t)i]=hb::flat::B32{(int32_t)b.x1,(int32_t)b.y1,(int32_t)b.x2,(int32_t)b.y2}; });
+        if(verbose) fprintf(stderr,"[flatkernel] layer %d:%d raw boxes=%lld parts %.3f flatten %.3f s\n",l,d,(long long)n,t_parts,sec()-t_parts);
+        if(wide) return nullptr;
+    }
+    auto m=hb::flat::merge_layer(std::move(raw));
+    const double lim=env_num("HIERBOOL_FLAT_CACHE_MB",3072)*1048576.0;
+    std::lock_guard<std::mutex> lk(g_dag_mu);
+    { std::lock_guard<std::mutex> lf(g_hfc.mu); if(fh!=g_hfc.fh) return m; }       // a private handle
+    double tot=(double)m->bytes(); for(auto& e:g_flats) tot+=(double)e.m->bytes();
+    while(tot>lim && !g_flats.empty()){ tot-=(double)g_flats.front().m->bytes(); g_flats.erase(g_flats.begin()); }
+    if(tot<=lim) g_flats.push_back(FlatEnt{l,d,m});
+    return m;
+}
+// The operation on the kept merged flat layers, for a caller that wants a flat result.  Used for
+// large operands (HIERBOOL_KERNEL_MIN flat boxes, default 200,000) whose cells repeat too little
+// for the plan to win: fewer than 8 (Booleans) or 20 (selectors, checks) flat boxes per box the plan
+// would handle; HIERBOOL_KERNEL_GAIN replaces both.  SIZE has no plan.
+// 0: done; 1: not for this operation.
+int flat_kernel_op(const char* in,const char* op_s,int la,int da,int lb,int db,int64_t lo,int64_t hi,ldb_hier_result& R){
+    const bool shrink=!strcmp(op_s,"SIZE");              // by lo: > 0 smaller, < 0 larger
+    const int bc=op_code(op_s), tc=hb::topo_code(op_s), dc=hb::dim_code(op_s);
+    const bool boolean=!shrink && tc<0 && dc<0 && bc>=0 && bc<=3 && hb::flat::supported_bool(bc);
+    if(!in || (!shrink && !boolean && !(tc>=0 && hb::flat::supported_topo(tc)) && dc<0)) return 1;
+    if((shrink || dc>=0) && ((lo<=0 && !shrink) || lo==0 || lo>INT32_MAX/4 || lo<-INT32_MAX/4)) return 1;
+    if(getenv("HIERBOOL_FORCE")) return 1;
+    const bool two = boolean || (tc>=0 && !hb::topo_is_pred(tc)) || dc==hb::D_ENCL;
+    double fa=0,ha=0,fb=0,hb_=0;
+    if(!ldb_hier_stats_layer(in,la,da,fa,ha) || (two && !ldb_hier_stats_layer(in,lb,db,fb,hb_))) return 1;
+    static const double fmin=env_num("HIERBOOL_KERNEL_MIN",200000), fmax=env_num("HIERBOOL_KERNEL_MAX",150e6), gain_env=env_num("HIERBOOL_KERNEL_GAIN",-1);
+    const double gain= gain_env>=0? gain_env : shrink? 1e30 : boolean? 8 : 20;
+    static const bool verbose=getenv("HIERBOOL_KERNEL_VERBOSE")!=nullptr;
+    if(verbose) fprintf(stderr,"[flatkernel] %s %d:%d %d:%d flat boxes %.0f, %.1f per box handled by a plan\n",op_s,la,da,lb,db,fa+fb,(fa+fb)/std::max(1.0,ha+hb_));
+    if(fa+fb<fmin || fa+fb>fmax || fa+fb>=gain*(ha+hb_)) return 1;
+    {   // the layers and their merge take up to 100 bytes per flat box
+        double avail=1e30; if(FILE* f=fopen("/proc/meminfo","r")){ char ln[160]; long long k; while(fgets(ln,sizeof ln,f)) if(sscanf(ln,"MemAvailable: %lld",&k)==1) avail=1024.0*(double)k; fclose(f); }
+        if(100*(fa+fb)>avail/2) return 1;
+    }
+    const auto t0=std::chrono::steady_clock::now(); auto lap=[&]{ return std::chrono::duration<double>(std::chrono::steady_clock::now()-t0).count(); };
+    ldb_open_opts_t oo{0}; oo.flags=hier_open_flags(in); char eb[256];
+    ldb_file_t* fh=hier_file_open(in,&oo,eb,sizeof eb); if(!fh) return 1;
+    struct Close { ldb_file_t* f; ~Close(){ hier_file_close(f); } } close_{fh};
+    const double t_open=lap();
+    auto* f=(LdbFile*)fh;
+    if(f->approx_layers.count({la,da}) || (two && f->approx_layers.count({lb,db}))) return 1;
+    const auto A=flat_layer(fh,la,da); if(!A) return 1;
+    const auto B= two? flat_layer(fh,lb,db) : nullptr; if(two && !B) return 1;
+    const double t_layers=lap();
+    if(shrink && lo<0 && (A->hull.x1+lo<INT32_MIN || A->hull.y1+lo<INT32_MIN || A->hull.x2-lo>INT32_MAX || A->hull.y2-lo>INT32_MAX)) return 1;
+    uint64_t np=0; hb::TopoParam P; P.lo=lo; P.hi=hi;
+    R.flat = shrink ? (lo>0 ? hb::flat::shrink_op(*A,lo) : hb::flat::grow_op(*A,-lo)) : boolean ? hb::flat::bool_op(*A,*B,bc) : tc>=0 ? hb::flat::topo_op(*A,B.get(),tc,P,np) : hb::flat::dim_op(*A,B.get(),dc,lo);
+    R.is_flat=true; R.n=(int64_t)R.flat.size();
+    fprintf(stderr,"[flatkernel] op=%s boxes=%zu/%zu polygons=%zu out=%zu t=%.3fs [open %.3f layers %.3f op %.3f]\n",op_s,A->box.size(),B?B->box.size():0,A->npoly(),R.flat.size(),lap(),t_open,t_layers-t_open,lap()-t_layers);
+    return 0;
+}
+}  // namespace
+
+namespace {
+static void prefetch_wait(){ if(g_prefetch.valid()) g_prefetch.wait(); }
+static void prefetch_start(LdbFile* f){
+    const char* e=getenv("HIERBOOL_PREFETCH"); if(e && *e=='0') return;
+    double m=0; for(auto& c:f->cells) m+=(double)c.boxes_compact.size(); if(m<1e6) return;       // small: at the first use
+    g_prefetch=std::async(std::launch::async,[f]{ try{ file_parts(f); } catch(...){} });         // tried again at the first use
+}
+}  // namespace
+
 // ldb_hierop_file2 with the result in memory (0: *res holds it, free with ldb_hier_result_free).
 // rc 6: this operation or a user option needs the file form.
 extern "C" int ldb_hierop_mem(const char* in, const char* op_s, int la,int da,int lb,int db, int64_t lo, int64_t hi,
@@ -1307,11 +1497,13 @@ extern "C" int ldb_hierop_mem(const char* in, const char* op_s, int la,int da,in
     const int oc=op_code(op_s);
     const char* en=getenv("HIERBOOL_ENGINE"); const HierOpts ho=parse_hier_opts(nullptr);
     // the operations and options that only the file form has
-    if((hb::topo_code(op_s)<0 && hb::dim_code(op_s)<0 && !(oc>=0 && oc<=3)) || getenv("HIERBOOL_LEGACY") || (en && !strcmp(en,"context")) ||
+    if((hb::topo_code(op_s)<0 && hb::dim_code(op_s)<0 && !(oc>=0 && oc<=3) && strcmp(op_s,"SIZE")) || getenv("HIERBOOL_LEGACY") || (en && !strcmp(en,"context")) ||
        ho.verify || !ho.inline_ || !ho.json.empty() || ho.shards>0 || !ho.preserve.empty()){
         if(errbuf) snprintf(errbuf,errbuf_sz,"needs the file form"); return 6; }
     std::unique_ptr<ldb_hier_result> R(new ldb_hier_result);
     struct MemScope { MemScope(ldb_hier_result* r){ g_mem=r; hb::flat_result_wanted()=true; } ~MemScope(){ g_mem=nullptr; hb::flat_result_wanted()=false; } };
+    if(flat_kernel_op(in,op_s,la,da,lb,db,lo,hi,*R)==0){ *res=R.release(); return 0; }
+    if(!strcmp(op_s,"SIZE")){ if(errbuf) snprintf(errbuf,errbuf_sz,"not for the kept flat layers"); return 6; }
     int rc; { MemScope ms(R.get()); rc=ldb_hierop_file2(in,"",op_s,la,da,lb,db,la,da,lo,hi,errbuf,errbuf_sz); }
     if(rc==0) *res=R.release();
     return rc;
@@ -1320,6 +1512,11 @@ extern "C" int64_t ldb_hier_result_count(const ldb_hier_result_t* r){ return r? 
 // x1,y1,x2,y2 of every flat box, in parallel; cap in boxes
 extern "C" int ldb_hier_result_fill(const ldb_hier_result_t* r, int32_t* xyxy, int64_t cap){ LDB_API_TRY
     if(!r || cap<r->n || (r->n && !xyxy)) return -1;
+    if(r->is_flat){
+        const size_t N=r->flat.size(), G=1u<<16;
+        hb::detail::par_for((N+G-1)/G,true,1,[&](size_t k){ const size_t i=k*G; memcpy(xyxy+4*i, r->flat.data()+i, std::min(G,N-i)*sizeof(hb::flat::B32)); });
+        return 0;
+    }
     hb::detail::FlatWalk<ldb_hier_result> w(*r,r->cells.size());
     int64_t n=0; for(int c:r->roots) n+=w.count(c);
     if(n!=r->n) return -1;

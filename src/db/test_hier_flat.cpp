@@ -4,11 +4,15 @@
 //   2. the flat pass (flat_result_wanted) == the hierarchical plan on random nested hierarchies,
 //      for every selector, predicate and dimensional check
 //   3. plans and layers kept between operations give the same answers as fresh ones
+//   4. flat_kernel (kept merged layers) == the sequential forms, on sparse, crowded and abutting
+//      layers, with corner-only contacts, duplicates and boxes without area; its Booleans, sizes
+//      and merged layers are disjoint
 // Shapes: crowded small boxes, long wires that cross every tile, abutting rows, coordinates on
 // both sides of zero.  Every case asserts a result that is not empty where one is expected.
-// usage: test_hier_flat [seed]
+// usage: test_hier_flat [seed [4]]    4: section 4 only
 #include "hier_flat.hpp"
 #include "hier_topo.hpp"
+#include "flat_kernel.hpp"
 #include <cstdio>
 #include <cstdlib>
 #include <random>
@@ -50,14 +54,61 @@ static Dag random_dag(size_t leafboxes) {
     return g;
 }
 
+static flat::Boxes to_flat(const std::vector<Box>& v) { flat::Boxes o; for (auto& b : v) o.push_back(flat::B32{ (int32_t)b.x1, (int32_t)b.y1, (int32_t)b.x2, (int32_t)b.y2 }); return o; }
+static std::vector<Box> from_flat(const flat::Boxes& v) { std::vector<Box> o; for (auto& b : v) o.push_back(Box{ b.x1, b.y1, b.x2, b.y2 }); return o; }
+// same region as the canonical r; disjoint: the areas of the boxes add up to it
+static bool same_region(const flat::Boxes& f, const std::vector<Box>& r, bool disjoint) {
+    detail::WorkerScope w; const std::vector<Box> v = from_flat(f);
+    for (auto& b : v) if (!okb(b)) return false;
+    return eq(region_merge(v), r) && (!disjoint || region_area(v) == region_area(r));
+}
+// small shapes on a coarse grid: many abutments, corner contacts and equal polygons
+static std::vector<Box> lattice(size_t n, int64_t span, int64_t maxw) {
+    std::vector<Box> v;
+    for (size_t i = 0; i < n; ++i) { const int64_t x = 10 * R(-span, span), y = 10 * R(-span, span); v.push_back(Box{ x, y, x + 10 * R(1, maxw), y + 10 * R(1, maxw) }); if (i % 50 == 0) { v.push_back(v.back()); v.push_back(Box{ x, y, x, y + 40 }); } }
+    return v;
+}
+static void kernel_case(const std::vector<Box>& A, const std::vector<Box>& B, int k) {
+    TopoParam P; P.lo = 20; P.hi = 900;
+    const auto a = flat::merge_layer(to_flat(A)), b = flat::merge_layer(to_flat(B));
+    std::vector<Box> am, bm; { detail::WorkerScope w; am = region_merge(A); bm = region_merge(B); }
+    check(same_region(a->box, am, true) && same_region(b->box, bm, true), !am.empty(), "kernel merge", 0, k);
+    int np = 0; { detail::WorkerScope w; pnum_components(am, np); }
+    check((size_t)np == a->npoly(), true, "kernel polygons", 0, k);
+    for (int op : { OP_AND, OP_OR, OP_NOT, OP_XOR }) {
+        std::vector<Box> r; { detail::WorkerScope w; r = region_op(A, B, op); }
+        check(same_region(flat::bool_op(*a, *b, op), r, true), !r.empty(), "kernel boolean", op, k);
+    }
+    for (int op = 30; op < 90; ++op) if (flat::supported_topo(op)) {
+        TopoOut s; { detail::WorkerScope w; s = topo_flat(A, topo_is_pred(op) ? std::vector<Box>() : B, op, P); }
+        uint64_t n = 0; const flat::Boxes f = flat::topo_op(*a, topo_is_pred(op) ? nullptr : b.get(), op, P, n);
+        check(n == s.npoly && same_region(f, s.region, true), !s.region.empty(), "kernel selector", op, k);
+    }
+    for (int op : { D_WIDTH, D_SPACE, D_ENCL }) for (int64_t d : { 7, 11, 21, 15 }) {              // fresh, longer than kept, shorter than kept
+        DimOut s; { detail::WorkerScope w; s = dim_flat(op, A, B, { d })[0]; s.h.insert(s.h.end(), s.v.begin(), s.v.end()); s.h = region_merge(s.h); }
+        check(same_region(flat::dim_op(*a, op == D_ENCL ? b.get() : nullptr, op, d), s.h, true), !s.h.empty(), "kernel dim", op, k);
+    }
+    for (int64_t d : { 1, 3, 6 }) {      // erosion: A minus the complement grown by d
+        const Box h{ -200000, -200000, 200000, 200000 };
+        detail::WorkerScope w;
+        std::vector<Box> c = region_op({ h }, A, OP_NOT);
+        for (auto& x : c) x = Box{ x.x1 - d, x.y1 - d, x.x2 + d, x.y2 + d };
+        const std::vector<Box> r = region_op(A, c, OP_NOT);
+        check(same_region(flat::shrink_op(*a, d), r, true), !r.empty(), "kernel shrink", (int)d, k);
+        std::vector<Box> g = A; for (auto& x : g) x = okb(x) ? Box{ x.x1 - d, x.y1 - d, x.x2 + d, x.y2 + d } : x;
+        check(same_region(flat::grow_op(*a, d), region_merge(g), false), true, "kernel grow", (int)d, k);
+    }
+}
+
 int main(int argc, char** argv) {
     setvbuf(stdout, nullptr, _IOLBF, 0);
     setenv("HIERBOOL_THREADS", "8", 0);          // the parallel forms also on a small machine
     rng.seed(argc > 1 ? strtoull(argv[1], nullptr, 10) : 1);
     static const int SEL[] = { 30,31,32,33,34,35,36,37,38,39,40,41,42,43,44,45,46,47,48,49,50,51,52,53,60,61,62,63,64,65,66,67,80,81,82,83,84,85,86,87,88,89,90,91 };
     TopoParam P; P.lo = 30; P.hi = 400;
+    const bool only4 = argc > 2;                 // any second argument: section 4 only
     // ---- 1
-    for (int k = 0; k < 2; ++k) {
+    for (int k = 0; k < 2 && !only4; ++k) {
         const int64_t span = k == 0 ? 2000 : 7000;      // crowded .. sparse
         const std::vector<Box> A = field(60000, span, 12, 24), B = field(45000, span, 12, 16);
         for (int op : { OP_AND, OP_OR, OP_NOT, OP_XOR }) {
@@ -82,7 +133,7 @@ int main(int argc, char** argv) {
     }
     // ---- 2, 3
     uint64_t uid = 1000;
-    for (int k = 0; k < 10; ++k) {
+    for (int k = 0; k < 10 && !only4; ++k) {
         Dag g = random_dag(k % 2 ? 12 : 60), kept = g;
         kept.uid = ++uid; kept.uid_a = ++uid; kept.uid_b = ++uid;
         bool ov = false; const int root = g.roots[0];
@@ -104,6 +155,15 @@ int main(int argc, char** argv) {
         }
         plan_cache_drop(0);
     }
+    // ---- 4
+    int kc = 0;
+    kernel_case(field(9000, 1500, 25, 6), field(7000, 1500, 25, 6), kc++);
+    kernel_case(field(9000, 6000, 40, 4), field(3000, 6000, 40, 2), kc++);
+    kernel_case(field(2000, 6000, 40, 2), field(9000, 6000, 40, 4), kc++);
+    kernel_case(lattice(4000, 100, 4), lattice(4000, 100, 4), kc++);
+    kernel_case(lattice(3000, 200, 3), lattice(9000, 200, 6), kc++);
+    kernel_case({ Box{ 0, 0, 40, 40 } }, { Box{ 10, 10, 20, 20 } }, kc++);
+    kernel_case(lattice(500, 60, 3), {}, kc++);
     printf("%s test_hier_flat: %ld checks, %ld with a result, %ld failures\n", fails || nonempty < checks / 2 ? "FAIL" : "PASS", checks, nonempty, fails);
     return fails || nonempty < checks / 2;
 }

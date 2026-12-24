@@ -1,8 +1,23 @@
 # Slow operations of the default (hierarchical) mode: status and plan
 
-Reference: davinci 1.4.0 on MICROWATT, 24 threads, shared host. "Before" is a915dc8, "now" is the
-working tree of `perf/hier-ops` on 2026-12-23 (two runs; "before" and davinci are single runs of 2026-12-22).
-41 operations: before 556 s, now 41 to 45 s.
+Reference: davinci 1.4.0 on MICROWATT, 24 threads, shared host. "Before" is a915dc8 (single run of
+2026-12-22). 41 operations in one deck:
+
+| | sum | at least 10 times faster than davinci |
+|---|---:|---:|
+| before | 556 s | |
+| plan kept, results in memory, flat path for hardly shared layers | 41 to 45 s | 14 of 41 |
+| merged layers kept (`flat_kernel.cpp`), three runs of 2026-12-23 | 7.0 to 7.5 s | 37 of 41 |
+| the same program with `var execution flat` | 44.6 s | |
+
+davinci was run again just before the last two rows, at the same load. The 35 operations it finishes took
+360 s there and 5.0 s here (medians). The six OR / XOR were not run again: they passed the limit of 300 s
+on 2026-12-22 and count as 300 s. davinci merged all layers beforehand (23 s, not in these times), while
+MAGPARSER pays for the merge inside its first operation on a layer.
+
+Below 10 times (the timer resolves 0.01 s): met1 POLY_INTERACT via 8.6, met1 WIDTH 0.20 7.7, met1 SPACE
+0.20 6.9, met3 SPACE 4.8. Still a little faster in flat mode: mcon NOT li1 (0.45 s against 0.72 s, which
+includes merging mcon for the first time) and via NOT met1 (0.08 s against 0.10 s).
 
 ## Why the default was slower than flat (Booleans)
 
@@ -16,19 +31,33 @@ working tree of `perf/hier-ops` on 2026-12-23 (two runs; "before" and davinci ar
    over (`ldb_hier_adopt`; files up to `HIERBOOL_KEEP_MB`, default 1024): 2.3 s to 1.7 s for the
    first selector on MICROWATT. Peak memory rises by 0.2 to 0.3 GB, also for a deck that only runs flat.
 
-Interleaved runs of the 14 Booleans on the 2 x 1 array: default 37.2 / 36.8 / 36.6 s, flat 37.0 /
-37.1 / 36.6 s. On the 2 x 2 array li1 XOR met1 alone: default 11.6 s, flat 22.1 s (in a long flat
-deck an earlier operation has already paid for healing the layers).
+5. Every operation flattened its layers, found their polygons and merged their boxes again. Now the
+   disjoint, merged form of a layer is kept with a grid over it (`src/db/flat_kernel.cpp`), and
+   Booleans, selectors, AREA / BBOX / RECT, DIM_* and SIZE are short parallel passes over it. The file is
+   split into its layers once, in the background after loading.
+
+14 Booleans and 8 other operations, seconds, without / with the kept merged layers (single runs):
+
+| design | Booleans | others | peak memory |
+|---|---:|---:|---:|
+| MICROWATT array 2 x 1 | 43.6 / 10.4 | 30.9 / 1.6 | 6.9 / 4.0 GB |
+| MICROWATT array 2 x 2 | 45.0 / 20.3 | 57.1 / 3.0 | 12.0 / 6.7 GB |
+| SDT_16 | 3.9 / 1.0 | 2.5 / 0.2 | 1.3 / 0.4 GB |
+| SDT_16 array 2 x 2 | 7.1 / 3.0 | 11.0 / 0.6 | 3.1 / 1.0 GB |
+| SDT_16 array 4 x 4 | 10.3 / 12.1 | 25.9 / 2.2 | 6.6 / 4.6 GB |
+| 1500 x 1500 array of an 8-box cell | 0.7 / 18.4 | 1.2 / 0.1 | 0.6 / 2.1 GB |
+
+The last two set the limits: from 8 flat boxes per box a plan handles, a Boolean stays with the plan.
 
 ## Still to do, in this order
 
 | # | what | evidence | plan |
 |---|---|---|---|
-| 1 | First flat Boolean of a layer heals it | li1 AND met1 6.1 s, of it `pre.mergeheal` 3.0 s | profile `pre.pnum` (edges + union-find, 2.8 s); skip it when no later operation needs polygon numbers |
-| 2 | First operation on a layer builds its polygons | met1 POLY_AREA alone 2.0 s (0.4 s warm; davinci 0.2 s) | parallel polygon build in the plan phase |
-| 3 | POLY_INTERACT | met1/via 1.5 s against 0.7 s; via/met1 1.2 s (not the first operation) against 0.9 s | reuse the polygons of both layers across selectors; stop at the first contact per polygon |
-| 4 | Hierarchical results are plain box arrays | MW4x4, 8 Booleans: 13.2 GB peak against 8.0 GB flat | encode the result compact in `HierHookTry`, part by part from `FlatWalk` |
-| 5 | Flat OR / XOR of 100,000 to 500,000 boxes is one serial sweep | SDT_16 met2 XOR met3 0.9 s; 0.03 s with `MAGPARSER_XOR_VIA_NOT=1` | lower the 500,000 limit; changes the box decomposition, so golden digests need a review first |
+| 1 | Only layers as loaded are kept merged | the result of an operation goes through the Fortran flat path when it is an operand again (heal, 3 to 6 s for a large layer) | keep the result of a kernel operation as a merged layer under the MAGPARSER layer's identity and version; merge other layers from their boxes |
+| 2 | PERIMETER, the edge selectors, EQUAL / CONTAINS / COVERS / OVERLAPS | still `hier_flat.cpp` | on the merged form, with the polygons of B |
+| 3 | A polygon is merged by one thread | 1500 x 1500 array: 1 s for one net of 9M boxes | cut large polygons into bands |
+| 4 | Results of the plan are plain box arrays | MW4x4, 8 Booleans: 13.2 GB peak against 8.0 GB flat | encode compact in `HierHookTry` |
+| 5 | Flat OR / XOR of 100,000 to 500,000 boxes is one serial sweep | flat mode, SDT_16 met2 XOR met3 0.9 s; 0.03 s with `MAGPARSER_XOR_VIA_NOT=1` | lower the limit; golden digests need a review first |
 
 Each step: exact XOR against the previous build, the hierbool / hiertopo / hierdim regressions, the
 quick tier, and the table above again.

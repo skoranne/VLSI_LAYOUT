@@ -8,8 +8,10 @@
 #   3. KLayout ground truth for both: flat KLayout op vs flattened hierarchical output, XOR empty
 #   4. MAGPARSER `var hier_bool_run 1` CTR path (single-character and text operators, and a
 #      90K-box result above the compaction threshold), ASSERT_ZERO against the flat op
-#   5. the choice of the path: a Boolean of hardly shared layers runs flat, the same cell placed
-#      more often and a large array run hierarchically, all with the same region as the forced other path
+#   5. the choice of the path: a Boolean of hardly shared layers runs on the kept merged layers
+#      (flat_kernel.cpp), or flat without them; the same cell placed more often and a large array
+#      run hierarchically; all with the same region as the flat mode.  Selectors, checks and SIZE on
+#      the kept merged layers likewise
 #   6. optional: $HIERBOOL_EXTRA="file.oas A B top" (e.g. FFT16Complex16.oas 68/20 67/20 FFT16Complex16)
 # Usage: run_hierbool_regression.sh [MAGPARSER.exe] [workdir]   exit 0 = pass
 set -u
@@ -99,19 +101,29 @@ CTR
 fi
 if [ -x "$EXE" ]; then
   "$KL" -b -r "$HERE/mk_hier_route.py" -rd out="$WD" || exit 2
-  for n in x2 x9 array; do
+  # design, limit for the kept merged layers (- : default), operations, expected counts
+  route() {
+    local n=$1 g=$2 ops=$3 want=$4 l o e k=0 ex
     { echo "program hierroute"; echo "var temp_folder $WD/tmp/"; echo "var abort_on_assert_zero 1"; echo "var trs_enable 0"
       echo "decl hierdesign d = $WD/hroute_$n.oas"; echo "decl memory f = nothing"; echo "decl memory h = nothing"
-      for v in 1 0; do echo "var hier_bool_run $v"; [ $v = 1 ] && l=h || l=f
-        echo "exec run $l:and = d:1:0 * d:2:0"; echo "exec run $l:or = d:1:0 + d:2:0"; echo "exec run $l:xor = d:1:0 ^ d:2:0"; echo "exec run $l:not = d:1:0 @ d:2:0"; done
-      for o in and or xor not; do echo "exec run f:d$o = f:$o ^ h:$o"; echo "exec run f:nothing = f:d$o ASSERT_ZERO f:nothing"; done
-      echo "exec run f:nothing = h:and ASSERT_ZERO f:nothing"; echo end; } > hr$n.ctr
-    "$EXE" hr$n.ctr 64 > hr$n.log 2> hr$n.err || { echo "FAIL route CTR $n rc=$?"; tail -5 hr$n.log hr$n.err; fail=1; }
-    a=$(grep -c 'hierarchical boolean applied' hr$n.log); b=$(grep -c 'hierarchical boolean fallback (rc= *3 )' hr$n.log); z=$(grep -c 'ASSERT_ZERO fail' hr$n.log)
-    echo "route $n: hierarchical $a, flat $b, ASSERT_ZERO failures $z (expected 1: the nonempty probe)"
-    [ $n = x2 ] && want="0 4 1" || want="4 0 1"
-    [ "$a $b $z" = "$want" ] || { echo "FAIL route $n: got $a $b $z, want $want"; fail=1; }
-  done
+      for v in 1 0; do echo "var hier_bool_run $v"; [ $v = 1 ] && l=h || l=f; k=0
+        while IFS= read -r ex; do k=$((k+1)); echo "exec run $l:r$k = $ex"; done <<< "$ops"; done
+      for ((o=1;o<=k;++o)); do echo "exec run f:x$o = f:r$o ^ h:r$o"; echo "exec run f:nothing = f:x$o ASSERT_ZERO f:nothing"; done
+      echo "exec run f:nothing = h:r1 ASSERT_ZERO f:nothing"; echo end; } > hr$n$g.ctr
+    ( [ "$g" = - ] || export HIERBOOL_KERNEL_GAIN=$g; "$EXE" hr$n$g.ctr 64 > hr$n$g.log 2> hr$n$g.err ) || { echo "FAIL route CTR $n rc=$?"; tail -5 hr$n$g.log hr$n$g.err; fail=1; }
+    local a b c z
+    c=$(grep -c '^\[flatkernel\] op=' hr$n$g.err); a=$(( $(grep -c 'hierarchical boolean applied' hr$n$g.log) - c ))
+    b=$(grep -c 'hierarchical boolean fallback (rc= *3 )' hr$n$g.log); z=$(grep -c 'ASSERT_ZERO fail' hr$n$g.log)
+    echo "route $n limit $g: merged layers $c, hierarchical $a, flat $b, ASSERT_ZERO failures $z (expected 1: the nonempty probe)"
+    [ "$c $a $b $z" = "$want" ] || { echo "FAIL route $n: got $c $a $b $z, want $want"; fail=1; }
+  }
+  bools=$'d:1:0 * d:2:0\nd:1:0 + d:2:0\nd:1:0 ^ d:2:0\nd:1:0 @ d:2:0'
+  others=$'d:1:0 POLY_INTERACT d:2:0\nd:2:0 POLY_INSIDE d:1:0\nd:2:0 POLY_CUT d:1:0\nd:1:0 POLY_AREA nothing 0.0 0.04\nd:2:0 POLY_NOT_RECT nothing\nd:1:0 DIM_WIDTH nothing 0.12\nd:1:0 DIM_SPACE nothing 0.12\nd:1:0 DIM_ENCLOSURE d:2:0 0.06\nd:1:0 SIZE nothing -0.02\nd:2:0 SIZE nothing 0.07'
+  route x2 - "$bools" "4 0 0 1"
+  route x2 0 "$bools" "0 0 4 1"
+  route x9 - "$bools" "0 4 0 1"
+  route array - "$bools" "0 4 0 1"
+  route x2 - "$others" "10 0 0 1"
 fi
 if [ -n "${HIERBOOL_EXTRA:-}" ]; then
   set -- $HIERBOOL_EXTRA; check "$1" "$2" "$3" "$4" AND OR NOT XOR

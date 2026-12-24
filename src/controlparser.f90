@@ -3167,7 +3167,17 @@ contains
             banded_done = .true.
          end if
       end if
-      if( associated( rhs1_layer ) .and. associated( lhs_layer ) .and. &
+      if( .not. banded_done .and. hier_bool_run == 1 .and. primary_operator == 'SIZE' .and. &
+          associated( rhs1_layer ) .and. associated( lhs_layer ) .and. .not. associated( rhs2_layer ) ) then
+         !> SIZE of a layer as loaded: from the kept merged layer (db/flat_kernel.cpp)
+         vr_lo = nint( -rvar(1)*used_precision, kind=int64 )
+         if( vr_lo /= 0_int64 ) then
+            call HierHookTry( design_dbs, rhs1_db_index, rhs1_layer_index, rhs1_db_index, rhs1_layer_index, &
+                 'SIZE', lhs_layer, hier_dirty, hier_applied, vr_lo, vr_lo )
+            if( hier_applied ) banded_done = .true.
+         end if
+      end if
+      if( .not. banded_done .and. associated( rhs1_layer ) .and. associated( lhs_layer ) .and. &
           ( primary_operator == 'GROW' .or. primary_operator == 'SHRINK' .or. &
             primary_operator == 'SIZE' ) ) then
          if( BandedEligible( rhs1_layer ) ) then

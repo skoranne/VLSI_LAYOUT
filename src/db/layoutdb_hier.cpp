@@ -428,6 +428,15 @@ bool ldb_note_hier_stats(LdbFile* f, bool* geometry_flat){
     std::lock_guard<std::mutex> lk(g_hs_mu); g_hs[f->path] = S;
     return true;
 }
+// The boxes of a layer as the loader counted them: in the flat design, and as a plan would handle
+// them (stored ones, and what the placements may promote).  false: file or layer not known.
+bool ldb_hier_stats_layer(const std::string& path, int l, int d, double& flat, double& handled){
+    std::shared_ptr<HierStats> S;
+    { std::lock_guard<std::mutex> lk(g_hs_mu); auto it = g_hs.find(path); if(it == g_hs.end()) return false; S = it->second; }
+    auto it = S->lidx.find({l,d}); if(it == S->lidx.end()) return false;
+    flat = S->flat[(size_t)it->second]; handled = S->stored[(size_t)it->second] + S->elems[(size_t)it->second];
+    return true;
+}
 int ldb_hier_stats_decide(const std::string& path, int la, int da, int lb, int db, int op_class, double min_boxes, std::string& why){
     std::shared_ptr<HierStats> S;
     { std::lock_guard<std::mutex> lk(g_hs_mu); auto it = g_hs.find(path); if(it == g_hs.end()) return -1; S = it->second; }

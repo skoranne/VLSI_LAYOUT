@@ -64,7 +64,7 @@ template <class Src> struct FlatWalk {
         // small neighbouring placements make short jobs: several at a time
         par_for(js.size(), true, std::max<size_t>(1, js.size() / ((size_t)engine_threads() * 32)), [&](size_t i) {
             const Job& j = js[i]; int64_t o = j.off;
-            if (j.in < 0) { const std::vector<Box>& v = s.boxes(j.cell); for (int64_t k = j.i0; k < j.i1; ++k) put(o++, j.t.apply(v[(size_t)k])); return; }
+            if (j.in < 0) { const auto& v = s.boxes(j.cell); for (int64_t k = j.i0; k < j.i1; ++k) put(o++, j.t.apply(v[(size_t)k])); return; }
             const Place p = s.place(j.cell, (size_t)j.in);
             for (int64_t e = j.i0; e < j.i1; ++e) o = walk(p.child, j.t.compose(elem_xf(p, e % p.cols, e / p.cols)), o, put);
         });

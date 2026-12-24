@@ -68,6 +68,14 @@ ten times the stored ones, one flat, tiled pass (`src/db/hier_flat.cpp`) costs l
 which polygon is complete in which cell. The region is the same. Plans, polygons and extracted
 layers are kept between operations (`HIERBOOL_PLAN_CACHE_MB`, `HIERBOOL_DAG_CACHE_MB`).
 
+Before any of these rules, an operation on layers as loaded that is large (200,000 flat boxes) and shares
+little runs on the kept merged layers (`src/db/flat_kernel.cpp`): below 8 flat boxes per box a plan would
+handle for Booleans, 20 for selectors and checks, always for SIZE (`HIERBOOL_KERNEL_GAIN`, 0: never). It
+takes AND, OR, NOT, XOR, SIZE, DIM_WIDTH / SPACE / ENCLOSURE, POLY_INTERACT / INSIDE / OUTSIDE / TOUCH / CUT /
+DISJOINT / COVEREDBY / MEET, AREA, BBOX_* and RECT, and leaves the rest, and layers of more than 150 million
+flat boxes or half the free memory, to what follows. The region is the same; the boxes it is cut into may
+differ. Figures: `PERF_PLAN.md`.
+
 A third rule sends a Boolean of hardly shared layers to the flat path: when the two layers have at
 least 500,000 flat boxes and fewer than 3 of them per box the plan would handle. MAGPARSER has loaded
 both layers flat and compact, and wants the result flat, so there the plan is extra work. The boxes
@@ -76,6 +84,8 @@ handled are the stored ones, each cell once, plus for every placement the boxes 
 array after the first count a tenth, they share their variants. `HIERBOOL_FLAT_GAIN=<x>` sets the
 limit (0: never). A deck of 14 Booleans on li1 / met1 / met2 / met3 / via with 24 threads on a shared
 host (single runs, same path within about 15%):
+
+(these figures are without the merged layers, `HIERBOOL_KERNEL_GAIN=0`)
 
 | design | flat boxes per handled box | plan always | flat always | with the rule |
 |---|---|---:|---:|---:|

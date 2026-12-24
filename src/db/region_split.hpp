@@ -28,6 +28,11 @@ namespace detail {
 // a box and the operand it comes from (0: A, 1: B)
 struct TBox { int64_t x1, y1, x2, y2; uint8_t w; };
 
+}  // namespace detail
+// appends the canonical boxes of [b, e) (one operand, w = 0) to out, on the calling thread
+void sweep_merge(detail::TBox* b, detail::TBox* e, std::vector<Box>& out);
+namespace detail {
+
 // Calls leaf(b, e) on pieces of [b, e) such that boxes of different pieces are at least `gap`
 // (>= 1) apart in x or in y.  fresh: neither axis has been tried on this set.  depth bounds the
 // work of adversarial nestings that give up one box per level.

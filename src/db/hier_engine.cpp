@@ -114,6 +114,12 @@ struct RegionSweep {
 };
 }  // namespace
 
+void sweep_merge(detail::TBox* b, detail::TBox* e, std::vector<Box>& out) {
+    static thread_local RegionSweep sw;
+    auto leaf = [&](detail::TBox* p, detail::TBox* q) { sw.run(p, q, OP_OR, out); };
+    detail::gap_split(b, e, 1, 1, true, 0, leaf);
+}
+
 std::vector<Box> region_op(const std::vector<Box>& A, const std::vector<Box>& B, int op) {
     typedef detail::TBox TBox;
     std::vector<TBox> rs; rs.reserve(A.size() + B.size());
