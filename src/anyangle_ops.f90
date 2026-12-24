@@ -44,7 +44,7 @@ module AnyAngleOpsModule
   public :: TOP_OR, TOP_AND, TOP_NOT, TOP_XOR, TOP_BNOTA, TOP_SELF2
   public :: AnyAngleTopo, AnyAngleTopoCode, AnyAngleMorph, AnyAngleMorphPair
   public :: AnyAnglePredCode, AnyAngleParsePredArgs, AnyAnglePredicate
-  public :: AnyAngleLayerTraps, AnyAngleStoreTraps
+  public :: AnyAngleLayerTraps, AnyAngleStoreTraps, AnyAngleLayerConnected
   public :: AnyAngleBoolean, AnyAngleMeasure, AnyAngleDigest, AnyAngleOpFromChar, AnyAngleOpFromName
   public :: AnyAngleResetState, AnyAngleSetBand, AnyAngleBandedBoolean
 
@@ -1496,6 +1496,28 @@ contains
     integer, intent(out) :: status
     call layer_traps(L, t, n, status)
   end subroutine AnyAngleLayerTraps
+
+  !> Bounding boxes (x1, y1, x2, y2) and exact doubled areas of the connected polygons of a layer.
+  subroutine AnyAngleLayerConnected(L, nc, box, area2, status)
+    type(Layer), intent(inout), target :: L
+    integer(int64), intent(out) :: nc
+    integer(int64), allocatable, intent(out) :: box(:, :), area2(:)
+    integer, intent(out) :: status
+    type(Trapezoid), allocatable :: t(:)
+    type(TrapPolys) :: P
+    integer(int64) :: n, i
+    nc = 0
+    call layer_traps(L, t, n, status)
+    if (status == 0 .and. n > 0) then
+       call TrapPNum(t, n, P)
+       if (P%anomalies /= 0) status = 3
+       nc = P%np
+    end if
+    allocate(box(4, nc), area2(nc))
+    do i = 1, nc
+       box(:, i) = [P%x1(i), P%y1(i), P%x2(i), P%y2(i)]; area2(i) = P%area2(i)
+    end do
+  end subroutine AnyAngleLayerConnected
 
   subroutine AnyAngleStoreTraps(L, t, n)
     type(Layer), intent(inout), target :: L

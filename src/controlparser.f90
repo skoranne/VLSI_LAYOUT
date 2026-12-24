@@ -47,7 +47,7 @@ module ControlModule
   use AnyAngleOpsModule
   use PicCtrModule
   use TrapMorphModule, only: TrapMorphSetCorner, TrapMorphGetCorner
-  use ArrayStmtModule, only: ArrayDeclToHier
+  use ArrayStmtModule, only: ArrayDeclToHier, IsoDeclToDesign, IsoExpand
   use HierTopoDE9IMModule
   use DataStructuresModule, only: UnionFind
   use TrapCompactModule, only: TrapColdBytes
@@ -2259,10 +2259,16 @@ contains
          call ArrayDeclToHier( trim(spec), trim(TEMPORARY_FOLDER), AnyAngleEnabled(), value )
          value = adjustl( value( index(value, '=')+1: ) )
          kind_ = 'hierdesign'
+      case( 'isodesign' )
+         !> CHIP.oas REACH um: one copy of what is repeated in isolation, loaded like `decl design`
+         spec = trim(name)//' = '//trim(value)
+         call ExpandEnvVars( spec )
+         call IsoDeclToDesign( trim(spec), trim(TEMPORARY_FOLDER), value )
+         kind_ = 'design'
       case( 'hierdesign', 'celldesign' )
       case default
          call ctr_syntax_error( line_number-1, 'decl: unknown kind "'//trim(kind_)// &
-              '" (design, hierdesign, arraydesign, celldesign, output, memory)' )
+              '" (design, hierdesign, arraydesign, isodesign, celldesign, output, memory)' )
       end select
       call ExpandEnvVars( value )
 
@@ -2743,6 +2749,49 @@ contains
     end subroutine exec_measure
 
     !> exec count
+    !> exec isoout L d [file.oas layer datatype]: a result on the reduced layout of `decl isodesign d`
+    !> counted for, and written with the hierarchy of, the whole chip
+    subroutine exec_isoout()
+      type(Layer), pointer :: L
+      character(len=1024) :: t(5)
+      character(len=:), allocatable :: m
+      integer(int64), allocatable :: poff(:), px(:), py(:), cbox(:, :), carea2(:)
+      integer(int64) :: np, nc, n(2)
+      real(real64) :: area2(2), um2
+      integer :: st, lno, dt
+      character(len=len(rest)) :: a
+      integer :: i, k
+      t = ''; lno = 1; dt = 0; a = adjustl(rest(pos+1:))
+      do i = 1, size(t)                              !> not a list-directed read: it ends at the / of a path
+         k = index(a, ' ')
+         if( k <= 1 ) exit
+         t(i) = a(1:k-1); a = adjustl(a(k:))
+      end do
+      if( len_trim(t(3)) > 0 ) then
+         read( t(4), *, iostat=st ) lno
+         if( st == 0 ) read( t(5), *, iostat=st ) dt
+         if( len_trim(t(5)) == 0 .or. st /= 0 ) call ctr_syntax_error( line_number-1, 'exec isoout LAYER DESIGN [file.oas layer datatype]' )
+      end if
+      call ResolveLayerSpec( trim(t(1)), ht, design_dbs, L, st, m )
+      if( st == 0 .and. associated(L) ) then
+         call AnyAngleLayerPolys( L, np, poff, px, py )
+         call AnyAngleLayerConnected( L, nc, cbox, carea2, st )
+         if( st == 0 ) call IsoExpand( trim(t(2)), np, poff, px, py, nc, cbox, carea2, trim(t(3)), lno, dt, n, area2, st, m )
+         if( .not. allocated(m) ) m = 'cannot merge the layer'
+      else
+         st = 1
+         if( .not. allocated(m) ) m = 'no such layer'
+      end if
+      if( st /= 0 ) then
+         ctr_errors = ctr_errors + 1
+         write(*,'(A,A,A,A,A,I0)') 'ERROR: exec isoout ', trim(t(1)), ': ', m, ' line ', line_number-1
+         return
+      end if
+      um2 = 2.0_real64 * real(used_precision, real64)**2
+      write(*,'(A,A,A,I0,A,I0,2(A,ES16.9))') 'ISOOUT ', trim(t(1)), ' polygons=', n(1), ' chip=', n(2), &
+           ' area_um2=', area2(1) / um2, ' chip_um2=', area2(2) / um2
+    end subroutine exec_isoout
+
     subroutine exec_count()
       rest = adjustl(rest(pos+1:))
       do while( len_trim(rest) > 0 )
@@ -3714,6 +3763,8 @@ contains
       case( 'shapes', 'widthcheck', 'spacecheck', 'sepcheck', 'xsect' )
          call RunPicCommand( trim(rest(1:pos-1)), trim(adjustl(rest(pos+1:))), ht, design_dbs, &
               line_number-1, real(used_precision, real64) )
+      case( 'isoout' )
+         call exec_isoout()
       case( 'density' )
          call exec_density()
       case( 'measure' )
@@ -5285,7 +5336,7 @@ contains
                 call dag_record_refs_in_str( rest(eqp+1:), line_no, last_use, db_refs )
              end if
           case ('measure', 'count', 'area', 'bbox', 'oasout', 'propdump', 'propinfo', 'netinfo', 'defcheck', &
-                'widthcheck', 'spacecheck', 'sepcheck', 'xsect', 'shapes', 'waferwarp', 'ebeampec', 'density')
+                'widthcheck', 'spacecheck', 'sepcheck', 'xsect', 'shapes', 'waferwarp', 'ebeampec', 'density', 'isoout')
              !> every exec that reads db:layer operands must record a use, or the GC frees the
              !> layer right after its defining op (exec count then printed count=0)
              call dag_record_refs_in_str( rest, line_no, last_use, db_refs )
