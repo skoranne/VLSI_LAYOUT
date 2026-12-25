@@ -49,7 +49,12 @@ program test_wide_int
 #else
   print '(A)', 'INFO: no integer(16) on this compiler; random cross-check skipped'
 #endif
+#if defined(__APPLE__) && defined(__INTEL_COMPILER)
+  ! classic ifort on macOS: libiomp5 has no host fallback for teams/distribute (integer divide by zero)
+  write(*, '(a)') 'INFO: target region check skipped (macOS ifort, no offload runtime)'
+#else
   call device_check()
+#endif
 
   if (nfail > 0) then
      print '(A,I0,A)', 'FAIL: ', nfail, ' check(s) failed'

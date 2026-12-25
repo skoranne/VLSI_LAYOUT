@@ -19,7 +19,12 @@ program test_trapezoid
   call test_clip_exact()
   call test_area_polygons()
   call test_validity()
+#if defined(__APPLE__) && defined(__INTEL_COMPILER)
+  ! classic ifort on macOS: libiomp5 has no host fallback for teams/distribute (integer divide by zero)
+  write(*, '(a)') 'INFO: target region check skipped (macOS ifort, no offload runtime)'
+#else
   call test_device()
+#endif
   if (nfail > 0) then
      print '(A,I0,A)', 'FAIL: ', nfail, ' check(s) failed'
      error stop 1
