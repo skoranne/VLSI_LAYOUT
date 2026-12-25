@@ -51,6 +51,7 @@
 module DrawUsingOpenGL
   use, intrinsic :: iso_fortran_env, only: int8, int32, int64, real64
   use, intrinsic :: iso_c_binding
+  use, intrinsic :: iso_fortran_env, only: int32, real64
   use CommonModule,                 only: K_COORDINATE_KIND
   use GeometryModule,               only: Box, box_grow
   use CompressedSpatialIndexModule, only: CompressedSpatialIndex, ChunkLRUCache, K_CSI_DEFAULT_CACHE
@@ -58,6 +59,9 @@ module DrawUsingOpenGL
   use ViewerFontModule,             only: FONT_BITS, FONT_W, FONT_H
   use ViewerTileSourceModule,       only: TiledLayout
   use LayoutDBLoaderModule,         only: LayoutPlacements, PlacementAt, OrientName
+  use PsOverlayModule,              only: ps_overlay_loaded, ps_overlay_draw, ps_overlay_ntraps, &
+                                          ps_overlay_set_offset, ps_overlay_bump_offset, &
+                                          ps_overlay_offset_distance, ps_overlay_report
   implicit none
   private
 
@@ -89,6 +93,10 @@ module DrawUsingOpenGL
   integer :: err_cur = 0, err_hover = 0
   logical :: err_on = .true.
   character(len=512), public :: err_file = ''
+
+  !> PostScript curve overlay (--ps FILE.ps, ps_overlay.f90): the spans are kept as curves and
+  !> flattened for the frame, and `v` shows nurbs_offset of them computed in memory.
+  logical, public :: ps_on = .true., ps_offset_on = .false.
 
   !> Cell list (hierarchical files): names, current root, depth (-1 = cell view/outlines, >=0 = flatten depth).
   character(len=256), allocatable, public :: cell_list(:)
@@ -502,7 +510,11 @@ module DrawUsingOpenGL
   integer(c_int), parameter :: GLFW_KEY_S             = 83_c_int
   integer(c_int), parameter :: GLFW_KEY_T             = 84_c_int
   integer(c_int), parameter :: GLFW_KEY_X             = 88_c_int
+  integer(c_int), parameter :: GLFW_KEY_V             = 86_c_int
   integer(c_int), parameter :: GLFW_KEY_Z             = 90_c_int
+  integer(c_int), parameter :: GLFW_KEY_C             = 67_c_int
+  integer(c_int), parameter :: GLFW_KEY_LEFT_BRACKET  = 91_c_int
+  integer(c_int), parameter :: GLFW_KEY_RIGHT_BRACKET = 93_c_int
   integer(c_int), parameter :: GLFW_KEY_ESCAPE        = 256_c_int
   integer(c_int), parameter :: GLFW_KEY_RIGHT         = 262_c_int
   integer(c_int), parameter :: GLFW_KEY_LEFT          = 263_c_int
@@ -518,7 +530,7 @@ module DrawUsingOpenGL
   integer(c_int), parameter :: K_STATUS_H  = 18_c_int
   integer(c_int), parameter, public :: K_CELL_W    = 240_c_int
 
-  integer, parameter :: K_NHELP = 34
+  integer, parameter :: K_NHELP = 37
   character(len=80), parameter :: HELP_LINES(K_NHELP) = [character(len=80) :: &
        'MAGVIEWER keys', &
        '  arrows                 pan (hold)', &
@@ -540,6 +552,9 @@ module DrawUsingOpenGL
        '  h                      key map overlay on / off', &
        '  n / N                  next / previous error (--errors FILE.oas)', &
        '  e                      error markers on / off', &
+       '  c                      PostScript curves on / off (--ps CURVES.ps)', &
+       '  v                      their offset on / off (nurbs_offset, computed in memory)', &
+       '  [ / ]                  offset distance - / +', &
        '  Ctrl+0..9              hierarchy depth 0..9 (hierarchical files)', &
        '  < / >                  hierarchy depth - / + (Shift+, / Shift+.)', &
        '  click cell (right)     set root cell (hierarchical files)', &
@@ -1003,6 +1018,8 @@ contains
     if (net_hl_dirty) call RebuildNetHighlight()
     call RenderNetHighlight(cam)
     call RenderErrorMarkers(cam)
+    if (ps_overlay_loaded() .and. ps_on) &
+         call ps_overlay_draw(real(cam%zoom, real64), .true., ps_offset_on)
   end subroutine RenderMainViewport
 
   function cptr_to_fstr(p, maxn) result(s)
@@ -1207,6 +1224,25 @@ contains
        call viewer_gfx_draw_line_loop([x1, y1, x2, y1, x2, y2, x1, y2], 4_c_int, 1.0_c_float)
     end do
   end subroutine RenderNetHighlight
+
+  !> Grow or shrink the PostScript overlay's offset by one step and report it. The offset is
+  !> recomputed by nurbs_offset on the spans; nothing is written to disk.
+  subroutine PsOffsetStep(steps)
+    integer, intent(in) :: steps
+    integer(int32) :: ost
+    if (.not. ps_overlay_loaded()) then
+       write(*,'(A)') 'MAGVIEWER: no curves (--ps FILE.ps)'
+       return
+    end if
+    call ps_overlay_bump_offset(int(steps, int32), ost)
+    ps_offset_on = .true.
+    if (ost /= 0) then
+       write(*,'(A,F0.4)') 'MAGVIEWER: offset failed at d = ', ps_overlay_offset_distance()
+    else
+       write(*,'(A,F0.4,A,I0,A)') 'MAGVIEWER: offset d = ', ps_overlay_offset_distance(), ' (', &
+            ps_overlay_ntraps(), ' curved trapezoids)'
+    end if
+  end subroutine PsOffsetStep
 
   !> Error markers on top of the layout: OPEN bounding boxes as outlines, the rest filled and
   !> outlined (short shapes outlined only), at least 7 pixels; the hovered and the current
@@ -1967,6 +2003,16 @@ contains
                 show_hud = .not. show_hud
              case (GLFW_KEY_H)
                 show_help = .not. show_help
+             case (GLFW_KEY_C)
+                ps_on = .not. ps_on
+                if (.not. ps_overlay_loaded()) write(*,'(A)') 'MAGVIEWER: no curves (--ps FILE.ps)'
+             case (GLFW_KEY_V)
+                ps_offset_on = .not. ps_offset_on
+                if (ps_offset_on .and. ps_overlay_ntraps() <= 0_int64) call PsOffsetStep(1)
+             case (GLFW_KEY_LEFT_BRACKET)
+                call PsOffsetStep(-1)
+             case (GLFW_KEY_RIGHT_BRACKET)
+                call PsOffsetStep(1)
              case (GLFW_KEY_E)
                 err_on = .not. err_on
                 if (n_err == 0) write(*,'(A)') 'MAGVIEWER: no error markers (--errors FILE.oas)'
@@ -2435,13 +2481,15 @@ end module DrawUsingOpenGL
 program magviewer
   use, intrinsic :: iso_fortran_env, only: int64, real64
   use, intrinsic :: iso_c_binding,   only: c_int, c_char, c_int32_t, c_int64_t, c_size_t, c_null_char, c_ptr, c_f_pointer, c_associated, c_null_ptr
-  use DrawUsingOpenGL,              only: fnx_info, DrawnLayer, SimpleWindow, UpdateVisibleLayerCaches, K_MAX_OPENGL_CAPACITY, &
+  use DrawUsingOpenGL,              only: ps_offset_on, fnx_info, DrawnLayer, SimpleWindow, UpdateVisibleLayerCaches, K_MAX_OPENGL_CAPACITY, &
                                           vstats, PrintKeyMap, wall_seconds, tiled, placements, LoadErrorMarkers, LoadNets, &
                                           cell_list, n_cells_total, cur_cell_idx, cur_cell, view_depth, reload_req, have_cell_list, &
                                           cell_disp, cell_disp_idx, cell_disp_depth, n_cell_disp, &
                                           viewer_curves_open, viewer_curves_root, viewer_curves_slot, &
                                           is_datalake, dl_design, dl_writer, dl_schema, show_props, K_CELL_W
+  use, intrinsic :: iso_fortran_env, only: int32, int64, real64, output_unit
   use LayoutFilesModule,            only: OasisTables, SidecarLayer
+  use PsOverlayModule,              only: ps_overlay_load, ps_overlay_report, ps_overlay_set_offset
   use ViewerTileSourceModule,       only: TiledLayout
   use CompressedSpatialIndexModule, only: CompressedSpatialIndex, K_CSI_DEFAULT_CACHE
   use LayoutDBLoaderModule,         only: LoadLayoutDBToCompressedIndex, viewer_last_read_s, viewer_last_index_s, &
@@ -2481,7 +2529,8 @@ program magviewer
   type(LayoutViewInfo) :: vinfo
   type(LayoutPlacements), target :: pls
   character(len=256)   :: view_cell
-  character(len=512)   :: errors_path
+  character(len=512)   :: errors_path, ps_path
+  real(real64)         :: ps_offset_d
   integer, allocatable :: order(:)
   type(CompressedSpatialIndex), allocatable, target :: empty_idx(:)
   integer :: n_extra, n_total, ia, ib, n_curves
@@ -2494,7 +2543,8 @@ program magviewer
   narg = command_argument_count()
   if (narg < 1) then
      write(*,'(A)') 'Usage: MAGVIEWER.exe <layout.mag|layout.gds|layout.oas|layer.bin|layer.snap> ' // &
-          '[max_layers] [--flatten] [--cell NAME] [--errors ERRORS.oas] [--info|--headless] [--keys]'
+          '[max_layers] [--flatten] [--cell NAME] [--errors ERRORS.oas] ' // &
+          '[--ps CURVES.ps [--ps-offset D]] [--info|--headless] [--keys]'
      write(*,'(A)') '  GDS/OASIS with placements open as a cell view of the top cell (its own shapes,' // &
           ' placements as outlines);'
      write(*,'(A)') '  --flatten (alias --hier, -H) expands the hierarchy while reading; --cell NAME' // &
@@ -2510,6 +2560,8 @@ program magviewer
   headless_info = .false.
   view_cell     = ''
   errors_path   = ''
+  ps_path       = ''
+  ps_offset_d   = 0.0_real64
 
   iarg = 0
   do while (iarg < narg)
@@ -2535,6 +2587,25 @@ program magviewer
         call get_command_argument(iarg, errors_path, status=ios)
         if (ios /= 0 .or. len_trim(errors_path) == 0) then
            write(*,'(A)') 'ERROR: --errors needs an error OASIS file (db_netxcheck / exec netxcheck)'
+           stop 2
+        end if
+     case ('--ps', '-ps')
+        iarg = iarg + 1
+        call get_command_argument(iarg, ps_path, status=ios)
+        if (ios /= 0 .or. len_trim(ps_path) == 0) then
+           write(*,'(A)') 'ERROR: --ps needs a PostScript or EPS file of curves'
+           stop 2
+        end if
+     case ('--ps-offset', '-ps-offset')
+        iarg = iarg + 1
+        call get_command_argument(iarg, arg, status=ios)
+        if (ios /= 0) then
+           write(*,'(A)') 'ERROR: --ps-offset needs a distance in layout units'
+           stop 2
+        end if
+        read(arg, *, iostat=ios) ps_offset_d
+        if (ios /= 0) then
+           write(*,'(A)') 'ERROR: --ps-offset needs a number'
            stop 2
         end if
      case ('--info', '--headless')
@@ -2861,6 +2932,26 @@ program magviewer
      write(*,'(A,I4,2X,A)') '  ', i, trim(drawn_layers(i)%label)
   end do
   if (len_trim(errors_path) > 0) call LoadErrorMarkers(trim(errors_path))
+  if (len_trim(ps_path) > 0) then
+     block
+       integer(int32) :: pst
+       integer(int64) :: pns
+       ! the file's own units: a PostScript point is the unit, so a curve drawn at layout scale
+       ! lands on the layout
+       call ps_overlay_load(trim(ps_path), 1.0_real64, pst, pns)
+       if (pst /= 0) then
+          write(*,'(A,A,A,I0)') 'INFO: MAGVIEWER could not read curves from ', trim(ps_path), ', status ', pst
+       else
+          write(*,'(A,I0,A,A)') 'INFO: MAGVIEWER loaded ', pns, ' curve span(s) from ', trim(ps_path)
+          if (ps_offset_d /= 0.0_real64) then
+             call ps_overlay_set_offset(ps_offset_d, pst)
+             ps_offset_on = .true.
+             if (pst /= 0) write(*,'(A,F0.4)') 'INFO: MAGVIEWER could not offset the curves by ', ps_offset_d
+          end if
+          call ps_overlay_report(output_unit)
+       end if
+     end block
+  end if
   ! Load data-lake net list for OASIS (DEF_NETREC). Cheap relative to geometry load.
   if (is_layoutdb) call LoadNets(trim(filename))
   if (headless_info) then

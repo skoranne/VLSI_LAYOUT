@@ -1,4 +1,4 @@
-LIB_OBJS = commonmodule.o wide_int.o exact_predicates.o trapezoid.o trap_compact.o trap_arena.o region_split.o slab_pairs.o edge_cover.o trap_merge.o rict.o trap_band_stream.o trap_out_capi.o trap_pnum.o trap_topo.o trap_morph.o trap_pred.o region_capi.o nurbs_curve.o c2_nurbs.o nurbs_bool.o ps_curves.o hobby_curves.o nurbs_gpu.o device_registry.o geom_backend.o compact_layer.o compact_trap.o compact_entropy.o measure.o systeminfo.o systeminfo_macos.o hashtable.o geometry.o box_transform.o design.o band_exec.o anyangle_ops.o pic_ctr.o array_stmt.o \
+LIB_OBJS = commonmodule.o wide_int.o exact_predicates.o trapezoid.o trap_compact.o trap_arena.o region_split.o slab_pairs.o edge_cover.o trap_merge.o rict.o trap_band_stream.o trap_out_capi.o trap_pnum.o trap_topo.o trap_morph.o trap_pred.o region_capi.o nurbs_curve.o c2_nurbs.o nurbs_bool.o ps_curves.o hobby_curves.o ps_overlay.o nurbs_gpu.o device_registry.o geom_backend.o compact_layer.o compact_trap.o compact_entropy.o measure.o systeminfo.o systeminfo_macos.o hashtable.o geometry.o box_transform.o design.o band_exec.o anyangle_ops.o pic_ctr.o array_stmt.o \
            controlparser.o tsv_sim.o hdfdata.o datastructures.o \
            rtree.o pnum_cc.o pnum_cc_gpu.o box_not_native.o box_not_gpu.o kernel_dump.o pnummerge.o hier_topo_de9im.o magparser.o contour.o version_mod.o morton.o \
 	   polygon_fracture.o boxmerge.o kldata.o design_impl.o design_boolean_impl.o design_topo_impl.o design_device_impl.o gpu_morton_sort.o\
@@ -120,6 +120,7 @@ c2curve_main.o: nurbs_curve.o c2_nurbs.o curve_reference.o
 test_c2_nurbs.o: nurbs_curve.o c2_nurbs.o curve_reference.o
 ps_curves.o: nurbs_curve.o
 hobby_curves.o: nurbs_curve.o
+ps_overlay.o: nurbs_curve.o nurbs_bool.o ps_curves.o
 test_hobby.o: nurbs_curve.o nurbs_bool.o hobby_curves.o ps_curves.o
 test_ps_offset.o: nurbs_curve.o nurbs_bool.o ps_curves.o
 test_nurbs.o: nurbs_curve.o nurbs_bool.o
