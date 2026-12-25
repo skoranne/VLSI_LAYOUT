@@ -18,6 +18,7 @@
 #include <cstdint>
 #include <map>
 #include <functional>
+#include <memory>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -78,6 +79,7 @@ struct Net {
     std::vector<std::string> items;   // clause texts and "@R" placeholders, in order
     std::vector<WireSeg> segs;
     std::string ndr;                  // + NONDEFAULTRULE (for widths)
+    std::shared_ptr<void> user;       // scan_def: whatever DefScan::net_prep attached
 };
 
 // ------------------------------------------------------------------ components and pins
@@ -87,6 +89,7 @@ struct Comp {
     std::string status;               // PLACED FIXED COVER UNPLACED ("" none)
     Pt at; int orient = 0;
     bool has_loc = false;             // UNPLACED may carry ( x y ) orient as well
+    std::shared_ptr<void> user;       // scan_def: whatever DefScan::comp_prep attached
 };
 
 struct PinShape {
@@ -144,6 +147,16 @@ struct DefScan {
     std::function<void(Comp&, size_t)> comp;
     std::function<void(Pin&, size_t)> pin;
     std::function<void(Net&, size_t)> net;
+    // Called right after a record is parsed and before its callback, on the thread that parsed it:
+    // with threads > 1 concurrently and in any order, so they must only read shared data.  What
+    // they leave in Comp::user / Net::user reaches the callback (work moved off the scanning thread).
+    std::function<void(Comp&, size_t)> comp_prep;
+    std::function<void(Net&, size_t)> net_prep;
+    bool stop_after_components = false;   // return at the end of the COMPONENTS section (the counts and
+                                          // items of what follows are then not set)
+    int threads = 1;      // > 1: the records are parsed by this many worker threads (about 1 MB of DEF
+                          // text each, up to 2 * threads + 3 batches in memory); the callbacks are still
+                          // called from the scanning thread, in file order
 };
 bool scan_def(const std::string& path, DefFile& d, const DefScan& sc, std::string& err);
 bool write_def(const DefFile& d, const std::string& path, std::string& err);
