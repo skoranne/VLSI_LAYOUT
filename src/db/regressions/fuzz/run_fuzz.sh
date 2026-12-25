@@ -59,7 +59,9 @@ python3 "$HERE/mk_bombs.py" "$WORK/bombs" > "$WORK/bombs.list" || { fail "mk_bom
 # (.bin, not .oas: *.oas is Git-LFS in this repository)
 for s in "$HERE"/slow_*.bin; do [ -f "$s" ] && cp "$s" "$WORK/bombs/" && echo "$(basename "$s") fuzz-found" >> "$WORK/bombs.list"; done
 # every bomb run under ASan must end within ASAN_LIMIT_S seconds (a 1 KB file is rejected in ms)
-ASAN_LIMIT_S="${ASAN_LIMIT_S:-2}"
+# macOS: starting a sanitized binary takes about 0.4 s by itself and now and then a few seconds
+# (a different bomb each run), so the default limit is wider there
+if [ "$(uname -s)" = Darwin ]; then ASAN_LIMIT_S="${ASAN_LIMIT_S:-6}"; else ASAN_LIMIT_S="${ASAN_LIMIT_S:-2}"; fi
 # expected outcome per (file, mode): e = rc 1 with message, o = rc 0, c = rc 3 (cap), x = rc 0 or 1,
 # y = rc 1 or 3 (rejected by LDB_MAX_FLAT, or the callback cap)
 expect() {
