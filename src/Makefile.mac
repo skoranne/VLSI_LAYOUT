@@ -42,7 +42,9 @@ endif
 GIT_HASH := $(shell git rev-parse --short HEAD 2>/dev/null || echo unknown)
 
 # --- Linker ---
-LDFLAGS ?= -L$(SNAPPY_PREFIX)/lib -L$(ZSTD_PREFIX)/lib
+# rpaths: the executables find libz/libc++/libsnappy (SNAPPY_PREFIX) and libzstd by themselves, so
+# DYLD_LIBRARY_PATH need not be exported (Python and Julia segfault with it set).
+LDFLAGS ?= -L$(SNAPPY_PREFIX)/lib -L$(ZSTD_PREFIX)/lib -Wl,-rpath,$(SNAPPY_PREFIX)/lib -Wl,-rpath,$(ZSTD_PREFIX)/lib
 LDLIBS ?= db/liblayoutdb.a -lz -lstdc++ -lsnappy -lzstd -lpthread $(LDLIBS_HDF5)
 
 LIBRARY = libmagparser.a
@@ -111,6 +113,38 @@ test_interaction.exe: test_interaction.f90 $(LIBRARY)
 test_repetition.exe: test_repetition.f90 $(LIBRARY)
 	$(FC) $(FCFLAGS) $^ -o $@ $(LDFLAGS) $(LDLIBS)
 
+test_c2_nurbs.exe: test_c2_nurbs.o curve_reference.o $(LIBRARY) db/liblayoutdb.a
+	$(FC) $(FCFLAGS) test_c2_nurbs.o curve_reference.o $(LIBRARY) -o $@ $(LDFLAGS) $(LDLIBS)
+
+C2CURVE.exe: c2curve_main.o curve_reference.o $(LIBRARY) db/liblayoutdb.a
+	$(FC) $(FCFLAGS) c2curve_main.o curve_reference.o $(LIBRARY) -o $@ $(LDFLAGS) $(LDLIBS)
+
+TRAPMERGE.exe: trapmerge_main.o $(LIBRARY) db/liblayoutdb.a
+	$(FC) $(FCFLAGS) trapmerge_main.o $(LIBRARY) -o $@ $(LDFLAGS) $(LDLIBS)
+
+TRAPBOOL.exe: trapbool_main.o $(LIBRARY) db/liblayoutdb.a
+	$(FC) $(FCFLAGS) trapbool_main.o $(LIBRARY) -o $@ $(LDFLAGS) $(LDLIBS)
+
+RICTCMP.exe: rictcmp_main.o $(LIBRARY) db/liblayoutdb.a
+	$(FC) $(FCFLAGS) rictcmp_main.o $(LIBRARY) -o $@ $(LDFLAGS) $(LDLIBS)
+
+TRAPFIG.exe: trapfig_main.o $(LIBRARY) db/liblayoutdb.a
+	$(FC) $(FCFLAGS) trapfig_main.o $(LIBRARY) -o $@ $(LDFLAGS) $(LDLIBS)
+
+TRS_OPT.exe: trs_main.o trs_optimizer.o
+	$(FC) $(FCFLAGS) $^ -o $@
+trs_main.o: trs_optimizer.o
+
+# review regressions (regress/review/w3, w7); the omp_target_* routines are in the library here
+test_box_predicates.exe: regress/review/w3/test_box_predicates.f90 $(LIBRARY) db/liblayoutdb.a
+	$(FC) $(FCFLAGS) regress/review/w3/test_box_predicates.f90 $(LIBRARY) -o $@ $(LDFLAGS) $(LDLIBS)
+test_w3_units.exe: regress/review/w3/test_w3_units.f90 $(LIBRARY) db/liblayoutdb.a
+	$(FC) $(FCFLAGS) regress/review/w3/test_w3_units.f90 $(LIBRARY) -o $@ $(LDFLAGS) $(LDLIBS)
+test_edge_select.exe: regress/review/w7/test_edge_select.f90 $(LIBRARY) db/liblayoutdb.a
+	$(FC) $(FCFLAGS) regress/review/w7/test_edge_select.f90 $(LIBRARY) -o $@ $(LDFLAGS) $(LDLIBS)
+test_crowded.exe: regress/review/w7/test_crowded.f90 $(LIBRARY) db/liblayoutdb.a
+	$(FC) $(FCFLAGS) regress/review/w7/test_crowded.f90 $(LIBRARY) -o $@ $(LDFLAGS) $(LDLIBS)
+
 # --- C/C++ support objects ---
 BOOST_XOR_CHECKER.exe: boost_xor_checker.cpp
 	$(CXX) -O3 -funroll-loops -I$(BOOST_DIR) boost_xor_checker.cpp -o $@
@@ -174,7 +208,12 @@ MAGVIEWER.exe: magviewer.f90 $(LIBRARY) viewer_gl.o viewer_font.o viewer_tiles.o
 	$(FC) $(FCFLAGS) magviewer.f90 viewer_font.o viewer_tiles.o $(LIBRARY) viewer_gl.o $(UI_OBJS) db/oas_nets.o -o MAGVIEWER.exe \
 	  $(VIEWER_LDLIBS) -L$(GLFW_LIBDIR) -Wl,-rpath,$(GLFW_LIBDIR) -lglfw -lcurl $(GL_LIBS_MAC)
 
-unit_test: test_contour.exe test_morton.exe test_polygonfracture.exe test_boxmerge.exe test_skiplist.exe
+unit_test: test_contour.exe test_morton.exe CONVERT.exe test_boxmerge.exe test_skiplist.exe
+
+# make check: dependency check, unit tests (built and run), db fuzz/bombs, review regressions
+# test_omp1 and test_qsortgpu* are target teams loops only: libiomp5 on macOS has no host fallback for them
+CHECK_UNIT_SKIP ?= test_omp1.exe test_qsortgpu.exe test_qsortgpu2.exe
+include check.mk
 
 clean:
 	rm -f *.o *.mod *.a *.exe *.optrpt version_mod.f90
