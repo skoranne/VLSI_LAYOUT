@@ -8,6 +8,11 @@
 #include <zlib.h>
 #include <algorithm>
 #include <cctype>
+#include <condition_variable>
+#include <deque>
+#include <memory>
+#include <mutex>
+#include <thread>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -93,11 +98,42 @@ bool read_all(const std::string& path, std::string& out) {
     return true;
 }
 
+// character classes of the lexer: white space (isspace), and what ends an unquoted token
+struct CharClass {
+    bool sp[256], brk[256];
+    CharClass() {
+        for (int c = 0; c < 256; ++c) { sp[c] = isspace(c) != 0; brk[c] = sp[c] || c == '(' || c == ')' || c == ';'; }
+    }
+};
+const CharClass kCC;
+
 struct Lexer {
     const char* p; const char* e;
     std::vector<std::string> pend;
     Src* src = nullptr;
     explicit Lexer(const std::string& s) : p(s.data()), e(s.data() + s.size()) {}
+    Lexer(const char* b, const char* en) : p(b), e(en) {}
+    // Append the raw text from here through the ';' that ends the record (token rules of next(),
+    // no tokens built) to out.  false at end of file (what was read is appended all the same).
+    // Not to be mixed with peek()/unget().
+    bool scan_record(std::string& out) {
+        const char* s = p;
+        for (;;) {
+            if (src && !src->eof && (size_t)(e - p) < Src::kMargin) { out.append(s, (size_t)(p - s)); fill(); s = p; }
+            while (p < e && kCC.sp[(unsigned char)*p]) ++p;
+            if (p >= e) { if (src && !src->eof) continue; out.append(s, (size_t)(p - s)); return false; }
+            const char c = *p;
+            if (c == '#') { while (p < e && *p != '\n') ++p; continue; }
+            if (c == ';') { ++p; out.append(s, (size_t)(p - s)); return true; }
+            if (c == '(' || c == ')') { ++p; continue; }
+            if (c == '"') {
+                ++p;
+                while (p < e) { const char d = *p++; if (d == '\\' && p < e) { ++p; continue; } if (d == '"') break; }
+                continue;
+            }
+            while (p < e && !kCC.brk[(unsigned char)*p]) ++p;
+        }
+    }
     explicit Lexer(Src& sr) : p(nullptr), e(nullptr), src(&sr) { src->refill(p, e); }
     // streaming: at least kMargin bytes ahead, or the rest of the file
     void fill() { while (src && !src->eof && (size_t)(e - p) < Src::kMargin) src->refill(p, e); }
@@ -119,7 +155,7 @@ struct Lexer {
                     at_start = false; continue;
                 }
                 if (c == '#' && at_start) { while (p < e && *p != '\n') ++p; continue; }
-                at_start = isspace((unsigned char)c) || c == '(' || c == ')';
+                at_start = kCC.sp[(unsigned char)c] || c == '(' || c == ')';
                 ++p;
             }
         }
@@ -129,25 +165,27 @@ struct Lexer {
         t.clear();
         fill();
         for (;;) {
-            while (p < e && isspace((unsigned char)*p)) ++p;
+            while (p < e && kCC.sp[(unsigned char)*p]) ++p;
             if (p >= e) { if (src && !src->eof) { fill(); continue; } return false; }
             if (*p == '#') { while (p < e && *p != '\n') ++p; continue; }
             break;
         }
         fill();                    // the token itself lies inside the window
-        char c = *p;
-        if (c == '(' || c == ')' || c == ';') { t.push_back(c); ++p; return true; }
+        const char* const s = p;
+        const char c = *p;
+        if (c == '(' || c == ')' || c == ';') { t.assign(1, c); ++p; return true; }
         if (c == '"') {
-            t.push_back(*p++);
+            ++p;
             while (p < e) {
-                char d = *p++;
-                t.push_back(d);
-                if (d == '\\' && p < e) { t.push_back(*p++); continue; }
+                const char d = *p++;
+                if (d == '\\' && p < e) { ++p; continue; }
                 if (d == '"') break;
             }
+            t.assign(s, (size_t)(p - s));
             return true;
         }
-        while (p < e && !isspace((unsigned char)*p) && *p != '(' && *p != ')' && *p != ';') t.push_back(*p++);
+        while (p < e && !kCC.brk[(unsigned char)*p]) ++p;
+        t.assign(s, (size_t)(p - s));
         return true;
     }
     bool peek(std::string& t) {
@@ -437,6 +475,78 @@ bool read_stmt(Lexer& lx, const std::string& first, Tokens& r) {
     while (lx.next(t)) { r.push_back(t); if (t == ";") return true; }
     return false;
 }
+
+// ---- records parsed by worker threads (DefScan::threads > 1)
+// The scanning thread only finds where each record ends (Lexer::scan_record) and collects the
+// raw text of about kBatchBytes of records; a worker builds the Comp / Pin / Net objects of the
+// batch; the scanning thread hands them to the callbacks in file order.
+struct RecBatch {
+    int kind = 0; bool special = false;
+    size_t first = 0;                              // index of its first record
+    std::string text;                              // the records, each from after its '-' through its ';'
+    std::vector<size_t> ends;                      // end of each record in text
+    std::vector<Comp> comps; std::vector<Pin> pins; std::vector<Net> nets;
+    std::vector<std::pair<size_t, std::string>> warns;   // (record, warning), in order
+    const DefScan* sc = nullptr;
+    bool done = false;
+};
+constexpr size_t kBatchBytes = (size_t)1 << 18;
+
+void parse_batch(RecBatch& b) {
+    const size_t n = b.ends.size();
+    if (b.kind == 0) b.comps.resize(n); else if (b.kind == 1) b.pins.resize(n); else b.nets.resize(n);
+    Tokens r; std::string t;
+    DefFile dl;
+    const std::string dash = "-";
+    size_t from = 0;
+    for (size_t k = 0; k < n; ++k) {
+        Lexer lx(b.text.data() + from, b.text.data() + b.ends[k]);
+        from = b.ends[k];
+        read_record(lx, dash, r);
+        if (b.kind == 0) { parse_comp(r, b.comps[k], dl); if (b.sc->comp_prep) b.sc->comp_prep(b.comps[k], b.first + k); }
+        else if (b.kind == 1) parse_pin(r, b.pins[k], dl);
+        else { b.nets[k].special = b.special; parse_net(r, b.nets[k], dl); if (b.sc->net_prep) b.sc->net_prep(b.nets[k], b.first + k); }
+        for (auto& w : dl.warnings) b.warns.emplace_back(k, std::move(w));
+        dl.warnings.clear();
+        if (r.size() > ((size_t)1 << 22)) Tokens().swap(r);
+    }
+    std::string().swap(b.text);
+}
+
+struct ParsePool {
+    std::mutex m; std::condition_variable cv_work, cv_done;
+    std::deque<std::pair<RecBatch*, bool>> work;   // (batch, true: delivered, to be destroyed)
+    std::vector<std::thread> th;
+    bool quit = false;
+    explicit ParsePool(int n) {
+        for (int i = 0; i < n; ++i) th.emplace_back([this] {
+            for (;;) {
+                RecBatch* b; bool destroy;
+                { std::unique_lock<std::mutex> lk(m); cv_work.wait(lk, [&] { return quit || !work.empty(); });
+                  if (work.empty()) return;
+                  b = work.front().first; destroy = work.front().second; work.pop_front(); }
+                if (destroy) { delete b; continue; }
+                parse_batch(*b);
+                { std::lock_guard<std::mutex> lk(m); b->done = true; }
+                cv_done.notify_all();
+            }
+        });
+    }
+    ~ParsePool() {
+        { std::lock_guard<std::mutex> lk(m); quit = true; }
+        cv_work.notify_all();
+        for (auto& t : th) t.join();
+    }
+    void submit(RecBatch* b) { { std::lock_guard<std::mutex> lk(m); work.push_back({b, false}); } cv_work.notify_one(); }
+    // a delivered batch: its objects were allocated by a worker, a worker frees them
+    void dispose(std::unique_ptr<RecBatch> b) { { std::lock_guard<std::mutex> lk(m); work.push_front({b.release(), true}); } cv_work.notify_one(); }
+    // true when b is parsed; wait: block until it is
+    bool ready(RecBatch* b, bool wait) {
+        std::unique_lock<std::mutex> lk(m);
+        if (!b->done && wait) cv_done.wait(lk, [&] { return b->done; });
+        return b->done;
+    }
+};
 } // namespace
 
 bool scan_def(const std::string& path, DefFile& d, const DefScan& sc, std::string& err) {
@@ -444,6 +554,35 @@ bool scan_def(const std::string& path, DefFile& d, const DefScan& sc, std::strin
     if (!src.open(path)) { err = "cannot open DEF " + path; return false; }
     Lexer lx(src);
     size_t n_comp = 0, n_pin = 0, n_net = 0;
+    std::unique_ptr<ParsePool> pool;
+    if (sc.threads > 1) pool.reset(new ParsePool(sc.threads));
+    std::deque<std::unique_ptr<RecBatch>> inflight;
+    std::unique_ptr<RecBatch> cur;
+    const size_t max_inflight = 2 * (size_t)(sc.threads > 1 ? sc.threads : 1) + 2;
+    // callbacks of the parsed batches at the head of the queue; wait: 0 none, 1 the head, 2 all
+    auto deliver = [&](int wait) {
+        while (!inflight.empty()) {
+            RecBatch& b = *inflight.front();
+            if (!pool->ready(&b, wait != 0)) return;
+            if (wait == 1) wait = 0;
+            size_t wi = 0;
+            const size_t n = b.ends.size();
+            for (size_t k = 0; k < n; ++k) {
+                while (wi < b.warns.size() && b.warns[wi].first == k) d.warnings.push_back(std::move(b.warns[wi++].second));
+                if (b.kind == 0) sc.comp(b.comps[k], b.first + k);
+                else if (b.kind == 1) sc.pin(b.pins[k], b.first + k);
+                else sc.net(b.nets[k], b.first + k);
+            }
+            pool->dispose(std::move(inflight.front()));
+            inflight.pop_front();
+        }
+    };
+    auto submit = [&]() {
+        if (!cur) return;
+        pool->submit(cur.get());
+        inflight.push_back(std::move(cur));
+        deliver(inflight.size() >= max_inflight ? 1 : 0);
+    };
     static const std::set<std::string> generic = {"VIAS", "REGIONS", "GROUPS", "SCANCHAINS", "NONDEFAULTRULES", "STYLES",
                                                   "PINPROPERTIES", "BLOCKAGES", "FILLS", "SLOTS", "PROPERTYDEFINITIONS"};
     std::string t;
@@ -458,14 +597,22 @@ bool scan_def(const std::string& path, DefFile& d, const DefScan& sc, std::strin
             const bool want = kind == 0 ? (bool)sc.comp : kind == 1 ? (bool)sc.pin : (bool)sc.net;
             while (lx.next(t)) {
                 if (t == "END") { lx.next(t); break; }
-                if (t != "-") { d.warnings.push_back(it.sec + ": stray token " + t); continue; }
+                if (t != "-") {
+                    if (pool) { submit(); deliver(2); }          // warnings stay in file order
+                    d.warnings.push_back(it.sec + ": stray token " + t); continue;
+                }
                 if (!want) {      // not asked for: counted, not built
                     if (!lx.skip_stmt()) break;
+                } else if (pool) {
+                    if (!cur) { cur.reset(new RecBatch); cur->sc = &sc; cur->kind = kind; cur->special = special; cur->first = kind == 0 ? n_comp : kind == 1 ? n_pin : n_net; }
+                    lx.scan_record(cur->text);
+                    cur->ends.push_back(cur->text.size());
+                    if (cur->text.size() >= kBatchBytes) submit();
                 } else {
                     read_record(lx, t, r);
-                    if (kind == 0) { Comp c; parse_comp(r, c, d); sc.comp(c, n_comp); }
+                    if (kind == 0) { Comp c; parse_comp(r, c, d); if (sc.comp_prep) sc.comp_prep(c, n_comp); sc.comp(c, n_comp); }
                     else if (kind == 1) { Pin p; parse_pin(r, p, d); sc.pin(p, n_pin); }
-                    else { Net n; n.special = special; parse_net(r, n, d); sc.net(n, n_net); }
+                    else { Net n; n.special = special; parse_net(r, n, d); if (sc.net_prep) sc.net_prep(n, n_net); sc.net(n, n_net); }
                     if (r.size() > ((size_t)1 << 22)) {      // a power net of millions of tokens: give its memory back
                         Tokens().swap(r);
 #ifdef __GLIBC__
@@ -476,7 +623,9 @@ bool scan_def(const std::string& path, DefFile& d, const DefScan& sc, std::strin
                 ++(kind == 0 ? n_comp : kind == 1 ? n_pin : n_net);
                 ++it.count;
             }
+            if (pool) { submit(); deliver(2); }
             d.items.push_back(std::move(it));
+            if (kind == 0 && sc.stop_after_components) { d.n_comps = n_comp; d.n_pins = n_pin; d.n_nets = n_net; return true; }
             continue;
         }
         if (generic.count(t)) {

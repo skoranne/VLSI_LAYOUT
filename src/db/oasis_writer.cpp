@@ -8,6 +8,11 @@
 #include <zlib.h>
 #include <algorithm>
 #include <climits>
+#include <condition_variable>
+#include <deque>
+#include <memory>
+#include <mutex>
+#include <thread>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -113,6 +118,7 @@ struct Writer::Impl {
     std::vector<uint8_t> patch;
     // records
     Encoder blk;                             // current CBLOCK contents (or one record, uncompressed)
+    Encoder pvals;                           // scratch: the values of the PROPERTY being written
     z_stream zs{}; bool zinit = false;
     std::vector<uint8_t> zbuf;
     bool header_done = false, in_cell = false, closed = false;
@@ -145,8 +151,9 @@ struct Writer::Impl {
         int64_t w, h, gx, gy, px, py, tx, ty, hw, es, ee, rad;
         Repetition rep;
         std::vector<uint8_t> ppl, hpl;
-        std::vector<PropValue> pv;
         multigon::Modal mg;
+        std::vector<uint8_t> pv;             // the last property values as written (put_values): equal bytes,
+                                             // equal values (a string is its reference number or its text)
         bool pn_std;
         void unknown() {
             mg = multigon::Modal();
@@ -161,10 +168,87 @@ struct Writer::Impl {
     } m;
 
     Impl() { m.unknown(); }
-    ~Impl() { if (zinit) deflateEnd(&zs); if (fp) fclose(fp); }
+    ~Impl() { zstop(); if (zinit) deflateEnd(&zs); if (fp) fclose(fp); }
+
+    // --- CBLOCKs deflated by worker threads (Options::threads > 1) ---------------
+    // A full CBLOCK buffer becomes a job; the workers deflate the jobs, each with a z_stream of
+    // its own set up like the writer's (every CBLOCK is a separate raw DEFLATE stream, so the
+    // bytes are those of the serial writer); the calling thread puts the finished jobs into the
+    // file in the order they were made.  Whatever needs the file position (CELL offsets, table
+    // offsets, uncompressed records) waits for the jobs before it: sync().
+    struct ZJob { std::vector<uint8_t> in, out; size_t zn = 0; bool ok = true, done = false; };
+    std::deque<std::unique_ptr<ZJob>> zq;            // submitted, in file order
+    std::vector<std::unique_ptr<ZJob>> zfree;        // finished jobs, kept for their buffers
+    std::deque<ZJob*> zwork;
+    std::vector<std::thread> zth;
+    std::mutex zm; std::condition_variable zcv_work, zcv_done;
+    bool zquit = false;
+    std::string zerr;                                // latched, reported by close()
+    bool zpool() const { return !zth.empty(); }
+    void zstart(int n) {
+        for (int i = 0; i < n; ++i) zth.emplace_back([this] {
+            z_stream z{};
+            const bool zok = deflateInit2(&z, o.deflate_level, Z_DEFLATED, -15, 8, Z_DEFAULT_STRATEGY) == Z_OK;
+            for (;;) {
+                ZJob* j;
+                { std::unique_lock<std::mutex> lk(zm); zcv_work.wait(lk, [&] { return zquit || !zwork.empty(); });
+                  if (zwork.empty()) break;
+                  j = zwork.front(); zwork.pop_front(); }
+                bool ok = zok;
+                if (ok) {
+                    deflateReset(&z);
+                    j->out.resize(deflateBound(&z, (uLong)j->in.size()) + 64);
+                    z.next_in = j->in.data(); z.avail_in = (uInt)j->in.size();
+                    z.next_out = j->out.data(); z.avail_out = (uInt)j->out.size();
+                    ok = deflate(&z, Z_FINISH) == Z_STREAM_END;
+                    j->zn = z.total_out;
+                }
+                { std::lock_guard<std::mutex> lk(zm); j->ok = ok; j->done = true; }
+                zcv_done.notify_all();
+            }
+            if (zok) deflateEnd(&z);
+        });
+    }
+    void zstop() {
+        if (zth.empty()) return;
+        { std::lock_guard<std::mutex> lk(zm); zquit = true; }
+        zcv_work.notify_all();
+        for (auto& t : zth) t.join();
+        zth.clear();
+    }
+    // takes the contents of b (left empty, with a buffer of a finished job)
+    void zsubmit(std::vector<uint8_t>& b) {
+        std::unique_ptr<ZJob> j;
+        if (!zfree.empty()) { j = std::move(zfree.back()); zfree.pop_back(); j->in.clear(); j->done = false; j->ok = true; j->zn = 0; }
+        else j.reset(new ZJob);
+        j->in.swap(b);
+        { std::lock_guard<std::mutex> lk(zm); zwork.push_back(j.get()); }
+        zcv_work.notify_one();
+        zq.push_back(std::move(j));
+        zemit(zq.size() > 2 * zth.size() + 2 ? 1 : 0);
+    }
+    // writes the finished jobs at the head of the queue; wait: 0 none, 1 the head, 2 all
+    void zemit(int wait) {
+        while (!zq.empty()) {
+            ZJob* j = zq.front().get();
+            { std::unique_lock<std::mutex> lk(zm);
+              if (!j->done) { if (!wait) return; zcv_done.wait(lk, [&] { return j->done; }); } }
+            if (wait == 1) wait = 0;
+            if (!j->ok) { if (zerr.empty()) zerr = "deflate failed"; }
+            else {
+                Encoder h; h.u8(R_CBLOCK); h.uint_(0); h.uint_(j->in.size()); h.uint_(j->zn);   // comp-type 0 = DEFLATE
+                out_raw(h.b.data(), h.b.size()); out_raw(j->out.data(), j->zn);
+            }
+            zfree.push_back(std::move(zq.front()));
+            zq.pop_front();
+        }
+    }
+    void sync() { if (!zq.empty()) zemit(2); }
+    uint64_t tell() { sync(); return pos; }          // file offset of the next byte
 
     // --- output ---------------------------------------------------------------
-    void out(const uint8_t* p, size_t n) {
+    void out(const uint8_t* p, size_t n) { sync(); out_raw(p, n); }
+    void out_raw(const uint8_t* p, size_t n) {
         if (o.validation == 1) crc = (uint32_t)crc32(crc, p, (uInt)n);
         else if (o.validation == 2) for (size_t i = 0; i < n; ++i) sum += p[i];
         seg_len += n;
@@ -201,6 +285,7 @@ bool Writer::open(const std::string& path, const Options& opt) {
     if (I.compressing()) {
         if (deflateInit2(&I.zs, I.o.deflate_level, Z_DEFLATED, -15, 8, Z_DEFAULT_STRATEGY) != Z_OK) { err_ = "deflateInit2 failed"; return false; }
         I.zinit = true;
+        if (I.o.threads > 1) I.zstart(I.o.threads);
     }
     Encoder e;
     if (I.o.curves) e.bytes(oasis_codec::kMagicCurves, sizeof oasis_codec::kMagicCurves - 1);
@@ -263,6 +348,7 @@ struct Ctx {
         if (!I.compressing()) { st.record_bytes += I.blk.b.size(); I.out(I.blk); I.blk.b.clear(); return; }
         const size_t n = I.blk.b.size();
         if (n > 0xFFFFFFF0u) { if (err.empty()) err = "a CBLOCK of more than 4 GiB (one record that large?)"; I.blk.b.clear(); return; }
+        if (I.zpool()) { st.record_bytes += n; st.cblocks++; I.zsubmit(I.blk.b); return; }
         deflateReset(&I.zs);
         I.zbuf.resize(deflateBound(&I.zs, n) + 64);
         I.zs.next_in = I.blk.b.data(); I.zs.avail_in = (uInt)n;
@@ -460,7 +546,9 @@ void put_values(Writer::Impl& I, Encoder& E, const std::vector<PropValue>& v) {
         case PropValue::SINT: E.uint_(9); E.sint(pv.i); break;
         case PropValue::REAL: E.real(pv.r); break;
         case PropValue::STRING: {
-            const int cls = is_nstring(pv.s) ? 2 : is_astring(pv.s) ? 0 : 1;   // a / b / n
+            bool printable = true, space = false;                           // a / b / n
+            for (unsigned char ch : pv.s) { if (ch < 0x20 || ch > 0x7e) { printable = false; break; } if (ch == 0x20) space = true; }
+            const int cls = !printable ? 1 : (space || pv.s.empty()) ? 0 : 2;
             if (I.o.strict) { E.uint_(13 + cls); E.uint_(I.pstrs.intern(pv.s)); }
             else { E.uint_(10 + cls); E.str(pv.s); }
         } break;
@@ -486,7 +574,7 @@ void write_header(Writer::Impl& I, Stats& st, bool allow_reserve) {
     for (auto& fp : I.file_props) prop(fp.name, fp.v, fp.standard);
     I.out(h);
     if (allow_reserve && I.tops.empty() && I.o.header_reserve > 0 && I.fp && ftello(I.fp) >= 0) {
-        I.reserved = true; I.reserve_off = I.pos; I.reserve_len = I.o.header_reserve;
+        I.reserved = true; I.reserve_off = I.tell(); I.reserve_len = I.o.header_reserve;
         I.crc_pre = I.crc; I.sum_pre = I.sum;
         std::vector<uint8_t> z(I.reserve_len, 0);                // PAD records until patched (12.2)
         I.out(z.data(), z.size());
@@ -508,7 +596,7 @@ void Writer::begin_cell(const std::string& name) {
     if (I.cells.size() <= ref) I.cells.resize(ref + 1);
     auto& ci = I.cells[ref];
     if (ci.defined) { err_ = "cell '" + name + "' is defined twice"; return; }
-    ci.defined = true; ci.offset = I.pos;
+    ci.defined = true; ci.offset = I.tell();
     Encoder h;
     if (I.o.strict) { h.u8(R_CELL_REF); h.uint_(ref); } else { h.u8(R_CELL_NAME); h.str(name); }
     st_.record_bytes += h.b.size();
@@ -933,7 +1021,10 @@ void Writer::property(const std::string& name, const std::vector<PropValue>& v, 
     if (I.o.strict) { ref = intern(I.pname_ref, I.pnames, name); same_name = I.m.pn_k && I.m.pn == ref; }
     else same_name = I.m.pn_k && I.m.pn_s == name;
     same_name = same_name && I.m.pn_std == standard;
-    const bool same_vals = I.m.pv_k && I.m.pv == v;
+    Encoder& V = I.pvals;
+    V.b.clear();
+    put_values(I, V, v);
+    const bool same_vals = I.m.pv_k && I.m.pv == V.b;
     Encoder& E = c.e();
     if (same_name && same_vals) E.u8(R_PROPERTY_REPEAT);         // record 29 (31.2)
     else {
@@ -944,10 +1035,11 @@ void Writer::property(const std::string& name, const std::vector<PropValue>& v, 
         else info |= 0xF0;
         E.u8(R_PROPERTY); E.u8(info);
         if (!same_name) { if (I.o.strict) E.uint_(ref); else E.str(name); }
-        if (!same_vals) put_values(I, E, v);
+        if (!same_vals) E.bytes(V.b.data(), V.b.size());
     }
     I.m.pn = ref; I.m.pn_s = name; I.m.pn_std = standard; I.m.pn_k = true;
-    I.m.pv = v; I.m.pv_k = true;
+    if (!same_vals) I.m.pv = V.b;
+    I.m.pv_k = true;
     st_.properties++;
     c.end();
 }
@@ -987,7 +1079,7 @@ bool Writer::close() {
         Encoder& E = I.blk;
         fill(E);
         if (E.b.empty()) return;
-        toff[slot] = I.pos;                                      // first byte of its CBLOCK / first record
+        toff[slot] = I.tell();                                     // first byte of its CBLOCK / first record
         c.flush();
     };
     auto std_prop = [&](Encoder& E, const char* nm, const std::vector<std::pair<int, uint64_t>>& vals) {
@@ -1050,7 +1142,7 @@ bool Writer::close() {
             Encoder& E = I.blk;
             bool first = true;
             const size_t lim = I.compressing() ? std::max<size_t>(I.o.table_block_bytes, 1) : (size_t)(1u << 20);
-            auto cut = [&]() { if (E.b.empty()) return; if (first) { toff[3] = I.pos; first = false; } c.flush(); };
+            auto cut = [&]() { if (E.b.empty()) return; if (first) { toff[3] = I.tell(); first = false; } c.flush(); };
             I.pstrs.for_each([&](const char* p, size_t n) {
                 E.u8(R_PROPSTRING); E.uint_(n); E.bytes(p, n);
                 if (E.b.size() >= lim) cut();
@@ -1096,6 +1188,8 @@ bool Writer::close() {
         I.obuf.insert(I.obuf.end(), s4, s4 + 4); I.pos += 4;
     }
     st_.bytes = I.pos;
+    I.zstop();
+    if (!I.zerr.empty()) { err_ = I.zerr; return false; }
     bool okw = I.drain();
     if (okw && I.reserved && !I.patch.empty()) {
         okw = fseeko(I.fp, (off_t)I.reserve_off, SEEK_SET) == 0 && fwrite(I.patch.data(), 1, I.patch.size(), I.fp) == I.patch.size();

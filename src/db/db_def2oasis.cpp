@@ -27,6 +27,7 @@
 #include <numeric>
 #include <set>
 #include <sstream>
+#include <thread>
 #include <unordered_map>
 #include <unordered_set>
 #include "str_table.hpp"
@@ -55,7 +56,16 @@ PV chunked(const PV& v) {
     }
     return r;
 }
-void wprop(oasis_writer::Writer& w, const std::string& n, const PV& v, bool standard = false) { w.property(n, chunked(v), standard); }
+bool needs_chunks(const PV& v) {
+    for (auto& x : v) if (x.kind == PropValue::STRING && x.s.size() > dos::kMaxStr) return true;
+    return false;
+}
+void wprop(oasis_writer::Writer& w, const std::string& n, const PV& v, bool standard = false) {
+    if (needs_chunks(v)) w.property(n, chunked(v), standard); else w.property(n, v, standard);
+}
+// warnings of the code that runs on the parsing threads (DefScan::net_prep / comp_prep) are collected
+// per record and counted when the record is written
+thread_local std::vector<std::string>* tl_warn = nullptr;
 void wfprop(oasis_writer::Writer& w, const std::string& n, const PV& v) { w.file_property(n, chunked(v)); }
 
 std::string basename_of(const std::string& p) { size_t s = p.find_last_of('/'); return s == std::string::npos ? p : p.substr(s + 1); }
@@ -67,7 +77,10 @@ double rss_mb() {
     long a = 0, b = 0; int n = fscanf(f, "%ld %ld", &a, &b); fclose(f);
     return n == 2 ? (double)b * 4096.0 / 1048576.0 : 0;
 }
-void mem_note(const char* what) { if (getenv("DEF2OASIS_MEM")) fprintf(stderr, "[def2oasis] %-28s rss %.0f MB\n", what, rss_mb()); }
+void mem_note(const char* what) {
+    static const double t0 = now_s();
+    if (getenv("DEF2OASIS_MEM")) fprintf(stderr, "[def2oasis] %-28s rss %.0f MB  %.2f s\n", what, rss_mb(), now_s() - t0);
+}
 
 // ------------------------------------------------------------------ context
 struct Ctx {
@@ -79,7 +92,7 @@ struct Ctx {
     std::map<std::string, std::map<std::string, int64_t>> def_ndr;   // DEF NONDEFAULTRULES widths (DEF units)
     std::unordered_map<std::string, std::string> layer_type;         // LEF layer -> TYPE
     std::map<std::string, size_t> warn;
-    void w(const std::string& s) { ++warn[s]; }
+    void w(const std::string& s) { if (tl_warn) tl_warn->push_back(s); else ++warn[s]; }
 
     bool is_cut(const std::string& l) const { auto it = layer_type.find(l); return it != layer_type.end() && it->second == "CUT"; }
     int64_t lef_width(const std::string& layer) const {
@@ -227,6 +240,25 @@ bool seg_records(Ctx& cx, const Net& n, const WireSeg& s, std::vector<Rec>& out)
     return !out.empty();
 }
 
+// What a parsing thread prepares of a record (DefScan::net_prep / comp_prep), so that the writing
+// thread only makes the writer calls, in the order and with the values of the serial code.
+struct WireOp {
+    uint8_t kind = 0;                  // 0 PATH, 1 via PLACEMENT, 2 RECTANGLE, 3 POLYGON
+    uint64_t l = 0, d = 0;
+    ldbgeom::Pt a{0, 0}, b{0, 0};      // PATH ends; RECTANGLE corner and size
+    std::vector<ldbgeom::Pt> poly;
+    int64_t hw = 0, e0 = 0, e1 = 0;
+    std::string cell; Transform t; bool rep = false; Repetition rp;
+    int np = 0; const char* pn[2] = {nullptr, nullptr}; PV pv[2];
+};
+struct NetPrep {
+    PV header;                         // header pass
+    std::vector<WireOp> ops;           // wire pass
+    size_t fallback = 0;
+    std::vector<std::string> warns;
+};
+struct CompPrep { Transform t; PV gds, rec; std::vector<std::string> warns; };
+
 // ------------------------------------------------------------------ library cells
 struct LibCell { std::string name; LdbCell* src = nullptr; int64_t scale = 1; };
 
@@ -279,6 +311,10 @@ int main(int argc, char** argv) {
     std::string map_path, rewrite_def, rewrite_lef, tmp_dir;
     bool abstracts = true, check_conn = false, strict = true;
     double cblock_mb = 4, spill_mb = 4096, table_mb = 256;
+    // worker threads that parse the DEF records and deflate the CBLOCKs (the output does not depend
+    // on their number): --threads N, else DEF2OASIS_THREADS, else the cores of the host, 16 at most
+    int threads = 0;
+    if (const char* e = getenv("DEF2OASIS_THREADS")) threads = atoi(e);
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
         auto val = [&]() -> std::string { if (i + 1 >= argc) { fprintf(stderr, "ERROR %s needs a value\n", a.c_str()); exit(2); } return argv[++i]; };
@@ -292,6 +328,7 @@ int main(int argc, char** argv) {
         else if (a == "--spill-mb") spill_mb = atof(val().c_str());
         else if (a == "--table-mb") table_mb = atof(val().c_str());
         else if (a == "--tmp") tmp_dir = val();
+        else if (a == "--threads") threads = atoi(val().c_str());
         else if (a == "--rewrite-def") rewrite_def = val();
         else if (a == "--rewrite-lef") rewrite_lef = val();
         else if (a == "-h" || a == "--help") { pos.clear(); break; }
@@ -301,6 +338,9 @@ int main(int argc, char** argv) {
         fprintf(stderr, "usage: db_def2oasis in.def[.gz] out.oas --lef tech.lef [--lef cells.lef ...] [--cells lib.gds ...]\n"
                         "       [--map layers.map] [--no-abstracts] [--check-connectivity] [--cblock-mb N] [--no-strict]\n"
                         "       [--rewrite-def out.def] [--rewrite-lef DIR] [--spill-mb N] [--table-mb N] [--tmp DIR]\n"
+                        "       [--threads N]\n"
+                        "  --threads N    worker threads for the DEF records and the CBLOCKs (default: the cores of\n"
+                        "                 the host, at most 16; 1: none; the output is the same for any N)\n"
                         "  --spill-mb N   property-string table kept in memory up to N MiB, the rest mapped from a\n"
                         "                 temporary file (default 4096)\n"
                         "  --table-mb N   the PROPSTRING table is cut into CBLOCKs of N MiB uncompressed (default 256)\n"
@@ -308,6 +348,7 @@ int main(int argc, char** argv) {
         return 2;
     }
     if (tmp_dir.empty()) { const size_t sl = pos[1].find_last_of('/'); tmp_dir = sl == std::string::npos ? "." : sl == 0 ? "/" : pos[1].substr(0, sl); }
+    if (threads <= 0) threads = (int)std::min<unsigned>(16, std::max<unsigned>(1, std::thread::hardware_concurrency()));
     const double t0 = now_s();
     Ctx cx;
     std::string err;
@@ -358,7 +399,7 @@ int main(int argc, char** argv) {
         for (auto& n : cx.def.nets) tally.net(n);
     } else {
         std::unordered_map<std::string, uint32_t> seen;
-        DefScan sc;
+        DefScan sc; sc.threads = threads;
         sc.comp = [&](Comp& c, size_t ci) {
             auto is = seen.insert({c.macro, (uint32_t)macro_order.size()});
             if (is.second) macro_order.push_back(c.macro);
@@ -378,15 +419,25 @@ int main(int argc, char** argv) {
     }
     const size_t n_comps_all = cx.def.n_comps, n_nets_all = cx.def.n_nets;
     // every component / net record, in file order: from memory, or by another scan of the file
-    auto each_comp = [&](const std::function<void(const Comp&, size_t)>& fn) {
-        if (!stream) { for (size_t i = 0; i < cx.def.comps.size(); ++i) fn(cx.def.comps[i], i); return; }
-        DefFile tmp; DefScan sc; std::string e;
+    // prep (may be empty) runs first, streaming on the parsing threads: see DefScan::net_prep
+    auto each_comp = [&](const std::function<void(Comp&, size_t)>& prep, const std::function<void(const Comp&, size_t)>& fn) {
+        if (!stream) {
+            for (size_t i = 0; i < cx.def.comps.size(); ++i) { Comp& c = cx.def.comps[i]; if (prep) prep(c, i); fn(c, i); c.user.reset(); }
+            return;
+        }
+        DefFile tmp; DefScan sc; std::string e; sc.threads = threads;
+        sc.comp_prep = prep;
         sc.comp = [&](Comp& c, size_t i) { fn(c, i); };
+        sc.stop_after_components = true;
         if (!scan_def(pos[0], tmp, sc, e)) { fprintf(stderr, "ERROR %s\n", e.c_str()); exit(2); }
     };
-    auto each_net = [&](const std::function<void(const Net&, size_t)>& fn) {
-        if (!stream) { for (size_t i = 0; i < cx.def.nets.size(); ++i) fn(cx.def.nets[i], i); return; }
-        DefFile tmp; DefScan sc; std::string e;
+    auto each_net = [&](const std::function<void(Net&, size_t)>& prep, const std::function<void(const Net&, size_t)>& fn) {
+        if (!stream) {
+            for (size_t i = 0; i < cx.def.nets.size(); ++i) { Net& n = cx.def.nets[i]; if (prep) prep(n, i); fn(n, i); n.user.reset(); }
+            return;
+        }
+        DefFile tmp; DefScan sc; std::string e; sc.threads = threads;
+        sc.net_prep = prep;
         sc.net = [&](Net& n, size_t i) { fn(n, i); };
         if (!scan_def(pos[0], tmp, sc, e)) { fprintf(stderr, "ERROR %s\n", e.c_str()); exit(2); }
     };
@@ -505,6 +556,7 @@ int main(int argc, char** argv) {
     opt.unit = (double)cx.units; opt.strict = strict; opt.cblock_bytes = (size_t)(cblock_mb * (1 << 20));
     opt.string_ram_bytes = (size_t)(spill_mb * 1048576.0); opt.spill_dir = tmp_dir;
     opt.table_block_bytes = (size_t)(table_mb * 1048576.0);
+    opt.threads = threads;
     if (!w.open(pos[1], opt)) { fprintf(stderr, "ERROR %s\n", w.error().c_str()); return 2; }
     w.add_top_cell(cx.def.design);
     wfprop(w, dos::P_GLOBAL, {U(dos::kSchemaVersion), S(dos::kWriterName), S(dos::kWriterVersion), S(cx.def.design),
@@ -602,7 +654,10 @@ int main(int argc, char** argv) {
         for (size_t r = 0; r < it.recs.size(); ++r) wprop(w, dos::P_DEF_ITEM, {U(i), S("REC"), S(it.sec), U(r), S(it.recs[r])});
     }
     // net headers
-    each_net([&](const Net& n, size_t ni) {
+    each_net([&](Net& n, size_t ni) {
+        auto P = std::make_shared<NetPrep>();
+        static thread_local std::vector<Rec> trecs;
+        tl_warn = &P->warns;
         PV v{U(ni), S(n.name), U(n.special ? 1 : 0), U(n.conns.size())};
         for (auto& c : n.conns) v.push_back(S(c));
         size_t seg = 0;
@@ -611,11 +666,17 @@ int main(int argc, char** argv) {
             v.push_back(S("@R"));
             size_t cl = seg < n.segs.size() ? (size_t)n.segs[seg].clause : 0;
             while (seg < n.segs.size() && (size_t)n.segs[seg].clause == cl) {
-                if (!seg_records(cx, n, n.segs[seg], recs)) v.push_back(S("@SEG " + std::to_string(seg) + " " + routing_text(n, seg, 1)));
+                if (!seg_records(cx, n, n.segs[seg], trecs)) v.push_back(S("@SEG " + std::to_string(seg) + " " + routing_text(n, seg, 1)));
                 ++seg;
             }
         }
-        wprop(w, dos::P_NETREC, v);
+        tl_warn = nullptr;
+        if (needs_chunks(v)) P->header = chunked(v); else P->header = std::move(v);
+        n.user = std::move(P);
+    }, [&](const Net& n, size_t) {
+        const NetPrep& P = *static_cast<const NetPrep*>(n.user.get());
+        for (auto& s : P.warns) cx.w(s);
+        w.property(dos::P_NETREC, P.header);
     });
     // pin headers
     for (size_t pi = 0; pi < cx.def.pins.size(); ++pi) {
@@ -689,15 +750,26 @@ int main(int argc, char** argv) {
         t.angle = 90.0 * (c.orient & 3); t.mirror = c.orient >= 4;
     };
     size_t n_place = 0;
-    each_comp([&](const Comp& c, size_t ci) {
+    const std::string kGdsProp = "S_GDS_PROPERTY", kCompProp = dos::P_COMP;
+    each_comp([&](Comp& c, size_t ci) {
         if (!c.has_loc) return;
-        Transform t;
-        comp_transform(c, t);
-        w.placement(c.macro, t);
-        wprop(w, "S_GDS_PROPERTY", {U(61), S(c.name)}, true);
+        auto P = std::make_shared<CompPrep>();
+        tl_warn = &P->warns;
+        comp_transform(c, P->t);
+        tl_warn = nullptr;
+        PV g{U(61), S(c.name)};
+        if (needs_chunks(g)) P->gds = chunked(g); else P->gds = std::move(g);
         PV v{U(ci), S(c.name)};
         for (auto& it : c.items) v.push_back(S(it == "@PLACE" ? "@PLACE " + c.status : it));
-        wprop(w, dos::P_COMP, v);
+        if (needs_chunks(v)) P->rec = chunked(v); else P->rec = std::move(v);
+        c.user = std::move(P);
+    }, [&](const Comp& c, size_t) {
+        if (!c.has_loc) return;
+        const CompPrep& P = *static_cast<const CompPrep*>(c.user.get());
+        for (auto& s : P.warns) cx.w(s);
+        w.placement(c.macro, P.t);
+        w.property(kGdsProp, P.gds, true);
+        w.property(kCompProp, P.rec);
         ++n_place;
     });
 
@@ -751,57 +823,82 @@ int main(int argc, char** argv) {
 
     // nets
     size_t n_paths = 0, n_vias = 0, n_rects = 0, n_polys = 0;
-    each_net([&](const Net& n, size_t ni) {
+    const std::string kNetProp = dos::P_NET, kWsegProp = dos::P_WSEG, kDerivedProp = dos::P_DERIVED;
+    const char* const kPN[3] = {dos::P_NET, dos::P_WSEG, dos::P_DERIVED};
+    each_net([&](Net& n, size_t ni) {
+        auto P = std::make_shared<NetPrep>();
+        static thread_local std::vector<Rec> trecs;
+        tl_warn = &P->warns;
+        auto fit = [](PV&& v) -> PV { if (needs_chunks(v)) return chunked(v); return std::move(v); };
         for (size_t si = 0; si < n.segs.size(); ++si) {
             const WireSeg& s = n.segs[si];
-            const bool ok = seg_records(cx, n, s, recs);
-            if (!ok) ++n_fallback;
+            const bool ok = seg_records(cx, n, s, trecs);
+            if (!ok) ++P->fallback;
             bool first = true;
             const std::string purpose = n.special ? "SPNET" : "NET";
-            for (auto& r : recs) {
-                PV props{S(n.name), U(ni), U(si), U(r.elo), U(r.ehi), U(r.flags)};
-                for (auto x : r.extra) props.push_back(I(x));
-                auto emit_props = [&]() {
-                    if (!ok) { wprop(w, dos::P_DERIVED, {S("NET"), U(ni), U(si)}); return; }
-                    wprop(w, dos::P_NET, props);
+            for (auto& r : trecs) {
+                auto emit_props = [&](WireOp& op) {
+                    if (!ok) { op.np = 1; op.pn[0] = kPN[2]; op.pv[0] = fit({S("NET"), U(ni), U(si)}); return; }
+                    PV props{S(n.name), U(ni), U(si), U(r.elo), U(r.ehi), U(r.flags)};
+                    for (auto x : r.extra) props.push_back(I(x));
+                    op.np = 1; op.pn[0] = kPN[0]; op.pv[0] = fit(std::move(props));
                     if (first) {
-                        wprop(w, dos::P_WSEG, {U(ni), U(si), U((uint64_t)s.clause), S(s.status), S(s.shield_net), U(s.is_new ? 1 : 0),
-                                                 S(s.layer), I(s.width), S(s.shape), I(s.style), S(s.taper), I(s.mask), U((uint64_t)s.geo),
-                                                 S(s.gvia), I(s.gorient)});
+                        op.np = 2; op.pn[1] = kPN[1];
+                        op.pv[1] = fit({U(ni), U(si), U((uint64_t)s.clause), S(s.status), S(s.shield_net), U(s.is_new ? 1 : 0),
+                                        S(s.layer), I(s.width), S(s.shape), I(s.style), S(s.taper), I(s.mask), U((uint64_t)s.geo),
+                                        S(s.gvia), I(s.gorient)});
                         first = false;
                     }
                 };
                 if (r.kind == 1) {
-                    Transform t; t.x = r.at.x; t.y = r.at.y;
+                    P->ops.emplace_back();
+                    WireOp& op = P->ops.back();
+                    op.kind = 1; op.t.x = r.at.x; op.t.y = r.at.y;
                     int o = r.orient < 0 ? 0 : r.orient;
-                    t.angle = 90.0 * (o & 3); t.mirror = o >= 4;
+                    op.t.angle = 90.0 * (o & 3); op.t.mirror = o >= 4;
+                    op.cell = dos::via_cell_name(r.via);
                     if (r.rep && (r.cols > 1 || r.rows > 1)) {
-                        Repetition rp = Repetition::lattice(std::max<int64_t>(1, r.cols), r.sx, 0, std::max<int64_t>(1, r.rows), 0, r.sy);
-                        w.placement(dos::via_cell_name(r.via), t, &rp);
-                    } else w.placement(dos::via_cell_name(r.via), t);
-                    emit_props();
-                    ++n_vias;
+                        op.rep = true;
+                        op.rp = Repetition::lattice(std::max<int64_t>(1, r.cols), r.sx, 0, std::max<int64_t>(1, r.rows), 0, r.sy);
+                    }
+                    emit_props(op);
                     continue;
                 }
                 auto* tg = cx.map.find(r.layer, purpose);
                 if (!tg || tg->empty()) { cx.w("no " + purpose + " mapping for layer " + r.layer); continue; }
                 for (size_t k = 0; k < tg->size(); ++k) {
                     const LD& ld = (*tg)[k];
+                    P->ops.emplace_back();
+                    WireOp& op = P->ops.back();
+                    op.l = (uint64_t)ld.l; op.d = (uint64_t)ld.d;
                     if (r.kind == 0) {
-                        std::vector<ldbgeom::Pt> q{{r.pts[0].x, r.pts[0].y}, {r.pts[1].x, r.pts[1].y}};
-                        w.path((uint64_t)ld.l, (uint64_t)ld.d, q.data(), q.size(), r.hw, r.e0, r.e1);
-                        ++n_paths;
+                        op.kind = 0; op.a = {r.pts[0].x, r.pts[0].y}; op.b = {r.pts[1].x, r.pts[1].y};
+                        op.hw = r.hw; op.e0 = r.e0; op.e1 = r.e1;
                     } else if (r.kind == 2) {
-                        w.rectangle((uint64_t)ld.l, (uint64_t)ld.d, r.pts[0].x, r.pts[0].y, r.pts[1].x - r.pts[0].x, r.pts[1].y - r.pts[0].y);
-                        ++n_rects;
+                        op.kind = 2; op.a = {r.pts[0].x, r.pts[0].y}; op.b = {r.pts[1].x - r.pts[0].x, r.pts[1].y - r.pts[0].y};
                     } else {
-                        std::vector<ldbgeom::Pt> q; for (auto& p : r.pts) q.push_back({p.x, p.y});
-                        w.polygon((uint64_t)ld.l, (uint64_t)ld.d, q.data(), q.size());
-                        ++n_polys;
+                        op.kind = 3; for (auto& p : r.pts) op.poly.push_back({p.x, p.y});
                     }
-                    if (k == 0) emit_props(); else wprop(w, dos::P_DERIVED, {S("COPY"), U(ni), U(si)});
+                    if (k == 0) emit_props(op);
+                    else { op.np = 1; op.pn[0] = kPN[2]; op.pv[0] = fit({S("COPY"), U(ni), U(si)}); }
                 }
             }
+        }
+        tl_warn = nullptr;
+        n.user = std::move(P);
+    }, [&](const Net& n, size_t) {
+        const NetPrep& P = *static_cast<const NetPrep*>(n.user.get());
+        for (auto& s : P.warns) cx.w(s);
+        n_fallback += P.fallback;
+        for (const WireOp& op : P.ops) {
+            switch (op.kind) {
+            case 0: { const ldbgeom::Pt q[2] = {op.a, op.b}; w.path(op.l, op.d, q, 2, op.hw, op.e0, op.e1); ++n_paths; } break;
+            case 1: if (op.rep) w.placement(op.cell, op.t, &op.rp); else w.placement(op.cell, op.t); ++n_vias; break;
+            case 2: w.rectangle(op.l, op.d, op.a.x, op.a.y, op.b.x, op.b.y); ++n_rects; break;
+            default: w.polygon(op.l, op.d, op.poly.data(), op.poly.size()); ++n_polys; break;
+            }
+            for (int k = 0; k < op.np; ++k)
+                w.property(op.pn[k] == kPN[0] ? kNetProp : op.pn[k] == kPN[1] ? kWsegProp : kDerivedProp, op.pv[k]);
         }
     });
     mem_note("after wires");
@@ -832,7 +929,7 @@ int main(int argc, char** argv) {
                     pin_boxes[p.net].push_back({sh.name, {std::min(a.x, b.x), std::min(a.y, b.y), std::max(a.x, b.x), std::max(a.y, b.y)}});
                 }
             }
-        each_net([&](const Net& n, size_t) {
+        each_net(nullptr, [&](const Net& n, size_t) {
             std::vector<std::pair<std::string, Box>> sh;
             std::vector<std::pair<size_t, size_t>> joins;   // shapes of one via instance
             for (size_t si = 0; si < n.segs.size(); ++si) {
