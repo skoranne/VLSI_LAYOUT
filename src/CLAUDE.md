@@ -8,8 +8,8 @@ ground truth, module map, the ifx `class(...)`/OpenMP performance hazard) are in
 
 ## Build
 
-Run from `src/`. Pick the makefile for the host: `Makefile.ifx` on x86_64 (this machine), `Makefile.nvf`
-on aarch64 / DGX Spark.
+Run from `src/`. Pick the makefile for the host: `Makefile.ifx` on x86_64 Linux, `Makefile.nvf` on
+aarch64 / DGX Spark, `Makefile.mac` on macOS (see `../CLAUDE.md`). The examples below are for the ifx host.
 
 ```sh
 bash -lc 'source ~/LOAD_IFX.sh && cd ~/GITHUB/VLSI_LAYOUT/src && make -f Makefile.ifx all'      # MAGPARSER.exe
@@ -56,7 +56,8 @@ There is no single test runner. Choose by the area you touched:
   not valid").
 - **Single CTR:** `./MAGPARSER.exe <ctr> 64`. Self-checking CTRs use `ASSERT_ZERO` / `var abort_on_xor`.
   `abort_on_assert_zero` is a level, not a bool: 2 aborts, 1 only prints.
-- **Unit executables:** `make -f Makefile.ifx unit_test`, or one `test_*.exe` target, then run it directly.
+- **Unit executables:** `make -f Makefile.ifx check-unit` builds and runs the self-checking set (`check.mk`;
+  `check-nodata` adds the deps check and db fuzz). Or build one `test_*.exe` target and run it directly.
 - **db library:** `bash db/regressions/xor_regression.sh --quick` (R/W/R + KLayout XOR). `db/db_oasis_selftest`.
 - **Feature suites (KLayout-verified, exit 0 = pass):** `db/regressions/{fascl,defcheck,hier_load}/run_*_regression.sh
   [MAGPARSER.exe] [workdir]`; also `regress/anyangle/` (gold clips) and `regress/rotation/`. See
@@ -67,7 +68,7 @@ There is no single test runner. Choose by the area you touched:
 
 ## Architecture (the big picture)
 
-**Pipeline:** `mainmagparser.f90` → `ParseControlFile` (`controlparser.f90`, ~3k lines, the interpreter). The
+**Pipeline:** `mainmagparser.f90` → `ParseControlFile` (`controlparser.f90`, ~5.7k lines, the interpreter). The
 CTR is first expanded with m4 if it is a template, then rewritten by the TRS optimizer, then run line by
 line in immediate mode:
 - `var` sets runtime knobs.

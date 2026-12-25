@@ -19,17 +19,24 @@ AGENTS.md describes the Linux `Makefile.ifx`/`Makefile.nvf` builds. `src/` has t
 
 - `src/Makefile.mac`: macOS with Intel classic `ifort` 2022.2.1
   (`/opt/intel/oneapi/compiler/2022.2.1/mac/bin/intel64/ifort`). Run `make -f Makefile.mac all` from `src/`.
-  It links `db/liblayoutdb.a`, which you build separately with `make` in `src/db/`. `Makefile.mac` does
-  **not** relink when that archive changes, so delete `MAGPARSER.exe`/`MAGVIEWER.exe` first.
+  `db/liblayoutdb.a` is a FORCE dependency, so every MAGPARSER/MAGVIEWER link re-runs `make -C db` and
+  relinks. It includes `check.mk`, so `make -f Makefile.mac check-nodata` works; `test_omp1` and
+  `test_qsortgpu*` are skipped there (`CHECK_UNIT_SKIP`).
   Options: `DEBUG=1`, `STRICT=1` (`-stand f18` + runtime checks), `USE_HDF5=1`. Paths you can override:
   `BOOST_DIR`, `SNAPPY_PREFIX` (Intel Python env), `ZSTD_PREFIX`, `GLFW_PREFIX`.
   - The macOS build adds `omp_target_host.o`, because macOS libiomp5 has no `omp_target_*` routines.
     Code guarded by `__APPLE__ && __INTEL_COMPILER` works around ifort crashes, such as the parallel
     `CalculateNOT`.
-  - To run MAGPARSER on macOS you need
-    `DYLD_LIBRARY_PATH=/opt/intel/oneapi/intelpython/python3.9/envs/2022.2.1/lib:/usr/local/opt/zstd/lib`,
-    `ulimit -s 65532` and `OMP_STACKSIZE=1G`. Set that DYLD path only for MAGPARSER: Python and Julia
-    segfault with it exported.
+  - `target teams distribute parallel do` cannot run on the host with this runtime: libiomp5 dies with an
+    integer divide by zero in `__kmpc_dist_for_static_init_4`. The library reaches such loops only when
+    `omp_get_num_devices() > 0`; guard any new host-side use (tests included) the same way or with
+    `__APPLE__ && __INTEL_COMPILER`.
+  - To run MAGPARSER on macOS set `ulimit -s 65532` and `OMP_STACKSIZE=1G`. The executables carry rpaths to
+    `SNAPPY_PREFIX/lib` and `ZSTD_PREFIX/lib`, so `DYLD_LIBRARY_PATH` is not needed; do not export it, since
+    Python and Julia segfault with the Intel Python env on it.
+  - Regression scripts must not assume GNU tools: macOS has no `timeout` or `nproc`, `/usr/bin/time` takes
+    `-l` rather than `-f`, `date` has no `%N`, `ulimit -v` is refused, and BSD `xargs -I` caps the
+    replacement at 255 bytes. `db/regressions/fuzz/run_fuzz.sh` shows the portable forms.
 - `src/Makefile.gfortran`: CPU-only GNU Fortran build for hosts that can use neither nvfortran nor ifx.
   Build it serially (`make -f Makefile.gfortran MAGPARSER.exe`), because `DEPENDENCIES.txt` does not
   list every `.mod` edge.
@@ -65,7 +72,22 @@ sample `.oas`/`.gds` files are Git LFS pointers, not real layouts.
   disables): `make -C src/db` builds `liblayoutdb.{a,so}` plus the `db_*` tools and `MPW_MERGE`. The Fortran
   makefiles link against these objects, so rebuild `src/db` after changing its sources.
 - `src/DEPENDENCIES.txt` must be updated when a Fortran module gains or changes a `use` dependency, or the build
-  order breaks.
+  order breaks. `python3 tools/check_deps.py .` (from `src/`, any host) reports missing edges.
+
+### Checks and CI
+- `make -f Makefile.<ifx|nvf|gfortran|mac> check` from `src/` (`src/check.mk`) runs:
+  - `check-deps`: `tools/check_deps.py`.
+  - `check-hotpath`: `tools/hotpath_audit.py`, the ifx polymorphism / allocatable-copy / false-sharing
+    hazards in OpenMP regions. It only warns (`HOTPATH_MIN_SCORE`, default 8).
+  - `check-unit`: builds and runs the self-checking tests in `CHECK_UNIT`; logs go to `CHECK_TMP`.
+  - `check-db`: `db/regressions/fuzz/run_fuzz.sh` (hostile inputs under ASan/UBSan, `CHECK_FUZZ_ITERS`).
+  - `check-review`: every `regress/review/*/run.sh` with `./MAGPARSER.exe`.
+
+  `check-nodata` is the subset that needs neither design data nor a GPU (deps, hotpath, unit, db).
+- A new self-checking unit test goes into `CHECK_UNIT` in `check.mk` (`CHECK_UNIT_EXTRA` for GPU-only ones).
+- CI is `.github/workflows/ci.yml`, manual dispatch only: gfortran build, `check-nodata`, then the review
+  regressions. `bash src/tools/ci_local.sh [WORKDIR]` runs the same steps on a Linux host; its exit status is
+  the number of failed steps.
 
 ### Running and testing
 - `MAGPARSER.exe <file.ctr> <max_layers>`: run from `src/`. Layers past `max_layers` are dropped with a
@@ -94,6 +116,8 @@ sample `.oas`/`.gds` files are Git LFS pointers, not real layouts.
   - `src/db/regressions/nurbs/run_nurbs_regression.sh [exe] [workdir]`: NURBS/curvilinear primitives.
   - `src/regress/waferwarp/run_waferwarp.py`: `exec waferwarp` against closed forms; needs a NASTRAN MODERN
     executable (`--nastran`) and takes about 10 minutes.
+  - The other `src/regress/<area>/` directories (`antenna`, `drc`, `ebeampec`, `ebeam_*`, `metalens_fdtd`,
+    `pic`, `tsv_hbm`, `keyhole`, `cmp_density`, `dxf_lake`) each hold a `run_*` script, most with a README.
 - Validation means KLayout ground truth: XOR = 0 and matching area against the KLayout Python scripts that sit
   next to each regression.
 
@@ -109,6 +133,13 @@ sample `.oas`/`.gds` files are Git LFS pointers, not real layouts.
 - `src/db/DXF_OASIS_SCHEMA.md`: the lossless DXF <-> OASIS data lake (`db_dxf2oasis`, `db_oasis2dxf`).
 - `src/ANYANGLE_PLAN.md`, `src/TRAP_DEDUP.md`, `src/COMPRESSED_GEOMETRY.md`: trapezoid engine, trapezoid dedup
   store, and computing directly on compressed geometry.
+- `HPLAN.md` and `docs/hierarchical/`: the hierarchical execution plan (stages up to H11) and its write-up.
+- `docs/ebeam/README.md`, `docs/ebeam/VIRTUAL_WRITER.md`: e-beam proximity-effect correction (`exec ebeampec`)
+  and the virtual multibeam mask writer.
+- `docs/perf/README.md`, `src/MEMORY_PERFORMANCE_IMPROVEMENT.txt`: performance passes and the scanline
+  event-memory scaling issue.
+- `docs/REVIEW_2026-12.md`: the December 2026 engine review, with per-item resolutions in `docs/review/`. Its
+  regressions are `src/regress/review/w1` to `w5`; `w6` and `w7` were added later.
 - `cluster/mp/README.md`: running CTRs across machines (Julia coordinator, `MAGPARSER.exe --rpc-serve` workers,
   `CLW1` wire format). `src/compact_wire.f90` and `cluster/mp/CompactWire.jl` must stay bit-identical.
   The rest of `cluster/` is the earlier dummy-worker prototype.
