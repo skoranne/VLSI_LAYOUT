@@ -109,24 +109,14 @@ contains
     end do
   end function CountLoadedLayers
 
-  subroutine box_callback(ud, cell, layer_num, datatype, element_kind, x1, y1, x2, y2) bind(C)
-    type(c_ptr), value        :: ud
-    type(c_ptr), value        :: cell
-    integer(c_int), value     :: layer_num, datatype, element_kind
-    integer(c_int64_t), value :: x1, y1, x2, y2
-    type(ldb_load_ctx), pointer :: ctx
-    integer :: layer_idx
+  !> The design layer of (layer_num, datatype), entered when it is new; <= 0: its boxes are not
+  !> wanted (-2 not used by the CTR, -1 too many layers).  n boxes follow.  With compact layers the
+  !> layer the stream leaves is packed here.
+  integer function stream_layer(ctx, layer_num, datatype, n) result(layer_idx)
+    type(ldb_load_ctx), intent(inout) :: ctx
+    integer(c_int), intent(in) :: layer_num, datatype
+    integer(int64), intent(in) :: n
     integer(int32) :: slot, probes
-    integer(K_COORDINATE_KIND) :: cx1, cy1, cx2, cy2, bx1, by1, bx2, by2
-
-    ! C callback signature fixed by layoutdb (silences ifx remark #7712)
-    associate(unused_ => cell); end associate
-    associate(unused_ => element_kind); end associate
-    call c_f_pointer(ud, ctx)
-    if (.not. associated(ctx)) return
-    if (.not. associated(ctx%design)) return
-    ! Zero-area shapes contribute nothing and are rejected downstream as INVALID BOX.
-    if (x1 == x2 .or. y1 == y2) return
 
     ! 1. Ultra-fast O(1) last-hit check (no string formatting, no hash lookup)
     if (layer_num == ctx%last_layer_num .and. datatype == ctx%last_datatype) then
@@ -148,29 +138,30 @@ contains
        if (layer_idx == 0) then
           if (layer_filtered(ctx, layer_num, datatype, slot)) then
              ctx%n_filtered_layers = ctx%n_filtered_layers + 1
-             ctx%filtered_boxes    = ctx%filtered_boxes + 1_int64
+             ctx%filtered_boxes    = ctx%filtered_boxes + n
              if (c_associated(ctx%fh)) call ldb_hier_reject_layer_c(ctx%fh, layer_num, datatype)
              ctx%last_layer_num    = layer_num
              ctx%last_datatype     = datatype
              ctx%last_layer_idx    = -2
+             layer_idx = -2
              return
           end if
           layer_idx = register_layer(ctx, layer_num, datatype, slot)
           if (layer_idx < 0) then
-             ctx%skipped_boxes = ctx%skipped_boxes + 1_int64
+             ctx%skipped_boxes = ctx%skipped_boxes + n
              return
           end if
        end if
 
        if (layer_idx == -2) then
-          ctx%filtered_boxes = ctx%filtered_boxes + 1_int64
+          ctx%filtered_boxes = ctx%filtered_boxes + n
           ctx%last_layer_num = layer_num
           ctx%last_datatype  = datatype
           ctx%last_layer_idx = -2
           return
        end if
        if (layer_idx < 0) then
-          ctx%skipped_boxes = ctx%skipped_boxes + 1_int64
+          ctx%skipped_boxes = ctx%skipped_boxes + n
           return
        end if
        if (ctx%compact .and. ctx%part_boxes > 0_int64) then
@@ -195,6 +186,27 @@ contains
        ctx%last_layer_idx = layer_idx
     end if
 
+  end function stream_layer
+
+  subroutine box_callback(ud, cell, layer_num, datatype, element_kind, x1, y1, x2, y2) bind(C)
+    type(c_ptr), value        :: ud
+    type(c_ptr), value        :: cell
+    integer(c_int), value     :: layer_num, datatype, element_kind
+    integer(c_int64_t), value :: x1, y1, x2, y2
+    type(ldb_load_ctx), pointer :: ctx
+    integer :: layer_idx
+    integer(K_COORDINATE_KIND) :: cx1, cy1, cx2, cy2, bx1, by1, bx2, by2
+
+    ! C callback signature fixed by layoutdb (silences ifx remark #7712)
+    associate(unused_ => cell); end associate
+    associate(unused_ => element_kind); end associate
+    call c_f_pointer(ud, ctx)
+    if (.not. associated(ctx)) return
+    if (.not. associated(ctx%design)) return
+    ! Zero-area shapes contribute nothing and are rejected downstream as INVALID BOX.
+    if (x1 == x2 .or. y1 == y2) return
+
+    layer_idx = stream_layer(ctx, layer_num, datatype, 1_int64)
     if (layer_idx <= 0 .or. layer_idx > ctx%max_layers) return
 
     !> The reader delivers int64 coordinates; boxes are stored in K_COORDINATE_KIND (int32).
@@ -224,6 +236,57 @@ contains
     if (bx2 > ctx%design%DESIGN_EXTENT%x2) ctx%design%DESIGN_EXTENT%x2 = bx2
     if (by2 > ctx%design%DESIGN_EXTENT%y2) ctx%design%DESIGN_EXTENT%y2 = by2
   end subroutine box_callback
+
+  !> n boxes of one layer from ldb_stream_batches.  1: no more of this layer, please.
+  integer(c_int) function batch_callback(ud, layer_num, datatype, xyxy, n) result(drop) bind(C)
+    type(c_ptr), value        :: ud, xyxy
+    integer(c_int), value     :: layer_num, datatype
+    integer(c_int64_t), value :: n
+    type(ldb_load_ctx), pointer :: ctx
+    integer(c_int32_t), pointer :: b(:,:)
+    type(Layer), pointer :: L
+    integer :: layer_idx
+    integer(int64) :: i, i0, m, n0
+    integer(K_COORDINATE_KIND) :: ex1, ey1, ex2, ey2
+
+    drop = 0_c_int
+    if (n <= 0_c_int64_t) return
+    call c_f_pointer(ud, ctx)
+    call c_f_pointer(xyxy, b, [4_int64, int(n, int64)])
+    layer_idx = stream_layer(ctx, layer_num, datatype, int(n, int64))
+    if (layer_idx <= 0 .or. layer_idx > ctx%max_layers) then
+       if (layer_idx == -2) drop = 1_c_int
+       return
+    end if
+    L => ctx%design%layers(layer_idx)
+    ex1 = ctx%design%DESIGN_EXTENT%x1; ey1 = ctx%design%DESIGN_EXTENT%y1
+    ex2 = ctx%design%DESIGN_EXTENT%x2; ey2 = ctx%design%DESIGN_EXTENT%y2
+    i0 = 0_int64
+    do while (i0 < n)
+       m = n - i0
+       !> up to the end of a part; a layer that could not be packed has more than one part open
+       if (ctx%part_boxes > L%n_used) m = min(m, ctx%part_boxes - L%n_used)
+       n0 = L%n_used
+       !> 1.5x growth reduces peak memory vs 2x while keeping amortized copies low
+       if (.not. allocated(L%layer_boxes)) L%n_alloc = 0_int64
+       if (n0 + m > L%n_alloc) call LayerReserve(L, max(n0 + m, L%n_alloc + L%n_alloc / 2_int64, 1024_int64))
+       do i = 1_int64, m
+          L%layer_boxes(n0 + i)%x1 = b(1, i0 + i)
+          L%layer_boxes(n0 + i)%y1 = b(2, i0 + i)
+          L%layer_boxes(n0 + i)%x2 = b(3, i0 + i)
+          L%layer_boxes(n0 + i)%y2 = b(4, i0 + i)
+          ex1 = min(ex1, b(1, i0 + i)); ey1 = min(ey1, b(2, i0 + i))
+          ex2 = max(ex2, b(3, i0 + i)); ey2 = max(ey2, b(4, i0 + i))
+       end do
+       L%n_used = n0 + m
+       i0 = i0 + m
+       if (ctx%part_boxes > 0_int64) then
+          if (L%n_used >= ctx%part_boxes) call LayerAppendPart(L)
+       end if
+    end do
+    ctx%design%DESIGN_EXTENT%x1 = ex1; ctx%design%DESIGN_EXTENT%y1 = ey1
+    ctx%design%DESIGN_EXTENT%x2 = ex2; ctx%design%DESIGN_EXTENT%y2 = ey2
+  end function batch_callback
 
   !> DAG demand-load filter: true when no name form of (layer, datatype) is referenced by the
   !> CTR; the layer is then entered in the table as filtered (-2) at `slot`.
@@ -850,7 +913,7 @@ contains
     end do
   end subroutine PrintLayoutViewInfo
 
-  subroutine LoadLayoutDBFile(load_design, MAX_LAYERS, compact, part_boxes, view_cell, info, placements)
+  subroutine LoadLayoutDBFile(load_design, MAX_LAYERS, compact, part_boxes, view_cell, info, placements, filter_ht, filter_prefix)
     type(Design), intent(inout), target :: load_design
     integer, intent(in)                 :: MAX_LAYERS
     logical, intent(in), optional       :: compact   !> override MAGPARSER_COMPACT_LAYERS
@@ -860,6 +923,9 @@ contains
     character(len=*), intent(in), optional :: view_cell
     type(LayoutViewInfo), intent(inout), optional, target :: info
     type(LayoutPlacements), intent(inout), optional, target :: placements   !> cell view only
+    !> layers the CTR does not use are left out while a flat OASIS file streams
+    type(hash_type), intent(in), optional, target :: filter_ht
+    character(len=*), intent(in), optional :: filter_prefix
     type(c_ptr)               :: fh
     type(ldb_load_ctx), target :: ctx
     type(c_funptr)            :: cb
@@ -872,7 +938,7 @@ contains
     if (stream_enabled() .and. allocated(load_design%fileName)) then
        block
          character(kind=c_char), allocatable :: cpath(:)
-         character(kind=c_char) :: errbuf(512)
+         character(kind=c_char), target :: errbuf(512)
          integer :: k, n
          n = len_trim(load_design%fileName)
          allocate(cpath(n + 1))
@@ -884,7 +950,16 @@ contains
          call init_design_ctx(load_design, MAX_LAYERS, ctx)
          if (present(compact)) ctx%compact = compact
          if (present(part_boxes)) ctx%part_boxes = part_boxes
-         rc = ldb_stream_boxes_c(cpath, cb, c_loc(ctx), errbuf, 512_c_size_t)
+         if (present(filter_ht) .and. present(filter_prefix)) then
+            ctx%use_filter    = .true.
+            ctx%filter_ht     => filter_ht
+            ctx%filter_prefix = trim(filter_prefix)
+         end if
+         rc = ldb_stream_batches_c(cpath, c_funloc(batch_callback), c_loc(ctx), errbuf, 512_c_size_t)
+         if (rc == 4_c_int) then
+            write(*,'(A,A)') 'ERROR: ', c_string(c_loc(errbuf))
+            error stop "coordinate out of range"
+         end if
          if (rc == 0_c_int) then
             write(*,'(A,A)') 'INFO: Streamed OASIS: ', trim(load_design%fileName)
             fh = c_null_ptr
@@ -977,6 +1052,8 @@ contains
        call LayerCompact(load_design%layers(ctx%last_layer_idx))
     end if
     write(*,'(A,I0,A,A)') 'INFO: Loaded ', ctx%num_unique_layers, ' unique layers from ', trim(load_design%fileName)
+    if (ctx%n_filtered_layers > 0) write(*,'(A,I0,A)') 'INFO: DAG demand-load skipped ', ctx%n_filtered_layers, &
+         ' unused OASIS/GDS layer(s)'
     call report_skipped_layers(ctx)
     do i = 1, ctx%num_unique_layers
        write(*,'(A,I0,A,A,A,I0,A)') '  Layer ', i, ': ', trim(load_design%layerNames(i)), &
