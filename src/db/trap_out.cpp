@@ -19,6 +19,7 @@
 // Nothing is rounded: the output covers exactly the input trapezoids. Failed internal checks
 // are counted in stats[6] ("anomalies"); a correct run has 0.
 #include "oasis_writer.hpp"
+#include "thread_count.hpp"
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -712,7 +713,7 @@ int trapset_run(int64_t n, const int32_t* rec, int64_t* stats, TrapSink& sink) {
     auto secs = [&](clk::time_point a) { return std::chrono::duration<double>(clk::now() - a).count(); };
     const Trap* T = reinterpret_cast<const Trap*>(rec);
     Output out{ nullptr, 0, 0, {} };
-    int nth = (int)std::thread::hardware_concurrency();
+    int nth = default_threads();
     if (const char* e = std::getenv("OMP_NUM_THREADS")) { int v = std::atoi(e); if (v > 0) nth = v; }
     nth = std::max(1, nth);
     auto parallel_for = [&](int64_t cnt, const std::function<void(int64_t, int64_t)>& f, int64_t grain = 65536) {
@@ -942,7 +943,7 @@ extern "C" int ldb_trapset_measure(int64_t n, const int32_t* rec, const int64_t*
     for (int64_t p = 0; p <= np; ++p) start[(size_t)p + 1] += start[(size_t)p];
     { std::vector<int64_t> pos(start.begin(), start.end() - 1);
       for (int64_t i = 0; i < n; ++i) order[(size_t)pos[(size_t)lab[i]]++] = i; }
-    int nth = (int)std::thread::hardware_concurrency();
+    int nth = default_threads();
     if (const char* e = std::getenv("OMP_NUM_THREADS")) { int v = std::atoi(e); if (v > 0) nth = v; }
     nth = std::max(1, nth);
     std::atomic<int64_t> next{1}, anom{0};
@@ -986,7 +987,7 @@ extern "C" void* ldb_trapset_loops(int64_t n, const int32_t* rec, const int64_t*
     { std::vector<int64_t> pos(start.begin(), start.end() - 1);
       for (int64_t i = 0; i < n; ++i) order[(size_t)pos[(size_t)lab[i]]++] = i; }
 
-    int nth = (int)std::thread::hardware_concurrency();
+    int nth = default_threads();
     if (const char* e = std::getenv("OMP_NUM_THREADS")) { int v = std::atoi(e); if (v > 0) nth = v; }
     nth = std::max(1, std::min(nth, (int)np));
     struct Chunk { std::vector<int64_t> off{1}, xs, ys, pcnt; int64_t anom = 0; };

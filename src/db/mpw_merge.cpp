@@ -28,6 +28,7 @@
 // as S_CELL_OFFSET) describe the input files and are dropped.
 
 #include "oasis_rec.hpp"
+#include "thread_count.hpp"
 #include "oasis_codec.hpp"
 
 #include <stdexcept>
@@ -597,7 +598,7 @@ int main(int argc, char** argv) {
     }
     if (opt.files.empty() || (opt.out_path.empty() && !opt.analyze_only)) { usage(argv[0]); return 2; }
     if (opt.top_name.empty()) opt.top_name = "MPW_TOP";
-    if (opt.threads <= 0) opt.threads = (int)std::max(1u, std::thread::hardware_concurrency());
+    if (opt.threads <= 0) opt.threads = default_threads();
 
     std::vector<Slot> slots(opt.files.size());
     for (size_t i = 0; i < slots.size(); ++i) {

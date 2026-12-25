@@ -23,6 +23,7 @@
 // It records the OASIS file's size and mtime; a stale sidecar is rebuilt.
 
 #include "oasis_parser.hpp"
+#include "thread_count.hpp"
 #include "ldb_guard.hpp"
 #include "layoutdb.h"
 #include <atomic>
@@ -84,7 +85,7 @@ uint64_t layer_density_bytes(int nx, int ny, int nlevels) {
 
 int n_threads() {
     if (const char* e = std::getenv("LDB_THREADS")) { int t = std::atoi(e); if (t > 0) return t; }
-    return std::max(1u, std::thread::hardware_concurrency());
+    return (unsigned)default_threads();
 }
 // Dynamic parallel for over [0, n); fn(i) may throw nothing.
 template <class F> void parallel_for(size_t n, F fn) {

@@ -10,6 +10,7 @@
 // upwards while they stay equal) is made of touching boxes only, hence it is the union of the
 // canonical forms of the pieces: the result is identical, only the order needs a final sort.
 #include "hier_engine.hpp"
+#include "thread_count.hpp"
 #include <algorithm>
 #include <atomic>
 #include <cmath>
@@ -121,7 +122,7 @@ inline void trim_heap() {
 inline bool& in_worker() { static thread_local bool f = false; return f; }
 struct WorkerScope { bool old; WorkerScope() : old(in_worker()) { in_worker() = true; } ~WorkerScope() { in_worker() = old; } };
 inline int engine_threads() {
-    static const int n = [] { const char* e = getenv("HIERBOOL_THREADS"); const int t = e ? atoi(e) : (int)std::thread::hardware_concurrency();
+    static const int n = [] { const char* e = getenv("HIERBOOL_THREADS"); const int t = e ? atoi(e) : default_threads();
                               return std::max(1, std::min(t, 64)); }();
     return n;
 }
