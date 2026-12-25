@@ -13,7 +13,7 @@
 #   M  the streaming / low-memory paths of db_def2oasis on bubblesort (db_oascheck, when built, reads
 #      every lake record by record: signature, decode, reference ranges, lake counts):
 #      --spill-mb 0 (the property-string arena mapped from a temporary file) gives oas1.oas byte for
-#      byte; --table-mb 0.001 (the PROPSTRING table cut into many CBLOCKs) reads back to the same DEF;
+#      byte, and so does any --threads N; --table-mb 0.001 (the PROPSTRING table cut into many CBLOCKs) reads back to the same DEF;
 #      the DEF with NETS before COMPONENTS (two write scans) round-trips EQUAL
 #   O  data/negorg: a macro with LEF ORIGIN -1 -2 placed in all 8 orientations: round trip, the
 #      macro's lower-left corner on the DEF point (KLayout), and an XOR against KLayout's LEF/DEF
@@ -93,6 +93,9 @@ if [ -x "$DB/db_oascheck" ]; then
   "$DB/db_oascheck" "$w/oas1.oas" > "$w/oascheck.log" 2>&1 && /usr/bin/grep -q "^PASS  DEF2OASIS property: 1132 nets, 1094 components, 70 pins = the records found" "$w/oascheck.log" \
       && pass "bubblesort db_oascheck: signature, records, references, 1132 nets, 1094 components, 70 pins" || fail "bubblesort db_oascheck ($w/oascheck.log)"
 fi
+same=1
+for n in 1 2 16; do d2o "$BS" "$w/threads$n.oas" --threads $n > "$w/threads$n.log" 2>&1 && cmp -s "$w/oas1.oas" "$w/threads$n.oas" || same=0; done
+[ $same = 1 ] && pass "bubblesort --threads 1, 2 and 16 byte-identical" || fail "bubblesort --threads ($w/threads*.log)"
 d2o "$BS" "$w/spill.oas" --spill-mb 0 > "$w/spill.log" 2>&1 && cmp -s "$w/oas1.oas" "$w/spill.oas" \
     && pass "bubblesort --spill-mb 0 (file-mapped string arena) byte-identical" || fail "bubblesort --spill-mb 0 ($w/spill.log)"
 d2o "$BS" "$w/split.oas" --spill-mb 0 --table-mb 0.001 > "$w/split.log" 2>&1 \

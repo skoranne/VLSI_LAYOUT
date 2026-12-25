@@ -269,6 +269,46 @@ net headers, the placements and the wires are each written from another scan, an
 - with `--check-connectivity`, the name and 24 bytes of every component;
 - one net at a time (a power net of 10^7 segments is a few GiB for the moment it is parsed).
 
+### Threads
+
+`--threads N` (default: the cores of the host, 16 at most; `DEF2OASIS_THREADS`; 1 = none) moves the
+work that does not touch the writer off the scanning thread. The output is byte-identical for
+every N.
+
+- `ldm::scan_def` with `DefScan::threads > 1`: the scanning thread only finds the end of each record
+  (`Lexer::scan_record`, the token rules of `next()` without building tokens) and collects 256 KiB of
+  record text into a batch; worker threads tokenize and parse the batches (`parse_batch`); the
+  callbacks run on the scanning thread in file order. At most 2 x threads + 3 batches exist at a time.
+  A delivered batch is freed by a worker.
+- `DefScan::net_prep` / `comp_prep` run on the parsing thread right after the record is parsed and
+  leave their result in `Net::user` / `Comp::user`. `db_def2oasis` builds there everything the writer
+  calls need (segment records, layer targets, via cell names, property value lists, long-string
+  chunks), so the scanning thread only makes the writer calls. A hook must only read shared data;
+  its warnings go to a per-record list (`tl_warn`) and are counted when the record is written.
+- `oasis_writer::Options::threads > 1`: a full CBLOCK buffer is deflated by a worker (one `z_stream`
+  each, set up like the writer's), and the blocks go to the file in order; whatever needs the file
+  position (CELL offsets, table offsets) waits for them (`Impl::sync`).
+- The placement scan stops at the end of COMPONENTS (`DefScan::stop_after_components`).
+- The writer compares the values of a PROPERTY with the previous ones by their encoded bytes, not by
+  a copy of the value list.
+
+`cr_huf_comp_htb_long` routed at 60 % (707 MB DEF, 995,340 components, 552,922 nets, 5,978,936 paths,
+5,480,220 vias; 164 MB OASIS, the same bytes in every row; 48-thread host):
+
+| threads | wall | peak RSS |
+|--------:|-----:|---------:|
+| before (one thread) | 107.5 s | 0.47 GB |
+| 1 | 95.7 s | 0.58 GB |
+| 2 | 49.0 s | 0.93 GB |
+| 4 | 33.0 s | 0.96 GB |
+| 8 | 26.4 s | 1.02 GB |
+| 16 | 25.3 s | 1.33 GB |
+| 32 | 25.1 s | 1.68 GB |
+
+Above 8 threads the scanning thread is the limit (record boundaries, the writer's encoding and the
+PROPSTRING index). `db_oasis2def` on that file still loads the whole model with every property value
+as a string: 189 s and 44 GB.
+
 The writer keeps no record per placement of a finished cell (its bounding box is folded into the
 parent when the placement is written). The PROPSTRING table is written in CBLOCKs of `--table-mb`
 MiB uncompressed (default 256), because one CBLOCK holds at most 4 GiB; `oasis_tables.cpp` reads
