@@ -246,8 +246,9 @@ ldb_oas_info_t* ldb_oas_info_open(const char* path, char* errbuf, size_t errbuf_
     ldb_oas_info* I = new ldb_oas_info;
     I->path = path; I->file_size = size;
     try {
-        if (memcmp(data, "%SEMI-OASIS\r\n", 13) != 0) throw ParseError{ "not an OASIS file (bad magic)" };
-        Reader s(data + 13, size - 13, "START");
+        const size_t magic = oasis_codec::magic_length(data, size);
+        if (!magic) throw ParseError{ "not an OASIS file (bad magic)" };
+        Reader s(data + magic, size - magic, "START");
         if (s.u8() != 1) throw ParseError{ "first record is not START" };
         s.skip_str();
         I->unit = s.real();

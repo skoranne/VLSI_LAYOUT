@@ -29,7 +29,7 @@ enum : uint8_t {
     R_PAD = 0, R_START = 1, R_END = 2, R_CELLNAME = 3, R_TEXTSTRING = 5, R_PROPNAME = 7, R_PROPSTRING = 9,
     R_LAYERNAME = 11, R_LAYERNAME_TEXT = 12, R_CELL_REF = 13, R_CELL_NAME = 14, R_XYABSOLUTE = 15,
     R_XYRELATIVE = 16, R_PLACEMENT = 17, R_PLACEMENT_X = 18, R_TEXT = 19, R_RECTANGLE = 20, R_POLYGON = 21,
-    R_PATH = 22, R_TRAPEZOID = 23, R_TRAPEZOID_A = 24, R_TRAPEZOID_B = 25, R_CTRAPEZOID = 26, R_CIRCLE = 27, R_PROPERTY = 28, R_PROPERTY_REPEAT = 29, R_CBLOCK = 34
+    R_PATH = 22, R_TRAPEZOID = 23, R_TRAPEZOID_A = 24, R_TRAPEZOID_B = 25, R_CTRAPEZOID = 26, R_CIRCLE = 27, R_PROPERTY = 28, R_PROPERTY_REPEAT = 29, R_CBLOCK = 34, R_MULTIGON = 35
 };
 
 size_t uint_len(uint64_t v) { size_t n = 1; while (v >= 0x80) { v >>= 7; ++n; } return n; }
@@ -146,8 +146,10 @@ struct Writer::Impl {
         Repetition rep;
         std::vector<uint8_t> ppl, hpl;
         std::vector<PropValue> pv;
+        multigon::Modal mg;
         bool pn_std;
         void unknown() {
+            mg = multigon::Modal();
             layer_k = dt_k = tl_k = tt_k = w_k = h_k = g_k = p_k = t_k = pcell_k = tstr_k = rep_k = ppl_k = hpl_k = false;
             hw_k = es_k = ee_k = rad_k = pn_k = pv_k = ct_k = false;
             xy = -1;
@@ -201,7 +203,8 @@ bool Writer::open(const std::string& path, const Options& opt) {
         I.zinit = true;
     }
     Encoder e;
-    e.bytes("%SEMI-OASIS\r\n", 13);
+    if (I.o.curves) e.bytes(oasis_codec::kMagicCurves, sizeof oasis_codec::kMagicCurves - 1);
+    else e.bytes(oasis_codec::kMagic, sizeof oasis_codec::kMagic - 1);
     e.u8(R_START); e.str("1.0"); e.real(I.o.unit);
     if (I.o.strict) e.uint_(1);                                   // table offsets in END
     else { e.uint_(0); for (int i = 0; i < 12; ++i) e.uint_(0); } // no tables
@@ -788,6 +791,42 @@ void Writer::circle(uint64_t layer, uint64_t datatype, int64_t x, int64_t y, int
     if (has_rep) c.rep(r);
     c.bbox_add(x - radius, y - radius, x + radius, y + radius, has_rep ? &r : nullptr);
     st_.circles++;
+    c.end();
+}
+
+void Writer::multigon(uint64_t layer, uint64_t datatype, int64_t x, int64_t y, const ::multigon::Shape& g0, const Repetition* rp) {
+    if (!ok()) return;
+    if (!d_->in_cell) { err_ = "MULTIGON outside a cell"; return; }
+    if (!d_->o.curves) { err_ = "MULTIGON in a file without Options::curves"; return; }
+    if (g0.perimeters.empty()) { st_.degenerate++; return; }
+    ::multigon::Shape g = g0;
+    const int64_t sx = g.perimeters[0].dx, sy = g.perimeters[0].dy;
+    for (auto& p : g.perimeters) { p.dx -= sx; p.dy -= sy; }
+    x += sx; y += sy;
+    const std::string bad = ::multigon::check(g);
+    if (!bad.empty()) { err_ = "MULTIGON: " + bad; return; }
+    std::vector<::multigon::Cubic> cs;
+    ::multigon::cubics(g.perimeters[0], cs);
+    const ::multigon::Box b = ::multigon::bounds(cs);
+    Impl& I = *d_; CTX;
+    Repetition r; int64_t ox = 0, oy = 0;
+    const bool has_rep = rp && normalize(*rp, r, ox, oy);
+    x += ox; y += oy;
+    c.begin();
+    const auto p = c.xy(x, y, I.m.g_k, I.m.gx, I.m.gy);
+    uint8_t info = c.ld_bits(layer, datatype);
+    if (p.X) info |= 0x10;
+    if (p.Y) info |= 0x08;
+    if (has_rep) info |= 0x04;
+    Encoder& E = c.e();
+    E.u8(R_MULTIGON); E.u8(info);
+    c.put_ld(info, layer, datatype);
+    ::multigon::write(E, I.m.mg, g);
+    c.put_xy(p);
+    if (has_rep) c.rep(r);
+    c.bbox_add(x + (int64_t)std::floor(b.x1), y + (int64_t)std::floor(b.y1), x + (int64_t)std::ceil(b.x2), y + (int64_t)std::ceil(b.y2),
+               has_rep ? &r : nullptr);
+    st_.multigons++;
     c.end();
 }
 

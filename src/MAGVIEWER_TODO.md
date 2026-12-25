@@ -7,7 +7,7 @@ Reviewer decisions:
 1. OpenGL 3.3 core with a small C helper, plus EGL: **yes**.
 2. Sidecar index and tile cache next to the input (or in `MAGVIEWER_CACHE_DIR`): **yes**.
 3. MW_8x8 layers: **the largest** 1 / 5 / 10 MW4x4 layers by box count.
-4. MULTIGON: **postponed**.
+4. MULTIGON: **done** (`viewer_curves.cpp`; record 35 of curvilinear OASIS, `db/multigon.hpp`).
 5. Annotations: **JSON**. Net ids and names may already be in the input OASIS as PROPERTY
    records, so picking must read those.
 
@@ -406,7 +406,7 @@ Phases 0–1 are small and independent of the rest; 2–3 are the core of the la
   sidecar scan (one sequential pass per cell stream). Our files avoid this by construction.
 - **No display here:** interactive checks need a machine with a display; this box can only
   run EGL headless benchmarks and screenshots.
-- **MULTIGON is not a standard OASIS record.** In this repo, `ldb_write_oasis_gear_multigon`
+- **MULTIGON** is record 35 of curvilinear OASIS (SEMI P49), see `db/multigon.hpp`. Apart from that, `ldb_write_oasis_gear_multigon`
   (`db/oasis_writer.cpp`) writes a "multigon" as several standard POLYGON records: the gear
   outline plus the hole rings on another layer. The viewer will treat a multigon as a polygon
   with holes when the holes are given that way. Curvilinear shapes come in as many-vertex

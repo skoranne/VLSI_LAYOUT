@@ -22,6 +22,15 @@ struct ParseError : std::exception {
 };
 using ldbgeom::Pt;
 
+// Length of the magic bytes at the start of an OASIS file, 0 if it is none.  Files with MULTIGON records
+// (multigon.hpp) have their own magic.
+constexpr char kMagic[] = "%SEMI-OASIS\r\n", kMagicCurves[] = "%SEMI-OASIS-CURVILINEAR\r\n";
+inline size_t magic_length(const void* p, size_t n) {
+    if (n >= sizeof kMagic - 1 && std::memcmp(p, kMagic, sizeof kMagic - 1) == 0) return sizeof kMagic - 1;
+    if (n >= sizeof kMagicCurves - 1 && std::memcmp(p, kMagicCurves, sizeof kMagicCurves - 1) == 0) return sizeof kMagicCurves - 1;
+    return 0;
+}
+
 // ---------------------------------------------------------------------------
 // Byte-level decoding
 // ---------------------------------------------------------------------------

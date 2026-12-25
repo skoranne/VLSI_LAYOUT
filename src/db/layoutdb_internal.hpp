@@ -1,5 +1,6 @@
 #pragma once
 #include "layoutdb.h"
+#include "multigon.hpp"
 #include <string>
 #include <unordered_set>
 #include <memory>
@@ -27,6 +28,14 @@ struct LdbPolyElem {
     // paths (kind 1): full width and resolved end extensions (GDSII PATHTYPE 0/2/4; 1 = round,
     // kept as pathtype and approximated by half-width extensions)
     int64_t width=0, ext_begin=0, ext_end=0; int pathtype=0;
+};
+
+// OASIS MULTIGON (only with LDB_OPEN_CURVES): at (x, y) and the offsets of rep.
+struct LdbCurveElem {
+    int layer=0, datatype=0;
+    int64_t x=0, y=0;
+    oasis_codec::Repetition rep;
+    multigon::Shape shape;
 };
 
 struct LdbTextElem {
@@ -90,6 +99,7 @@ struct LdbCell {
     // true:  polys holds the non-rectangle shapes only, and the boxes of kind 2 are the
     //        rectangles (OASIS: RECTANGLE and axis-parallel TRAPEZOID/CTRAPEZOID).
     bool polys_extra = false;
+    std::vector<LdbCurveElem> curves;
     std::vector<LdbTextElem> texts;   // TEXT elements (not in low-memory mode)
     std::vector<LdbInstance> instances; // hierarchical placements (repeated layout preserved)
     std::vector<LdbProperty> properties;
@@ -146,7 +156,7 @@ static inline bool ldb_hier_rejected(const LdbFile* f, int layer, int dt) {
 
 static inline bool ldb_cell_nonempty(const LdbCell& c) {
     return !c.boxes.empty() || !c.boxes_compact.empty() || c.boxes_on_disk ||
-           !c.instances.empty() || !c.polys.empty() || !c.texts.empty();
+           !c.instances.empty() || !c.polys.empty() || !c.curves.empty() || !c.texts.empty();
 }
 
 // Low-memory form of one cell (layoutdb.cpp; see LDB_OPEN_LOW_MEMORY): idx names its spill file.

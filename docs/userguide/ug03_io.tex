@@ -33,7 +33,10 @@ GDSII, OASIS & Read through the C++ layout database (\texttt{src/db}, Fortran in
   directly from the parser into the layer store. Layers are named \texttt{L\textit{n}\_\allowbreak{}D\textit{m}},
   \texttt{L\textit{n}\_\allowbreak{}\textit{m}}, \texttt{\textit{n}:\textit{m}} and
   \texttt{\textit{n}\_\allowbreak{}\textit{m}}. Without \texttt{var anyangle 1}, non-Manhattan shapes become
-  rectangle strips (an approximation). \\
+  rectangle strips (an approximation).
+  Curvilinear OASIS (SEMI P49 \texttt{MULTIGON}: polygons with lines, cubic B\'eziers and B-splines) is read
+  as polygons whose chords stay within \texttt{LDB\_\allowbreak{}CURVE\_\allowbreak{}TOL} dbu (default 0.5) of
+  the curves. \\
 DXF & \texttt{decl design d = f.dxf}: every DXF layer becomes an exact any-angle layer
   \texttt{L\textit{n}\_\allowbreak{}D\textit{m}}; curves are flattened to a chord sagitta of at most
   \texttt{MAGPARSER\_\allowbreak{}DXF\_\allowbreak{}TOL} dbu; loops keep their nesting orientation, so clockwise holes
@@ -189,8 +192,12 @@ print.
 \texttt{db\_\allowbreak{}rotcheck [--mode poly|box] [--angle A] BASE ROTATED} & Checks that the flattened shapes
   of a rotated file equal those of the base file rotated by $A$ (rotation regression). \\
 \texttt{db\_\allowbreak{}dxf2oas IN.dxf [OUT.oas] [--tol dbu] [--dbu um] [--unit um] [--layermap f] [--curvi OUT]
-  [--loops OUT] [--keyhole] [--hier]} & DXF to OASIS through the DXF reader used by \texttt{MAGPARSER}.
-  \texttt{--hier} keeps blocks as cells and \texttt{INSERT} arrays as placements; \texttt{--unit} also magnifies. \\
+  [--loops OUT] [--keyhole] [--hier] [--multigon]} & DXF to OASIS through the DXF reader used by \texttt{MAGPARSER}.
+  \texttt{--hier} keeps blocks as cells and \texttt{INSERT} arrays as placements; \texttt{--unit} also magnifies.
+  \texttt{--multigon} writes the curves as curvilinear OASIS: periodic splines keep their control points,
+  rational curves become B\'eziers within 0.1 dbu. \\
+\texttt{db\_\allowbreak{}multigon IN.oas [--dump] [OUT.oas [--flatten [--tol dbu]]]} & Curvilinear OASIS: counts and text
+  dump of its \texttt{MULTIGON}s, copy, or plain polygons for tools that do not read them. \\
 \texttt{db\_\allowbreak{}mvi build|info|check|bench file.oas} & Builds and tests the \texttt{.mvi} sidecar index
   used by MAGVIEWER. \\
 \texttt{db\_\allowbreak{}oasis\_\allowbreak{}selftest OUTDIR} & OASIS conformance self-test (codec, CRC, every record type). \\

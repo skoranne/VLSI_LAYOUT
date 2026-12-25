@@ -4,6 +4,7 @@
 // decoders (oasis_codec.hpp) are shared.
 
 #include "oasis_rec.hpp"
+#include "multigon.hpp"
 #include "nvcomp_support.hpp"
 #include <cmath>
 #include <cstring>
@@ -25,6 +26,7 @@ struct Modal {
     bool cell_by_number = false; uint64_t cell_num = 0; std::string cell_name;
     Repetition rep;
     std::vector<Pt> polygon_pts, path_pts;
+    multigon::Modal mg;
     void reset_for_cell() { relative = false; place_x = place_y = geom_x = geom_y = text_x = text_y = 0; }
 };
 
@@ -229,6 +231,23 @@ struct Scanner {
         shape(m.geom_x - m.radius, m.geom_y - m.radius, m.geom_x + m.radius, m.geom_y + m.radius, rep, m.layer, m.datatype);
     }
 
+    void curves(Reader& s) {                                            // MULTIGON
+        uint8_t inf = s.u8();
+        if (inf & 0xe0) s.fail("MULTIGON info-byte with reserved bits");
+        read_layer(s, inf);
+        multigon::Shape g;
+        multigon::read(s, m.mg, g);
+        read_xy(s, inf, m.geom_x, m.geom_y);
+        bool rep = read_rep(s, inf, 0x04);
+        r.is_shape = true; r.layer = m.layer; r.datatype = m.datatype;
+        if (!geometry) return;
+        std::vector<multigon::Cubic> c;
+        multigon::cubics(g.perimeters[0], c);
+        const multigon::Box b = multigon::bounds(c);
+        shape(m.geom_x + (int64_t)std::floor(b.x1), m.geom_y + (int64_t)std::floor(b.y1),
+              m.geom_x + (int64_t)std::ceil(b.x2), m.geom_y + (int64_t)std::ceil(b.y2), rep, m.layer, m.datatype);
+    }
+
     void property(Reader& s) {
         uint8_t inf = s.u8();
         if (inf & 0x04) {
@@ -309,6 +328,7 @@ struct Scanner {
                 read_layer(s, inf); s.skip_str();
                 read_xy(s, inf, m.geom_x, m.geom_y); read_rep(s, inf, 0x04);
             } break;
+            case 35: curves(s); break;
             default: --s.off; s.fail("unknown OASIS record " + std::to_string((int)id));
             }
             r.data = s.p + rec_start; r.len = s.off - rec_start;
@@ -324,10 +344,11 @@ struct Scanner {
 
 void scan(const uint8_t* data, size_t n, bool geometry,
           const std::function<void(const Record&)>& cb, FileInfo& info) {
-    static const char magic[] = "%SEMI-OASIS\r\n";
-    if (n < 13 || memcmp(data, magic, 13) != 0) throw ParseError{ "not an OASIS file (bad magic)" };
+    const size_t magic = oasis_codec::magic_length(data, n);
+    if (!magic) throw ParseError{ "not an OASIS file (bad magic)" };
     Scanner sc(geometry, cb, info);
-    Reader s(data + 13, n - 13, "file (after the 13-byte magic)");
+    info.curves = magic != sizeof oasis_codec::kMagic - 1;
+    Reader s(data + magic, n - magic, "file (after the magic bytes)");
     sc.parse(s, false);
     if (!sc.saw_end) throw ParseError{ "OASIS file has no END record" };
 }

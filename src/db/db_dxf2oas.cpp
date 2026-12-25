@@ -3,7 +3,7 @@
 // Purpose: Rudimentary DXF -> OASIS converter and inspector (db/dxf_reader.hpp).
 //
 //   db_dxf2oas IN.dxf [OUT.oas] [--tol dbu] [--dbu um] [--unit um] [--layermap file]
-//              [--curvi OUT.curvi] [--loops OUT.txt] [--keyhole] [--hier]
+//              [--curvi OUT.curvi] [--loops OUT.txt] [--keyhole] [--hier] [--multigon]
 //
 // OUT.oas: one POLYGON per flattened loop, in cell TOP, on the mapped layer with
 // datatype = base datatype + nesting depth (depth 0 filled, 1 hole, 2 island, ...). OASIS
@@ -13,6 +13,8 @@
 // it encloses joined by zero-width keyhole cuts (keyhole.hpp), all on the base datatype.
 // --hier keeps the hierarchy: a cell per BLOCK (its region, as --keyhole), a placement or array per INSERT
 // (dxf::read_hier says which INSERTs are expanded instead). --unit 4 on a drawing in um magnifies 4 x.
+// --multigon writes the curves themselves as OASIS MULTIGON records (multigon.hpp), holes included; with --hier
+// too.  --tol then has no effect on the shapes.  Only readers of that extension can open the file.
 // --curvi writes the exact boundary pieces as rational NURBS records for the curvilinear
 // kernel (curvi_main.f90). --loops writes the flattened oriented loops as text
 // ("LOOP layer depth n" + n "x y" lines) for test scripts.
@@ -61,7 +63,23 @@ void write_region(oasis_writer::Writer& w, const dxf::Drawing& D, LayerMap& ld) 
     }
 }
 
-int convert_hier(const std::string& in, const std::string& out, const std::string& lmap, const dxf::Options& o) {
+// The same region as MULTIGONs.
+void write_curves(oasis_writer::Writer& w, const dxf::Drawing& D, LayerMap& ld) {
+    std::vector<multigon::Shape> g;
+    for (auto& nm : D.layers) {
+        size_t holes = 0, points = 0, n[5] = {0, 0, 0, 0, 0};
+        dxf::multigons(D, nm, g);
+        for (auto& s : g) {
+            holes += s.perimeters.size() - 1;
+            for (auto& p : s.perimeters) for (auto& c : p.sections) { n[c.type]++; points += c.pts.size(); }
+            w.multigon((uint64_t)ld[nm].first, (uint64_t)ld[nm].second, 0, 0, s);
+        }
+        std::printf("MULTIGON %s shapes=%zu holes=%zu points=%zu lines=%zu bezier=%zu periodic=%zu\n", nm.c_str(), g.size(), holes, points,
+                    n[multigon::LINES], n[multigon::BEZIER], n[multigon::BSPLINE_PERIODIC]);
+    }
+}
+
+int convert_hier(const std::string& in, const std::string& out, const std::string& lmap, const dxf::Options& o, bool curves) {
     std::vector<dxf::HierCell> cells;
     std::string err;
     LayerMap ld;
@@ -71,7 +89,7 @@ int convert_hier(const std::string& in, const std::string& out, const std::strin
     for (auto& c : cells) names.insert(c.D.layers.begin(), c.D.layers.end());
     if (!dxf::layer_numbers(lmap, std::vector<std::string>(names.begin(), names.end()), ld, err)) return fail(err);
     oasis_writer::Writer w;
-    oasis_writer::Options wo; wo.unit = 1.0 / o.dbu_um;
+    oasis_writer::Options wo; wo.unit = 1.0 / o.dbu_um; wo.curves = curves;
     if (!w.open(out, wo)) return fail(w.error());
     w.add_top_cell(cells.back().name);
     for (auto& c : cells) {
@@ -87,7 +105,7 @@ int convert_hier(const std::string& in, const std::string& out, const std::strin
         }
         std::printf(" inserts=%zu placements=%lld\n", c.places.size(), (long long)np);
         for (auto& m : c.D.st.warnings) std::printf("WARNING %s: %s\n", c.name.c_str(), m.c_str());
-        write_region(w, c.D, ld);
+        if (curves) write_curves(w, c.D, ld); else write_region(w, c.D, ld);
         w.end_cell();
     }
     if (!w.close()) return fail(w.error());
@@ -99,12 +117,12 @@ int convert_hier(const std::string& in, const std::string& out, const std::strin
 int main(int argc, char** argv) {
     if (argc < 2) {
         std::fprintf(stderr, "usage: db_dxf2oas IN.dxf [OUT.oas] [--tol dbu] [--dbu um] [--unit um] "
-                             "[--layermap f] [--curvi OUT] [--loops OUT] [--keyhole] [--hier]\n");
+                             "[--layermap f] [--curvi OUT] [--loops OUT] [--keyhole] [--hier] [--multigon]\n");
         return 2;
     }
     std::string in = argv[1], out, curvi, loops, lmap;
     dxf::Options o;
-    bool kh = false, hier = false;
+    bool kh = false, hier = false, curves = false;
     for (int i = 2; i < argc; ++i) {
         std::string a = argv[i];
         auto val = [&]() { if (i + 1 >= argc) { std::fprintf(stderr, "missing value for %s\n", a.c_str()); std::exit(2); } return std::string(argv[++i]); };
@@ -116,12 +134,13 @@ int main(int argc, char** argv) {
         else if (a == "--loops") loops = val();
         else if (a == "--keyhole") kh = true;
         else if (a == "--hier") hier = true;
+        else if (a == "--multigon") curves = true;
         else if (out.empty()) out = a;
         else { std::fprintf(stderr, "unknown argument %s\n", a.c_str()); return 2; }
     }
     if (hier) {
         if (out.empty() || !curvi.empty() || !loops.empty()) { std::fprintf(stderr, "db_dxf2oas: --hier needs OUT.oas and takes no --curvi / --loops\n"); return 2; }
-        return convert_hier(in, out, lmap, o);
+        return convert_hier(in, out, lmap, o, curves);
     }
     dxf::Drawing D;
     std::string err;
@@ -152,11 +171,13 @@ int main(int argc, char** argv) {
     }
     if (!out.empty()) {
         oasis_writer::Writer w;
-        oasis_writer::Options wo; wo.unit = 1.0 / o.dbu_um;
+        oasis_writer::Options wo; wo.unit = 1.0 / o.dbu_um; wo.curves = curves;
         if (!w.open(out, wo)) { std::fprintf(stderr, "db_dxf2oas: %s\n", w.error().c_str()); return 1; }
         w.begin_cell("TOP");
         std::vector<oasis_writer::Pt> pts;
-        if (kh) {
+        if (curves) {
+            write_curves(w, D, ld);
+        } else if (kh) {
             write_region(w, D, ld);
         } else {
             for (auto& L : D.loops) {

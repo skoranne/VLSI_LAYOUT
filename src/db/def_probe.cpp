@@ -20,6 +20,7 @@
 // In place of a DEF, fdef_open takes a DEF2OASIS data lake (db_def2oasis, .oas): the probes then
 // come from its geometry and net properties (nx::def_probes in net_xcheck.cpp): the centre of every
 // wire / RECT box carrying DEF_NET, and of each metal of every via placement carrying DEF_NET.
+#include "oasis_codec.hpp"
 #include "net_xcheck.hpp"
 #include "ldb_guard.hpp"
 #include <zlib.h>
@@ -647,9 +648,7 @@ int32_t fdef_layout_dbu(const char* path, double* dbu) { LDB_API_TRY
     int n = gzread(f, b, sizeof b);
     gzclose(f);
     if (n < 16) return 1;
-    static const char oas[] = "%SEMI-OASIS\r\n";
-    if (std::memcmp(b, oas, 13) == 0) {
-        size_t p = 13;
+    if (size_t p = oasis_codec::magic_length(b, (size_t)n)) {
         auto uint = [&](uint64_t& v) {
             v = 0;
             int sh = 0;

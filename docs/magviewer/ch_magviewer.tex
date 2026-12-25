@@ -129,6 +129,8 @@ File & Role \\
    pyramid when zoomed out, CBLOCKs decoded on demand when zoomed in. \\
 \texttt{viewer\_gl.c} & GLFW window and input queue, the \texttt{viewer\_gfx\_*}
    renderer with core (GL~3.3) and legacy back ends, text, screenshots. \\
+\texttt{viewer\_curves.cpp} & Slanted polygons and curvilinear OASIS, drawn as
+   themselves instead of as boxes. \\
 \texttt{viewer\_ui.cpp} & Dear ImGui menu bar, layer panel and prompt bar;
    Ollama/OpenAI-compatible assistant with tool calling; MCP Streamable-HTTP
    server. \\
@@ -176,8 +178,16 @@ The result is written as eight integers per box
 (\texttt{x1,y1, x2,y1, x2,y2, x1,y2}). This format is shared by the index,
 the sidecar tiles and both renderer back ends. Layers are queried in parallel
 with an OpenMP \texttt{schedule(dynamic,1)} loop; each layer owns its vertex
-array and chunk cache, so the loop needs no locks. A cap of 500{,}000 boxes per
-layer per frame (\texttt{K\_MAX\_OPENGL\_CAPACITY}) bounds the worst frame.
+array and chunk cache, so the loop needs no locks. A cap of 4 million boxes per
+layer per frame (\texttt{K\_MAX\_OPENGL\_CAPACITY}) bounds the worst frame; a layer that reaches it is drawn
+incomplete and reported with a \texttt{WARNING}.
+
+\subsection{Polygons and curves}
+Layers with slanted edges or \texttt{MULTIGON} records are not cut into boxes. \texttt{viewer\_curves.cpp} keeps
+the shapes once per cell, walks the hierarchy for the view, tessellates each curve for the current zoom, and draws
+the contours as triangle fans into the stencil buffer (winding rule), so holes need no cuts and no triangulation.
+Cells below two pixels are drawn as boxes. This is on for files with curves of any size and for other files up to
+32\,MB; \texttt{MAGVIEWER\_POLYGONS=1} turns it on for larger ones, \texttt{0} turns it off.
 
 \subsection{Flat OASIS: sidecar and density pyramid}
 For flat OASIS, nothing is loaded up front. On first open the viewer builds a
@@ -601,6 +611,7 @@ Variable / option & Effect \\
 \texttt{MAGVIEWER\_UI=0} & no ImGui menus / prompt bar \\
 \texttt{MAGVIEWER\_MCP=0}, \texttt{\_MCP\_PORT} & MCP server off / port \\
 \texttt{MAGVIEWER\_FRAME\_BOXES}, \texttt{\_CACHE\_GB} & sidecar geometry budget, tile cache \\
+\texttt{MAGVIEWER\_POLYGONS=0|1} & slanted polygons and curves as boxes / as themselves \\
 \texttt{--flatten}, \texttt{--cell NAME} & expand the hierarchy / view another cell \\
 \texttt{--info}, \texttt{--headless} & load and query without a window \\
 \bottomrule
@@ -656,8 +667,7 @@ chapter describes the checker and shows the overlay.
   \item In cell view, the fit could optionally use the DEF die area or the
         cell's own geometry instead of the full placement bounding box. The
         white chip frame already makes the difference visible.
-  \item The viewer draws boxes. Any-angle polygons are shown through their
-        box decomposition; a trapezoid instancing path would reuse the same
-        integer-origin shader.
+  \item Slanted polygons of files above 32\,MB are shown through their box
+        decomposition unless \texttt{MAGVIEWER\_POLYGONS=1}.
 \end{itemize}
 \endgroup

@@ -764,7 +764,9 @@ int main(int argc, char** argv) {
         };
         // START + file property S_TOP_CELL
         Out h;
-        h.bytes("%SEMI-OASIS\r\n", 13);
+        const bool curves = std::any_of(slots.begin(), slots.end(), [](const auto& S) { return S.info.curves; });
+        if (curves) h.bytes(oasis_codec::kMagicCurves, sizeof oasis_codec::kMagicCurves - 1);
+        else h.bytes(oasis_codec::kMagic, sizeof oasis_codec::kMagic - 1);
         h.u8(1); h.str("1.0");
         if (unit == std::floor(unit) && unit > 0) h.real_whole((uint64_t)unit); else h.real_double(unit);
         h.uint_(0); for (int i = 0; i < 12; ++i) h.uint_(0);       // table offsets: none (not strict)

@@ -8,6 +8,7 @@
 //   * POLYGON, Manhattan            -> exact rectangle cover    (kind 0)
 //   * PATH, Manhattan segments      -> one rectangle / segment  (kind 1)
 //   * TRAPEZOID / CTRAPEZOID that are rectangles -> exact box   (kind 0)
+//   * MULTIGON (multigon.hpp)       -> polygons within LDB_CURVE_TOL dbu (default 0.5) of its curves
 //   * TEXT, XELEMENT, XGEOMETRY, LAYERNAME, XNAME are decoded and skipped
 //   * POLYGON / TRAPEZOID / CTRAPEZOID with a slanted edge, and CIRCLE ->
 //     rectangle strips, each as wide as the shape at the strip's mid height
@@ -32,9 +33,9 @@ bool parse_oasis(LdbFile* f) { return parse_oasis_impl(f, nullptr, nullptr) == 0
 int parse_oasis_stream(LdbFile* f, ldb_box_cb cb, void* ud) { return parse_oasis_impl(f, cb, ud); }
 
 static int parse_oasis_impl(LdbFile* f, ldb_box_cb stream_cb, void* stream_ud) {
-    static const char magic[] = "%SEMI-OASIS\r\n";
     const uint8_t* data = (const uint8_t*)f->map;
-    if (f->size < 13 || memcmp(data, magic, 13) != 0) { f->error = "not an OASIS file (bad magic)"; return -1; }
+    const size_t magic = oasis_codec::magic_length(data, f->size);
+    if (!magic) { f->error = "not an OASIS file (bad magic)"; return -1; }
     Parser ps; ps.f = f;
     ps.stream_cb = stream_cb; ps.stream_ud = stream_ud;
     ps.nvst = db::nvcomp_init();
@@ -42,6 +43,7 @@ static int parse_oasis_impl(LdbFile* f, ldb_box_cb stream_cb, void* stream_ud) {
     // LDB_OPEN_SHAPES: exact polygons/paths/texts next to the fractured boxes (lossless
     // re-encoding, ldb_iterate_polygons); not in low-memory mode.
     ps.keep_polys = (f->open_flags & LDB_OPEN_SHAPES) != 0 && (f->open_flags & LDB_OPEN_LOW_MEMORY) == 0;
+    ps.keep_curves = (f->open_flags & LDB_OPEN_CURVES) != 0;
     ps.keep_texts = (f->open_flags & LDB_OPEN_LOW_MEMORY) == 0;
     ps.low_memory = (f->open_flags & LDB_OPEN_LOW_MEMORY) != 0;
     ps.low_memory_threshold = f->large_cell_box_threshold;
@@ -59,7 +61,7 @@ static int parse_oasis_impl(LdbFile* f, ldb_box_cb stream_cb, void* stream_ud) {
         std::vector<CblockRef> refs;
         try {
             Parser scan; scan.f = f; scan.scan_only = true; scan.scan_refs = &refs;
-            Reader s(data + 13, f->size - 13, "file (CBLOCK scan)");
+            Reader s(data + magic, f->size - magic, "file (CBLOCK scan)");
             scan.parse(s);
         } catch (...) { refs.clear(); }
         scan_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
@@ -69,7 +71,7 @@ static int parse_oasis_impl(LdbFile* f, ldb_box_cb stream_cb, void* stream_ud) {
         }
     }
     try {
-        Reader s(data + 13, f->size - 13, "file (after the 13-byte magic)");
+        Reader s(data + magic, f->size - magic, "file (after the magic bytes)");
         ps.parse(s);
         if (!ps.saw_end) throw ParseError{ "OASIS file has no END record" };
         ps.finish();

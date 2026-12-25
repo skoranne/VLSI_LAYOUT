@@ -74,6 +74,7 @@ struct FileInfo {
     uint64_t offset_flag = 0;
     size_t cblocks = 0, cblock_comp_bytes = 0, cblock_uncomp_bytes = 0;
     size_t records = 0;
+    bool curves = false;             // the magic of files with MULTIGON records
 };
 
 // Scan an OASIS file image (magic included).  Throws ParseError on any
