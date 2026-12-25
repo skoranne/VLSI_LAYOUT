@@ -1,0 +1,88 @@
+# ctr_macros.m4 on INV.mag: layer algebra, self-checks, annotated rule checks, annotated output.
+# Bare words such as UNION, OUT and RULE are not expanded; only NAME( is.
+program ctr_m4_demo
+var temp_folder OUT/
+var abort_on_assert_zero 2
+var dag_gc 0
+decl design d1 = INV.mag
+decl memory t1 = nothing
+exec init t1:nothing
+# --- algebra
+exec run t1:pm = d1:poly + d1:metal1
+exec run t1:ctr_tmp1 = d1:poly + d1:ndiff
+exec run t1:ctr_tmp2 = t1:ctr_tmp1 + d1:pdiff
+exec run t1:all = t1:ctr_tmp2 + d1:metal1
+exec run t1:n_gate = d1:poly * d1:ndiff
+exec run t1:n_sd = d1:ndiff @ t1:n_gate
+exec run t1:n_field = d1:poly @ t1:n_gate
+exec run t1:ctr_tmp3 = d1:metal1 GROW t1:nothing 0.05
+exec run t1:ring = t1:ctr_tmp3 @ d1:metal1
+exec run t1:big = d1:metal1 AREA t1:nothing > 0.003
+exec run t1:sel = d1:metal1 INTERACT d1:ndiff
+# --- identities that must hold
+exec run t1:ctr_tmp4 = t1:ring * d1:metal1
+exec run t1:nothing = t1:ctr_tmp4 ASSERT_ZERO t1:nothing
+exec run t1:ctr_tmp5 = d1:poly @ t1:all
+exec run t1:nothing = t1:ctr_tmp5 ASSERT_ZERO t1:nothing
+exec run t1:ctr_tmp6 = t1:n_gate @ d1:ndiff
+exec run t1:nothing = t1:ctr_tmp6 ASSERT_ZERO t1:nothing
+exec run t1:ctr_tmp7 = t1:n_sd * t1:n_gate
+exec run t1:nothing = t1:ctr_tmp7 ASSERT_ZERO t1:nothing
+# --- design rules: violations with RULE / DESC / SRC / LIMIT / area / bounding box on each polygon
+# RULE m1_w: width of d1:metal1 under 0.020
+exec run t1:ctr_tmp8 = d1:metal1 UNDEROVER t1:nothing 0.01
+exec run t1:m1_w = d1:metal1 @ t1:ctr_tmp8
+exec count t1:m1_w
+PROPERTY:RULE,DESC,SRC,LIMIT,A_UM2,X1,Y1,X2,Y2 = t1:m1_w FASCL [ (id) RULE = "m1_w"; DESC = "width of d1:metal1 under 0.020"; SRC = "d1:metal1"; LIMIT = 0.020; A_UM2 = AREA(id) / 1000000; X1 = BBOX_X1(id); Y1 = BBOX_Y1(id); X2 = BBOX_X2(id); Y2 = BBOX_Y2(id) ] t1:nothing
+# RULE m1_s: space of d1:metal1 under 0.030
+exec run t1:ctr_tmp9 = d1:metal1 OVERUNDER t1:nothing 0.015
+exec run t1:m1_s = t1:ctr_tmp9 @ d1:metal1
+exec count t1:m1_s
+PROPERTY:RULE,DESC,SRC,LIMIT,A_UM2,X1,Y1,X2,Y2 = t1:m1_s FASCL [ (id) RULE = "m1_s"; DESC = "space of d1:metal1 under 0.030"; SRC = "d1:metal1"; LIMIT = 0.030; A_UM2 = AREA(id) / 1000000; X1 = BBOX_X1(id); Y1 = BBOX_Y1(id); X2 = BBOX_X2(id); Y2 = BBOX_Y2(id) ] t1:nothing
+# RULE m1_a: metal 1 area, minimum 0.003
+exec run t1:m1_a = d1:metal1 AREA t1:nothing < 0.003
+exec count t1:m1_a
+PROPERTY:RULE,DESC,SRC,LIMIT,A_UM2,X1,Y1,X2,Y2 = t1:m1_a FASCL [ (id) RULE = "m1_a"; DESC = "metal 1 area, minimum 0.003"; SRC = "d1:metal1"; LIMIT = 0.003; A_UM2 = AREA(id) / 1000000; X1 = BBOX_X1(id); Y1 = BBOX_Y1(id); X2 = BBOX_X2(id); Y2 = BBOX_Y2(id) ] t1:nothing
+# RULE nd_enc: d1:metal1 encloses d1:ndiff by less than 0.003
+exec run t1:ctr_tmp10 = d1:ndiff GROW t1:nothing 0.003
+exec run t1:nd_enc = t1:ctr_tmp10 @ d1:metal1
+exec count t1:nd_enc
+PROPERTY:RULE,DESC,SRC,LIMIT,A_UM2,X1,Y1,X2,Y2 = t1:nd_enc FASCL [ (id) RULE = "nd_enc"; DESC = "d1:metal1 encloses d1:ndiff by less than 0.003"; SRC = "d1:ndiff d1:metal1"; LIMIT = 0.003; A_UM2 = AREA(id) / 1000000; X1 = BBOX_X1(id); Y1 = BBOX_Y1(id); X2 = BBOX_X2(id); Y2 = BBOX_Y2(id) ] t1:nothing
+# RULE np: d1:ndiff overlaps d1:pdiff
+exec run t1:np = d1:ndiff * d1:pdiff
+exec count t1:np
+PROPERTY:RULE,DESC,SRC,LIMIT,A_UM2,X1,Y1,X2,Y2 = t1:np FASCL [ (id) RULE = "np"; DESC = "d1:ndiff overlaps d1:pdiff"; SRC = "d1:ndiff d1:pdiff"; LIMIT = 0; A_UM2 = AREA(id) / 1000000; X1 = BBOX_X1(id); Y1 = BBOX_Y1(id); X2 = BBOX_X2(id); Y2 = BBOX_Y2(id) ] t1:nothing
+# RULE gate_m1: gate under metal 1
+exec run t1:gate_m1 = t1:n_gate * d1:metal1
+exec count t1:gate_m1
+PROPERTY:RULE,DESC,SRC,LIMIT,A_UM2,X1,Y1,X2,Y2 = t1:gate_m1 FASCL [ (id) RULE = "gate_m1"; DESC = "gate under metal 1"; SRC = "d1:poly d1:ndiff d1:metal1"; LIMIT = 0; A_UM2 = AREA(id) / 1000000; X1 = BBOX_X1(id); Y1 = BBOX_Y1(id); X2 = BBOX_X2(id); Y2 = BBOX_Y2(id) ] t1:nothing
+exec measure t1:m1_w t1:m1_s t1:m1_a t1:nd_enc t1:np t1:gate_m1
+exec oasout t1:m1_w OUT/viol_m1_w.oas 1000 0
+exec oasout t1:m1_s OUT/viol_m1_s.oas 1001 0
+exec oasout t1:m1_a OUT/viol_m1_a.oas 1002 0
+exec oasout t1:nd_enc OUT/viol_nd_enc.oas 1003 0
+exec oasout t1:np OUT/viol_np.oas 1004 0
+exec oasout t1:gate_m1 OUT/viol_gate_m1.oas 1005 0
+exec propdump t1:m1_w OUT/viol_m1_w.csv
+exec propdump t1:m1_s OUT/viol_m1_s.csv
+exec propdump t1:m1_a OUT/viol_m1_a.csv
+exec propdump t1:nd_enc OUT/viol_nd_enc.csv
+exec propdump t1:np OUT/viol_np.csv
+exec propdump t1:gate_m1 OUT/viol_gate_m1.csv
+# --- annotated output
+PROPERTY:A_UM2,P_UM,W_UM,H_UM,NVERT = t1:sel FASCL [ (id) A_UM2 = AREA(id) / 1000000; P_UM = PERIMETER(id) / 1000.0; W_UM = BBOX_WIDTH(id) / 1000.0; H_UM = BBOX_HEIGHT(id) / 1000.0; NVERT = VERTICES(id) ] t1:nothing
+PROPERTY:PNUM = t1:sel FASCL [ (id) PNUM = POLYGON_NUMBER(id) ] t1:nothing
+PROPERTY:SIZE_CLASS = t1:sel FASCL [ (id) SIZE_CLASS = IF((AREA(id)) < 2000, "small", IF((AREA(id)) < 4000, "medium", "large")) ] t1:nothing
+PROPERTY:NOTE = t1:sel FASCL [ (id) NOTE = "metal 1 over n diffusion, selected" ] t1:nothing
+PROPERTY:STEP = t1:sel FASCL [ (id) STEP = 3 ] t1:nothing
+PROPERTY:W,TALL = t1:big FASCL [ (id) W = BBOX_WIDTH(id); TALL = IF(BBOX_HEIGHT(id) > BBOX_WIDTH(id), 1, 0) ] t1:nothing
+exec propdump t1:sel OUT/sel.csv
+exec oasout t1:sel OUT/sel.oas 68 20
+exec oasout t1 OUT/work.oas [
+  pm=1:0
+  big=2:0
+  ring=3:0
+]
+exec measure t1:pm t1:big
+flush
+end
