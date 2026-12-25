@@ -48,6 +48,8 @@ struct Options {
     bool strict = true;                // strict name tables, everything by reference number
     size_t cblock_bytes = 4u << 20;    // uncompressed CBLOCK size; 0 = no compression
     int deflate_level = 6;
+    int threads = 1;                   // > 1: the CBLOCKs are deflated by this many worker threads
+                                       // (same bytes as with 1; up to 2 * threads + 3 CBLOCKs in memory)
     bool independent_cblocks = false;  // reset the modal state at every CBLOCK start
     int validation = 1;                // 0 none, 1 CRC32, 2 CHECKSUM32
     bool cell_bboxes = true;           // S_BOUNDING_BOX per cell (strict mode)
