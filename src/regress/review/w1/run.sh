@@ -6,6 +6,7 @@
 #
 # Every test runs in its own fresh directory (copies of the inputs here), with a ./spill
 # temp_folder. One PASS/FAIL line per test.
+command -v timeout >/dev/null 2>&1 || timeout() { perl -e 'alarm shift; exec @ARGV or exit 127' "$@"; }   # macOS: no coreutils timeout
 set -u
 HERE=$(cd "$(dirname "$0")" && pwd)
 EXE=${1:-$HERE/../../../MAGPARSER.exe}

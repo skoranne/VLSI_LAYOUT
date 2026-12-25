@@ -3,6 +3,7 @@
 # The unit programs are taken from the MAGPARSER directory; build them first with
 #   make -f Makefile.nvf test_compact_roundtrip.exe test_spill_format.exe test_clw_fuzz.exe
 # (Makefile.ifx has the same targets).
+command -v timeout >/dev/null 2>&1 || timeout() { perl -e 'alarm shift; exec @ARGV or exit 127' "$@"; }   # macOS: no coreutils timeout
 here="$(cd "$(dirname "$0")" && pwd)"
 if [ -n "$1" ]; then mp="$(realpath "$1")"; else mp="$(realpath "$here/../../../MAGPARSER.exe")"; fi
 bindir="$(dirname "$mp")"

@@ -9,6 +9,7 @@
 #   run_multigon.sh [--out DIR]
 # Env: MAGPARSER_EXE, MAGVIEWER_EXE, DXF2OAS_EXE, MULTIGON_EXE, KLAYOUT; OPC_STUDIO=DIR/src and OPC_PYTHON (with
 # loguru, construct, scipy) add opc-studio, another reader and writer of the format.  Exit status = failed checks.
+command -v timeout >/dev/null 2>&1 || timeout() { perl -e 'alarm shift; exec @ARGV or exit 127' "$@"; }   # macOS: no coreutils timeout
 set -u
 HERE="$(cd "$(dirname "$0")" && pwd)"
 SRC="$(cd "$HERE/../.." && pwd)"

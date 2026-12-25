@@ -10,6 +10,7 @@
 #      KL_IMAGE       default docker.io/hpretl/iic-osic-tools:2026.08
 # Output per design OUT/<name>/: run.ctr mag.log mag.err kl.log (KLMORPH lines) idw.log (IDW lines),
 # and a one-line verdict summary per design on stdout.
+command -v timeout >/dev/null 2>&1 || timeout() { perl -e 'alarm shift; exec @ARGV or exit 127' "$@"; }   # macOS: no coreutils timeout
 H=$(cd "$(dirname "$0")" && pwd)
 MP=$(readlink -f "${MAGPARSER_EXE:-$H/../../MAGPARSER.exe}")
 mkdir -p "$1"

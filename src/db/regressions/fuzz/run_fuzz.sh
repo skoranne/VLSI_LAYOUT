@@ -13,6 +13,11 @@
 # 3. Mutation fuzzing (fuzz.py) of seed files written by db_oasis_selftest: ITERATIONS
 #    (default 400) runs over two seeds; any sanitizer report, crash, abort or timeout fails.
 # Exit status 0 = all pass. Prints one PASS/FAIL line per check.
+command -v timeout >/dev/null 2>&1 || timeout() { perl -e 'alarm shift; exec @ARGV or exit 127' "$@"; }   # macOS: no coreutils timeout
+# peak RSS: GNU time prints it with -f, BSD time (macOS) with -l and in bytes
+if /usr/bin/time -f "MAXRSS_KB %M" true >/dev/null 2>&1; then TIME_RSS=(/usr/bin/time -f "MAXRSS_KB %M"); else TIME_RSS=(/usr/bin/time -l); fi
+RSS_AWK='/MAXRSS_KB/{print $2} /maximum resident set size/{print int($1 / 1024)}'
+now_ns() { if [ "$(uname -s)" = Darwin ]; then perl -MTime::HiRes=time -e 'printf "%d\n", time * 1e9'; else date +%s%N; fi; }   # BSD date has no %N
 set -u
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 DB="$(cd "$HERE/../.." && pwd)"
@@ -32,8 +37,9 @@ build() {   # build <name> <flags...>
     local od="$WORK/obj_$name"; mkdir -p "$od"
     local objs=()
     for s in $SRCS; do objs+=("$od/${s%.cpp}.o"); done
-    printf '%s\n' $SRCS | xargs -P 4 -I{} sh -c \
-        "o=\"$od/\$(basename {} .cpp).o\"; [ \"$DB/{}\" -ot \"\$o\" ] || $CXX $* -std=c++17 -I\"$DB\" -DLAYOUTDB_USE_ZLIB -c \"$DB/{}\" -o \"\$o\"" \
+    # one source per sh -c, as arguments: BSD xargs limits an -I replacement to 255 bytes
+    printf '%s\n' $SRCS | FUZZ_CC="$CXX $* -std=c++17 -DLAYOUTDB_USE_ZLIB" xargs -P 4 -n 1 sh -c \
+        'o="$1/$(basename "$3" .cpp).o"; [ "$2/$3" -ot "$o" ] || $FUZZ_CC -I"$2" -c "$2/$3" -o "$o"' sh "$od" "$DB" \
         || return 1
     $CXX "$@" -std=c++17 -I"$DB" "$HERE/fuzz_harness.cpp" "${objs[@]}" -o "$WORK/harness_$name" -lz -pthread
 }
@@ -70,10 +76,10 @@ for f in $(cut -d' ' -f1 "$WORK/bombs.list"); do
     for mode in 0 1 2 3 4 5 6 8 10; do
         exp=$(expect "$f" "$mode")
         # plain build: bounded memory (ulimit -v 3 GB) and time; peak RSS from /usr/bin/time
-        out=$( (ulimit -v 3000000; LDB_FUZZ_CAP=2000000 timeout 20 /usr/bin/time -f "MAXRSS_KB %M" \
+        out=$( (ulimit -v 3000000 2>/dev/null; LDB_FUZZ_CAP=2000000 timeout 20 "${TIME_RSS[@]}" \
                 "$WORK/harness_plain" "$WORK/bombs/$f" "$mode") 2>&1 )
         rc=$?
-        rss=$(echo "$out" | awk '/MAXRSS_KB/{print $2}')
+        rss=$(echo "$out" | awk "$RSS_AWK")
         msg=$(echo "$out" | grep -m1 '^ERR' | cut -c1-150)
         ok=1
         case "$exp" in
@@ -85,10 +91,10 @@ for f in $(cut -d' ' -f1 "$WORK/bombs.list"); do
         esac
         [ -n "$rss" ] && [ "$rss" -lt 1048576 ] || ok=0
         # sanitized build: no report
-        t0=$(date +%s%N)
+        t0=$(now_ns)
         aout=$(LDB_FUZZ_CAP=200000 timeout 60 "$WORK/harness_asan" "$WORK/bombs/$f" "$mode" 2>&1)
         arc=$?
-        ams=$(( ($(date +%s%N) - t0) / 1000000 ))
+        ams=$(( ($(now_ns) - t0) / 1000000 ))
         if [ $ams -gt $(( ASAN_LIMIT_S * 1000 )) ]; then ok=0; msg="asan took ${ams} ms (limit ${ASAN_LIMIT_S} s) $msg"; fi
         if echo "$aout" | grep -q "AddressSanitizer\|runtime error\|terminate called"; then ok=0; msg="sanitizer: $(echo "$aout" | grep -m1 'AddressSanitizer\|runtime error\|terminate')"; fi
         case $arc in 0|1|3) ;; *) ok=0; msg="asan rc=$arc $msg" ;; esac

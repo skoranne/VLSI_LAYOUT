@@ -32,6 +32,7 @@ if [ ! -x "$EXE" ]; then echo "FAIL setup: no executable $EXE"; exit 1; fi
 # --- unit executables ------------------------------------------------------------------------
 MK=Makefile.ifx
 [ "$(uname -m)" = "aarch64" ] && MK=Makefile.nvf
+[ "$(uname -s)" = "Darwin" ] && MK=Makefile.mac
 for t in test_box_predicates test_w3_units; do
     if [ ! -x "$BIN_DIR/$t.exe" ]; then
         make -C "$SRC_DIR" -f "$MK" "$t.exe" > "$WORK/build_$t.log" 2>&1
@@ -80,7 +81,7 @@ grep -a '^LAYER_DIGEST' "$WORK/cpu.log" > "$WORK/cpu.dig"
 grep -a '^LAYER_DIGEST' "$WORK/gpu.log" > "$WORK/gpu.dig"
 if [ $rc1 -eq 0 ] && [ $rc2 -eq 0 ] && [ -s "$WORK/cpu.dig" ] && cmp -s "$WORK/cpu.dig" "$WORK/gpu.dig"; then ok=0; else ok=1; fi
 report cpu_gpu_digests_equal $ok "(rc=$rc1/$rc2; diff $WORK/cpu.dig $WORK/gpu.dig)"
-if [ "$MK" = Makefile.ifx ]; then
+if [ "$MK" != Makefile.nvf ]; then
     echo "SKIP cpu_mode_logs_cpu_path (a CPU-only build has no offload policy to log)"
 else
     grep -aq "GPU offload off: box kernels take the CPU path" "$WORK/cpu.log"; report cpu_mode_logs_cpu_path $?

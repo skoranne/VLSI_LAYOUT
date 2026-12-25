@@ -12,6 +12,7 @@
 #   3. cold forms: the same CTR with every idle trapezoid layer forced cold as CompactTrap
 #      (MAGPARSER_AA_COMPACT=1, tiny budget) gives the same digests as the zstd cold form.
 # Needs klayout (batch mode) for the inputs; without it the CTR tests are SKIPped.
+command -v timeout >/dev/null 2>&1 || timeout() { perl -e 'alarm shift; exec @ARGV or exit 127' "$@"; }   # macOS: no coreutils timeout
 set -u
 HERE="$(cd "$(dirname "$0")" && pwd)"
 MP="$(realpath "${1:-$HERE/../../../MAGPARSER.exe}")"

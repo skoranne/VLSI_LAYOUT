@@ -14,6 +14,12 @@
 #   version_mod       tools/gen_version_mod.sh rewrites version_mod.f90 only when it changes
 #   regress_py        regress.py: occurrence-keyed digests, XFAIL, --strict
 #   fuzz              src/db/regressions/fuzz/run_fuzz.sh (bombs + 120 mutations, ASan/UBSan)
+command -v timeout >/dev/null 2>&1 || timeout() { perl -e 'alarm shift; exec @ARGV or exit 127' "$@"; }   # macOS: no coreutils timeout
+# peak RSS: GNU time prints it with -f, BSD time (macOS) with -l and in bytes
+if /usr/bin/time -f "MAXRSS_KB %M" true >/dev/null 2>&1; then TIME_RSS=(/usr/bin/time -f "MAXRSS_KB %M"); else TIME_RSS=(/usr/bin/time -l); fi
+RSS_AWK='/MAXRSS_KB/{print $2} /maximum resident set size/{print int($1 / 1024)}'
+now_ns() { if [ "$(uname -s)" = Darwin ]; then perl -MTime::HiRes=time -e 'printf "%d\n", time * 1e9'; else date +%s%N; fi; }   # BSD date has no %N
+mtime() { stat -c %Y "$1" 2>/dev/null || stat -f %m "$1"; }   # GNU stat, then BSD stat
 set -u
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 SRC="$(cd "$HERE/../../.." && pwd)"
@@ -40,9 +46,9 @@ if [ -x "$MP" ]; then
         f="$WORK/bombs/$b.oas"; [ "$b" = deep_ok ] && f="$WORK/bombs/cycle.oas"
         ctr="$WORK/$b.ctr"
         printf 'var temp_folder %s/\ndecl design A = %s\nflush\n' "$WORK" "$f" > "$ctr"
-        out=$( (ulimit -v 8000000; cd "$WORK" && OMP_TARGET_OFFLOAD=DISABLED timeout 120 /usr/bin/time -f "MAXRSS_KB %M" "$MP" "$ctr" 10) 2>&1 )
+        out=$( (ulimit -v 8000000 2>/dev/null; cd "$WORK" && OMP_TARGET_OFFLOAD=DISABLED timeout 120 "${TIME_RSS[@]}" "$MP" "$ctr" 10) 2>&1 )
         rc=$?
-        rss=$(echo "$out" | awk '/MAXRSS_KB/{print $2}')
+        rss=$(echo "$out" | awk "$RSS_AWK")
         ok=0
         echo "$out" | grep -q "terminate called\|Aborted\|signal 6\|Segmentation" && ok=1
         { [ $rc -ge 124 ] && [ $rc -ne 128 ]; } && ok=1   # timeout, signal; 128 = ifx `error stop "message"`
@@ -60,7 +66,7 @@ gds=$(ls "$WORK"/seeds/*.gds 2>/dev/null | head -1)
 oas="$WORK/seeds/wr_strict.oas"
 if [ -n "$gds" ] && [ -f "$oas" ]; then
     "$HARNESS" "$gds" 9 "$WORK/wb" > "$WORK/wb/gds.log" 2>&1
-    head -c "$(stat -c %s "$WORK/wb/fz_out.gds")" "$gds" | cmp -s - "$WORK/wb/fz_out.gds"
+    head -c "$(wc -c < "$WORK/wb/fz_out.gds" | tr -d ' ')" "$gds" | cmp -s - "$WORK/wb/fz_out.gds"
     res $? "lossless_gds ($(basename "$gds"))"
     "$HARNESS" "$oas" 9 "$WORK/wb" > "$WORK/wb/oas.log" 2>&1
     cmp -s "$oas" "$WORK/wb/fz_out.oas"
@@ -92,9 +98,9 @@ res $? "check_deps ($(tail -1 "$WORK/check_deps.log"))"
 mkdir -p "$WORK/vm"
 (cd "$SRC" && sh tools/gen_version_mod.sh "$WORK/vm/version_mod.f90")
 touch -d '2000-01-01' "$WORK/vm/version_mod.f90"
-t1=$(stat -c %Y "$WORK/vm/version_mod.f90")
+t1=$(mtime "$WORK/vm/version_mod.f90")
 (cd "$SRC" && sh tools/gen_version_mod.sh "$WORK/vm/version_mod.f90")
-t2=$(stat -c %Y "$WORK/vm/version_mod.f90")
+t2=$(mtime "$WORK/vm/version_mod.f90")
 [ "$t1" = "$t2" ] && grep -q "commit_hash = '" "$WORK/vm/version_mod.f90"
 res $? "version_mod (unchanged content keeps the timestamp)"
 
