@@ -787,15 +787,22 @@ static ldb_file_t* hier_file_open(const char* in, const ldb_open_opts_t* o, char
 // Off unless the caller asks (ldb_hier_adopt_want): a program without hierarchical operations
 // would only hold the memory.
 static std::atomic<int> g_adopt_want{0};
+// bytes, or def where the system does not tell
+static double mem_available(double def=0){
+    double a=def; if(FILE* f=fopen("/proc/meminfo","r")){ char ln[160]; long long k; while(fgets(ln,sizeof ln,f)) if(sscanf(ln,"MemAvailable: %lld",&k)==1) a=1024.0*(double)k; fclose(f); }
+    return a;
+}
 extern "C" void ldb_hier_adopt_want(int on){ g_adopt_want = on; }
 // 1: the loader should keep the model whole and give it to ldb_hier_adopt.  Only OASIS files (a
-// GDSII file is opened with other flags here) up to HIERBOOL_KEEP_MB (default 1024) of boxes and
-// placements, with something placed below the tops.
+// GDSII file is opened with other flags here) with something placed below the tops, up to
+// HIERBOOL_KEEP_MB of boxes and placements.  Default: half of what is available beside it, but at
+// least 1024.  Keeping a model is the cheap way: the first operation would parse the file again,
+// with the layers the deck does not use, and hold the same model beside what was loaded meanwhile.
 extern "C" int ldb_hier_adopt_ok(ldb_file_t* fh){ LDB_API_TRY
     auto* f=(LdbFile*)fh; const char* e=getenv("HIERBOOL_FILE_CACHE"); const char* lm=getenv("HIERBOOL_LOW_MEM");
     if(!f || !g_adopt_want || (e && *e=='0') || (lm && (*lm=='1'||*lm=='t'||*lm=='T'))) return 0;
     if(f->path.empty() || hier_open_flags(f->path.c_str())==0 || !f->external_libs.empty() || f->cells_consumed) return 0;
-    const char* k=getenv("HIERBOOL_KEEP_MB"); const double lim=(k?atof(k):1024.0)*1048576.0;
+    const char* k=getenv("HIERBOOL_KEEP_MB"); const double lim=k ? atof(k)*1048576.0 : std::max(1024*1048576.0, mem_available()/2);
     double m=0; size_t inst=0;
     for(auto& c:f->cells){ if(c.boxes_on_disk) return 0; inst+=c.instances.size(); m+=(double)(c.boxes.capacity()*sizeof(LdbBoxElem)+c.boxes_compact.capacity()+c.instances.capacity()*sizeof(LdbInstance)); }
     return inst>0 && m<=lim ? 1 : 0;
@@ -1507,7 +1514,7 @@ int flat_kernel_op(const char* in,const char* op_s,int la,int da,int lb,int db,i
     if(verbose) fprintf(stderr,"[flatkernel] %s %d:%d %d:%d flat boxes %.0f, %.1f per box handled by a plan\n",op_s,la,da,lb,db,fa+fb,(fa+fb)/std::max(1.0,ha+hb_));
     if(!flat_kernel_size(fa+fb) || (plan && fa+fb>=gain*(ha+hb_))) return 1;
     {   // the layers and their merge take up to 100 bytes per flat box
-        double avail=1e30; if(FILE* f=fopen("/proc/meminfo","r")){ char ln[160]; long long k; while(fgets(ln,sizeof ln,f)) if(sscanf(ln,"MemAvailable: %lld",&k)==1) avail=1024.0*(double)k; fclose(f); }
+        const double avail=mem_available(1e30);
         if(100*(fa+fb)>avail/2) return 1;
     }
     const auto t0=std::chrono::steady_clock::now(); auto lap=[&]{ return std::chrono::duration<double>(std::chrono::steady_clock::now()-t0).count(); };
