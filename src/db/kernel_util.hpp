@@ -75,8 +75,8 @@ struct Window {
     int64_t i0 = 0, i1 = -1, j0 = 0, j1 = -1;
     Window(const Grid& g, int64_t x1, int64_t y1, int64_t x2, int64_t y2) {
         if (g.nx == 0 || x2 < g.ox || y2 < g.oy) return;
-        i0 = std::max<int64_t>(0, x1 - g.ox) >> g.sh; i1 = std::min(g.nx - 1, (x2 - g.ox) >> g.sh);
-        j0 = std::max<int64_t>(0, y1 - g.oy) >> g.sh; j1 = std::min(g.ny - 1, (y2 - g.oy) >> g.sh);
+        i0 = std::max<int64_t>(0, x1 - g.ox) >> g.shx; i1 = std::min(g.nx - 1, (x2 - g.ox) >> g.shx);
+        j0 = std::max<int64_t>(0, y1 - g.oy) >> g.shy; j1 = std::min(g.ny - 1, (y2 - g.oy) >> g.shy);
     }
     int64_t cells() const { return i1 < i0 || j1 < j0 ? 0 : (i1 - i0 + 1) * (j1 - j0 + 1); }
 };
@@ -90,7 +90,7 @@ template <class V, class F> inline void query(const V& v, const Grid& g, int64_t
             const uint32_t q = g.idx[k]; const B32& b = v[q];
             if (b.x1 > x2 || b.x2 < x1 || b.y1 > y2 || b.y2 < y1) continue;
             // listed in several cells: taken in the first one it shares with the window
-            if (std::max(w.i0, (b.x1 - g.ox) >> g.sh) != i || std::max(w.j0, (b.y1 - g.oy) >> g.sh) != j) continue;
+            if (std::max(w.i0, (b.x1 - g.ox) >> g.shx) != i || std::max(w.j0, (b.y1 - g.oy) >> g.shy) != j) continue;
             f(q, b);
         }
     }

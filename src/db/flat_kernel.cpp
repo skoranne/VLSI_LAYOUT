@@ -134,7 +134,7 @@ void subtract(const B32& a, const B32* c, size_t n, std::vector<B32>& out) {
 void subtract_wide(const B32& a, const Boxes& B, const Grid& g, std::vector<B32>& out) {
     const Window w(g, a.x1, a.y1, a.x2, a.y2); const int64_t rows = std::max<int64_t>(1, wide_cells() / 4 / (w.i1 - w.i0 + 1));
     std::vector<int32_t> y{ a.y1 };
-    for (int64_t j = w.j0 + rows; j <= w.j1; j += rows) { const int64_t t = g.oy + (j << g.sh); if (t > y.back() && t < a.y2) y.push_back((int32_t)t); }
+    for (int64_t j = w.j0 + rows; j <= w.j1; j += rows) { const int64_t t = g.oy + (j << g.shy); if (t > y.back() && t < a.y2) y.push_back((int32_t)t); }
     y.push_back(a.y2);
     std::vector<std::vector<B32>> part(y.size() - 1);
     par_for(part.size(), true, 1, [&](size_t k) {
@@ -343,19 +343,35 @@ void Grid::build(const B32* p, size_t n, double per_cell) {
     const B32 h = hull_of(v); ox = h.x1; oy = h.y1;
     const int64_t w = (int64_t)h.x2 - h.x1, ht = (int64_t)h.y2 - h.y1;
     const double side = std::sqrt((double)w * (double)ht * per_cell / (double)v.size());
-    sh = 0; while (sh < 40 && (double)((int64_t)1 << sh) < side) ++sh;
-    // long boxes cross many cells: coarser until that is bounded
-    for (;; ++sh) {
-        nx = (w >> sh) + 1; ny = (ht >> sh) + 1;
-        if ((double)nx * (double)ny > 4.0 * (double)v.size() + 1024) continue;
+    int sh = 0; while (sh < 40 && (double)((int64_t)1 << sh) < side) ++sh;
+    while (((double)(w >> sh) + 1) * ((double)(ht >> sh) + 1) > 4.0 * (double)v.size() + 1024) ++sh;
+    // entries of all cells together
+    auto entries = [&](int sx, int sy) {
         std::atomic<uint64_t> tot(0);
-        blocks(v.size(), 1u << 16, [&](size_t i, size_t e) { uint64_t t = 0; for (; i < e; ++i) t += (uint64_t)((((v[i].x2 - ox) >> sh) - ((v[i].x1 - ox) >> sh) + 1) * (((v[i].y2 - oy) >> sh) - ((v[i].y1 - oy) >> sh) + 1)); tot += t; });
-        if (tot <= 5 * (uint64_t)v.size() + 1024 || (nx == 1 && ny == 1)) { if (tot > UINT32_MAX) throw std::runtime_error("layer too large for the flat kernels"); break; }
+        blocks(v.size(), 1u << 16, [&](size_t i, size_t e) { uint64_t t = 0; for (; i < e; ++i) t += (uint64_t)((((v[i].x2 - ox) >> sx) - ((v[i].x1 - ox) >> sx) + 1) * (((v[i].y2 - oy) >> sy) - ((v[i].y1 - oy) >> sy) + 1)); tot += t; });
+        return tot.load(); };
+    // Long boxes cross many cells: coarser until that is bounded, in the direction that helps more.
+    // Square cells would grow until a whole bundle of rails over the chip shares each of them, and
+    // every lookup would then meet every rail.
+    const uint64_t lim = 5 * (uint64_t)v.size() + 1024; shx = shy = sh; bool coarser = false;
+    uint64_t tot = entries(shx, shy);
+    while (tot > lim && ((w >> shx) || (ht >> shy))) {
+        const uint64_t tx = (w >> shx) ? entries(shx + 1, shy) : UINT64_MAX, ty = (ht >> shy) ? entries(shx, shy + 1) : UINT64_MAX;
+        if (tx == ty) { ++shx; ++shy; tot = entries(shx, shy); } else if (tx < ty) { ++shx; tot = tx; } else { ++shy; tot = ty; }
+        coarser = true;
     }
+    // the cells given up in one direction are of use in the other, while the bound holds
+    while (coarser && 2.0 * ((double)(w >> shx) + 1) * ((double)(ht >> shy) + 1) * per_cell <= (double)v.size()) {
+        const uint64_t tx = shx && (w >> (shx - 1)) ? entries(shx - 1, shy) : UINT64_MAX, ty = shy && (ht >> (shy - 1)) ? entries(shx, shy - 1) : UINT64_MAX;
+        if (std::min(tx, ty) > lim) break;
+        if (tx < ty) { --shx; tot = tx; } else { --shy; tot = ty; }
+    }
+    if (tot > UINT32_MAX) throw std::runtime_error("layer too large for the flat kernels");
+    nx = (w >> shx) + 1; ny = (ht >> shy) + 1;
     const size_t nc = (size_t)(nx * ny);
     par_fill<uint32_t>(off, nc + 1, 0);
     auto each = [&](const B32& b, auto&& f) {
-        const int64_t i0 = (b.x1 - ox) >> sh, i1 = (b.x2 - ox) >> sh, j0 = (b.y1 - oy) >> sh, j1 = (b.y2 - oy) >> sh;
+        const int64_t i0 = (b.x1 - ox) >> shx, i1 = (b.x2 - ox) >> shx, j0 = (b.y1 - oy) >> shy, j1 = (b.y2 - oy) >> shy;
         for (int64_t j = j0; j <= j1; ++j) for (int64_t i = i0; i <= i1; ++i) f((size_t)(j * nx + i)); };
     blocks(v.size(), 1u << 14, [&](size_t i, size_t e) { for (; i < e; ++i) each(v[i], [&](size_t c) { as_atomic(off[c]).fetch_add(1, std::memory_order_relaxed); }); });
     idx.resize(prefix(off));
