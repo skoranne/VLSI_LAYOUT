@@ -5,6 +5,7 @@
 // 
 #include "boost_polygon_api.h"
 #include <boost/polygon/polygon.hpp>
+#include "box_merge.hpp"
 #include <algorithm>
 #include <cstdint>
 #include <cstdlib>
@@ -53,6 +54,12 @@ namespace {
     if (status) *status = code;
     std::snprintf(g_last_error, sizeof(g_last_error), "%s", what ? what : "unknown error");
   }
+}
+
+// MAGPARSER_BOX_MERGE=0: every merge through Boost, as before (for comparisons)
+static bool box_merge_enabled() {
+  static const bool on = [] { const char* v = std::getenv("MAGPARSER_BOX_MERGE"); return !(v && v[0] == '0'); }();
+  return on;
 }
 
 extern "C" {
@@ -163,7 +170,17 @@ extern "C" {
     }
 
     std::vector<Rectangle> merged_rects_pre_sd;
-    {
+    // MERGE: small groups of touching boxes are merged directly (same rectangles, see
+    // box_merge.hpp); only the boxes of large groups, if any, go through Boost.
+    std::vector<boxmerge::B> large;
+    static_assert(sizeof(boxmerge::B) == sizeof(struct c_box), "box layouts differ");
+    const bool grouped = control_parameter == 4 && input_A != nullptr && box_merge_enabled() &&
+      boxmerge::merge(reinterpret_cast<const boxmerge::B*>(input_A), AN, merged_rects_pre_sd, large);
+    if (grouped) {
+      input_A = reinterpret_cast<const struct c_box*>(large.data());
+      AN = large.size();
+    }
+    if (!grouped || AN > 0) {
       Polygon90Set set1;
       if (AN > 0 && input_A != nullptr) {
         set1.insert(input_A, input_A + AN);
@@ -207,7 +224,13 @@ extern "C" {
         return nullptr;
       }
       // set2 (if any) is already destroyed here, freeing its memory before extraction.
-      set1.get_rectangles(merged_rects_pre_sd);
+      if (grouped) {
+        std::vector<Rectangle> more;
+        set1.get_rectangles(more);
+        merged_rects_pre_sd.insert(merged_rects_pre_sd.end(), more.begin(), more.end());
+      } else {
+        set1.get_rectangles(merged_rects_pre_sd);
+      }
       // set1 is destroyed at scope exit, freeing its memory before subdivision/allocation.
     }
 

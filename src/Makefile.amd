@@ -88,7 +88,7 @@ systeminfo_macos.o: systeminfo_macos.c
 	$(CC) -O3 -Wall -c systeminfo_macos.c -o $@
 snappy_api.o: snappy_api.cpp
 	$(CXX_HOST) -O3 -Wall -c snappy_api.cpp -o $@
-boost_polygon_api.o: boost_polygon_api.cpp
+boost_polygon_api.o: boost_polygon_api.cpp box_merge.hpp
 	$(CXX_HOST) -O3 -funroll-loops -I$(BOOST_DIR) -c boost_polygon_api.cpp -o $@
 # CUDA-only sources: C++ CPU stubs (see header)
 event_sorter.o: event_sorter.cu

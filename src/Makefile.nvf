@@ -246,6 +246,8 @@ test_compact_roundtrip.exe: test_compact_roundtrip.o $(LIBRARY)
 	$(FORTRAN_COMPILER) $(FCFLAGS) $^ -o $@ $(LDFLAGS) $(LDLIBS)
 test_compact_gpu.exe: test_compact_gpu.o $(LIBRARY)
 	$(FORTRAN_COMPILER) $(FCFLAGS) $^ -o $@ $(LDFLAGS) $(LDLIBS)
+test_box_merge.exe: test_box_merge.cpp box_merge.hpp
+	g++ -O2 -std=c++14 -I$(BOOST_DIR) test_box_merge.cpp -o $@
 test_spill_format.exe: test_spill_format.o $(LIBRARY)
 	$(FORTRAN_COMPILER) $(FCFLAGS) $^ -o $@ $(LDFLAGS) $(LDLIBS)
 test_clw_fuzz.exe: test_clw_fuzz.o $(LIBRARY)
@@ -266,7 +268,7 @@ systeminfo_macos.o: systeminfo_macos.c
 		       $(CC) -O3 -Wall -c systeminfo_macos.c -o $@
 snappy_api.o:	       snappy_api.cpp
 		       g++ -O3 -Wall -c snappy_api.cpp -o snappy_api.o
-boost_polygon_api.o:   boost_polygon_api.cpp
+boost_polygon_api.o:   boost_polygon_api.cpp box_merge.hpp
 		       g++ -O3 -funroll-loops -I $(BOOST_DIR) boost_polygon_api.cpp -c
 ifeq ($(GPU),0)
 event_sorter.o:	       event_sorter.cu
@@ -414,7 +416,7 @@ TRAPFIG.exe: trapfig_main.o $(LIBRARY) db/liblayoutdb.a
 # nvfortran 26.1 cannot compile test_qsortgpu.f90 ("Missing branch target block" in its
 # target region); test_qsortgpu2.f90 covers the same sort.
 # December 2026 review regressions (src/regress/review, docs/review)
-REVIEW_UNIT = test_compact_roundtrip.exe test_compact_gpu.exe test_spill_format.exe test_clw_fuzz.exe test_box_predicates.exe test_w3_units.exe test_trapmorph.exe test_trappred.exe test_trapscan.exe test_traptopo.exe test_replmemo.exe test_crowded.exe test_edge_select.exe
+REVIEW_UNIT = test_compact_roundtrip.exe test_compact_gpu.exe test_box_merge.exe test_spill_format.exe test_clw_fuzz.exe test_box_predicates.exe test_w3_units.exe test_trapmorph.exe test_trappred.exe test_trapscan.exe test_traptopo.exe test_replmemo.exe test_crowded.exe test_edge_select.exe
 CHECK_UNIT_EXTRA ?= $(REVIEW_UNIT) test_trapsr_gpu.exe
 CHECK_UNIT_SKIP ?= test_qsortgpu.exe
 # make check: dependency check, unit tests (built and run), db fuzz/bombs, review regressions
