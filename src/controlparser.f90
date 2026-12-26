@@ -509,7 +509,7 @@ contains
   subroutine LoadDesignFileByExt(load_design, MAX_LAYERS, filter_ht, filter_prefix)
     type(Design), intent(inout) :: load_design
     integer, intent(in) :: MAX_LAYERS
-    type(hash_type), intent(in), optional :: filter_ht
+    type(hash_type), intent(in), optional, target :: filter_ht
     character(len=*), intent(in), optional :: filter_prefix
     character(len=:), allocatable :: fn, ext, lower_ext
     integer :: dot, i
@@ -523,7 +523,11 @@ contains
     end do
     if(lower_ext == 'gds' .or. lower_ext == 'gdsii' .or. lower_ext == 'oas' .or. lower_ext == 'oasis') then
        write(*,*) 'INFO: CTR loading GDSII/OASIS design: ', trim(fn)
-       call LoadLayoutDBFile(load_design, MAX_LAYERS)
+       if( present(filter_ht) .and. present(filter_prefix) ) then
+          call LoadLayoutDBFile(load_design, MAX_LAYERS, filter_ht=filter_ht, filter_prefix=filter_prefix)
+       else
+          call LoadLayoutDBFile(load_design, MAX_LAYERS)
+       end if
        if( AnyAngleEnabled() ) call LoadAnyAngleLayers(load_design, fn)
        call PostProcessDesign(load_design, MAX_LAYERS, min(hash_nitems(load_design%ht), MAX_LAYERS), .false.)
     else if(lower_ext == 'dxf') then
