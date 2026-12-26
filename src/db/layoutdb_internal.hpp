@@ -194,6 +194,13 @@ static inline bool ldb_cell_nonempty(const LdbCell& c) {
 void ldb_low_memory_cell(LdbCell& c, size_t idx, uint64_t threshold);
 void ldb_append_compact(LdbCell& c, LdbCell& more);
 
+// Takes the boxes of a streamed flat file in runs of one layer (ldb_stream_batches): x1 y1 x2 y2 each.
+struct LdbBoxRuns {
+    virtual ~LdbBoxRuns() = default;
+    virtual void run(int layer, int dt, std::vector<int32_t>&& xyxy) = 0;   // in file order, the parser's thread
+    virtual bool dropped(int layer, int dt) = 0;                             // any thread: nobody wants this layer
+};
+
 // Throws LdbLimitError when the flat expansion below `top` (placements + shapes, saturating,
 // computed in O(cells + instances)) exceeds LDB_MAX_FLAT (see ldb_guard.hpp; 0 = unlimited).
 void ldb_check_flat_work(struct LdbFile* f, const struct LdbCell* top, const char* who);

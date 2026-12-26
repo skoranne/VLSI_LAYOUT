@@ -111,10 +111,10 @@ struct CblockRef { const uint8_t* src; uint64_t comp_type, uncomp_len, comp_len;
 struct Parser;
 class CblockSource {
 public:
-    CblockSource(std::vector<CblockRef> refs, db::CblockBackend be, db::NvcompStatus& st, db::CblockStats* stats = nullptr)
+    CblockSource(std::vector<CblockRef> refs, db::CblockBackend be, db::NvcompStatus& st, db::CblockStats* stats = nullptr, size_t window_mb = 256)
         : refs_(std::move(refs)), be_(be), st_(st), stats_(stats) {
         const char* e = std::getenv("LDB_CBLOCK_BATCH_MB");
-        size_t mb = e && *e ? (size_t)std::strtoull(e, nullptr, 10) : 256;
+        size_t mb = e && *e ? (size_t)std::strtoull(e, nullptr, 10) : window_mb;
         window_bytes_ = std::max<size_t>(mb, 1) * 1024 * 1024;
         // GPU windows need nvCOMP's output alignment; it is fetched lazily (first GPU window)
         // so CPU-only decoding never creates a CUDA context.
@@ -271,6 +271,14 @@ struct Parser {
     ldb_box_cb stream_cb = nullptr;
     void* stream_ud = nullptr;
     size_t streamed = 0;
+    // Streaming, a block decoded ahead of its turn: the boxes wait in runs of one layer.
+    struct Run { int layer, dt; bool drop; std::vector<int32_t> xyxy; };
+    LdbBoxRuns* runs_to = nullptr;
+    std::vector<Run> runs;
+    Run& run_of(int layer, int dt) {
+        if (runs.empty() || runs.back().layer != layer || runs.back().dt != dt) runs.push_back({ layer, dt, runs_to->dropped(layer, dt), {} });
+        return runs.back();
+    }
     size_t skip = 0;                         // drop this many boxes first (re-decode of a dependent block)
     // Shape budget (LDB_MAX_SHAPES): boxes, kept polygons and texts one load may create with
     // repetitions expanded; a repetition bomb fails here before anything is allocated.
@@ -360,6 +368,17 @@ struct Parser {
     }
     void add_box(uint64_t layer, uint64_t dt, int kind, int64_t x1, int64_t y1, int64_t x2, int64_t y2) {
         if (!layer_wanted((int)layer, (int)dt)) return;
+        if (part && runs_to) {
+            ++streamed;
+            if (x1 == x2 || y1 == y2) return;                   // no area: nothing for a layer of boxes
+            Run& r = run_of((int)layer, (int)dt);
+            if (r.drop) return;
+            const int64_t b[4] = { std::min(x1, x2), std::min(y1, y2), std::max(x1, x2), std::max(y1, y2) };
+            if (std::min(b[0], b[1]) < -INT32_MAX || std::max(b[2], b[3]) > INT32_MAX) throw Dependent{};   // reported in its turn
+            if (r.xyxy.size() + 4 > r.xyxy.capacity()) r.xyxy.reserve(std::max<size_t>(1024, 2 * r.xyxy.capacity()));
+            for (int64_t v : b) r.xyxy.push_back((int32_t)v);
+            return;
+        }
         if (stream_cb) {
             if (skip) { --skip; return; }
             stream_cb(stream_ud, "", (int)layer, (int)dt, kind, std::min(x1, x2), std::min(y1, y2), std::max(x1, x2), std::max(y1, y2));
@@ -483,7 +502,7 @@ struct Parser {
     bool low_memory = false;
     uint64_t low_memory_threshold = 0;
     void cell_done() {
-        if (!low_memory || scan_only || stream_cb || cur < 0) return;
+        if (!low_memory || scan_only || stream_cb || runs_to || cur < 0) return;
         ldb_low_memory_cell(cells[(size_t)cur].cell, (size_t)cur, low_memory_threshold);
     }
     void start_cell(const CellRef& id) {
@@ -494,6 +513,7 @@ struct Parser {
 
     void placement(Reader& s, bool general) {
         if (stream_cb && !scan_only) throw StreamHier{};
+        if (part && runs_to) throw Dependent{};
         if (cur < 0 && !scan_only) s.fail("PLACEMENT outside a cell");
         uint8_t info = s.u8();
         if (info & 0x80) {
@@ -884,10 +904,10 @@ struct Parser {
     // in file order, for its shapes and placements (decode_ahead).  The parser takes the blocks in
     // order, after checking the state they were given (take).  What does not work out -- name tables,
     // MULTIGONs, an error, a state that is not known -- is decoded in its turn as before.
-    static constexpr uint64_t kAheadShapes = 1u << 29;             // of a window: 2 to 4 GB when encoded
+    static constexpr uint64_t kAheadShapes = 1u << 29, kAheadRuns = 1u << 26;   // of a window: 2 to 4 GB when encoded; 1 GB as boxes
     size_t taken = 0;
     void as_part(const Parser& of) {
-        f = of.f; geometry_only = low_memory = propstrings.lean = part = true; low_memory_threshold = of.low_memory_threshold;
+        f = of.f; geometry_only = low_memory = propstrings.lean = part = true; low_memory_threshold = of.low_memory_threshold; runs_to = of.runs_to;
         ptarget = 5; cblock_depth = 1;
     }
     static StateStep state_step(const Parser& of, const uint8_t* p, size_t n, bool relative, const Modal* from = nullptr, uint32_t known = 0) {
@@ -924,9 +944,9 @@ struct Parser {
     // Append a block; false: nothing done, decode it here.
     bool take(Parser& q) {
         PCell& head = q.cells[0];
-        const bool some = !head.insts.empty() || !head.cell.boxes_compact.empty();
+        const bool some = !head.insts.empty() || !head.cell.boxes_compact.empty() || !q.runs.empty();
         if (ptarget == 0 || (cur < 0 && some) || q.shapes > shape_budget - shapes || !same_state(m, *q.start, q.start_def)) return false;
-        shapes += q.shapes; boxes_added += q.boxes_added; approximated += q.approximated;
+        shapes += q.shapes; streamed += q.streamed; boxes_added += q.boxes_added; approximated += q.approximated;
         approx_layers.insert(q.approx_layers.begin(), q.approx_layers.end());
         if (some) {
             PCell& c = cells[(size_t)cur];
@@ -940,6 +960,7 @@ struct Parser {
         if (q.cells.size() > 1) cell_done();
         for (size_t i = 1; i < q.cells.size(); ++i) cells.push_back(std::move(q.cells[i]));
         if (q.cells.size() > 1) cur = (long)cells.size() - 1;
+        for (Run& r : q.runs) if (!r.xyxy.empty()) runs_to->run(r.layer, r.dt, std::move(r.xyxy));
         le_cell = -1; last_elem_kind = -1; last_inst_lo = last_inst_hi = 0;
         overlay(m, q.m, q.def);
         ptarget = q.ptarget;
@@ -1190,7 +1211,7 @@ struct Ahead {
             go(step[k]);
         }
         // a few blocks can hold most shapes of a file: one that is over the limit costs its time twice
-        Parser::Common common(std::min(ldb_limits::max_shapes(), Parser::kAheadShapes)); uint64_t sum = 0;
+        Parser::Common common(std::min(ldb_limits::max_shapes(), of.runs_to ? Parser::kAheadRuns : Parser::kAheadShapes)); uint64_t sum = 0;
         for (size_t k = 0; k < n; ++k) if (step[k].shapes > common.limit - sum) at[k].ok = false; else sum += step[k].shapes;
         w.ahead.resize(n);
         hb::detail::par_for(n, true, 1, [&](size_t k) { if (w.jobs[k].ok && at[k].ok) w.ahead[k] = Parser::decode_ahead(of, w.buf.p + w.jobs[k].out_off, w.jobs[k].uncomp_len, at[k].m, at[k].def, common); });

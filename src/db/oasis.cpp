@@ -26,18 +26,19 @@
 
 using namespace oasis_parse;
 
-static int parse_oasis_impl(LdbFile* f, ldb_box_cb stream_cb, void* stream_ud);
+static int parse_oasis_impl(LdbFile* f, ldb_box_cb stream_cb, void* stream_ud, LdbBoxRuns* runs = nullptr);
 bool parse_oasis(LdbFile* f) { return parse_oasis_impl(f, nullptr, nullptr) == 0; }
 // Flat streaming parse: every box is passed to cb as it is decoded, with no per-box storage.
 // Returns 0 ok, 2 file has placements (hierarchical, nothing usable was streamed), -1 error (f->error).
-int parse_oasis_stream(LdbFile* f, ldb_box_cb cb, void* ud) { return parse_oasis_impl(f, cb, ud); }
+// runs: takes the boxes of the blocks that were decoded in parallel, many at a time; cb the others.
+int parse_oasis_stream(LdbFile* f, ldb_box_cb cb, void* ud, LdbBoxRuns* runs) { return parse_oasis_impl(f, cb, ud, runs); }
 
-static int parse_oasis_impl(LdbFile* f, ldb_box_cb stream_cb, void* stream_ud) {
+static int parse_oasis_impl(LdbFile* f, ldb_box_cb stream_cb, void* stream_ud, LdbBoxRuns* runs) {
     const uint8_t* data = (const uint8_t*)f->map;
     const size_t magic = oasis_codec::magic_length(data, f->size);
     if (!magic) { f->error = "not an OASIS file (bad magic)"; return -1; }
     Parser ps; ps.f = f;
-    ps.stream_cb = stream_cb; ps.stream_ud = stream_ud;
+    ps.stream_cb = stream_cb; ps.stream_ud = stream_ud; ps.runs_to = runs;
     ps.nvst = db::nvcomp_init();
     ps.want_props = (f->open_flags & LDB_OPEN_PROPERTY) != 0 || f->strict_mode;
     // LDB_OPEN_SHAPES: exact polygons/paths/texts next to the fractured boxes (lossless
@@ -66,10 +67,10 @@ static int parse_oasis_impl(LdbFile* f, ldb_box_cb stream_cb, void* stream_ud) {
         } catch (...) { refs.clear(); }
         scan_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
         if (refs.size() >= 2) {
-            source.reset(new CblockSource(std::move(refs), backend, ps.nvst, &ps.cstats));
+            source.reset(new CblockSource(std::move(refs), backend, ps.nvst, &ps.cstats, runs ? 128 : 256));   // streamed: 16 bytes a box, not 2 to 8
             ps.src = source.get();
             const char* e = std::getenv("LDB_OASIS_AHEAD");        // 0: every block in its turn
-            if (ps.geometry_only && ps.low_memory && !stream_cb && hb::detail::engine_threads() > 1 && !(e && *e == '0'))
+            if ((stream_cb ? runs != nullptr : ps.geometry_only && ps.low_memory) && hb::detail::engine_threads() > 1 && !(e && *e == '0'))
                 { auto a = std::make_shared<Ahead>(ps); source->ahead = [a](CblockSource::Window& w, const std::vector<CblockRef>& r) { a->run(w, r); }; }
         }
     }
@@ -88,7 +89,7 @@ static int parse_oasis_impl(LdbFile* f, ldb_box_cb stream_cb, void* stream_ud) {
         return 2;
     }
     if (stream_cb) {
-        f->error = "STREAMED BOXES=" + std::to_string(ps.streamed) + " CBLOCKS=" + std::to_string(ps.cblocks);
+        f->error = "STREAMED BOXES=" + std::to_string(ps.streamed) + " CBLOCKS=" + std::to_string(ps.cblocks) + " CBLOCK_AHEAD=" + std::to_string(ps.taken);
         return 0;
     }
     // The lossless write-back path reads the original bytes from the file mapping, which
