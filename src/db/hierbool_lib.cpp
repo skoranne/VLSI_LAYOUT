@@ -1569,6 +1569,15 @@ extern "C" int ldb_hierop_mem(const char* in, const char* op_s, int la,int da,in
     if(flat_kernel_op(in,op_s,la,da,lb,db,lo,hi,*R)==0){ *res=R.release(); return 0; }
     if(!strcmp(op_s,"SIZE")){ if(errbuf) snprintf(errbuf,errbuf_sz,"not for the kept flat layers"); return 6; }
     int rc; { MemScope ms(R.get()); rc=ldb_hierop_file2(in,"",op_s,la,da,lb,db,la,da,lo,hi,errbuf,errbuf_sz); }
+    // Cells may overlap: those of a union hold the boxes of A and the boxes of B (A + A: everything
+    // twice), and in any Boolean two placements may cover the same place.  The caller's areas and
+    // files would count that twice.
+    if(rc==0 && oc>=0 && oc<=3 && !R->is_flat && R->n>0 && (double)R->n<=env_num("HIERBOOL_KERNEL_MAX",150e6)){
+        hb::flat::Boxes b; b.resize((size_t)R->n);
+        if(ldb_hier_result_fill(R.get(),(int32_t*)b.data(),R->n)==0){
+            R.reset(new ldb_hier_result); R->flat.add(hb::flat::merge_layer(std::move(b))->keep);
+            R->is_flat=true; R->n=(int64_t)R->flat.size(); R->disjoint=true; }
+    }
     if(rc==0) *res=R.release();
     return rc;
  LDB_API_CATCH_EB(-1, errbuf, errbuf_sz) }

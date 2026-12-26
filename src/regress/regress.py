@@ -87,6 +87,7 @@ def cases():
     c.append(("persian_c2", "quick", "cmd", {"cmd": ["bash", str(SRC / "regress/curvi/run_persian.sh"), "--quick", "--c2", "--rot", "7.3"]}))
     c.append(("persian_full", "full", "cmd", {"cmd": ["bash", str(SRC / "regress/curvi/run_persian.sh")]}))
     c.append(("multigon", "quick", "cmd", {"cmd": ["bash", str(SRC / "regress/multigon/run_multigon.sh")]}))
+    c.append(("hier_union", "quick", "cmd", {"cmd": [sys.executable, str(SRC / "regress/hier_union/run_hier_union.py")]}))
     c.append(("wafer_ilt", "quick", "cmd", {"cmd": ["bash", str(SRC / "regress/wafer_ilt/run_wafer_ilt.sh"), "--chip-mm", "1"]}))
     # full tier
     c.append(("wafer_ilt_10mm", "full", "cmd", {"cmd": ["bash", str(SRC / "regress/wafer_ilt/run_wafer_ilt.sh")]}))
