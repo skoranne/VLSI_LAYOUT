@@ -42,7 +42,7 @@ int main(int argc, char** argv) {
     for (auto& p : f->file_properties) dos::join_continuations(p.values);
     for (auto& c : f->cells) {
         for (auto& p : c.properties) dos::join_continuations(p.values);
-        for (auto& in : c.instances) for (auto& pv : in.propv) dos::join_continuations(pv.second);
+        for (auto& in : c.instances) if (!in.info().propv.empty()) for (auto& pv : in.edit().propv) dos::join_continuations(pv.second);
     }
     int missing = 0;
     auto bad = [&](const std::string& s) { if (missing < 20) std::fprintf(stderr, "ERROR %s\n", s.c_str()); ++missing; };
@@ -86,7 +86,7 @@ int main(int argc, char** argv) {
             }
         }
         for (auto& in : c.instances)
-            for (auto& pv : in.propv)
+            for (auto& pv : in.info().propv)
                 if (pv.first == dxos::P_ENT) take_ent(pv.second, c.name);
     }
     if (ents.size() != want_ents) bad("DXF_ENT: " + std::to_string(ents.size()) + " of " + std::to_string(want_ents) + " entities");

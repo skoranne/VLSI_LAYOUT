@@ -63,7 +63,7 @@ int main(int argc, char** argv) {
     for (auto& p : f->file_properties) dos::join_continuations(p.values);
     for (auto& c : f->cells) {
         for (auto& p : c.properties) dos::join_continuations(p.values);
-        for (auto& in : c.instances) for (auto& pv : in.propv) dos::join_continuations(pv.second);
+        for (auto& in : c.instances) if (!in.info().propv.empty()) for (auto& pv : in.edit().propv) dos::join_continuations(pv.second);
     }
     int errors = 0;
     auto err = [&](const std::string& s) { if (errors < 20) fprintf(stderr, "ERROR %s\n", s.c_str()); ++errors; };
@@ -144,7 +144,7 @@ int main(int argc, char** argv) {
     std::vector<std::pair<uint64_t, std::pair<const LdbInstance*, std::vector<std::string>>>> comps_found;   // comp# -> (inst, DEF_COMP)
     for (size_t k = 0; k < top->instances.size(); ++k) {
         const LdbInstance& in = top->instances[k];
-        for (auto& pv : in.propv) {
+        for (auto& pv : in.info().propv) {
             if (pv.first == dos::P_NET) take_net(ERef{3, k}, pv.second);
             else if (pv.first == dos::P_WSEG && pv.second.size() >= 15) wseg[{U(pv.second[0]), U(pv.second[1])}] = pv.second;
             else if (pv.first == dos::P_PIN && pv.second.size() >= 7 && U(pv.second[3]) == 0)
@@ -347,7 +347,7 @@ int main(int argc, char** argv) {
                         const LdbInstance& in = top->instances[ne.e.idx];
                         push_lead(in.tr.ox, in.tr.oy, 0, false);
                         RElem ev; ev.k = EK::VIA; ev.x = in.tr.ox; ev.y = in.tr.oy;
-                        ev.via = in.ref_name.rfind("VIA_", 0) == 0 ? in.ref_name.substr(4) : in.ref_name;
+                        ev.via = in.ref_name.str().rfind("VIA_", 0) == 0 ? in.ref_name.str().substr(4) : in.ref_name.str();
                         ev.orient = (ne.flags & dos::F_ORIENT) ? orient_of(in.tr) : -1;
                         ev.mask = (int)mask;
                         if (ne.flags & dos::F_DO) { ev.has_do = true; ev.do_x = dox; ev.do_y = doy; ev.step_x = dsx; ev.step_y = dsy; }

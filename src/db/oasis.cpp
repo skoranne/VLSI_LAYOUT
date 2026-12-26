@@ -68,6 +68,9 @@ static int parse_oasis_impl(LdbFile* f, ldb_box_cb stream_cb, void* stream_ud) {
         if (refs.size() >= 2) {
             source.reset(new CblockSource(std::move(refs), backend, ps.nvst, &ps.cstats));
             ps.src = source.get();
+            const char* e = std::getenv("LDB_OASIS_AHEAD");        // 0: every block in its turn
+            if (ps.geometry_only && ps.low_memory && !stream_cb && hb::detail::engine_threads() > 1 && !(e && *e == '0'))
+                { auto a = std::make_shared<Ahead>(ps); source->ahead = [a](CblockSource::Window& w, const std::vector<CblockRef>& r) { a->run(w, r); }; }
         }
     }
     try {
@@ -97,9 +100,9 @@ static int parse_oasis_impl(LdbFile* f, ldb_box_cb stream_cb, void* stream_ud) {
     const db::CblockStats& cs = ps.cstats;          // this file only (the global one is process-wide)
     snprintf(buf, sizeof(buf),
              "CELLS=%zu BOXES=%zu CBLOCKS=%zu APPROXIMATED=%zu CBLOCK_BACKEND=%s CBLOCK_GPU=%zu CBLOCK_CPU=%zu "
-             "CBLOCK_RETRY=%zu CBLOCK_INFLATE_MS=%.1f CBLOCK_WAIT_MS=%.1f CBLOCK_SCAN_MS=%.1f",
+             "CBLOCK_RETRY=%zu CBLOCK_AHEAD=%zu CBLOCK_INFLATE_MS=%.1f CBLOCK_WAIT_MS=%.1f CBLOCK_SCAN_MS=%.1f",
              f->cells.size(), nboxes, ps.cblocks, ps.approximated,
-             source ? db::cblock_backend_name(backend) : "serial", cs.blocks_gpu, cs.blocks_cpu, cs.blocks_retry,
+             source ? db::cblock_backend_name(backend) : "serial", cs.blocks_gpu, cs.blocks_cpu, cs.blocks_retry, ps.taken,
              cs.inflate_ms, cs.wait_ms, scan_ms);
     f->error = buf;    // informational on success (read by db_hier_extent)
     if (const char* v = std::getenv("LDB_CBLOCK_VERBOSE")) {

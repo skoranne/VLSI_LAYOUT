@@ -85,7 +85,7 @@ bool open_lake(const std::string& path, File& F, std::string& err) {
     for (auto& p : F.f->file_properties) dos::join_continuations(p.values);
     for (auto& c : F.f->cells) {
         for (auto& p : c.properties) dos::join_continuations(p.values);
-        for (auto& in : c.instances) for (auto& pv : in.propv) dos::join_continuations(pv.second);
+        for (auto& in : c.instances) if (!in.info().propv.empty()) for (auto& pv : in.edit().propv) dos::join_continuations(pv.second);
     }
     return true;
 }
@@ -316,7 +316,7 @@ bool build(LdbFile* f, Design& D, std::string& err) {
     D.inst_name.assign(top.instances.size(), std::string());
     std::unordered_map<std::string, int32_t> comp_of;
     for (size_t k = 0; k < top.instances.size(); ++k)
-        for (auto& pv : top.instances[k].propv)
+        for (auto& pv : top.instances[k].info().propv)
             if (pv.first == dos::P_COMP && pv.second.size() >= 2) { D.inst_name[k] = pv.second[1]; comp_of[pv.second[1]] = (int32_t)k; }
     std::unordered_map<uint64_t, int32_t> conn_net;       // (instance << 24 | pin) -> net
     std::unordered_map<int32_t, int32_t> wild_net;        // pin -> net for "( * pin )"
@@ -336,7 +336,7 @@ bool build(LdbFile* f, Design& D, std::string& err) {
         if (ic == f->cell_index.end()) continue;
         if (!xf_ok(in.tr)) { ++D.warn_rot; continue; }
         int32_t net = -1; uint8_t kind = SK_OTHER;
-        for (auto& pv : in.propv) {
+        for (auto& pv : in.info().propv) {
             if (pv.first == dos::P_NET && pv.second.size() >= 2) { net = (int32_t)I64(pv.second[1]); kind = SK_VIA; }
             else if (pv.first == dos::P_PIN && !pv.second.empty()) { net = pin_net((uint64_t)I64(pv.second[0])); kind = SK_PIN; }
             else if (pv.first == dos::P_COMP) kind = SK_CELL;
