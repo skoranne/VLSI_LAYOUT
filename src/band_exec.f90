@@ -457,20 +457,41 @@ contains
     type(Layer), intent(inout) :: tC
     integer(int64), intent(in) :: lo, hi
     logical, intent(in) :: clip
-    integer(int64) :: i, j
-    j = 0
-    do i = 1, tC%n_used
-       associate (b => tC%layer_boxes(i))
-         if (clip) then
-            if (int(b%y1, int64) < lo) b%y1 = int(lo, K_COORDINATE_KIND)
-            if (int(b%y2, int64) > hi) b%y2 = int(hi, K_COORDINATE_KIND)
-         end if
-         if (b%y2 <= b%y1 .or. b%x2 <= b%x1) cycle
-         j = j + 1
-         tC%layer_boxes(j) = b
-       end associate
+    integer(int64) :: i, j, k, nk, i0, i1, m
+    integer(int64), parameter :: K_PIECE = 65536
+    integer(int64), allocatable :: kept(:)
+    ! each piece is clipped and closed up on its own, in parallel; then the pieces move together,
+    ! in order. Mostly nothing is dropped, and nothing moves.
+    nk = (tC%n_used + K_PIECE - 1) / K_PIECE
+    allocate(kept(nk))
+    !$omp parallel do private(i, j, i0, i1) schedule(static)
+    do k = 1, nk
+       i0 = (k - 1) * K_PIECE + 1; i1 = min(tC%n_used, k * K_PIECE)
+       j = i0 - 1
+       do i = i0, i1
+          associate (b => tC%layer_boxes(i))
+            if (clip) then
+               if (int(b%y1, int64) < lo) b%y1 = int(lo, K_COORDINATE_KIND)
+               if (int(b%y2, int64) > hi) b%y2 = int(hi, K_COORDINATE_KIND)
+            end if
+            if (b%y2 <= b%y1 .or. b%x2 <= b%x1) cycle
+            j = j + 1
+            if (j /= i) tC%layer_boxes(j) = b
+          end associate
+       end do
+       kept(k) = j - i0 + 1
     end do
-    tC%n_used = j
+    m = 0
+    do k = 1, nk
+       i0 = (k - 1) * K_PIECE
+       if (m /= i0) then
+          do i = 1, kept(k)
+             tC%layer_boxes(m + i) = tC%layer_boxes(i0 + i)
+          end do
+       end if
+       m = m + kept(k)
+    end do
+    tC%n_used = m
   end subroutine TileClip
 
   !> Merge the per-tile compact parts into C (C is overwritten only here, so it may be the
@@ -574,7 +595,7 @@ contains
        call TileClip(tC, lo, hi, op /= K_BAND_INTERACT)
        if (tC%n_used > 0) then
           np = np + 1
-          call CompactEncode(tC%layer_boxes(1:tC%n_used), tC%n_used, parts(np), st)
+          call CompactEncode(tC%layer_boxes(1:tC%n_used), tC%n_used, parts(np), st, pack=.true.)
           if (st /= 0) then
              write(*,'(A,I0,A)') 'ERROR: banded output cannot be encoded compactly (status ', st, &
                   '); rerun with MAGPARSER_BAND_BOXES=0'
@@ -755,7 +776,7 @@ contains
        call ClearLayer(tB)
        if (tC%n_used > 0 .and. .not. (boxmode .or. mmode)) then
           np = np + 1
-          call CompactEncode(tC%layer_boxes(1:tC%n_used), tC%n_used, parts(np), st)
+          call CompactEncode(tC%layer_boxes(1:tC%n_used), tC%n_used, parts(np), st, pack=.true.)
           if (st /= 0) then                                    ! not encodable: box mode
              call CompactRelease(parts(np))
              np = np - 1
@@ -1093,7 +1114,7 @@ contains
              tT%layer_boxes(i)%y2 = int(tC%layer_boxes(i)%y2 + ty(ic), K_COORDINATE_KIND)
           end do
           np = np + 1
-          call CompactEncode(tT%layer_boxes(1:tC%n_used), tC%n_used, parts(np), st)
+          call CompactEncode(tT%layer_boxes(1:tC%n_used), tC%n_used, parts(np), st, pack=.true.)
           if (st /= 0 .or. parts(np)%n /= tC%n_used) then
              call ClearLayer(tT); call ClearLayer(tC)
              do st = 1, np
