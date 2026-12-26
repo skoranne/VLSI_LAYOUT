@@ -9,6 +9,7 @@
 //      and merged layers are disjoint
 //   5. box_select == every box of A against every box of B, edges unit by unit
 //   6. boxes over many grid cells, whose work is shared between threads, give the same boxes
+//   8. a polygon of very many boxes, merged in bands, has the boxes of one sweep
 // Shapes: crowded small boxes, long wires that cross every tile, abutting rows, coordinates on
 // both sides of zero.  Every case asserts a result that is not empty where one is expected.
 // usage: test_hier_flat [seed [4]]    any second argument: sections 4 to 6 only
@@ -138,6 +139,23 @@ static void wide_case(const std::vector<Box>& A, const std::vector<Box>& B, int 
         const flat::Boxes one = flat::bool_op(*a, *b, op).take(); flat::wide_cells() = w; const flat::Boxes many = flat::bool_op(*a, *b, op).take(); flat::wide_cells() = lim;
         check(same_boxes(one, many), !one.empty(), "wide boxes", op, k);
     }
+}
+// one polygon of more than flat::kBigPolygon boxes, which is merged in bands: a mesh of nv tall and nh
+// wide wires, small boxes hung on it (many end at the same y, so the cuts meet edges), and islands
+static void big_case(int nv, int nh, size_t n, int64_t maxw, int k) {
+    const int64_t S = 6000; std::vector<Box> v;
+    for (int i = 0; i < nv; ++i) { const int64_t x = R(-S, S); v.push_back(Box{ x, -S, x + R(1, 9), S }); }
+    for (int i = 0; i < nh; ++i) { const int64_t y = R(-S, S - 9); v.push_back(Box{ -S, y, S, y + R(1, 9) }); }
+    v.push_back(Box{ -S, -S, S, -S + 4 }); v.push_back(Box{ -S, -S, -S + 4, S });
+    while (v.size() < n) { const int64_t w = R(1, maxw), h = 5 * R(1, 1 + maxw / 5), x = R(-S, S), y = 5 * R(-S / 5, S / 5); v.push_back(Box{ x, y, x + w, y + h }); if (R(0, 3) == 0) v.push_back(Box{ x + w, y, x + 2 * w, y + h }); }
+    // a solid row of abutting boxes that everything above it can connect through
+    for (int64_t y = -S; y < S; y += 20) for (int64_t x = -S; x < S; x += 400) if (k == 3) v.push_back(Box{ x, y, x + 400, y + 11 });
+    const auto m = flat::merge_layer(to_flat(v)); size_t most = 0;
+    for (size_t q = 0; q < m->npoly(); ++q) most = std::max(most, (size_t)(m->at(q + 1) - m->at(q)));
+    std::vector<Box> g; g.reserve(m->box().size()); for (auto& b : m->box()) g.push_back(Box{ b.x1, b.y1, b.x2, b.y2 });
+    std::sort(g.begin(), g.end(), [](const Box& p, const Box& q) { return p.y1 != q.y1 ? p.y1 < q.y1 : p.x1 < q.x1; });
+    printf("big case %d: %zu boxes, %zu merged, largest polygon %zu\n", k, v.size(), g.size(), most);
+    check(eq(g, region_merge(v)), most > 50000, "big polygon", 0, k);
 }
 static void kernel_case(const std::vector<Box>& A, const std::vector<Box>& B, int k) {
     TopoParam P; P.lo = 20; P.hi = 900;
@@ -273,6 +291,8 @@ int main(int argc, char** argv) {
       kernel_case(h, straps(300, 20, 6000, false), kc++); kernel_case(h, v, kc++); kernel_case(v, h, kc++);
       kernel_case(m, c, kc++); kernel_case(c, m, kc++);
       wide_case(h, v, 3); wide_case(v, m, 4); }
+    // ---- 8
+    big_case(400, 300, 170000, 40, 0); big_case(3, 2000, 200000, 7, 1); big_case(2000, 3, 150000, 60, 2); big_case(1, 1, 150000, 3, 3);
     printf("%s test_hier_flat: %ld checks, %ld with a result, %ld failures\n", fails || nonempty < checks / 2 ? "FAIL" : "PASS", checks, nonempty, fails);
     return fails || nonempty < checks / 2;
 }
