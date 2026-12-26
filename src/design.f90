@@ -1401,7 +1401,7 @@ contains
        L%compact_shadow = .false.
     end if
     tp = PhaseBegin('compact.encode')
-    call CompactEncode( L%layer_boxes(1:L%n_used), L%n_used, L%compact, status )
+    call CompactEncode( L%layer_boxes(1:L%n_used), L%n_used, L%compact, status, pack=.true. )
     if( status == 0 .and. present(lossless) ) then
        if( lossless .and. L%compact%n /= L%n_used ) status = 4      !> duplicates would be lost
     end if
@@ -1517,7 +1517,7 @@ contains
        L%compact_shadow = .false.
     end if
     tp = PhaseBegin('compact.encode')
-    call CompactEncode( L%layer_boxes(1:L%n_used), L%n_used, part, status )
+    call CompactEncode( L%layer_boxes(1:L%n_used), L%n_used, part, status, pack=.true. )
     if( status /= 0 ) then
        call CompactRelease( part )
        call PhaseEnd('compact.encode', tp, 0_int64)

@@ -743,7 +743,7 @@ contains
     type(CompactLayer) :: cl
     integer :: status
     if (n_used >= 1_int64 .and. csi_compact_enabled()) then
-       call CompactEncode(boxes(1:n_used), n_used, cl, status)
+       call CompactEncode(boxes(1:n_used), n_used, cl, status, pack=.true.)
        if (status == 0) then
           call this%build_from_compact(cl)
           return

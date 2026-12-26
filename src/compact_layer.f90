@@ -32,7 +32,7 @@
 !  int64 (int(x2,int64) - int(x1,int64)), never in the 32-bit coordinate kind.
 module CompactLayerModule
   use iso_fortran_env, only: int8, int32, int64, real64
-  use iso_c_binding, only: c_loc, c_int32_t, c_int64_t, c_ptr
+  use iso_c_binding, only: c_loc, c_int32_t, c_int64_t, c_ptr, c_null_ptr
   use CommonModule, only: K_COORDINATE_KIND
   use GeometryModule, only: Box
   use ProfilerModule, only: PhaseBegin, PhaseEnd
@@ -102,6 +102,21 @@ module CompactLayerModule
        integer(c_int64_t), value :: n
        integer(c_int32_t) :: rc
      end function thrust_sort_u64_i32_host
+     !> gpu_morton.cu: encode (and pack) on the device; see there for meta
+     function compact_gpu_encode(boxes, n, blk, pack, meta, rc) result(h) bind(c, name="magparser_compact_gpu_encode")
+       import :: c_ptr, c_int64_t, c_int32_t
+       type(c_ptr), value :: boxes
+       integer(c_int64_t), value :: n, blk
+       integer(c_int32_t), value :: pack
+       integer(c_int64_t), intent(out) :: meta(10)
+       integer(c_int32_t), intent(out) :: rc
+       type(c_ptr) :: h
+     end function compact_gpu_encode
+     function compact_gpu_fetch(h, shp, mbr, keys, base, off, width, packed) result(rc) bind(c, name="magparser_compact_gpu_fetch")
+       import :: c_ptr, c_int32_t
+       type(c_ptr), value :: h, shp, mbr, keys, base, off, width, packed
+       integer(c_int32_t) :: rc
+     end function compact_gpu_fetch
   end interface
 
 contains
@@ -163,6 +178,33 @@ contains
     rc = thrust_sort_u64_i32_host(c_loc(a(1)), c_loc(v(1)), int(n, c_int64_t))
     if (rc /= 0) error stop "CompactLayer: pair sort failed"
   end subroutine sort_pairs
+
+  !> The address of a new array for the device to fill. Its pages are touched here, by all threads:
+  !> a copy from the device into untouched memory takes the page faults one by one (1.5 GB/s).
+  type(c_ptr) function address(a) result(p)
+    integer(kind=int64), intent(inout), target, contiguous :: a(:)
+    integer(kind=int64) :: i
+    !$omp parallel do schedule(static) if (size(a, kind=int64) > 65536)
+    do i = 1, size(a, kind=int64), 512
+       a(i) = 0
+    end do
+    p = c_loc(a)
+  end function address
+
+  type(c_ptr) function address8(a) result(p)
+    integer(kind=int8), intent(in), target, contiguous :: a(:)
+    p = c_loc(a)
+  end function address8
+
+  type(c_ptr) function mbr_address(a) result(p)
+    type(Box), intent(inout), target, contiguous :: a(:)
+    integer(kind=int64) :: i
+    !$omp parallel do schedule(static) if (size(a, kind=int64) > 65536)
+    do i = 1, size(a, kind=int64), 256
+       a(i)%x1 = 0
+    end do
+    p = c_loc(a)
+  end function mbr_address
 
   !> MAGPARSER_COMPACT_FORCE_WIDE=1 (testing): use the wide layout for every layer.
   logical function force_wide()
@@ -243,14 +285,17 @@ contains
   !> Build the hot form (sorted, de-duplicated keys) and the per-block MBR index.
   !> status: 0 ok, 1 empty, 2 coordinate/shape range too large for 62-bit keys,
   !>         3 invalid (inverted) box.
-  subroutine CompactEncode(boxes, n, cl, status, keep_dups)
-    type(Box), intent(in) :: boxes(:)
+  subroutine CompactEncode(boxes, n, cl, status, keep_dups, pack)
+    type(Box), intent(in), target :: boxes(:)
     integer(kind=int64), intent(in) :: n
     type(CompactLayer), intent(inout) :: cl
     integer, intent(out) :: status
     !> keep_dups: leave the sorted keys with their repeats and build no block index
     !> (cl%n = n); only for CompactEncodeLevels, which splits them by multiplicity.
     logical, intent(in), optional :: keep_dups
+    !> pack: the caller packs the result next. The device then returns the cold form at once
+    !> (and CompactPack has nothing left to do); without a device it changes nothing.
+    logical, intent(in), optional :: pack
     integer(kind=int64) :: i, j, ox, oy, g, qmax, wh, nshape, mx, my, rx, ry, sx, sy, cnt, h
     integer(kind=int64), allocatable :: whk(:), tab(:,:)
     integer :: nt, t
@@ -264,6 +309,10 @@ contains
     if (n <= 0) then
        status = 1
        return
+    end if
+
+    if (.not. present(keep_dups)) then
+       if (encode_on_device()) return
     end if
 
     tp = PhaseBegin('cl.scan')
@@ -413,6 +462,54 @@ contains
     call dedup_sorted(cl, n)
     call build_block_mbrs(cl)
     call PhaseEnd('cl.dedup_mbr', tp, cl%n)
+  contains
+
+    !> The whole encoding on the GPU. False: not done (no device, small, wide layout, no memory).
+    logical function encode_on_device() result(done)
+      integer(c_int64_t) :: meta(10)
+      integer(c_int32_t) :: rc
+      integer(kind=int64), allocatable, target :: shp(:)
+      type(c_ptr) :: h
+      logical :: cold
+      integer(kind=int64) :: k
+      done = .false.
+      if (force_wide() .or. .not. is_contiguous(boxes)) return
+      cold = .false.
+      if (present(pack)) cold = pack
+      tp = PhaseBegin('cl.gpu')
+      h = compact_gpu_encode(c_loc(boxes(1)), n, K_CL_BLOCK, merge(1_c_int32_t, 0_c_int32_t, cold), meta, rc)
+      if (rc /= 0) then
+         call PhaseEnd('cl.gpu', tp, 0_int64)
+         return
+      end if
+      status = int(meta(1))
+      done = .true.
+      if (status == 0) then
+         cl%ox = meta(2); cl%oy = meta(3); cl%grid = meta(4)
+         cl%cbits = int(meta(5), int32); cl%sbits = int(meta(6), int32)
+         cl%n = meta(8); cl%n_input = n; cl%nblk = meta(9)
+         allocate(shp(meta(7)), cl%shape_w(meta(7)), cl%shape_h(meta(7)), cl%blk_mbr(cl%nblk))
+         if (cold) then
+            allocate(cl%blk_base(cl%nblk), cl%blk_bitoff(cl%nblk + 1), cl%blk_width(cl%nblk), cl%packed(meta(10)))
+            rc = compact_gpu_fetch(h, c_loc(shp), mbr_address(cl%blk_mbr), c_null_ptr, address(cl%blk_base), &
+                 address(cl%blk_bitoff), address8(cl%blk_width), address(cl%packed))
+         else
+            allocate(cl%keys(cl%n))
+            rc = compact_gpu_fetch(h, c_loc(shp), mbr_address(cl%blk_mbr), address(cl%keys), c_null_ptr, c_null_ptr, &
+                 c_null_ptr, c_null_ptr)
+         end if
+         if (rc /= 0) then                   ! the copy failed: start again on the CPU
+            call CompactRelease(cl)
+            done = .false.
+         else
+            do k = 1, meta(7)
+               cl%shape_w(k) = int(shiftr(shp(k), 32), int32)
+               cl%shape_h(k) = int(iand(shp(k), int(z'00000000FFFFFFFF', int64)), int32)
+            end do
+         end if
+      end if
+      call PhaseEnd('cl.gpu', tp, n)
+    end function encode_on_device
   end subroutine CompactEncode
 
   !> Encode the multiset boxes(1:n) as sets by multiplicity: lv(1) holds every distinct box,

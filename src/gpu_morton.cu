@@ -940,6 +940,8 @@ extern "C" int32_t thrust_sort_u64_i32_host(uint64_t *h_keys, int32_t *h_vals, i
 // NVTX range shims for the Fortran phase timers (ProfilerModule); no-ops without CUDA.
 extern "C" void magparser_nvtx_push(const char *) {}
 extern "C" void magparser_nvtx_pop(void) {}
+extern "C" void *magparser_compact_gpu_encode(const void *, int64_t, int64_t, int32_t, int64_t *, int32_t *rc) { *rc = 1; return nullptr; }
+extern "C" int32_t magparser_compact_gpu_fetch(void *, int64_t *, void *, int64_t *, int64_t *, int64_t *, int8_t *, int64_t *) { return 1; }
 extern "C" void *gpu_pool_alloc(int64_t bytes) { return bytes > 0 ? std::malloc((size_t)bytes) : nullptr; }
 extern "C" void gpu_pool_free(void *p) { if (p) std::free(p); }
 extern "C" void gpu_pool_trim(int64_t) {}
@@ -962,6 +964,13 @@ extern "C" void gpu_pool_trim(int64_t) {}
 #include <thrust/execution_policy.h>
 #include <thrust/transform.h>
 #include <thrust/sequence.h>
+#include <thrust/transform_reduce.h>
+#include <thrust/unique.h>
+#include <thrust/count.h>
+#include <thrust/copy.h>
+#include <thrust/iterator/counting_iterator.h>
+#include <memory>
+#include <algorithm>
 #include <cuda_runtime.h>
 #include <stdint.h>
 #include <cstdio>
@@ -2119,5 +2128,293 @@ extern "C"
             TG_CK(cudaMemcpyAsync(h_dst, o, (size_t)m * 8, cudaMemcpyDeviceToHost, s));
             TG_CK(cudaStreamSynchronize(s)); });
     }
+}
+
+// ============================================================================
+// CompactEncode + CompactPack of compact_layer.f90 in one go on the device: the boxes go in, the
+// sorted unique keys and block boxes (hot form) or the bit-packed blocks (cold form) come out.
+// The arrays are those of the CPU code, bit for bit. Layers with a separate shape stream (wide),
+// and anything the device cannot do, are left to the CPU. MAGPARSER_COMPACT_GPU=0: always.
+// ============================================================================
+namespace compactgpu
+{
+    using namespace trapgpu;
+    typedef unsigned long long U64;
+    struct Scan
+    {
+        int64_t ox, oy, mx, my, g;
+        int32_t bad, wide;
+    };
+    __host__ __device__ inline int64_t gcd(int64_t a, int64_t b)
+    {
+        while (b)
+        {
+            const int64_t t = a % b;
+            a = b;
+            b = t;
+        }
+        return a;
+    }
+    struct ScanBox
+    {
+        int64_t rx, ry;
+        __host__ __device__ Scan operator()(const Box &b) const
+        {
+            const int64_t sx = (int64_t)b.x1 + b.x2, sy = (int64_t)b.y1 + b.y2, w = (int64_t)b.x2 - b.x1, h = (int64_t)b.y2 - b.y1;
+            const int64_t dx = sx < rx ? rx - sx : sx - rx, dy = sy < ry ? ry - sy : sy - ry;
+            return Scan{sx, sy, sx, sy, gcd(dx, dy), w < 0 || h < 0, w > INT32_MAX || h > INT32_MAX};
+        }
+    };
+    struct ScanJoin
+    {
+        __host__ __device__ Scan operator()(const Scan &a, const Scan &b) const
+        {
+            return Scan{a.ox < b.ox ? a.ox : b.ox, a.oy < b.oy ? a.oy : b.oy, a.mx > b.mx ? a.mx : b.mx, a.my > b.my ? a.my : b.my,
+                        gcd(a.g, b.g), a.bad | b.bad, a.wide | b.wide};
+        }
+    };
+    struct ShapeOf // w << 32 | h
+    {
+        __host__ __device__ uint64_t operator()(const Box &b) const { return (uint64_t)((int64_t)b.x2 - b.x1) << 32 | (uint64_t)((int64_t)b.y2 - b.y1); }
+    };
+    __host__ __device__ inline int64_t lower(const uint64_t *t, int64_t n, uint64_t v)
+    {
+        int64_t lo = 0, hi = n - 1;
+        while (lo < hi)
+        {
+            const int64_t mid = (lo + hi) / 2;
+            if (t[mid] < v)
+                lo = mid + 1;
+            else
+                hi = mid;
+        }
+        return lo;
+    }
+    struct Every
+    {
+        const uint64_t *v;
+        int64_t step;
+        __host__ __device__ uint64_t operator()(int64_t i) const { return v[i * step]; }
+    };
+    struct NotIn
+    {
+        const uint64_t *t;
+        int64_t n;
+        __host__ __device__ bool operator()(uint64_t v) const { return t[lower(t, n, v)] != v; }
+    };
+    __host__ __device__ inline uint64_t spread(uint64_t r)
+    {
+        r = (r | (r << 16)) & 0x0000FFFF0000FFFFULL;
+        r = (r | (r << 8)) & 0x00FF00FF00FF00FFULL;
+        r = (r | (r << 4)) & 0x0F0F0F0F0F0F0F0FULL;
+        r = (r | (r << 2)) & 0x3333333333333333ULL;
+        return (r | (r << 1)) & 0x5555555555555555ULL;
+    }
+    __host__ __device__ inline int64_t squeeze(uint64_t r)
+    {
+        r &= 0x5555555555555555ULL;
+        r = (r | (r >> 1)) & 0x3333333333333333ULL;
+        r = (r | (r >> 2)) & 0x0F0F0F0F0F0F0F0FULL;
+        r = (r | (r >> 4)) & 0x00FF00FF00FF00FFULL;
+        r = (r | (r >> 8)) & 0x0000FFFF0000FFFFULL;
+        return (int64_t)((r | (r >> 16)) & 0x00000000FFFFFFFFULL);
+    }
+    inline int bits(uint64_t v)
+    {
+        int n = 0;
+        while (v)
+        {
+            ++n;
+            v >>= 1;
+        }
+        return n;
+    }
+    struct Par
+    {
+        int64_t ox, oy, g, nshape;
+        const uint64_t *shape;
+        int sbits;
+    };
+    struct KeyOf
+    {
+        Par p;
+        __host__ __device__ uint64_t operator()(const Box &b) const
+        {
+            const uint64_t m = spread((uint64_t)(((int64_t)b.x1 + b.x2 - p.ox) / p.g)) | spread((uint64_t)(((int64_t)b.y1 + b.y2 - p.oy) / p.g)) << 1;
+            return m << p.sbits | (uint64_t)lower(p.shape, p.nshape, ShapeOf()(b));
+        }
+    };
+    // per block: its bounding box, first key, delta width and number of payload bits
+    __global__ void k_blocks(int64_t nb, int64_t B, const uint64_t *key, int64_t n, Par p, Box *mbr, int64_t *base, int8_t *width, int64_t *nbit)
+    {
+        TG_FOR(k, nb)
+        {
+            const int64_t i0 = k * B, i1 = i0 + B < n ? i0 + B : n;
+            uint64_t dmax = 0;
+            Box m = {INT32_MAX, INT32_MAX, INT32_MIN, INT32_MIN};
+            for (int64_t i = i0; i < i1; ++i)
+            {
+                if (i > i0 && key[i] - key[i - 1] > dmax)
+                    dmax = key[i] - key[i - 1];
+                const uint64_t s = p.shape[key[i] & ((1ULL << p.sbits) - 1)], c = key[i] >> p.sbits;
+                const int64_t w = (int64_t)(s >> 32), h = (int64_t)(s & 0xFFFFFFFFULL);
+                const int64_t x = (squeeze(c) * p.g + p.ox - w) / 2, y = (squeeze(c >> 1) * p.g + p.oy - h) / 2;
+                if (x < m.x1)
+                    m.x1 = (int32_t)x;
+                if (y < m.y1)
+                    m.y1 = (int32_t)y;
+                if (x + w > m.x2)
+                    m.x2 = (int32_t)(x + w);
+                if (y + h > m.y2)
+                    m.y2 = (int32_t)(y + h);
+            }
+            mbr[k] = m;
+            base[k] = (int64_t)key[i0];
+            const int wd = 64 - __clzll(dmax); // __clzll(0) = 64
+            width[k] = (int8_t)wd;
+            nbit[k] = wd * (i1 - i0 - 1);
+        }
+    }
+    // the deltas of each block, lowest bit first; two blocks can share a word
+    __global__ void k_pack(int64_t nb, int64_t B, const uint64_t *key, int64_t n, const int8_t *width, const int64_t *off, U64 *out)
+    {
+        TG_FOR(k, nb)
+        {
+            const int wd = width[k];
+            if (wd == 0)
+                continue;
+            const int64_t i0 = k * B, i1 = i0 + B < n ? i0 + B : n;
+            int64_t word = off[k] / 64;
+            int at = (int)(off[k] % 64);
+            U64 acc = 0;
+            for (int64_t i = i0 + 1; i < i1; ++i)
+            {
+                const U64 v = key[i] - key[i - 1];
+                acc |= v << at;
+                at += wd;
+                if (at >= 64)
+                {
+                    atomicOr(out + word, acc);
+                    ++word;
+                    at -= 64;
+                    acc = at ? v >> (wd - at) : 0;
+                }
+            }
+            if (at)
+                atomicOr(out + word, acc);
+        }
+    }
+    struct Result
+    {
+        Tmp key, shape, mbr, base, width, off, packed;
+        int64_t n = 0, nshape = 0, nb = 0, words = 0;
+    };
+} // namespace compactgpu
+
+// meta: status (as CompactEncode), ox, oy, grid, cbits, sbits, shapes, unique boxes, blocks, words of
+// the packed form. Returns a handle for magparser_compact_gpu_fetch, or null when status /= 0;
+// *rc /= 0: not done here, use the CPU.
+extern "C" void *magparser_compact_gpu_encode(const Box *h_box, int64_t n, int64_t B, int32_t pack, int64_t *meta, int32_t *rc)
+{
+    using namespace compactgpu;
+    *rc = 1;
+    static const bool off = [] { const char *e = std::getenv("MAGPARSER_COMPACT_GPU"); return e && *e == '0'; }();
+    if (off || n <= 0 || n > INT32_MAX || !magparser_gpu_sort_allowed(n))
+        return nullptr;
+    Result *R = nullptr;
+    bool wide = false;
+    const int e = guarded([&](cudaStream_t s)
+    {
+        std::unique_ptr<Result> r(new Result);
+        for (int i = 0; i < 10; ++i)
+            meta[i] = 0;
+        Tmp tb;
+        Box *box = (Box *)tb.get((size_t)n * sizeof(Box));
+        TG_CK(cudaMemcpyAsync(box, h_box, (size_t)n * sizeof(Box), cudaMemcpyHostToDevice, s));
+        const ScanBox f{(int64_t)h_box[0].x1 + h_box[0].x2, (int64_t)h_box[0].y1 + h_box[0].y2};
+        const Scan c = thrust::transform_reduce(policy(), box, box + n, f, f(h_box[0]), ScanJoin());
+        const int64_t g = c.g ? c.g : 1, qx = (c.mx - c.ox) / g, qy = (c.my - c.oy) / g;
+        const int cbits = std::max(1, bits((uint64_t)(qx > qy ? qx : qy)));
+        if (c.bad || c.wide || cbits > 31)
+        {
+            meta[0] = c.bad ? 3 : 2;
+            return;
+        }
+        // the shapes: those of a sample, then the ones it missed
+        uint64_t *key = (uint64_t *)r->key.get((size_t)n * 8);
+        thrust::transform(policy(), box, box + n, key, ShapeOf());
+        const int64_t step = n / 1000000 + 1, ns = (n + step - 1) / step;
+        Tmp ts;
+        uint64_t *smp = (uint64_t *)ts.get((size_t)ns * 8);
+        thrust::transform(policy(), thrust::counting_iterator<int64_t>(0), thrust::counting_iterator<int64_t>(ns), smp,
+                          Every{key, step});
+        sort_keys(smp, ns, 64, s);
+        int64_t nd = thrust::unique(policy(), smp, smp + ns) - smp;
+        const int64_t nm = thrust::count_if(policy(), key, key + n, NotIn{smp, nd});
+        uint64_t *shape = (uint64_t *)r->shape.get((size_t)(nd + nm) * 8);
+        TG_CK(cudaMemcpyAsync(shape, smp, (size_t)nd * 8, cudaMemcpyDeviceToDevice, s));
+        if (nm > 0)
+        {
+            thrust::copy_if(policy(), key, key + n, shape + nd, NotIn{smp, nd});
+            sort_keys(shape, nd + nm, 64, s);
+            nd = thrust::unique(policy(), shape, shape + nd + nm) - shape;
+        }
+        const int sbits = bits((uint64_t)(nd - 1));
+        if (2 * cbits + sbits > 62)
+        {
+            wide = true;
+            return;
+        }
+        const Par p{c.ox, c.oy, g, nd, shape, sbits};
+        thrust::transform(policy(), box, box + n, key, KeyOf{p});
+        sort_keys(key, n, 2 * cbits + sbits, s);
+        const int64_t nu = thrust::unique(policy(), key, key + n) - key, nb = (nu + B - 1) / B;
+        Tmp tn;
+        int64_t *nbit = (int64_t *)tn.get((size_t)(nb + 1) * 8), *off = (int64_t *)r->off.get((size_t)(nb + 1) * 8);
+        Box *mbr = (Box *)r->mbr.get((size_t)nb * sizeof(Box));
+        int64_t *base = (int64_t *)r->base.get((size_t)nb * 8);
+        int8_t *width = (int8_t *)r->width.get((size_t)nb);
+        k_blocks<<<trapgpu::nblk(nb), 256, 0, s>>>(nb, B, key, nu, p, mbr, base, width, nbit);
+        int64_t words = 0;
+        if (pack)
+        {
+            TG_CK(cudaMemsetAsync(nbit + nb, 0, 8, s));
+            words = excl_scan(nbit, off, nb + 1, s) / 64 + 2;
+            U64 *out = (U64 *)r->packed.get((size_t)words * 8);
+            TG_CK(cudaMemsetAsync(out, 0, (size_t)words * 8, s));
+            k_pack<<<trapgpu::nblk(nb), 256, 0, s>>>(nb, B, key, nu, width, off, out);
+        }
+        TG_CK(cudaStreamSynchronize(s));
+        const int64_t v[10] = {0, c.ox, c.oy, g, cbits, sbits, nd, nu, nb, words};
+        std::copy(v, v + 10, meta);
+        r->n = nu;
+        r->nshape = nd;
+        r->nb = nb;
+        r->words = words;
+        R = r.release();
+    });
+    *rc = e || wide;
+    return R;
+}
+
+// Copy out what is asked for (non-null) and release the handle. 0 = success.
+extern "C" int32_t magparser_compact_gpu_fetch(void *h, int64_t *shape, Box *mbr, int64_t *key, int64_t *base, int64_t *off, int8_t *width, int64_t *packed)
+{
+    using namespace compactgpu;
+    Result *R = (Result *)h;
+    const int e = guarded([&](cudaStream_t s)
+    {
+        std::unique_ptr<Result> r(R);
+        auto get = [&](void *to, const Tmp &t, int64_t bytes) { if (to) TG_CK(cudaMemcpyAsync(to, t.p, (size_t)bytes, cudaMemcpyDeviceToHost, s)); };
+        get(shape, r->shape, r->nshape * 8);
+        get(mbr, r->mbr, r->nb * (int64_t)sizeof(Box));
+        get(key, r->key, r->n * 8);
+        get(base, r->base, r->nb * 8);
+        get(off, r->off, (r->nb + 1) * 8);
+        get(width, r->width, r->nb);
+        get(packed, r->packed, r->words * 8);
+        TG_CK(cudaStreamSynchronize(s));
+    });
+    return e;
 }
 #endif

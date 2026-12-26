@@ -68,6 +68,7 @@ compact_wire.o: compact_layer.o geom_backend.o geometry.o commonmodule.o
 rpc_server.o: compact_wire.o compact_layer.o design.o version_mod.o rpc_socket.o band_exec.o
 test_compact_wire.o: compact_wire.o compact_layer.o geometry.o
 test_compact_roundtrip.o: compact_layer.o geometry.o
+test_compact_gpu.o: commonmodule.o compact_layer.o geometry.o
 test_spill_format.o: serialization.o box_codec.o kldata.o geometry.o
 test_clw_fuzz.o: compact_wire.o compact_layer.o geometry.o
 property_table.o: geometry.o datastructures.o compact_layer.o
