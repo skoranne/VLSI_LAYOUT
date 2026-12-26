@@ -280,7 +280,7 @@ static void flush_tls(Stats& st, std::mutex& mu) {
     st.gathers += tls.gathers; st.gather_boxes += tls.gather_boxes; st.box_ops += tls.box_ops; tls = LStats();
 }
 static int n_threads() {
-    static int n = [] { const char* e = getenv("HIERBOOL_THREADS"); int t = e ? atoi(e) : (int)std::thread::hardware_concurrency();
+    static int n = [] { const char* e = getenv("HIERBOOL_THREADS"); int t = e ? atoi(e) : default_threads();
                         return std::max(1, std::min(t, 64)); }();
     return n;
 }

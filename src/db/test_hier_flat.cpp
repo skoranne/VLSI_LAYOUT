@@ -172,6 +172,23 @@ static void kernel_case(const std::vector<Box>& A, const std::vector<Box>& B, in
     }
 }
 
+// ---- 7: long straps.  n of them, in rows of pitch p over a chip of width span, cut here and there
+static std::vector<Box> straps(size_t n, int64_t p, int64_t span, bool vertical) {
+    std::vector<Box> v;
+    for (size_t i = 0; i < n; ++i) {
+        const int64_t y = -(int64_t)n * p / 2 + (int64_t)i * p, h = p * 2 / 5, c = R(-span / 2, span / 2);
+        for (Box b : { Box{ -span, y, c, y + h }, Box{ c + (i % 7 ? 0 : 5), y, span, y + h } }) v.push_back(vertical ? Box{ b.y1, b.x1, b.y2, b.x2 } : b);
+    }
+    return v;
+}
+// Every lookup reads a whole cell: over a bundle of straps the cells must stay thin across it.
+static void strap_grid(bool vertical) {
+    const flat::Boxes v = to_flat(straps(10000, 20, 100000, vertical));
+    flat::Grid g; g.build(v, 1); uint32_t most = 0;
+    for (size_t c = 0; c < (size_t)(g.nx * g.ny); ++c) most = std::max(most, g.off[c + 1] - g.off[c]);
+    check(most <= 16 && g.idx.size() <= 5 * v.size() + 1024 && (size_t)(g.nx * g.ny) <= 4 * v.size() + 1024, most > 0, "strap grid", (int)most, vertical);
+}
+
 int main(int argc, char** argv) {
     setvbuf(stdout, nullptr, _IOLBF, 0);
     setenv("HIERBOOL_THREADS", "8", 0);          // the parallel forms also on a small machine
@@ -248,6 +265,14 @@ int main(int argc, char** argv) {
     wide_case(field(200, 1500, 900, 40), field(9000, 1500, 25, 6), 0);
     wide_case({ Box{ -900, -900, 900, 900 }, Box{ -900, 1000, 900, 1100 } }, lattice(3000, 100, 3), 1);
     wide_case(lattice(3000, 100, 3), { Box{ -900, -900, 900, 900 }, Box{ -900, 1000, 900, 1100 } }, 2);
+    // ---- 7
+    strap_grid(false); strap_grid(true);
+    { const std::vector<Box> h = straps(300, 20, 6000, false), v = straps(200, 30, 6000, true); std::vector<Box> m = h, c = field(3000, 3000, 25, 2);
+      m.insert(m.end(), v.begin(), v.end()); c.insert(c.end(), h.begin(), h.begin() + 40);
+      kc = 100;
+      kernel_case(h, straps(300, 20, 6000, false), kc++); kernel_case(h, v, kc++); kernel_case(v, h, kc++);
+      kernel_case(m, c, kc++); kernel_case(c, m, kc++);
+      wide_case(h, v, 3); wide_case(v, m, 4); }
     printf("%s test_hier_flat: %ld checks, %ld with a result, %ld failures\n", fails || nonempty < checks / 2 ? "FAIL" : "PASS", checks, nonempty, fails);
     return fails || nonempty < checks / 2;
 }

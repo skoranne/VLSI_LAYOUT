@@ -234,8 +234,8 @@ families), variant sharing and determinism. Environment switches:
 - `HB_MIN_PROF=1`: per-cell plan timings on stderr. `HB_MIN_NO_INLINE=1`: keep once-referenced
   variant cells. `HB_MIN_CTX_CHUNK=n`: foreign boxes matched at a time (default 1M; the plan does
   not depend on it). `HIERBOOL_THREADS=n`. `HIERBOOL_FILE_CACHE=0`: reopen the input per operation.
-- `HIERBOOL_KEEP_MB=n`: the largest loaded model (default 1024) MAGPARSER keeps for the hierarchical
-  operations instead of parsing the file again; 0: never.
+- `HIERBOOL_KEEP_MB=n`: the largest loaded model MAGPARSER keeps for the hierarchical operations instead
+  of parsing the file again (default: half of the memory available beside it, at least 1024); 0: never.
 - `HIERBOOL_KERNEL_GAIN=x`: an operation called from MAGPARSER runs on the kept merged flat layers
   (`src/db/flat_kernel.cpp`) below x flat boxes per box the plan would handle (default 8 for Booleans,
   20 for selectors and checks; SIZE always; 0: never), from `HIERBOOL_KERNEL_MIN` (200,000) to

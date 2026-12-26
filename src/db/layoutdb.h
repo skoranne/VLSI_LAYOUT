@@ -68,6 +68,13 @@ int ldb_iterate_boxes_flat(ldb_file_t* f, ldb_box_cb cb, void* ud);
 /* Streaming flat load (OASIS): boxes are passed to cb while parsing, nothing is stored.
    Returns 0 ok, 2 hierarchical file (fall back to ldb_open), 3 not OASIS, -1 error. */
 int ldb_stream_boxes(const char* path, ldb_box_cb cb, void* ud, char* errbuf, size_t errbuf_sz);
+/* The same in batches of n boxes of one layer (x1,y1,x2,y2 each, lower corner first; boxes without
+   area are left out).  The boxes of a layer come in file order.  cb is always called from the calling
+   thread; the parser runs beside it in a thread of its own unless OMP_NUM_THREADS is 1 or
+   LDB_STREAM_THREAD is 0.  cb returns 0, or 1 for "no more of this layer" (some may still come).
+   Also returns 4: a coordinate does not fit 32 bits (errbuf). */
+typedef int (*ldb_batch_cb)(void* ud, int layer, int datatype, const int32_t* xyxy, int64_t n);
+int ldb_stream_batches(const char* path, ldb_batch_cb cb, void* ud, char* errbuf, size_t errbuf_sz);
 
 /* Iterate geometry as polygons with explicit vertices (DBU coordinates).
    xs/ys have npts entries. For bbox-only elements, a 4-point closed rectangle is emitted.

@@ -26,6 +26,7 @@
 //     cell, and END carries their strict table offsets.  END is padded to 256 bytes.
 
 #include "keyhole.hpp"
+#include "thread_count.hpp"
 #include "oasis_codec.hpp"
 #include "ldb_guard.hpp"
 #include <zlib.h>
@@ -669,7 +670,7 @@ struct OasisPropWriter {
             if ((int64_t)c.present.size() != npoly) { err = "column " + c.name + " has wrong length"; return false; }
         }
         const int64_t CHUNK = 200000;  // bound memory on huge layers
-        unsigned nthr = std::thread::hardware_concurrency();
+        unsigned nthr = (unsigned)default_threads();
         if (nthr == 0) nthr = 1;
         for (int64_t base = 0; base < npoly; base += CHUNK) {
             int64_t n = std::min(CHUNK, npoly - base);

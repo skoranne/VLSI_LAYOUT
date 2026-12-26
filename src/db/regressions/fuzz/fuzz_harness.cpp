@@ -43,8 +43,14 @@ int main(int argc, char** argv) {
     char e[512];
     if (mode == 7) {
         int rc = ldb_stream_boxes(argv[1], box_cb, nullptr, e, sizeof e);
-        if (rc < 0) { printf("ERR %s\n", e); return 1; }
-        printf("ok stream rc=%d boxes=%lld\n", rc, g_cnt);
+        const bool bad = rc < 0; long long n = 0;
+        if (bad) printf("ERR %s\n", e);
+        // the same through the parser thread: it must end, and agree
+        auto batch = [](void* ud, int, int, const int32_t*, int64_t k) { *(long long*)ud += k; return 0; };
+        const int rb = ldb_stream_batches(argv[1], batch, &n, e, sizeof e);
+        if ((rb < 0) != bad && rb != 4) { printf("ERR batches rc=%d boxes rc=%d: %s\n", rb, rc, e); std::abort(); }
+        if (bad) return 1;
+        printf("ok stream rc=%d boxes=%lld batches rc=%d boxes=%lld\n", rc, g_cnt, rb, n);
         return 0;
     }
     if (mode == 10) {

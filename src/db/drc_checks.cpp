@@ -19,6 +19,7 @@
 //   * The two-edge relation (width / space / enclosure, Euclidean or projection), near parts and
 //     shielding follow SPEC section 3.
 #include "drc_checks.hpp"
+#include "thread_count.hpp"
 #if defined(__GLIBC__)
 #include <malloc.h>
 #endif
@@ -626,7 +627,7 @@ namespace {
 struct Window { i64 Y0, Y1, W0, W1; };
 
 static int nthreads(const CheckEnv& env) {
-    int t = env.threads > 0 ? env.threads : (int)std::thread::hardware_concurrency();
+    int t = env.threads > 0 ? env.threads : default_threads();
     if (t <= 0) t = 4;
     return std::min(t, 16);
 }

@@ -13,6 +13,7 @@
 // LEF/DEF reader names them), components are PLACEMENTs of the library cells (copied in full
 // from --cells), pins are shapes on the map's PIN layers plus a text label.
 #include "def_oasis_schema.hpp"
+#include "thread_count.hpp"
 #include "layoutdb.h"
 #include "layoutdb_internal.hpp"
 #include "lefdef_model.hpp"
@@ -348,7 +349,7 @@ int main(int argc, char** argv) {
         return 2;
     }
     if (tmp_dir.empty()) { const size_t sl = pos[1].find_last_of('/'); tmp_dir = sl == std::string::npos ? "." : sl == 0 ? "/" : pos[1].substr(0, sl); }
-    if (threads <= 0) threads = (int)std::min<unsigned>(16, std::max<unsigned>(1, std::thread::hardware_concurrency()));
+    if (threads <= 0) threads = std::min(16, default_threads());
     const double t0 = now_s();
     Ctx cx;
     std::string err;

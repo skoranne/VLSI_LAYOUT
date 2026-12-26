@@ -47,9 +47,9 @@ private:
     std::vector<Piece> v_; int64_t n_ = 0;
 };
 
-// square cells of 2^sh over the layer; every box is listed in all cells its closed extent meets
+// cells of 2^shx by 2^shy over the layer; every box is listed in all cells its closed extent meets
 struct Grid {
-    int64_t ox = 0, oy = 0, nx = 0, ny = 0; int sh = 0;
+    int64_t ox = 0, oy = 0, nx = 0, ny = 0; int shx = 0, shy = 0;
     Raw<uint32_t> off, idx;
     void build(const B32* v, size_t n, double per_cell);
     void build(const Boxes& v, double per_cell) { build(v.data(), v.size(), per_cell); }

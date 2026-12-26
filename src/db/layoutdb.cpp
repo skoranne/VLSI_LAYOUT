@@ -16,6 +16,14 @@
 #include <string>
 #include <vector>
 #include <atomic>
+#include <condition_variable>
+#include <deque>
+#include <map>
+#include <memory>
+#include <mutex>
+#include <set>
+#include <stdexcept>
+#include <thread>
 #include <spawn.h>
 #include <sys/wait.h>
 
@@ -648,19 +656,111 @@ extern "C" int ldb_iterate_texts_flat(ldb_file_t* fh, ldb_text_cb cb, void* ud) 
     return 0;
  LDB_API_CATCH(-1) }
 
+// ldb_stream_batches: the parser fills batches of one layer each, and the caller's thread takes them.
+// One call per box cost a third of a load of a billion boxes, and the parser stood still while the
+// caller packed a layer.
+namespace {
+struct StreamBatch { int layer = 0, dt = 0; std::vector<int32_t> xyxy; };
+struct BatchStream {
+    static constexpr size_t kBoxes = 1u << 18, kQueue = 24;     // 4 MB a batch
+    struct Open { StreamBatch b; bool seen = false, dropped = false; };
+    ldb_batch_cb cb = nullptr; void* ud = nullptr; bool threaded = false;
+    // parser side
+    std::map<std::pair<int, int>, Open> open; Open* cur = nullptr; size_t switches = 0;
+    // between the two
+    std::mutex mu; std::condition_variable not_full, not_empty;
+    std::deque<StreamBatch> queue; std::vector<std::vector<int32_t>> spare; std::set<std::pair<int, int>> reject; bool done = false, stop = false;
+    struct Stopped {};
+
+    void flush(Open& o) {
+        if (o.b.xyxy.empty()) return;
+        o.seen = true;
+        if (!threaded) { if (cb(ud, o.b.layer, o.b.dt, o.b.xyxy.data(), (int64_t)(o.b.xyxy.size() / 4))) o.dropped = true; o.b.xyxy.clear(); return; }
+        StreamBatch full; full.layer = o.b.layer; full.dt = o.b.dt; full.xyxy.swap(o.b.xyxy);
+        std::unique_lock<std::mutex> lk(mu);
+        not_full.wait(lk, [&] { return queue.size() < kQueue || stop; });
+        if (stop) throw Stopped{};
+        if (reject.count({ full.layer, full.dt })) o.dropped = true; else queue.push_back(std::move(full));
+        if (!spare.empty()) { o.b.xyxy = std::move(spare.back()); spare.pop_back(); }
+        lk.unlock(); not_empty.notify_one();
+    }
+    void to_layer(int l, int d) {
+        // The caller packs a layer when the stream leaves it, so what is open goes first.  Not in a
+        // file that keeps changing layers (shapes net by net), where it would be batches of a few boxes.
+        if (cur && (++switches < 4096 || !cur->seen)) flush(*cur);
+        cur = &open[{ l, d }]; cur->b.layer = l; cur->b.dt = d;
+    }
+    static void box(void* self, const char*, int l, int d, int, int64_t x1, int64_t y1, int64_t x2, int64_t y2) {
+        BatchStream& S = *(BatchStream*)self;
+        if (x1 == x2 || y1 == y2) return;                       // no area: nothing for a layer of boxes
+        if (!S.cur || S.cur->b.layer != l || S.cur->b.dt != d) S.to_layer(l, d);
+        if (S.cur->dropped) return;
+        if (std::min(x1, y1) < -INT32_MAX || std::max(x2, y2) > INT32_MAX) throw too_wide(l, d, x1, y1, x2, y2);
+        std::vector<int32_t>& v = S.cur->b.xyxy;
+        const int32_t b[4] = { (int32_t)x1, (int32_t)y1, (int32_t)x2, (int32_t)y2 };
+        v.insert(v.end(), b, b + 4);
+        if (v.size() >= 4 * kBoxes) S.flush(*S.cur);
+    }
+    static std::overflow_error too_wide(int l, int d, int64_t x1, int64_t y1, int64_t x2, int64_t y2) {
+        char t[200]; snprintf(t, sizeof t, "layer %d/%d: box coordinate exceeds the 32-bit coordinate range: %lld %lld %lld %lld", l, d, (long long)x1, (long long)y1, (long long)x2, (long long)y2);
+        return std::overflow_error(t);
+    }
+    void rest() { if (cur) flush(*cur); for (auto& o : open) flush(o.second); }
+    int parse(LdbFile* f) {
+        try { const int rc = parse_oasis_stream(f, &BatchStream::box, this); if (rc == 0) rest(); return rc; }
+        catch (const std::overflow_error& e) { f->error = e.what(); return 4; }
+    }
+    // the caller's thread, while the parser runs
+    void drain() {
+        for (;;) {
+            StreamBatch b;
+            {
+                std::unique_lock<std::mutex> lk(mu);
+                not_empty.wait(lk, [&] { return !queue.empty() || done; });
+                if (queue.empty()) return;
+                b = std::move(queue.front()); queue.pop_front();
+            }
+            not_full.notify_one();
+            const bool drop = cb(ud, b.layer, b.dt, b.xyxy.data(), (int64_t)(b.xyxy.size() / 4)) != 0;
+            b.xyxy.clear();
+            std::lock_guard<std::mutex> lk(mu);
+            if (drop) reject.insert({ b.layer, b.dt });
+            if (spare.size() < kQueue) spare.push_back(std::move(b.xyxy));
+        }
+    }
+    int run(LdbFile* f) {
+        const char *n = std::getenv("OMP_NUM_THREADS"), *e = std::getenv("LDB_STREAM_THREAD");
+        threaded = !(n && std::atoi(n) == 1) && !(e && *e == '0');
+        if (!threaded) return parse(f);
+        int rc = -1; std::exception_ptr err;
+        std::thread t([&] {
+            try { rc = parse(f); } catch (const Stopped&) {} catch (...) { err = std::current_exception(); }
+            { std::lock_guard<std::mutex> lk(mu); done = true; }
+            not_empty.notify_one(); });
+        struct Join { BatchStream& s; std::thread& t; ~Join() { { std::lock_guard<std::mutex> lk(s.mu); s.stop = true; } s.not_full.notify_one(); t.join(); } };
+        { Join j{ *this, t }; drain(); }
+        if (err) std::rethrow_exception(err);
+        return rc;
+    }
+};
+template <class Run> int stream_file(const char* path, char* errbuf, size_t errbuf_sz, Run&& run) {
+    if (errbuf && errbuf_sz) errbuf[0] = '\0';
+    std::unique_ptr<LdbFile, void (*)(LdbFile*)> f(new LdbFile(), [](LdbFile* p) { ldb_close((ldb_file_t*)p); });
+    if (!map_file(f.get(), path, errbuf, errbuf_sz)) return -1;
+    if (detect_format((const uint8_t*)f->map, f->size) != 2) return 3;
+    const int rc = run(f.get());
+    if (errbuf && errbuf_sz) snprintf(errbuf, errbuf_sz, "%s", f->error.c_str());
+    return rc;
+}
+}  // namespace
+extern "C" int ldb_stream_batches(const char* path, ldb_batch_cb cb, void* ud, char* errbuf, size_t errbuf_sz) { LDB_API_TRY
+    if (!cb) return -1;
+    return stream_file(path, errbuf, errbuf_sz, [&](LdbFile* f) { BatchStream s; s.cb = cb; s.ud = ud; return s.run(f); });
+ LDB_API_CATCH_EB(-1, errbuf, errbuf_sz) }
+
 // Flat streaming load: OASIS boxes go straight to cb while parsing, no in-memory copy of the
 // geometry. Returns 0 ok, 2 hierarchical file (use ldb_open + ldb_iterate_boxes*),
 // 3 format not supported for streaming (GDSII), -1 error (errbuf).
 extern "C" int ldb_stream_boxes(const char* path, ldb_box_cb cb, void* ud, char* errbuf, size_t errbuf_sz) { LDB_API_TRY
-    if (errbuf && errbuf_sz) errbuf[0] = '\0';
-    auto* f = new LdbFile();
-    if (!map_file(f, path, errbuf, errbuf_sz)) { delete f; return -1; }
-    int rc;
-    if (detect_format((const uint8_t*)f->map, f->size) != 2) rc = 3;
-    else {
-        rc = parse_oasis_stream(f, cb, ud);
-        if (errbuf && errbuf_sz) snprintf(errbuf, errbuf_sz, "%s", f->error.c_str());
-    }
-    ldb_close((ldb_file_t*)f);
-    return rc;
+    return stream_file(path, errbuf, errbuf_sz, [&](LdbFile* f) { return parse_oasis_stream(f, cb, ud); });
  LDB_API_CATCH_EB(-1, errbuf, errbuf_sz) }

@@ -77,6 +77,7 @@ def cases():
     c.append(("sdt_oasis", "quick", "ctr", {"ctr": SRC / "db/regressions/SDT_oasis.ctr", "max_layers": 64}))
     c.append(("db_xor_quick", "quick", "cmd", {"cmd": ["bash", str(SRC / "db/regressions/xor_regression.sh"), "--quick"]}))
     c.append(("oasis_extent", "quick", "oasis", {"files": OASIS_CORPUS[:4]}))
+    c.append(("stream_load", "quick", "cmd", {"cmd": [sys.executable, str(SRC / "regress/stream_load/run_stream_load.py")]}))
     c.append(("snapround_quick", "quick", "cmd", {"cmd": ["bash", str(SRC / "regress/anyangle/snapround/run_snapround.sh"), "--quick"]}))
     c.append(("dxf_mems", "quick", "cmd", {"cmd": ["bash", str(SRC / "regress/dxf/run_dxf_regression.sh")]}))
     c.append(("dxf_engine", "quick", "cmd", {"cmd": ["bash", str(SRC / "regress/dxf/run_dxf_engine.sh")]}))
@@ -84,6 +85,7 @@ def cases():
     c.append(("persian_c2", "quick", "cmd", {"cmd": ["bash", str(SRC / "regress/curvi/run_persian.sh"), "--quick", "--c2", "--rot", "7.3"]}))
     c.append(("persian_full", "full", "cmd", {"cmd": ["bash", str(SRC / "regress/curvi/run_persian.sh")]}))
     c.append(("multigon", "quick", "cmd", {"cmd": ["bash", str(SRC / "regress/multigon/run_multigon.sh")]}))
+    c.append(("hier_union", "quick", "cmd", {"cmd": [sys.executable, str(SRC / "regress/hier_union/run_hier_union.py")]}))
     c.append(("wafer_ilt", "quick", "cmd", {"cmd": ["bash", str(SRC / "regress/wafer_ilt/run_wafer_ilt.sh"), "--chip-mm", "1"]}))
     # full tier
     c.append(("wafer_ilt_10mm", "full", "cmd", {"cmd": ["bash", str(SRC / "regress/wafer_ilt/run_wafer_ilt.sh")]}))
