@@ -815,7 +815,26 @@ static void part_f(const std::string& dir) {
             recs.push_back(a);
         }
         const int n = R(100, 500);
+        // RECTANGLEs with a position and nothing else, one after the other (Parser::like_the_last):
+        // steps of 1 to 5 bytes, some written longer than they need to be, now and then one of
+        // another kind among them, now and then beyond 32 bits and back (which ends a stream)
+        const bool far_out = rel && flat && seed % 5 == 0; bool gone = false;
+        auto alike = [&](int count) {
+            Asm a;
+            auto num = [&](int64_t v) {
+                uint64_t u = v < 0 ? ((uint64_t)-v << 1) | 1 : (uint64_t)v << 1; const int more = R(0, 40) ? 0 : R(1, 10);
+                if (!more) { a.uint_(u); return; }
+                do { a.u8((uint8_t)((u & 0x7f) | 0x80)); u >>= 7; } while (u); for (int k = 1; k < more; ++k) a.u8(0x80); a.u8(0); };
+            for (int k = 0; k < count; ++k) {
+                const int info = (R(0, 9) ? 16 : 0) | (R(0, 2) ? 0 : 8) | (R(0, 60) ? 0 : 64) | (R(0, 80) ? 0 : 1); const int64_t far = R(0, 3) ? 60 : R(0, 3) ? 9000 : 900000;
+                a.rec(20); a.u8((uint8_t)info); if (info & 1) a.uint_((uint64_t)R(1, 3)); if (info & 64) a.uint_((uint64_t)R(0, 40));
+                if (info & 16) num(R((int)-far, (int)far)); if (info & 8) num(R((int)-far, (int)far));
+            }
+            if (rel && (flat ? far_out : R(0, 9) == 0)) { gone = true; const int64_t s = R(0, 1) ? 1 : -1; a.rec(16); a.rec(20); a.u8(16); a.sint(1); a.rec(20); a.u8(16); a.sint(s * ((int64_t)1 << 40)); a.rec(20); a.u8(16); a.sint(-s * ((int64_t)1 << 40)); a.rec(20); a.u8(16); a.sint(3); }
+            recs.push_back(a);
+        };
         for (int i = 0; i < n; ++i) {
+            if (R(0, 5) == 0) alike(R(1, R(0, 9) ? 30 : 1500));
             Asm a; auto f = [&](int bit) { return R(1, 100) <= p ? bit : 0; };
             const int ld = f(1) | f(2), xy = f(16) | f(8), r = R(0, 3) ? 0 : 4;
             auto head = [&] { if (ld & 1) a.uint_(R(1, 3)); if (ld & 2) a.uint_(R(0, 1)); };
@@ -862,7 +881,7 @@ static void part_f(const std::string& dir) {
             if (form == 0) text[0] = model_text(path, false, &none);
             else if (flat) {
                 size_t n0 = 0, n1 = 0; const std::string s0 = stream_text(path, false, &n0), s1 = stream_text(path, true, &n1);
-                check(n0 == 0 && s0 == s1 && (broken ? s1[0] == '-' : s1[0] == '0' && s1.size() > 1000), "stream ahead, seed " + std::to_string(seed) + ": " + s1.substr(0, 120));
+                check(n0 == 0 && (gone ? s0.substr(0, s0.find('\n')) == s1.substr(0, s1.find('\n')) : s0 == s1) && (gone ? s1[0] == '4' && s1.find("32-bit") != std::string::npos : broken ? s1[0] == '-' : s1[0] == '0' && s1.size() > 1000), "stream ahead, seed " + std::to_string(seed) + ": " + s1.substr(0, 120));
                 streams += n1;
             }
             if (form) { text[1] = model_text(path, false, &none); text[2] = model_text(path, true, &taken); }
@@ -875,7 +894,7 @@ static void part_f(const std::string& dir) {
         else { check(text[0] == text[2] && text[2].size() > 1000, w + ": differs from the file without blocks: " + text[2].substr(0, 120)); blocks_all += blocks; taken_all += taken; shapes += (long long)std::count(text[2].begin(), text[2].end(), '\n'); }
     }
     printf("      %zu of %zu blocks decoded ahead, %lld shapes and placements\n", taken_all, blocks_all, shapes);
-    if (std::getenv("OMP_NUM_THREADS") == nullptr) check(taken_all * 10 > blocks_all * 8, "most blocks are decoded ahead");
+    if (std::getenv("OMP_NUM_THREADS") == nullptr) check(taken_all * 1000 > blocks_all * 928, "most blocks are decoded ahead");   // a wrong guess of the state costs only time
     if (std::getenv("OMP_NUM_THREADS") == nullptr) check(streams > 500, "streamed blocks are decoded ahead: " + std::to_string(streams));
 }
 
