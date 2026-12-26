@@ -84,7 +84,7 @@ static int detect_format(const uint8_t* p, size_t n) {
 
 // Forward decl parsers
 bool parse_gdsii(LdbFile* f);
-int parse_oasis_stream(LdbFile* f, ldb_box_cb cb, void* ud);
+int parse_oasis_stream(LdbFile* f, ldb_box_cb cb, void* ud, LdbBoxRuns* runs = nullptr);
 bool parse_oasis(LdbFile* f);
 
 static bool spill_compact_to_disk(LdbCell& c, size_t idx){
@@ -687,7 +687,7 @@ extern "C" int ldb_iterate_texts_flat(ldb_file_t* fh, ldb_text_cb cb, void* ud) 
 // caller packed a layer.
 namespace {
 struct StreamBatch { int layer = 0, dt = 0; std::vector<int32_t> xyxy; };
-struct BatchStream {
+struct BatchStream : LdbBoxRuns {
     static constexpr size_t kBoxes = 1u << 18, kQueue = 24;     // 4 MB a batch
     struct Open { StreamBatch b; bool seen = false, dropped = false; };
     ldb_batch_cb cb = nullptr; void* ud = nullptr; bool threaded = false;
@@ -701,7 +701,7 @@ struct BatchStream {
     void flush(Open& o) {
         if (o.b.xyxy.empty()) return;
         o.seen = true;
-        if (!threaded) { if (cb(ud, o.b.layer, o.b.dt, o.b.xyxy.data(), (int64_t)(o.b.xyxy.size() / 4))) o.dropped = true; o.b.xyxy.clear(); return; }
+        if (!threaded) { if (cb(ud, o.b.layer, o.b.dt, o.b.xyxy.data(), (int64_t)(o.b.xyxy.size() / 4))) { o.dropped = true; std::lock_guard<std::mutex> lk(mu); reject.insert({ o.b.layer, o.b.dt }); } o.b.xyxy.clear(); return; }
         StreamBatch full; full.layer = o.b.layer; full.dt = o.b.dt; full.xyxy.swap(o.b.xyxy);
         std::unique_lock<std::mutex> lk(mu);
         not_full.wait(lk, [&] { return queue.size() < kQueue || stop; });
@@ -727,13 +727,23 @@ struct BatchStream {
         v.insert(v.end(), b, b + 4);
         if (v.size() >= 4 * kBoxes) S.flush(*S.cur);
     }
+    // boxes of blocks decoded ahead of their turn
+    bool dropped(int l, int d) override { std::lock_guard<std::mutex> lk(mu); return reject.count({ l, d }) != 0; }
+    void run(int l, int d, std::vector<int32_t>&& v) override {
+        if (!cur || cur->b.layer != l || cur->b.dt != d) to_layer(l, d);
+        if (cur->dropped) return;
+        std::vector<int32_t>& o = cur->b.xyxy;
+        if (v.size() >= 4 * kBoxes) { flush(*cur); if (cur->dropped) return; o.swap(v); flush(*cur); return; }
+        o.insert(o.end(), v.begin(), v.end());
+        if (o.size() >= 4 * kBoxes) flush(*cur);
+    }
     static std::overflow_error too_wide(int l, int d, int64_t x1, int64_t y1, int64_t x2, int64_t y2) {
         char t[200]; snprintf(t, sizeof t, "layer %d/%d: box coordinate exceeds the 32-bit coordinate range: %lld %lld %lld %lld", l, d, (long long)x1, (long long)y1, (long long)x2, (long long)y2);
         return std::overflow_error(t);
     }
     void rest() { if (cur) flush(*cur); for (auto& o : open) flush(o.second); }
     int parse(LdbFile* f) {
-        try { const int rc = parse_oasis_stream(f, &BatchStream::box, this); if (rc == 0) rest(); return rc; }
+        try { const int rc = parse_oasis_stream(f, &BatchStream::box, this, this); if (rc == 0) rest(); return rc; }
         catch (const std::overflow_error& e) { f->error = e.what(); return 4; }
     }
     // the caller's thread, while the parser runs

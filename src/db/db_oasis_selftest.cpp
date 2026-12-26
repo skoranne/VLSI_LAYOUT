@@ -764,7 +764,26 @@ static std::string model_text(const std::string& path, bool ahead, size_t* taken
     ldb_close((ldb_file_t*)f);
     return t;
 }
+// The boxes of a flat file as ldb_stream_batches hands them out, layer by layer in order.
+static int batch_text(void* ud, int l, int d, const int32_t* b, int64_t n) {
+    if (l == 3 && d == 1) return 1;                               // not wanted
+    std::string& t = (*(std::map<std::pair<int, int>, std::string>*)ud)[{ l, d }];
+    t.append((const char*)b, (size_t)n * 16);
+    return 0;
+}
+static std::string stream_text(const std::string& path, bool ahead, size_t* taken) {
+    setenv("LDB_OASIS_AHEAD", ahead ? "1" : "0", 1);
+    std::map<std::pair<int, int>, std::string> m; char err[512] = "";
+    const int rc = ldb_stream_batches(path.c_str(), batch_text, &m, err, sizeof err);
+    unsetenv("LDB_OASIS_AHEAD");
+    char* a = strstr(err, " CBLOCK_AHEAD=");
+    if (a) { *taken = (size_t)atoll(a + 14); *a = 0; }
+    std::string t = std::to_string(rc) + " " + err;
+    for (auto& x : m) t += "\n" + std::to_string(x.first.first) + "/" + std::to_string(x.first.second) + " " + x.second;
+    return t;
+}
 static void part_f(const std::string& dir) {
+    size_t streams = 0;
     size_t blocks_all = 0, taken_all = 0; long long shapes = 0;
     for (unsigned seed = 1; seed <= 120; ++seed) {
         std::mt19937 rng(seed);
@@ -779,7 +798,7 @@ static void part_f(const std::string& dir) {
             }
         };
         auto points = [&](Asm& a) { const int n = R(1, 3) * 2; a.uint_((uint64_t)R(0, 1)); a.uint_((uint64_t)n); for (int i = 0; i < n; ++i) a.sint((R(0, 1) ? 1 : -1) * R(5, 60)); };
-        std::vector<Asm> recs; int ncell = 0;
+        std::vector<Asm> recs; int ncell = 0; const bool flat = seed % 4 < 2;   // no placements: can be streamed
         // p: percent of the fields that are written out rather than left to the modal state
         const int p = seed % 3 == 0 ? 90 : seed % 3 == 1 ? 50 : 15; const bool rel = seed % 2 != 0;
         auto start = [&] {
@@ -792,7 +811,7 @@ static void part_f(const std::string& dir) {
             a.rec(22); a.u8(0xf8); a.uint_(4); a.uint_((3 << 2) | 3); a.sint(2); a.sint(-1); a.uint_(0); a.uint_(2); a.sint(30); a.sint(40); a.sint(1); a.sint(1);
             a.rec(21); a.u8(0x38); a.uint_(0); a.uint_(2); a.sint(20); a.sint(20); a.sint(3); a.sint(3);
             a.rec(26); a.u8(0x80); a.uint_(24); a.rec(27); a.u8(0x20); a.uint_(9);
-            a.rec(17); a.u8(0xb0); a.str("LEAF"); a.sint(1); a.sint(2);
+            if (!flat) { a.rec(17); a.u8(0xb0); a.str("LEAF"); a.sint(1); a.sint(2); }
             recs.push_back(a);
         }
         const int n = R(100, 500);
@@ -801,7 +820,8 @@ static void part_f(const std::string& dir) {
             const int ld = f(1) | f(2), xy = f(16) | f(8), r = R(0, 3) ? 0 : 4;
             auto head = [&] { if (ld & 1) a.uint_(R(1, 3)); if (ld & 2) a.uint_(R(0, 1)); };
             auto tail = [&] { if (xy & 16) a.sint(R(-900, 900)); if (xy & 8) a.sint(R(-900, 900)); if (r) rep(a, false); };
-            switch (R(0, 13)) {
+            int what = R(0, 13); if (flat && what >= 8 && what <= 10) what = 0;
+            switch (what) {
             case 0: case 1: { const int w = f(64), h = f(32); a.rec(20); a.u8((uint8_t)(ld | xy | r | w | h)); head(); if (w) a.uint_(R(1, 40)); if (h) a.uint_(R(1, 40)); tail(); } break;
             case 2: { const int w = f(64); a.rec(20); a.u8((uint8_t)(0x80 | ld | xy | r | w)); head(); if (w) a.uint_(R(1, 40)); tail(); } break;
             case 3: case 4: { const int e = f(128), w = f(64), v = f(32); a.rec(22); a.u8((uint8_t)(ld | xy | r | w | e | v)); head(); if (w) a.uint_(R(0, 9));
@@ -840,7 +860,12 @@ static void part_f(const std::string& dir) {
             const std::string path = dir + (form ? "/ahead_blocks.oas" : "/ahead_plain.oas");
             FILE* o = fopen(path.c_str(), "wb"); fwrite(a.b.data(), 1, a.b.size(), o); fclose(o);
             if (form == 0) text[0] = model_text(path, false, &none);
-            else { text[1] = model_text(path, false, &none); text[2] = model_text(path, true, &taken); }
+            else if (flat) {
+                size_t n0 = 0, n1 = 0; const std::string s0 = stream_text(path, false, &n0), s1 = stream_text(path, true, &n1);
+                check(n0 == 0 && s0 == s1 && (broken ? s1[0] == '-' : s1[0] == '0' && s1.size() > 1000), "stream ahead, seed " + std::to_string(seed) + ": " + s1.substr(0, 120));
+                streams += n1;
+            }
+            if (form) { text[1] = model_text(path, false, &none); text[2] = model_text(path, true, &taken); }
         }
         const std::string w = "blocks ahead, seed " + std::to_string(seed);
         check(text[0].find("BAD CHUNKS") == std::string::npos && text[2].find("BAD CHUNKS") == std::string::npos, w + ": index of the encoded boxes");
@@ -851,6 +876,7 @@ static void part_f(const std::string& dir) {
     }
     printf("      %zu of %zu blocks decoded ahead, %lld shapes and placements\n", taken_all, blocks_all, shapes);
     if (std::getenv("OMP_NUM_THREADS") == nullptr) check(taken_all * 10 > blocks_all * 8, "most blocks are decoded ahead");
+    if (std::getenv("OMP_NUM_THREADS") == nullptr) check(streams > 500, "streamed blocks are decoded ahead: " + std::to_string(streams));
 }
 
 int main(int argc, char** argv) {
