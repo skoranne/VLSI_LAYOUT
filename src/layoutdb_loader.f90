@@ -5,7 +5,7 @@ module LayoutDBLoaderModule
   use CommonModule
   use hash_mod
   use DesignModule
-  use GeometryModule, only: Box
+  use GeometryModule, only: Box, reset_to_infinity, operator(+)
   use layoutdb_f_api
   use CompressedSpatialIndexModule, only: CompressedSpatialIndex
   use CompactLayerModule, only: CompactLayer, CompactMove
@@ -608,7 +608,7 @@ contains
     allocate(load_design%layerNames(MAX_LAYERS))
     load_design%layerNames = ''
     call hash_create(load_design%ht, MAX_LAYERS * 4)
-    call load_design%DESIGN_EXTENT%reset_to_infinity()
+    call reset_to_infinity(load_design%DESIGN_EXTENT)
     do i = 1, MAX_LAYERS
        load_design%layers(i)%n_used  = 0_int64
        load_design%layers(i)%n_alloc = 0_int64
@@ -1226,7 +1226,7 @@ contains
     integer(int64)       :: t0, t1, t2, rate
 
     num_layers = 0
-    call global_mbr%reset_to_infinity()
+    call reset_to_infinity(global_mbr)
 
     allocate(character(len=len_trim(filename)) :: tmp_design%fileName)
     tmp_design%fileName = trim(filename)

@@ -164,9 +164,9 @@ contains
 
     if (use_gpu) then
        gpu_overflow = 0_int32
-       ! Output buffer is replaced (intent(out) allocatable): drop its device copy first, then
-       ! make both operands (boxes + tree) resident / revalidate them for this GPU scope.
-       call LayerDeviceRelease(output_layer)
+       ! Output buffer is replaced (intent(out) allocatable): clear all stale state/payloads first,
+       ! then make both operands (boxes + tree) resident / revalidate them for this GPU scope.
+       call ClearLayer(output_layer)
        call LayerDeviceEnsure(input_layer_A, input_layer_B)
        if (swap_ab) then
           call ComputeANDPairsGPU(input_layer_A%tree%tree_nodes, numNodesA, &
@@ -182,9 +182,6 @@ contains
           output_layer%n_used = num_boxesC
           output_layer%n_alloc = size(output_layer%layer_boxes, kind=int64)
           output_layer%device_resident = .false.
-          if (allocated(output_layer%tree%tree_nodes)) deallocate(output_layer%tree%tree_nodes)
-          if (allocated(output_layer%pnumtable%arr)) deallocate(output_layer%pnumtable%arr)
-          output_layer%tree%root_index = 0
           output_layer%layerState = LAYER_STATE_HEAL
           if (do_pre_out) call PreprocessLayer(output_layer)
           if (profiling_enabled) call RecordTime("CalculateAND", get_cpu_time() - t_start)
@@ -213,9 +210,7 @@ contains
     end if
 
     num_boxesC = sum([ (buffers(i)%n_used, i=1,nthreads) ])
-    if( allocated( output_layer%layer_boxes ) ) then
-       deallocate( output_layer%layer_boxes )
-    end if
+    call ClearLayer( output_layer )
     allocate( output_layer%layer_boxes( num_boxesC ), stat=alloc_status )
     if( alloc_status /= 0 ) then
        error stop "ALLOCATION FAILED in CalculateAND"
@@ -234,9 +229,6 @@ contains
     output_layer%n_used = num_boxesC
     output_layer%n_alloc = num_boxesC
     output_layer%device_resident = .false.
-    if (allocated(output_layer%tree%tree_nodes)) deallocate(output_layer%tree%tree_nodes)
-    if (allocated(output_layer%pnumtable%arr)) deallocate(output_layer%pnumtable%arr)
-    output_layer%tree%root_index = 0
     output_layer%layerState = LAYER_STATE_HEAL
     if (do_pre_out) call PreprocessLayer( output_layer )
 
@@ -255,7 +247,7 @@ contains
       type(Box) :: boxQ, boxT, tmpB
 
       any_ovf = .false.
-      !$omp parallel do private(dfs_stack, sp, lo, hi, qi, tk, ltid, boxQ, boxT, tmpB, got, ovf) &
+      !$omp parallel do schedule(dynamic, 256) private(dfs_stack, sp, lo, hi, qi, tk, ltid, boxQ, boxT, tmpB, got, ovf) &
       !$omp reduction(.or.:any_ovf)
       do qi = 1, n_q
          ltid = omp_get_thread_num() + 1
@@ -328,6 +320,7 @@ contains
        temp_layer%n_used = size( temp_layer%layer_boxes, kind=int64 )
        temp_layer%n_alloc = temp_layer%n_used
        call CalculateAND( input_layer_A, temp_layer, output_layer, preprocess_out=do_pre_out )
+       call ClearLayer( temp_layer )
     end if
     if (profiling_enabled) call RecordTime("CalculateNOT", get_cpu_time() - t_start)
   end subroutine not_body
@@ -342,7 +335,8 @@ contains
     integer(kind=int64), parameter :: K_INIT_FRAG_CAP = 64
     integer(kind=int64) :: dfs_stack(K_RTREE_DFS_STACK)
     integer(kind=int64) :: sp, lo, c_end, root_idx
-    integer(kind=int64) :: i, j, k, m, n_frags, n_next, cur_buf, nxt_buf
+    integer(kind=int64) :: i, j, k, m, n_frags, n_next, cur_buf
+    logical :: changed
     integer(kind=int64) :: init_cap, offset
     integer(kind=int64), allocatable :: offsets(:)
     type(Layer), allocatable :: buffers(:)
@@ -465,7 +459,7 @@ contains
     !$omp parallel default(shared) &
     !$omp private(dfs_stack, sp, lo, c_end, i, ii, k, m, tid, got, ovf, remB, &
     !$omp         boxA, boxB, frag_a, frag_b, &
-    !$omp         n_frags, n_next, cur_buf, nxt_buf, rem_x1, rem_y1, rem_x2, rem_y2) &
+    !$omp         n_frags, n_next, cur_buf, changed, rem_x1, rem_y1, rem_x2, rem_y2) &
     !$omp reduction(.or.:any_ovf)
     tid = omp_get_thread_num() + 1
     allocate(frag_a(K_INIT_FRAG_CAP), frag_b(K_INIT_FRAG_CAP))
@@ -489,13 +483,17 @@ contains
              if (rem_x1 < boxB%x2 .and. rem_x2 > boxB%x1 .and. &
                  rem_y1 < boxB%y2 .and. rem_y2 > boxB%y1) then
                 if (cur_buf == 1) then
-                   call subtract_box_from_frags(boxB, frag_a, n_frags, frag_b, n_next, rem_x1, rem_y1, rem_x2, rem_y2)
-                   n_frags = n_next
-                   cur_buf = 2
+                   call subtract_box_from_frags(boxB, frag_a, n_frags, frag_b, n_next, rem_x1, rem_y1, rem_x2, rem_y2, changed)
+                   if (changed) then
+                      n_frags = n_next
+                      cur_buf = 2
+                   end if
                 else
-                   call subtract_box_from_frags(boxB, frag_b, n_frags, frag_a, n_next, rem_x1, rem_y1, rem_x2, rem_y2)
-                   n_frags = n_next
-                   cur_buf = 1
+                   call subtract_box_from_frags(boxB, frag_b, n_frags, frag_a, n_next, rem_x1, rem_y1, rem_x2, rem_y2, changed)
+                   if (changed) then
+                      n_frags = n_next
+                      cur_buf = 1
+                   end if
                 end if
                 if (n_frags == 0) exit
              end if
@@ -539,13 +537,17 @@ contains
              if (rem_x1 < boxB%x2 .and. rem_x2 > boxB%x1 .and. &
                  rem_y1 < boxB%y2 .and. rem_y2 > boxB%y1) then
                 if (cur_buf == 1) then
-                   call subtract_box_from_frags(boxB, frag_a, n_frags, frag_b, n_next, rem_x1, rem_y1, rem_x2, rem_y2)
-                   n_frags = n_next
-                   cur_buf = 2
+                   call subtract_box_from_frags(boxB, frag_a, n_frags, frag_b, n_next, rem_x1, rem_y1, rem_x2, rem_y2, changed)
+                   if (changed) then
+                      n_frags = n_next
+                      cur_buf = 2
+                   end if
                 else
-                   call subtract_box_from_frags(boxB, frag_b, n_frags, frag_a, n_next, rem_x1, rem_y1, rem_x2, rem_y2)
-                   n_frags = n_next
-                   cur_buf = 1
+                   call subtract_box_from_frags(boxB, frag_b, n_frags, frag_a, n_next, rem_x1, rem_y1, rem_x2, rem_y2, changed)
+                   if (changed) then
+                      n_frags = n_next
+                      cur_buf = 1
+                   end if
                 end if
                 if (n_frags == 0) exit dfs_loop
              end if
@@ -579,11 +581,7 @@ contains
     else
        call PhaseEnd('not.cpu', tp, num_boxesA)
     end if
-    if (allocated(output_layer%layer_boxes)) deallocate(output_layer%layer_boxes)
-    if (allocated(output_layer%tree%tree_nodes)) deallocate(output_layer%tree%tree_nodes)
-    if (allocated(output_layer%pnumtable%arr)) deallocate(output_layer%pnumtable%arr)
-    output_layer%tree%root_index = 0
-    output_layer%device_resident = .false.
+    call ClearLayer(output_layer)
 
     if (num_boxesC == 0) then
        if (allocated(gpu_out)) deallocate(gpu_out)
@@ -634,26 +632,48 @@ contains
     if (profiling_enabled) call RecordTime("CalculateNOT", get_cpu_time() - t_start)
   contains
 
-    subroutine subtract_box_from_frags(clip, src, n_src, dst, n_dst, rx1, ry1, rx2, ry2)
+    subroutine subtract_box_from_frags(clip, src, n_src, dst, n_dst, rx1, ry1, rx2, ry2, did_clip)
       type(Box), intent(in) :: clip
       type(Box), intent(in) :: src(:)
       integer(kind=int64), intent(in) :: n_src
       type(Box), allocatable, intent(inout) :: dst(:)
       integer(kind=int64), intent(out) :: n_dst
       integer(kind=K_COORDINATE_KIND), intent(inout) :: rx1, ry1, rx2, ry2
+      logical, intent(out) :: did_clip
       integer(kind=int64) :: idx, cap, new_cap
       integer(kind=K_COORDINATE_KIND) :: fx1, fy1, fx2, fy2, ix1, iy1, ix2, iy2
       type(Box), allocatable :: tmp(:)
 
+      did_clip = .false.
       ! Fast path: single fragment completely covered by clip
       if (n_src == 1) then
          if (clip%x1 <= src(1)%x1 .and. clip%x2 >= src(1)%x2 .and. &
              clip%y1 <= src(1)%y1 .and. clip%y2 >= src(1)%y2) then
             n_dst = 0
+            did_clip = .true.
+            return
+         end if
+         if (src(1)%x1 >= clip%x2 .or. src(1)%x2 <= clip%x1 .or. &
+             src(1)%y1 >= clip%y2 .or. src(1)%y2 <= clip%y1) then
+            n_dst = 1
+            return
+         end if
+      else
+         ! Skip copying and bbox rescan when clip misses every fragment
+         do idx = 1, n_src
+            if (src(idx)%x1 < clip%x2 .and. src(idx)%x2 > clip%x1 .and. &
+                src(idx)%y1 < clip%y2 .and. src(idx)%y2 > clip%y1) then
+               did_clip = .true.
+               exit
+            end if
+         end do
+         if (.not. did_clip) then
+            n_dst = n_src
             return
          end if
       end if
 
+      did_clip = .true.
       n_dst = 0
       cap = size(dst, kind=int64)
       do idx = 1, n_src
@@ -708,10 +728,10 @@ contains
          rx1 = dst(1)%x1; ry1 = dst(1)%y1
          rx2 = dst(1)%x2; ry2 = dst(1)%y2
          do idx = 2, n_dst
-            if (dst(idx)%x1 < rx1) rx1 = dst(idx)%x1
-            if (dst(idx)%y1 < ry1) ry1 = dst(idx)%y1
-            if (dst(idx)%x2 > rx2) rx2 = dst(idx)%x2
-            if (dst(idx)%y2 > ry2) ry2 = dst(idx)%y2
+            rx1 = min(rx1, dst(idx)%x1)
+            ry1 = min(ry1, dst(idx)%y1)
+            rx2 = max(rx2, dst(idx)%x2)
+            ry2 = max(ry2, dst(idx)%y2)
          end do
       end if
     end subroutine subtract_box_from_frags

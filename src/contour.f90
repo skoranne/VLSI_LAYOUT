@@ -17,7 +17,7 @@
 ! Patched: Int64 Promotion for >2 Billion Edge VLSI Layouts
 
 module ContourExtractionModule
-  use iso_fortran_env, only: int64, int32
+  use, intrinsic :: iso_fortran_env, only: int8, int32, int64
   use GeometryModule
   use PolygonFractureModule
   implicit none
@@ -84,7 +84,7 @@ contains
           edges(m + 1_int64) = temp
        end do
     else
-       pivot = edges((left + right) / 2_int64)
+       pivot = edges(left + (right - left) / 2_int64)
        i = left
        j = right
 
@@ -148,7 +148,7 @@ contains
 
     if (left >= right) return
 
-    pivot = arr((left + right) / 2_int64)
+    pivot = arr(left + (right - left) / 2_int64)
     i = left
     j = right
 
@@ -194,7 +194,8 @@ contains
     logical :: cycle_closed, edge_found
     type(Point), allocatable :: temp_pts(:)
     integer(int64) :: pt_count ! Promoted to int64
-    type(Polygon) :: temp_poly
+    type(Polygon), allocatable :: sorted_contours(:)
+    integer(int64), allocatable :: perm(:)
 
     ! 1. Heal
     call heal_boxes(input_count, raw_boxes, healed_count)
@@ -321,51 +322,47 @@ contains
        end if
     end do
 
-    ! 6. Sort (using your established bubble sort method, promoted to int64)
-    do i = 1_int64, num_contours - 1_int64
-       do j = i + 1_int64, num_contours
-          if (contours(j)%signed_area > contours(i)%signed_area) then
-             temp_poly   = contours(i)
-             contours(i) = contours(j)
-             contours(j) = temp_poly
-          end if
+    ! 6. Sort contours by signed_area descending (O(C log C) index sort + move_alloc, trims to num_contours)
+    allocate(sorted_contours(num_contours))
+    if (num_contours > 0_int64) then
+       allocate(perm(num_contours))
+       do i = 1_int64, num_contours
+          perm(i) = i
        end do
-    end do
+       if (num_contours > 1_int64) call sort_contour_perm(contours, perm, 1_int64, num_contours)
+       do i = 1_int64, num_contours
+          sorted_contours(i)%signed_area = contours(perm(i))%signed_area
+          call move_alloc(contours(perm(i))%pts, sorted_contours(i)%pts)
+       end do
+       deallocate(perm)
+    end if
+    call move_alloc(sorted_contours, contours)
 
   end subroutine extract_contours
-  !--------------------------------------------------------------
-  ! O(log N) Next-Edge Lookup (Upgraded to int64)
-  !--------------------------------------------------------------
-  pure function find_next_edge(edges, n, target_x, target_y) result(idx)
-    type(DirectedEdge), intent(in) :: edges(:)
-    integer(int64), intent(in)     :: n
-    integer(kind=COORDINATE_KIND), intent(in) :: target_x, target_y
-    integer(int64) :: idx, low, high, mid
 
-    low = 1_int64
-    high = n
-    idx = 0_int64
-
-    do while (low <= high)
-       mid = low + (high - low) / 2_int64
-
-       if (edges(mid)%x1 == target_x .and. edges(mid)%y1 == target_y) then
-          if (edges(mid)%is_active) then
-             idx = mid
-             return
-          else
-             ! Standard collision handling
-             idx = mid 
-             return
-          end if
-       else if (edges(mid)%x1 < target_x .or. &
-            (edges(mid)%x1 == target_x .and. edges(mid)%y1 < target_y)) then
-          low = mid + 1_int64
-       else
-          high = mid - 1_int64
+  pure recursive subroutine sort_contour_perm(contours, perm, left, right)
+    type(Polygon), intent(in) :: contours(:)
+    integer(int64), intent(inout) :: perm(:)
+    integer(int64), intent(in) :: left, right
+    integer(int64) :: i, j, tmp, piv
+    if (left >= right) return
+    piv = contours(perm(left + (right - left) / 2_int64))%signed_area
+    i = left; j = right
+    do while (i <= j)
+       do while (contours(perm(i))%signed_area > piv)
+          i = i + 1_int64
+       end do
+       do while (contours(perm(j))%signed_area < piv)
+          j = j - 1_int64
+       end do
+       if (i <= j) then
+          tmp = perm(i); perm(i) = perm(j); perm(j) = tmp
+          i = i + 1_int64; j = j - 1_int64
        end if
     end do
-  end function find_next_edge
+    if (left < j) call sort_contour_perm(contours, perm, left, j)
+    if (i < right) call sort_contour_perm(contours, perm, i, right)
+  end subroutine sort_contour_perm
 
   !--------------------------------------------------------------
   ! Fast Binary Search for Y-Coordinate Grid Indices (Upgraded to int64)
@@ -444,15 +441,20 @@ contains
     type(XYTracker), allocatable, intent(out) :: trackers(:)
     integer(kind=int64), intent(out) :: tracker_count
 
-    integer(int64) :: i, j, k, n_pts
-    integer(kind=int64) :: total_vertical_edges, winding
+    integer(int64) :: i, j, jn, k, n_pts
+    integer(kind=int64) :: total_vertical_edges
+    integer(kind=int8) :: winding
     integer(kind=COORDINATE_KIND) :: y_start, y_end, curr_x
 
     total_vertical_edges = 0_int64
     do i = 1_int64, size(contours, kind=int64)
+       if (.not. allocated(contours(i)%pts)) cycle
        n_pts = size(contours(i)%pts, kind=int64)
-       do j = 1_int64, n_pts - 1_int64
-          if (contours(i)%pts(j)%x == contours(i)%pts(j+1_int64)%x) then
+       if (n_pts < 2_int64) cycle
+       do j = 1_int64, n_pts
+          jn = merge(1_int64, j + 1_int64, j == n_pts)
+          if (contours(i)%pts(j)%x == contours(i)%pts(jn)%x .and. &
+              contours(i)%pts(j)%y /= contours(i)%pts(jn)%y) then
              total_vertical_edges = total_vertical_edges + 1_int64
           end if
        end do
@@ -468,14 +470,18 @@ contains
     k = 1_int64
 
     do i = 1_int64, size(contours, kind=int64)
-       winding = sign(1_int64, contours(i)%signed_area)
+       if (.not. allocated(contours(i)%pts)) cycle
        n_pts = size(contours(i)%pts, kind=int64)
+       if (n_pts < 2_int64) cycle
+       winding = int(sign(1_int64, contours(i)%signed_area), int8)
 
-       do j = 1_int64, n_pts - 1_int64
-          if (contours(i)%pts(j)%x == contours(i)%pts(j+1_int64)%x) then
+       do j = 1_int64, n_pts
+          jn = merge(1_int64, j + 1_int64, j == n_pts)
+          if (contours(i)%pts(j)%x == contours(i)%pts(jn)%x .and. &
+              contours(i)%pts(j)%y /= contours(i)%pts(jn)%y) then
              curr_x  = contours(i)%pts(j)%x
              y_start = contours(i)%pts(j)%y
-             y_end   = contours(i)%pts(j+1_int64)%y
+             y_end   = contours(i)%pts(jn)%y
 
              if (y_start < y_end) then
                 trackers(k)   = XYTracker(X = curr_x, Y = y_start, polygonNumber = -winding)

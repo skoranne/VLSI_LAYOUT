@@ -53,7 +53,7 @@ module DrawUsingOpenGL
   use, intrinsic :: iso_c_binding
   use, intrinsic :: iso_fortran_env, only: int32, real64
   use CommonModule,                 only: K_COORDINATE_KIND
-  use GeometryModule,               only: Box, box_grow
+  use GeometryModule,               only: Box, box_grow, reset_to_infinity, is_valid, operator(+)
   use CompressedSpatialIndexModule, only: CompressedSpatialIndex, ChunkLRUCache, K_CSI_DEFAULT_CACHE
   use SystemInformationModule,      only: ReadProcessMemoryUsage
   use ViewerFontModule,             only: FONT_BITS, FONT_W, FONT_H
@@ -1851,14 +1851,14 @@ contains
     bench_n = merge(20, 57, bench_redraw)
 
     ! Global MBR from the compressed index roots
-    call mbr%reset_to_infinity()
+    call reset_to_infinity(mbr)
     if (associated(tiled)) mbr = tiled%mbr()
     do idx = 1, n_layers
        if (associated(layers(idx)%index)) then
           if (.not. layers(idx)%index%is_empty()) mbr = mbr + layers(idx)%index%layer_mbr
        end if
     end do
-    if (.not. mbr%is_valid()) then
+    if (.not. is_valid(mbr)) then
        mbr%x1 = 0; mbr%y1 = 0; mbr%x2 = 1000; mbr%y2 = 1000
     else
        chip_box = real([mbr%x1, mbr%y1, mbr%x2, mbr%y2], c_double)
@@ -2497,7 +2497,7 @@ program magviewer
   use layoutdb_f_api
   use DesignModule,                 only: Design, Layer, DESIGN_DIRECTION_INPUT, RestoreSnapToLayer, &
                                           ClearLayer, DeleteDesign
-  use GeometryModule,               only: Box
+  use GeometryModule,               only: Box, reset_to_infinity, operator(+)
   use CommonModule,                 only: temporary_layers, K_COORDINATE_KIND
   use hash_mod,                     only: hash_nitems
   use MagicVLSILayoutParser,        only: parseMagicLayoutFile
@@ -2741,7 +2741,7 @@ program magviewer
   pls%n = 0_int64; pls%n_cells = 0; pls%n_named = 0_int64
   placements => null()
   call system_clock(count=t_start)
-  call global_mbr%reset_to_infinity()
+  call reset_to_infinity(global_mbr)
 
   ! Flat OASIS: open through the sidecar index (density pyramid + on-demand CBLOCK decode).
   use_sidecar = vstats%format == 'OASIS' .and. .not. use_hier .and. len_trim(view_cell) == 0 .and. n_curves <= 0
@@ -2847,7 +2847,7 @@ program magviewer
   total_chunk_b  = 0_int64
   total_comp_b   = 0_int64
   total_uncomp_b = 0_int64
-  call global_mbr%reset_to_infinity()
+  call reset_to_infinity(global_mbr)
 
   ! Cell view of a hierarchical file: layers that occur only inside placed cells get an
   ! (empty) row, so the list shows every layer of the design, marked "in cells".

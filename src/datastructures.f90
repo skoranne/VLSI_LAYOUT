@@ -13,12 +13,13 @@
 !=====================================================================
 
 module DataStructuresModule
-  use iso_fortran_env, only : int64
+  use, intrinsic :: iso_fortran_env, only : int64
   implicit none
   private                     ! hide everything by default
 
   public :: UnionFind, uf_init_int64, uf_root_int64, uf_merge_int64, uf_reduce_int64,&
-       uf_fullreduce_int64, uf_count_roots_int64, uf_expand_roots_int64
+       uf_fullreduce_int64, uf_count_roots_int64, uf_expand_roots_int64, &
+       uf_merge_arr, uf_reduce_arr
   public :: BucketBoundary, GetSortPermutation, get_equal_key_segments, group_by_key
 
   !-----------------------------------------------------------------
@@ -95,95 +96,119 @@ contains
   end function uf_root_int64
 
   !=================================================================
+  !  Non-polymorphic hot-path array operations (no class() RTTI)
+  !=================================================================
+  pure subroutine uf_reduce_arr(arr, x)
+    integer(kind=int64), intent(inout) :: arr(:)
+    integer(kind=int64), intent(in) :: x
+    integer(kind=int64) :: r, cur, nxt
+
+    if (arr(x) == 0_int64) return
+    cur = x
+    do while (arr(cur) /= cur)
+       cur = arr(cur)
+    end do
+    r = cur
+
+    cur = x
+    do while (arr(cur) /= cur)
+       nxt      = arr(cur)
+       arr(cur) = r
+       cur      = nxt
+    end do
+  end subroutine uf_reduce_arr
+
+  pure subroutine uf_merge_arr(arr, x, y)
+    integer(kind=int64), intent(inout) :: arr(:)
+    integer(kind=int64), intent(in) :: x, y
+    integer(kind=int64) :: rx, ry
+
+    if (arr(x) == 0_int64) arr(x) = x
+    if (arr(y) == 0_int64) arr(y) = y
+
+    call uf_reduce_arr(arr, x)
+    call uf_reduce_arr(arr, y)
+    rx = arr(x)
+    ry = arr(y)
+    if (rx == ry) return
+
+    ! Attach higher root directly to lower root (rx/ry are already roots, so no 3rd reduce needed)
+    if (rx < ry) then
+       arr(ry) = rx
+    else
+       arr(rx) = ry
+    end if
+  end subroutine uf_merge_arr
+
+  !=================================================================
   !  Merge the sets containing x and y.
   !=================================================================
   subroutine uf_merge_int64 (self, x, y)
     class(UnionFind), intent(inout) :: self
     integer(kind=int64), intent(in) :: x, y
-    integer(kind=int64) :: rx, ry
-
-    ! Elements that were never inserted are inserted here. root() returns i for an
-    ! uninserted i, so the old `rx == 0` guard could never fire: merging uninserted
-    ! x < y set arr(y) = x while arr(x) stayed 0, and the next root(y) walked to arr(0).
-    ! (ComputeInteractionsGPU merges without inserting.)
-    if (self%arr(x) == 0_int64) self%arr(x) = x
-    if (self%arr(y) == 0_int64) self%arr(y) = y
-
-    ! Compress both query paths so later root() calls stay short.
-    call self%reduce(x)
-    call self%reduce(y)
-    rx = self%arr(x)
-    ry = self%arr(y)
-
-    if (rx == ry) return                ! already in the same set
-
-    ! Simple union – attach the higher numbered root to the lower.
-    if (rx < ry) then
-       self%arr(ry) = rx
-       call self%reduce(ry)
-    else
-       self%arr(rx) = ry
-       call self%reduce(rx)
-    end if
+    call uf_merge_arr(self%arr, x, y)
   end subroutine uf_merge_int64
 
   !=================================================================
-  !  Path‑compression: after the call arr(x) points directly to the
+  !  Path-compression: after the call arr(x) points directly to the
   !  ultimate root.
   !=================================================================
   subroutine uf_reduce_int64 (self, x)
     class(UnionFind), intent(inout) :: self
     integer(kind=int64), intent(in) :: x
-    integer(kind=int64) :: r, cur, nxt
-
-    if (self%arr(x) == 0_int64) return   ! singleton – nothing to do
-
-    cur = x
-    do while (self%arr(cur) /= cur)
-       cur = self%arr(cur)
-    end do
-    r = cur
-
-    cur = x
-    do while (self%arr(cur) /= cur)
-       nxt               = self%arr(cur)
-       self%arr(cur)  = r
-       cur               = nxt
-    end do
+    call uf_reduce_arr(self%arr, x)
   end subroutine uf_reduce_int64
 
   !=================================================================
-  !  Full reduction – compress every path and renumber the roots
+  !  Full reduction - compress every path and renumber the roots
   !  sequentially from 1..Nroots.
+  !  In-place O(1) extra memory whenever all roots satisfy arr(i) <= i
+  !  (always true for uf_merge_arr), with map(n) fallback otherwise.
   !=================================================================
   subroutine uf_fullreduce_int64 (self)
     class(UnionFind), intent(inout) :: self
     integer(kind=int64) :: n, i, cur_label
     integer(kind=int64), allocatable :: map(:)
+    logical :: all_le
 
-    n = size(self%arr)
-    allocate(map(n), source=0_int64)
+    n = size(self%arr, kind=int64)
+    if (n == 0_int64) return
 
-    ! First compress all paths
-    do i = 1, n
-       if (self%arr(i) /= 0_int64) call self%reduce(i)
-    end do
-
-    ! Assign new labels to the distinct roots
-    cur_label = 1_int64
-    do i = 1, n
-       if (self%arr(i) == i) then
-          map(i) = cur_label
-          cur_label = cur_label + 1_int64
+    ! First compress all paths and check monotonicity invariant arr(i) <= i
+    all_le = .true.
+    do i = 1_int64, n
+       if (self%arr(i) /= 0_int64) then
+          call uf_reduce_arr(self%arr, i)
+          if (self%arr(i) > i) all_le = .false.
        end if
     end do
 
-    ! Replace old root numbers by the new compact ones
-    do i = 1, n
-       if (self%arr(i) > 0_int64) then
-          self%arr(i) = map(self%arr(i))
-       end if
-    end do
+    if (all_le) then
+       cur_label = 1_int64
+       do i = 1_int64, n
+          if (self%arr(i) == i) then
+             self%arr(i) = cur_label
+             cur_label = cur_label + 1_int64
+          else if (self%arr(i) > 0_int64) then
+             ! Since 0 < arr(i) < i, arr(arr(i)) already holds the compact label
+             self%arr(i) = self%arr(self%arr(i))
+          end if
+       end do
+    else
+       allocate(map(n), source=0_int64)
+       cur_label = 1_int64
+       do i = 1_int64, n
+          if (self%arr(i) == i) then
+             map(i) = cur_label
+             cur_label = cur_label + 1_int64
+          end if
+       end do
+       do i = 1_int64, n
+          if (self%arr(i) > 0_int64) then
+             self%arr(i) = map(self%arr(i))
+          end if
+       end do
+    end if
   end subroutine uf_fullreduce_int64
 
   !=================================================================
@@ -194,24 +219,27 @@ contains
   pure function uf_count_roots_int64 (self) result(nroots)
     class(UnionFind), intent(in) :: self
     integer(kind=int64) :: nroots
-    integer(kind=int64) :: i, minv, maxv
+    integer(kind=int64) :: i, n, maxv
     logical, allocatable :: seen(:)
 
-    if (size(self%arr) == 0) then
+    n = size(self%arr, kind=int64)
+    if (n == 0_int64) then
        nroots = 0_int64
        return
     end if
 
-    minv = minval(self%arr)
     maxv = maxval(self%arr)
+    if (maxv <= 0_int64) then
+       nroots = 0_int64
+       return
+    end if
 
-    allocate(seen(minv:maxv), source=.false.)
-
-    do i = 1, size(self%arr)
+    allocate(seen(maxv), source=.false.)
+    do i = 1_int64, n
        if (self%arr(i) > 0_int64) seen(self%arr(i)) = .true.
     end do
 
-    nroots = count(seen)
+    nroots = count(seen, kind=int64)
   end function uf_count_roots_int64
 
   !=================================================================
@@ -220,11 +248,12 @@ contains
   !=================================================================
   subroutine uf_expand_roots_int64 (self)
     class(UnionFind), intent(inout) :: self
-    integer(kind=int64) :: nroots, i
+    integer(kind=int64) :: nroots, i, n
 
+    n = size(self%arr, kind=int64)
     nroots = self%count_roots()
 
-    do i = 1, size(self%arr)
+    do i = 1_int64, n
        if (self%arr(i) == 0_int64) then
           nroots = nroots + 1_int64
           self%arr(i) = nroots
@@ -343,9 +372,10 @@ contains
   pure logical function is_dense_range(lo, hi, n)
     integer(int64), intent(in) :: lo, hi, n
     integer(int64), parameter :: K_MAX_RANGE_PER_KEY = 4_int64, K_MIN_RANGE = 1024_int64
-    ! hi - lo cannot overflow for the non-negative keys we care about;
-    ! guard the general case by testing the signs first.
-    if (lo < 0_int64 .and. hi > huge(hi) + lo) then
+    ! Reject hi == huge(hi) so offsets(lo:hi+1) cannot overflow int64.
+    if (hi == huge(hi)) then
+       is_dense_range = .false.
+    else if (lo < 0_int64 .and. hi > huge(hi) + lo) then
        is_dense_range = .false.
     else
        is_dense_range = (hi - lo) < max(K_MIN_RANGE, K_MAX_RANGE_PER_KEY * n)
@@ -411,7 +441,7 @@ contains
        return
     end if
 
-    pivot_perm = perm((left + right) / 2)
+    pivot_perm = perm(left + (right - left) / 2_int64)
     pivot_val  = arr(pivot_perm)
     i = left
     j = right

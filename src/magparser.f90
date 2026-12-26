@@ -259,7 +259,7 @@ contains
        layers(i)%n_used  = 0
        layers(i)%n_alloc = 4
     end do
-    call DESIGN_EXTENT%reset_to_infinity()
+    call reset_to_infinity(DESIGN_EXTENT)
     call hash_create(ht,MAX_LAYERS)
     !write(*,*) '+++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++'
     !write(*,*)
@@ -464,7 +464,7 @@ contains
     layers => load_design%layers
     layerNames => load_design%layerNames
     DESIGN_EXTENT => load_design%DESIGN_EXTENT
-    if( .not. DESIGN_EXTENT%is_valid() ) call DESIGN_EXTENT%reset_to_infinity()
+    if( .not. is_valid(DESIGN_EXTENT) ) call reset_to_infinity(DESIGN_EXTENT)
     nL = min(NUM_LAYERS, MAX_LAYERS)
     if( associated(layers) ) nL = min(nL, size(layers))
     if( nL < 0 ) nL = 0
@@ -474,7 +474,7 @@ contains
     overlap_areas = 0.0_real64
     overlap_perimeter = 0.0_real64
     do i = 1, MAX_LAYERS
-       call extents(i)%reset_to_infinity()
+       call reset_to_infinity(extents(i))
     end do
     call system_clock(count_rate=clock_rate)
 
@@ -615,7 +615,7 @@ contains
                     end do
                   end block
                end if
-               if( extents(i)%is_valid() ) DESIGN_EXTENT = DESIGN_EXTENT + extents(i)
+               if( is_valid(extents(i)) ) DESIGN_EXTENT = DESIGN_EXTENT + extents(i)
             end if
             cycle
          end if
@@ -623,7 +623,7 @@ contains
             cycle
          end if
          extents(i) = mbr_of_array( resolved_layer%layer_boxes, resolved_layer%n_used )
-         if( .not. extents(i)%is_valid() ) error stop "ERROR: Layer EXTENT not valid, but layer not empty"
+         if( .not. is_valid(extents(i)) ) error stop "ERROR: Layer EXTENT not valid, but layer not empty"
          DESIGN_EXTENT = DESIGN_EXTENT + extents(i)
          resolved_layer%area = 0.0
          if( .not. NeedsHealing( resolved_layer ) ) then
@@ -653,7 +653,7 @@ contains
     end if
     end do group_loop
     if( allocated( klbin_deferred ) ) deallocate( klbin_deferred )
-    if( .not. DESIGN_EXTENT%is_valid() .and. .not. use_filter ) then
+    if( .not. is_valid(DESIGN_EXTENT) .and. .not. use_filter ) then
        error stop 'Design EXTENT is not valid'
     end if
 
@@ -662,7 +662,7 @@ contains
     write (*,*) '+-----------------------------------------------------------------+'
     do i = 1, nL
        associate( resolved_layer => layers(i) )
-         if( extents(i)%is_valid() ) then
+         if( is_valid(extents(i)) ) then
             write(*,'(A1,A12,F18.8,A1,F18.8)') ' ', layerNames(i), &
                  resolved_layer%area*1e-6_real64, ' ', resolved_layer%perimeter*1e-3_real64
          else if( resolved_layer%n_used > 0 ) then
@@ -677,10 +677,10 @@ contains
     write(*,*) ''
 
     write (*,*) '+-------------------------- Design Extent ------------------------+'
-    call DESIGN_EXTENT%print_box()
+    call print_box(DESIGN_EXTENT)
     write (*,*) '+---------------------------Layers Extent ------------------------+'
     do i = 1, MAX_LAYERS
-       if( extents(i)%is_valid() ) call extents(i)%print_box()
+       if( is_valid(extents(i)) ) call print_box(extents(i))
     end do
     write (*,*) '+-----------------------------------------------------------------+'
     write(*,*) ''
@@ -719,7 +719,7 @@ contains
     type(Box), intent(in) :: tempBox
     integer(kind=8) :: newSize
     if( CheckBox( tempBox ) ) then
-       stop "ERROR: box in valid"
+       error stop "ERROR: box invalid"
     end if
     if (input_layer%n_used == input_layer%n_alloc) then                ! buffer full → grow
        newSize = max(1_int64, input_layer%n_alloc*2)                ! double the size

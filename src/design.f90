@@ -33,9 +33,9 @@ module DesignModule
   use TrapezoidModule, only: Trapezoid
   use TrapCompactModule, only: TrapCold, TrapColdEncode, TrapColdDecode, TrapColdRelease, TrapColdBytes
   use CompactTrapModule, only: CompactTrap, CompactTrapEncode, CompactTrapDecode, CompactTrapRelease, &
-       CompactTrapBytes
-  use iso_c_binding
-  use iso_fortran_env, only : int32, int64, real64
+       CompactTrapBytes, CompactTrapMove
+  use, intrinsic :: iso_c_binding
+  use, intrinsic :: iso_fortran_env, only : int8, int32, int64, real64
   use omp_lib
   implicit none
   private
@@ -271,7 +271,7 @@ module DesignModule
 
      module subroutine PerformOperation( gA, gB, gO, opcode )
        type(Layer), intent(inout) :: gA, gB, gO
-       integer                        :: opcode
+       integer, intent(in)        :: opcode
      end subroutine PerformOperation
 
      module subroutine BuildTree( input_layer )
@@ -415,7 +415,7 @@ module DesignModule
 
   !> trapezoid cold-form choice (TrapColdFormSet; MAGPARSER_AA_COMPACT when never set)
   integer, save :: tcold_form = 0
-  logical, save :: tcold_form_set = .false.
+  integer, save :: tcold_state = 0   ! 0 = uninitialized, 1 = initialized (atomic read/write)
 
 contains
   !------------------------------------------------------------------
@@ -470,9 +470,9 @@ contains
   !> Make room for at least min_capacity boxes, keeping the live ones.
   !> done: false when there is no memory for it (without it: an error stop)
   subroutine LayerReserve(this, min_capacity, done)
-    type(Layer), intent(inout)      :: this
-    logical, intent(out), optional  :: done
-    integer(kind=int64), intent(in) :: min_capacity
+    type(Layer), intent(inout), target :: this
+    logical, intent(out), optional     :: done
+    integer(kind=int64), intent(in)    :: min_capacity
     type(Box), allocatable :: grown(:)
     integer(kind=int64)    :: i
     integer                :: alloc_status
@@ -484,6 +484,7 @@ contains
        done = .false.
        return
     end if
+    call LayerDeviceRelease( this )
     ! Explicit loop: no array temporary on the stack for huge layers
     !$omp parallel do simd schedule(static) if(this%n_used >= 1048576)
     do i = 1, this%n_used
@@ -546,6 +547,7 @@ contains
     type(Layer), intent(inout), target :: output_layer
     type(Layer), intent(in), target :: input_layer_A
     integer(kind=int64) :: n
+    integer :: ip
     type(c_ptr) :: p_out, p_in
     !> Self-copy (e.g. `X = X COPY nothing`, or `X = X NOT Y` with empty Y via CalculateNOT):
     !> the deallocations below would free the input before it is read.
@@ -569,6 +571,23 @@ contains
           output_layer%raw_cache_n = input_layer_A%raw_cache_n
        end if
        output_layer%layerState = LAYER_STATE_NONE
+       if( allocated( input_layer_A%props ) ) allocate( output_layer%props, source=input_layer_A%props )
+       return
+    end if
+    if( input_layer_A%is_compact ) then
+       call ClearLayer( output_layer )
+       output_layer%compact = input_layer_A%compact
+       if( allocated( input_layer_A%cextra ) ) then
+          allocate( output_layer%cextra( size(input_layer_A%cextra) ) )
+          do ip = 1, size(input_layer_A%cextra)
+             output_layer%cextra(ip) = input_layer_A%cextra(ip)
+          end do
+       end if
+       output_layer%is_compact = .true.
+       output_layer%compact_state = input_layer_A%compact_state
+       output_layer%frozen_skip = input_layer_A%frozen_skip
+       output_layer%overlap_merged = input_layer_A%overlap_merged
+       output_layer%layerState = input_layer_A%layerState
        if( allocated( input_layer_A%props ) ) allocate( output_layer%props, source=input_layer_A%props )
        return
     end if
@@ -607,8 +626,6 @@ contains
     type(PropertyTable), allocatable :: temp_props
 
     if( a%is_compact .or. b%is_compact ) error stop "swap_layer: expand compact layers first"
-    call TrapLayerWarm( a )
-    call TrapLayerWarm( b )
     call LayerDropCompact( a )      !> shadows belong to the old contents
     call LayerDropCompact( b )
     call swap_int64( a%n_used,  b%n_used )
@@ -618,6 +635,9 @@ contains
     call swap_real64( a%perimeter, b%perimeter )
     call swap_int( a%layerState, b%layerState )
     call swap_int( a%iunit, b%iunit )
+    call swap_logical( a%on_disk, b%on_disk )
+    call swap_logical( a%frozen_skip, b%frozen_skip )
+    call swap_logical( a%parts_failed, b%parts_failed )
     call swap_logical( a%device_resident, b%device_resident )
     call swap_logical( a%overlap_merged, b%overlap_merged )
     call swap_int64( a%dev_gen, b%dev_gen )
@@ -644,10 +664,21 @@ contains
       type(Trapezoid), allocatable :: temp_traps(:)
       integer(kind=int64), allocatable :: t_off(:)
       integer(kind=int32), allocatable :: t_c(:)
+      integer(kind=int8), allocatable :: tc_buf(:)
+      type(CompactTrap) :: tmp_tcomp
       call swap_int64( a%n_traps, b%n_traps )
       call move_alloc(a%traps, temp_traps)
       call move_alloc(b%traps, a%traps)
       call move_alloc(temp_traps, b%traps)
+      call swap_logical( a%is_tcold, b%is_tcold )
+      call swap_logical( a%is_tcompact, b%is_tcompact )
+      call swap_int64( a%tcold%n, b%tcold%n )
+      call swap_int64( a%tcold%nch, b%tcold%nch )
+      call move_alloc(a%tcold%off, t_off); call move_alloc(b%tcold%off, a%tcold%off); call move_alloc(t_off, b%tcold%off)
+      call move_alloc(a%tcold%buf, tc_buf); call move_alloc(b%tcold%buf, a%tcold%buf); call move_alloc(tc_buf, b%tcold%buf)
+      call CompactTrapMove(a%tcomp, tmp_tcomp)
+      call CompactTrapMove(b%tcomp, a%tcomp)
+      call CompactTrapMove(tmp_tcomp, b%tcomp)
       call swap_int64( a%raw_np, b%raw_np )
       call swap_int64( a%raw_cache_n, b%raw_cache_n )
       call move_alloc(a%raw_off, t_off); call move_alloc(b%raw_off, a%raw_off); call move_alloc(t_off, b%raw_off)
@@ -822,7 +853,7 @@ contains
     integer(kind=int64) :: i
     retval = .true.
     do i = 1, size( boxes, kind=int64 )
-       if( .not. boxes(i)%is_valid() ) then
+       if( .not. is_valid(boxes(i)) ) then
           retval = .false.
           return
        end if
@@ -856,17 +887,27 @@ contains
   !  Healing (UNION)
   !------------------------------------------------------------------
   subroutine PerformUnion( input_layer )
-    type(Layer), intent(inout) :: input_layer
-    integer(kind=int64) :: n, updated_box_count, raw_area
+    type(Layer), intent(inout), target :: input_layer
+    integer(kind=int64) :: updated_box_count, raw_area
     if( input_layer%n_used == 0 ) return
     if( .not. NeedsHealing( input_layer ) ) return
     raw_area = layer_raw_area_i64( input_layer )
+    call LayerDeviceRelease( input_layer )
     call heal_boxes( input_layer%n_used, input_layer%layer_boxes, updated_box_count )
-    n = size( input_layer%layer_boxes, kind=int64 )
-    if( .not. all_boxes_valid( input_layer%layer_boxes ) ) error stop "BOX NOT VALID"
-    input_layer%n_used = n
-    input_layer%n_alloc = n
+    if( updated_box_count <= 0_int64 ) then
+       call drop_rtree( input_layer )
+       if( allocated( input_layer%pnumtable%arr ) ) deallocate( input_layer%pnumtable%arr )
+       input_layer%n_used = 0_int64
+       input_layer%n_alloc = size( input_layer%layer_boxes, kind=int64 )
+       if( raw_area /= 0_int64 ) input_layer%overlap_merged = .true.
+       input_layer%layerState = LAYER_STATE_EVERYTHING
+       return
+    end if
+    if( .not. all_boxes_valid( input_layer%layer_boxes(1:updated_box_count) ) ) error stop "BOX NOT VALID"
+    input_layer%n_used = updated_box_count
+    input_layer%n_alloc = size( input_layer%layer_boxes, kind=int64 )
     if( layer_raw_area_i64( input_layer ) /= raw_area ) input_layer%overlap_merged = .true.
+    input_layer%layerState = LAYER_STATE_HEAL
     call sort_layer_boxes( input_layer, use_morton=.false. )
     call rebuild_rtree( input_layer )
   end subroutine PerformUnion
@@ -897,7 +938,7 @@ contains
   !> Only polygons listed in area_overlap_roots (sorted) contain
   !> overlapping boxes; all others are already disjoint.
   subroutine PerformPolygonUnion( input_layer, area_overlap_roots )
-    type(Layer), intent(inout) :: input_layer
+    type(Layer), intent(inout), target :: input_layer
     integer(kind=int64), intent(in) :: area_overlap_roots(:)
     integer(kind=int64), parameter :: K_POLYGON_INIT_BOX_COUNT = 64
     integer(kind=int64) :: i, j, polygon_number, box_count, healed_count
@@ -928,7 +969,7 @@ contains
     num_squares = 0
     do i = 1, num_rects
        final_boxes(i) = input_layer%layer_boxes( permutation(i) )
-       if( .not. final_boxes(i)%is_valid() ) error stop "BOX NOT VALID"
+       if( .not. is_valid(final_boxes(i)) ) error stop "BOX NOT VALID"
        if( is_square( final_boxes(i) ) ) num_squares = num_squares + 1
     end do
     final_count = num_rects
@@ -946,7 +987,7 @@ contains
        raw_area = 0_int64
        do j = 1, box_count
           polygon_boxes(j) = input_layer%layer_boxes( permutation( segments(i)%start_idx + j - 1 ) )
-          if( .not. polygon_boxes(j)%is_valid() ) error stop "BOX NOT VALID"
+          if( .not. is_valid(polygon_boxes(j)) ) error stop "BOX NOT VALID"
           raw_area = raw_area + box_area_i64( polygon_boxes(j) )
        end do
        mbr_before  = mbr_of_array( polygon_boxes, box_count )
@@ -974,6 +1015,7 @@ contains
     end do
     deallocate( polygon_boxes )
 
+    call LayerDeviceRelease( input_layer )
     if( final_count == size( final_boxes, kind=int64 ) ) then
        call move_alloc( from=final_boxes, to=input_layer%layer_boxes )
     else
@@ -1013,7 +1055,8 @@ contains
   !> the union area is evaluated polygon by polygon.
   pure function calculate_union_area_by_polygon( input_layer ) result( retval_area )
     type(Layer), intent(in) :: input_layer
-    real(kind=real64) :: retval_area, raw_area, union_area
+    real(kind=real64) :: retval_area
+    integer(kind=int64) :: raw_area, union_area
     integer(kind=int64), parameter :: K_POLYGON_INIT_BOX_COUNT = 64
     integer(kind=int64) :: i, j, box_count, first_polygon
     type(Box), allocatable :: polygon_boxes(:)
@@ -1045,15 +1088,15 @@ contains
           deallocate( polygon_boxes )
           allocate( polygon_boxes( 2*box_count ) )
        end if
-       raw_area = 0.0_real64
+       raw_area = 0_int64
        do j = 1, box_count
           polygon_boxes(j) = input_layer%layer_boxes( permutation( segments(i)%start_idx + j - 1 ) )
-          if( .not. polygon_boxes(j)%is_valid() ) error stop "INVALID BOX"
-          raw_area = raw_area + box_area_vectorized( polygon_boxes(j) )
+          if( .not. is_valid(polygon_boxes(j)) ) error stop "INVALID BOX"
+          raw_area = raw_area + box_area_i64( polygon_boxes(j) )
        end do
        union_area = calculate_union_area_fast( polygon_boxes(1:box_count) )
        if( union_area > raw_area ) error stop "INCONSISTENT AREA CALCULATION"
-       retval_area = retval_area + union_area
+       retval_area = retval_area + real(union_area, real64)
     end do
   end function calculate_union_area_by_polygon
 
@@ -1061,7 +1104,7 @@ contains
   !  Preprocessing: bring a layer to HEAL / HEAL+SORT+RTREE / +PNUM
   !------------------------------------------------------------------
   subroutine EnsureLayerHealed( input_layer )
-    type(Layer), intent(inout) :: input_layer
+    type(Layer), intent(inout), target :: input_layer
     integer(kind=int64) :: output_box_count, raw_area
     real(kind=real64) :: tp
 
@@ -1106,6 +1149,7 @@ contains
     else
        tp = PhaseBegin('pre.heal')
        raw_area = layer_raw_area_i64( input_layer )
+       call LayerDeviceRelease( input_layer )
        call heal_boxes( input_layer%n_used, input_layer%layer_boxes, output_box_count )
        input_layer%n_used = output_box_count
        if( layer_raw_area_i64( input_layer ) /= raw_area ) input_layer%overlap_merged = .true.
@@ -1165,7 +1209,7 @@ contains
   !> Alternative to PreprocessLayerSL: number the polygons first, then
   !> heal only the polygons that actually contain overlaps.
   subroutine PreprocessLayerByPolygon( input_layer )
-    type(Layer), intent(inout) :: input_layer
+    type(Layer), intent(inout), target :: input_layer
     real(kind=real64) :: overlap_area, overlap_perimeter
     integer(kind=int64), allocatable :: area_overlap_roots(:)
 
@@ -1179,6 +1223,7 @@ contains
           !> MortonSort works on the whole allocation: drop the unused tail
           block
             type(Box), allocatable :: exact(:)
+            call LayerDeviceRelease( input_layer )
             allocate( exact, source=input_layer%layer_boxes(1:input_layer%n_used) )
             call move_alloc( from=exact, to=input_layer%layer_boxes )
             input_layer%n_alloc = input_layer%n_used
@@ -1267,20 +1312,38 @@ contains
   !> 2 the smaller of the two. `var anyangle_compact N` or MAGPARSER_AA_COMPACT=N.
   subroutine TrapColdFormSet( mode )
     integer, intent(in) :: mode
-    tcold_form = max(0, min(2, mode)); tcold_form_set = .true.
+    !$omp critical (magparser_tcold_form)
+    tcold_form = max(0, min(2, mode))
+    !$omp flush
+    !$omp atomic write
+    tcold_state = 1
+    !$omp end critical (magparser_tcold_form)
   end subroutine TrapColdFormSet
 
   integer function tcold_form_get() result(m)
     character(len=8) :: v
-    integer :: ln, ist
-    if( .not. tcold_form_set ) then
-       tcold_form_set = .true.; tcold_form = 0
-       call get_environment_variable('MAGPARSER_AA_COMPACT', v, ln, ist)
-       if( ist == 0 .and. ln > 0 ) then
-          read(v, *, iostat=ist) m
-          if( ist == 0 ) tcold_form = max(0, min(2, m))
+    integer :: ln, ist, st, val
+    !$omp atomic read
+    st = tcold_state
+    if( st == 0 ) then
+       !$omp critical (magparser_tcold_form)
+       !$omp atomic read
+       st = tcold_state
+       if( st == 0 ) then
+          val = 0
+          call get_environment_variable('MAGPARSER_AA_COMPACT', v, ln, ist)
+          if( ist == 0 .and. ln > 0 ) then
+             read(v, *, iostat=ist) m
+             if( ist == 0 ) val = max(0, min(2, m))
+          end if
+          tcold_form = val
+          !$omp flush
+          !$omp atomic write
+          tcold_state = 1
        end if
+       !$omp end critical (magparser_tcold_form)
     end if
+    !$omp flush
     m = tcold_form
   end function tcold_form_get
 

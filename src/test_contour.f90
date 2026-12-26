@@ -68,7 +68,7 @@ contains
     write(*,*) 'Loaded ', size( boxes ), ' rects.'
     do i=1,size(boxes)
        !write(*,*) boxes(i)
-       if( .not. boxes(i)%is_valid() ) error stop "INVALID BOX in input"
+       if( .not. is_valid(boxes(i)) ) error stop "INVALID BOX in input"
     end do
     !call BuildTree( input_layer )
 
@@ -153,7 +153,7 @@ contains
     write(*,*) 'Loaded ', size( boxes ), ' rects.'
     do i=1,size(boxes)
        !write(*,*) boxes(i)
-       if( .not. boxes(i)%is_valid() ) error stop "INVALID BOX in input"
+       if( .not. is_valid(boxes(i)) ) error stop "INVALID BOX in input"
     end do
     call BuildTree( input_layer )
 

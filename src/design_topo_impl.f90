@@ -55,8 +55,7 @@ contains
     integer(kind=int64), parameter :: K_DFS_STACK = K_RTREE_DFS_STACK
     integer(kind=int64) :: dfs_stack(K_DFS_STACK)
     integer(kind=int64) :: sp, curr_idx, child_idx, c_end
-    logical :: overlap_any, touch_any, inside_any, outside_all, select_it, early_done
-    logical :: has_edge_touch
+    logical :: overlap_any, touch_any, inside_any, outside_all, select_it, early_done, any_ovf
     logical :: contains_any,covers_any,coveredby_any,equal_any,proper_overlap_any,point_touch_any
     logical :: a_contains_b,b_contains_a,has_1d
     integer(kind=K_COORDINATE_KIND) :: ix1,iy1,ix2,iy2
@@ -77,13 +76,8 @@ contains
     call EnsureLayerRTree( input_layer_B )
     numA = input_layer_A%n_used
     numB = input_layer_B%n_used
-    call LayerDeviceRelease( output_layer )   !> output arrays are replaced below
-    if( allocated( output_layer%layer_boxes ) ) deallocate( output_layer%layer_boxes )
-    if( allocated( output_layer%tree%tree_nodes ) ) deallocate( output_layer%tree%tree_nodes )
-    if( allocated( output_layer%pnumtable%arr ) ) deallocate( output_layer%pnumtable%arr )
-    output_layer%tree%root_index = 0
+    call ClearLayer( output_layer )   !> drop all stale boxes, traps, compact state, props & GPU handles
     if( numA == 0 ) then
-       call ClearLayer( output_layer )
        call LayerMark( output_layer, LAYER_STATE_HEAL )
        return
     end if
@@ -170,6 +164,21 @@ contains
        end if
     end if
 
+    if( numB == 0 ) then
+       ! B empty: short-circuit directly to CopyLayer or empty layer
+       select case(topo_op)
+       case(K_TOPO_OUTSIDE, K_TOPO_NOT_INTERACT, K_TOPO_NOT_INSIDE, K_TOPO_NOT_TOUCH, K_TOPO_NOT_CUT, &
+            K_TOPO_DISJOINT, K_TOPO_NOT_MEET, K_TOPO_NOT_OVERLAPS, K_TOPO_NOT_COVERS, &
+            K_TOPO_NOT_COVEREDBY, K_TOPO_NOT_CONTAINS, K_TOPO_NOT_EQUAL)
+          call CopyLayer( output_layer, input_layer_A )
+          call LayerMark( output_layer, LAYER_STATE_HEAL )
+       case default
+          call ClearLayer( output_layer )
+          call LayerMark( output_layer, LAYER_STATE_HEAL )
+       end select
+       return
+    end if
+
     nthreads = max(1, omp_get_max_threads())
     allocate(buffers(nthreads))
     do i=1,nthreads
@@ -178,135 +187,133 @@ contains
        buffers(i)%n_used = 0
     end do
 
-    if( numB > 0 .and. .not. allocated(input_layer_B%tree%tree_nodes) ) &
+    if( .not. allocated(input_layer_B%tree%tree_nodes) ) &
          error stop "topological select: operand B has no R-tree"
-    if( numB == 0 ) then
-       ! B empty: everything in A is OUTSIDE/NOT_INTERACT/NOT_INSIDE/NOT_TOUCH/NOT_CUT
-       !$omp parallel do private(i,tid,select_it)
-       do i=1,numA
-          tid = omp_get_thread_num()+1
-          select case(topo_op)
-          case(K_TOPO_OUTSIDE, K_TOPO_NOT_INTERACT, K_TOPO_NOT_INSIDE, K_TOPO_NOT_TOUCH, K_TOPO_NOT_CUT, &
-               K_TOPO_DISJOINT, K_TOPO_NOT_MEET, K_TOPO_NOT_OVERLAPS, K_TOPO_NOT_COVERS, &
-               K_TOPO_NOT_COVEREDBY, K_TOPO_NOT_CONTAINS, K_TOPO_NOT_EQUAL)
-             select_it = .true.
-          case default
-             select_it = .false.
-          end select
-          if( select_it ) call push_box( input_layer_A%layer_boxes(i), buffers(tid) )
-       end do
-    else
-       root_idx = input_layer_B%tree%root_index
-       !$omp parallel do private(i,k,tid,dfs_stack,sp,curr_idx,child_idx,c_end,overlap_any, &
-       !$omp   touch_any,inside_any,outside_all,select_it,early_done,abox,ibox,has_edge_touch, &
-       !$omp   currNode,childNode,contains_any,covers_any,coveredby_any,equal_any, &
-       !$omp   proper_overlap_any,point_touch_any,a_contains_b,b_contains_a,has_1d,ix1,iy1,ix2,iy2)
-       do i=1,numA
-          tid = omp_get_thread_num()+1
-          abox = input_layer_A%layer_boxes(i)
-          overlap_any = .false.
-          touch_any = .false.
-          inside_any = .false.
-          outside_all = .true.
-          early_done = .false.
-          contains_any=.false.; covers_any=.false.; coveredby_any=.false.; equal_any=.false.
-          proper_overlap_any=.false.; point_touch_any=.false.
 
-          childNode = input_layer_B%tree%tree_nodes(root_idx)
-          if (abox%x1 <= childNode%mbr%x2 .and. abox%x2 >= childNode%mbr%x1 .and. &
-              abox%y1 <= childNode%mbr%y2 .and. abox%y2 >= childNode%mbr%y1) then
-             sp = 1
-             dfs_stack(1) = root_idx
-             do while (sp > 0 .and. .not. early_done)
-                curr_idx = dfs_stack(sp)
-                sp = sp - 1
-                currNode = input_layer_B%tree%tree_nodes(curr_idx)
-                if (currNode%IsLeaf) then
-                   c_end = min(currNode%ChildStart + int(currNode%NumChildren, kind=int64) - 1_int64, numB)
-                   do k = currNode%ChildStart, c_end
-                      ibox = input_layer_B%layer_boxes(k)
-                      if (abox%x1 > ibox%x2 .or. abox%x2 < ibox%x1 .or. &
-                          abox%y1 > ibox%y2 .or. abox%y2 < ibox%y1) cycle
-                      b_contains_a = (abox%x1 >= ibox%x1 .and. abox%y1 >= ibox%y1 .and. abox%x2 <= ibox%x2 .and. abox%y2 <= ibox%y2)
-                      a_contains_b = (ibox%x1 >= abox%x1 .and. ibox%y1 >= abox%y1 .and. ibox%x2 <= abox%x2 .and. ibox%y2 <= abox%y2)
-                      if( b_contains_a ) inside_any = .true.
-                      if( a_contains_b ) contains_any = .true.
-                      if( abox%x1==ibox%x1 .and. abox%x2==ibox%x2 .and. abox%y1==ibox%y1 .and. abox%y2==ibox%y2 ) equal_any=.true.
-                      ix1=max(abox%x1,ibox%x1); iy1=max(abox%y1,ibox%y1)
-                      ix2=min(abox%x2,ibox%x2); iy2=min(abox%y2,ibox%y2)
-                      has_1d = (ix1 < ix2 .and. iy1 == iy2) .or. (ix1 == ix2 .and. iy1 < iy2)
-                      if( ix1 < ix2 .and. iy1 < iy2 ) then
-                         overlap_any = .true.
-                         outside_all = .false.
-                         if( .not. b_contains_a .and. .not. a_contains_b ) proper_overlap_any = .true.
-                      else if( has_1d ) then
-                         touch_any = .true.
-                         outside_all = .false.
-                         if( b_contains_a ) coveredby_any = .true.
-                         if( a_contains_b ) covers_any = .true.
-                      else if( ix1==ix2 .and. iy1==iy2 ) then
-                         point_touch_any = .true.
-                         outside_all = .false.
+    root_idx = input_layer_B%tree%root_index
+    any_ovf = .false.
+    !$omp parallel do schedule(dynamic, 256) private(i,k,tid,dfs_stack,sp,curr_idx,child_idx,c_end,overlap_any, &
+    !$omp   touch_any,inside_any,outside_all,select_it,early_done,abox,ibox, &
+    !$omp   currNode,childNode,contains_any,covers_any,coveredby_any,equal_any, &
+    !$omp   proper_overlap_any,point_touch_any,a_contains_b,b_contains_a,has_1d,ix1,iy1,ix2,iy2) &
+    !$omp reduction(.or.:any_ovf)
+    do i=1,numA
+       tid = omp_get_thread_num()+1
+       abox = input_layer_A%layer_boxes(i)
+       overlap_any = .false.
+       touch_any = .false.
+       inside_any = .false.
+       outside_all = .true.
+       early_done = .false.
+       contains_any=.false.; covers_any=.false.; coveredby_any=.false.; equal_any=.false.
+       proper_overlap_any=.false.; point_touch_any=.false.
+
+       childNode = input_layer_B%tree%tree_nodes(root_idx)
+       if (abox%x1 <= childNode%mbr%x2 .and. abox%x2 >= childNode%mbr%x1 .and. &
+           abox%y1 <= childNode%mbr%y2 .and. abox%y2 >= childNode%mbr%y1) then
+          sp = 1
+          dfs_stack(1) = root_idx
+          do while (sp > 0 .and. .not. early_done)
+             curr_idx = dfs_stack(sp)
+             sp = sp - 1
+             currNode = input_layer_B%tree%tree_nodes(curr_idx)
+             if (currNode%IsLeaf) then
+                c_end = min(currNode%ChildStart + int(currNode%NumChildren, kind=int64) - 1_int64, numB)
+                do k = currNode%ChildStart, c_end
+                   ibox = input_layer_B%layer_boxes(k)
+                   if (abox%x1 > ibox%x2 .or. abox%x2 < ibox%x1 .or. &
+                       abox%y1 > ibox%y2 .or. abox%y2 < ibox%y1) cycle
+                   b_contains_a = (abox%x1 >= ibox%x1 .and. abox%y1 >= ibox%y1 .and. abox%x2 <= ibox%x2 .and. abox%y2 <= ibox%y2)
+                   a_contains_b = (ibox%x1 >= abox%x1 .and. ibox%y1 >= abox%y1 .and. ibox%x2 <= abox%x2 .and. ibox%y2 <= abox%y2)
+                   if( b_contains_a ) inside_any = .true.
+                   if( a_contains_b ) contains_any = .true.
+                   if( abox%x1==ibox%x1 .and. abox%x2==ibox%x2 .and. abox%y1==ibox%y1 .and. abox%y2==ibox%y2 ) equal_any=.true.
+                   ix1=max(abox%x1,ibox%x1); iy1=max(abox%y1,ibox%y1)
+                   ix2=min(abox%x2,ibox%x2); iy2=min(abox%y2,ibox%y2)
+                   has_1d = (ix1 < ix2 .and. iy1 == iy2) .or. (ix1 == ix2 .and. iy1 < iy2)
+                   if( ix1 < ix2 .and. iy1 < iy2 ) then
+                      overlap_any = .true.
+                      outside_all = .false.
+                      if( .not. b_contains_a .and. .not. a_contains_b ) proper_overlap_any = .true.
+                   else if( has_1d ) then
+                      touch_any = .true.
+                      outside_all = .false.
+                   else if( ix1==ix2 .and. iy1==iy2 ) then
+                      point_touch_any = .true.
+                      outside_all = .false.
+                   end if
+                   if( b_contains_a .and. (abox%x1==ibox%x1 .or. abox%x2==ibox%x2 .or. abox%y1==ibox%y1 .or. abox%y2==ibox%y2) ) coveredby_any=.true.
+                   if( a_contains_b .and. (abox%x1==ibox%x1 .or. abox%x2==ibox%x2 .or. abox%y1==ibox%y1 .or. abox%y2==ibox%y2) ) covers_any=.true.
+                   select case(topo_op)
+                   case(K_TOPO_INTERACT, K_TOPO_NOT_INTERACT)
+                      if (overlap_any) then; early_done = .true.; exit; end if
+                   case(K_TOPO_INSIDE, K_TOPO_NOT_INSIDE)
+                      if (inside_any) then; early_done = .true.; exit; end if
+                   case(K_TOPO_OUTSIDE, K_TOPO_NOT_OUTSIDE, K_TOPO_DISJOINT, K_TOPO_NOT_DISJOINT)
+                      if (.not. outside_all) then; early_done = .true.; exit; end if
+                   case(K_TOPO_TOUCH, K_TOPO_NOT_TOUCH, K_TOPO_MEET, K_TOPO_NOT_MEET)
+                      if (overlap_any) then; early_done = .true.; exit; end if
+                   case(K_TOPO_CUT, K_TOPO_NOT_CUT)
+                      if (inside_any) then; early_done = .true.; exit; end if
+                   case(K_TOPO_EQUAL, K_TOPO_NOT_EQUAL)
+                      if (equal_any) then; early_done = .true.; exit; end if
+                   case(K_TOPO_CONTAINS, K_TOPO_NOT_CONTAINS)
+                      if (contains_any) then; early_done = .true.; exit; end if
+                   case(K_TOPO_COVERS, K_TOPO_NOT_COVERS)
+                      if (covers_any) then; early_done = .true.; exit; end if
+                   case(K_TOPO_COVEREDBY, K_TOPO_NOT_COVEREDBY)
+                      if (coveredby_any) then; early_done = .true.; exit; end if
+                   case(K_TOPO_OVERLAPS, K_TOPO_NOT_OVERLAPS)
+                      if (proper_overlap_any) then; early_done = .true.; exit; end if
+                   end select
+                end do
+             else
+                c_end = currNode%ChildStart + int(currNode%NumChildren, kind=int64) - 1_int64
+                do child_idx = currNode%ChildStart, c_end
+                   childNode = input_layer_B%tree%tree_nodes(child_idx)
+                   if (abox%x1 <= childNode%mbr%x2 .and. abox%x2 >= childNode%mbr%x1 .and. &
+                       abox%y1 <= childNode%mbr%y2 .and. abox%y2 >= childNode%mbr%y1) then
+                      if (sp >= K_DFS_STACK) then
+                         any_ovf = .true.; sp = 0; early_done = .true.; exit
                       end if
-                      if( b_contains_a .and. (abox%x1==ibox%x1 .or. abox%x2==ibox%x2 .or. abox%y1==ibox%y1 .or. abox%y2==ibox%y2) ) coveredby_any=.true.
-                      if( a_contains_b .and. (abox%x1==ibox%x1 .or. abox%x2==ibox%x2 .or. abox%y1==ibox%y1 .or. abox%y2==ibox%y2) ) covers_any=.true.
-                      select case(topo_op)
-                      case(K_TOPO_INTERACT, K_TOPO_NOT_INTERACT)
-                         if (overlap_any) then; early_done = .true.; exit; end if
-                      case(K_TOPO_INSIDE, K_TOPO_NOT_INSIDE)
-                         if (inside_any) then; early_done = .true.; exit; end if
-                      case(K_TOPO_OUTSIDE, K_TOPO_NOT_OUTSIDE, K_TOPO_DISJOINT, K_TOPO_NOT_DISJOINT)
-                         if (.not. outside_all) then; early_done = .true.; exit; end if
-                      case(K_TOPO_TOUCH, K_TOPO_NOT_TOUCH, K_TOPO_MEET, K_TOPO_NOT_MEET)
-                         if (overlap_any) then; early_done = .true.; exit; end if
-                      case(K_TOPO_CUT, K_TOPO_NOT_CUT)
-                         if (inside_any) then; early_done = .true.; exit; end if
-                      end select
-                   end do
-                else
-                   c_end = currNode%ChildStart + int(currNode%NumChildren, kind=int64) - 1_int64
-                   do child_idx = currNode%ChildStart, c_end
-                      childNode = input_layer_B%tree%tree_nodes(child_idx)
-                      if (abox%x1 <= childNode%mbr%x2 .and. abox%x2 >= childNode%mbr%x1 .and. &
-                          abox%y1 <= childNode%mbr%y2 .and. abox%y2 >= childNode%mbr%y1) then
-                         if (sp >= K_DFS_STACK) call RTreeDfsOverflow('CalculateTopologicalSelect')
-                         sp = sp + 1
-                         dfs_stack(sp) = child_idx
-                      end if
-                   end do
-                end if
-             end do
-          end if
-          select case(topo_op)
-          case(K_TOPO_INTERACT);      select_it = overlap_any
-          case(K_TOPO_NOT_INTERACT);  select_it = .not. overlap_any
-          case(K_TOPO_INSIDE);        select_it = inside_any
-          case(K_TOPO_NOT_INSIDE);    select_it = .not. inside_any
-          case(K_TOPO_OUTSIDE);       select_it = outside_all
-          case(K_TOPO_NOT_OUTSIDE);   select_it = .not. outside_all
-          case(K_TOPO_TOUCH);         select_it = touch_any .and. .not. overlap_any
-          case(K_TOPO_NOT_TOUCH);     select_it = .not. (touch_any .and. .not. overlap_any)
-          case(K_TOPO_CUT);           select_it = overlap_any .and. .not. inside_any
-          case(K_TOPO_NOT_CUT);       select_it = .not. (overlap_any .and. .not. inside_any)
-          case(K_TOPO_DISJOINT);      select_it = outside_all
-          case(K_TOPO_NOT_DISJOINT);  select_it = .not. outside_all
-          case(K_TOPO_MEET);          select_it = (touch_any .or. point_touch_any) .and. .not. overlap_any
-          case(K_TOPO_NOT_MEET);      select_it = .not. ((touch_any .or. point_touch_any) .and. .not. overlap_any)
-          case(K_TOPO_EQUAL);         select_it = equal_any
-          case(K_TOPO_NOT_EQUAL);     select_it = .not. equal_any
-          case(K_TOPO_CONTAINS);      select_it = contains_any
-          case(K_TOPO_NOT_CONTAINS);  select_it = .not. contains_any
-          case(K_TOPO_COVERS);        select_it = covers_any
-          case(K_TOPO_NOT_COVERS);    select_it = .not. covers_any
-          case(K_TOPO_COVEREDBY);     select_it = coveredby_any
-          case(K_TOPO_NOT_COVEREDBY); select_it = .not. coveredby_any
-          case(K_TOPO_OVERLAPS);      select_it = proper_overlap_any
-          case(K_TOPO_NOT_OVERLAPS);  select_it = .not. proper_overlap_any
-          case default;               select_it = .false.
-          end select
-          if( select_it ) call push_box( abox, buffers(tid) )
-       end do
-    end if
+                      sp = sp + 1
+                      dfs_stack(sp) = child_idx
+                   end if
+                end do
+             end if
+          end do
+       end if
+       select case(topo_op)
+       case(K_TOPO_INTERACT);      select_it = overlap_any
+       case(K_TOPO_NOT_INTERACT);  select_it = .not. overlap_any
+       case(K_TOPO_INSIDE);        select_it = inside_any
+       case(K_TOPO_NOT_INSIDE);    select_it = .not. inside_any
+       case(K_TOPO_OUTSIDE);       select_it = outside_all
+       case(K_TOPO_NOT_OUTSIDE);   select_it = .not. outside_all
+       case(K_TOPO_TOUCH);         select_it = touch_any .and. .not. overlap_any
+       case(K_TOPO_NOT_TOUCH);     select_it = .not. (touch_any .and. .not. overlap_any)
+       case(K_TOPO_CUT);           select_it = overlap_any .and. .not. inside_any
+       case(K_TOPO_NOT_CUT);       select_it = .not. (overlap_any .and. .not. inside_any)
+       case(K_TOPO_DISJOINT);      select_it = outside_all
+       case(K_TOPO_NOT_DISJOINT);  select_it = .not. outside_all
+       case(K_TOPO_MEET);          select_it = (touch_any .or. point_touch_any) .and. .not. overlap_any
+       case(K_TOPO_NOT_MEET);      select_it = .not. ((touch_any .or. point_touch_any) .and. .not. overlap_any)
+       case(K_TOPO_EQUAL);         select_it = equal_any
+       case(K_TOPO_NOT_EQUAL);     select_it = .not. equal_any
+       case(K_TOPO_CONTAINS);      select_it = contains_any
+       case(K_TOPO_NOT_CONTAINS);  select_it = .not. contains_any
+       case(K_TOPO_COVERS);        select_it = covers_any
+       case(K_TOPO_NOT_COVERS);    select_it = .not. covers_any
+       case(K_TOPO_COVEREDBY);     select_it = coveredby_any
+       case(K_TOPO_NOT_COVEREDBY); select_it = .not. coveredby_any
+       case(K_TOPO_OVERLAPS);      select_it = proper_overlap_any
+       case(K_TOPO_NOT_OVERLAPS);  select_it = .not. proper_overlap_any
+       case default;               select_it = .false.
+       end select
+       if( select_it ) call push_box( abox, buffers(tid) )
+    end do
+    !$omp end parallel do
+    if( any_ovf ) call RTreeDfsOverflow('CalculateTopologicalSelect')
 
     output_layer%n_used = sum([ (buffers(i)%n_used, i=1,nthreads) ])
     if( output_layer%n_used == 0 ) then
@@ -441,11 +448,10 @@ contains
     call EnsureLayerRTree( input_layer_B )
     numA = input_layer_A%n_used
     numB = input_layer_B%n_used
-    call LayerDeviceRelease( output_layer )   !> output arrays are replaced below
-    if( allocated( output_layer%layer_boxes ) ) deallocate( output_layer%layer_boxes )
-    if( allocated( output_layer%tree%tree_nodes ) ) deallocate( output_layer%tree%tree_nodes )
-    if( allocated( output_layer%pnumtable%arr ) ) deallocate( output_layer%pnumtable%arr )
-    output_layer%tree%root_index = 0
+    call ClearLayer( output_layer )
+    if( numA == 0 ) then
+       call LayerMark( output_layer, LAYER_STATE_HEAL ); return
+    end if
 
     nthreads = max(1, omp_get_max_threads())
     allocate(buffers(nthreads))
@@ -454,10 +460,6 @@ contains
        buffers(i)%n_alloc = K_INIT_BOX_COUNT
        buffers(i)%n_used = 0
     end do
-
-    if( numA == 0 ) then
-       call ClearLayer( output_layer ); output_layer%layerState = ior(output_layer%layerState,LAYER_STATE_HEAL); return
-    end if
 
     if( numB > 0 .and. allocated(input_layer_B%tree%tree_nodes) ) then
        block
@@ -528,7 +530,7 @@ contains
                      output_layer%n_used = kept_edges
                      output_layer%n_alloc = kept_edges
                      output_layer%device_resident = .false.
-                     output_layer%layerState = LAYER_STATE_HEAL
+                     output_layer%layerState = LAYER_STATE_NONE
                   end if
                   deallocate(tcnt, toff, emask)
                   do tid = 1, nthreads; call ClearLayer(buffers(tid)); end do
@@ -560,7 +562,7 @@ contains
     else
        root_idx = input_layer_B%tree%root_index
        overflow = 0_int32
-       !$omp parallel do private(i,e,tid,abox,ebox,ex1,ey1,ex2,ey2,select_it, &
+       !$omp parallel do schedule(dynamic, 256) private(i,e,tid,abox,ebox,ex1,ey1,ex2,ey2,select_it, &
        !$omp   purely_inside,purely_outside,coinc_in,coinc_out)
        do i=1,numA
           tid = omp_get_thread_num()+1
@@ -598,7 +600,7 @@ contains
        end do
        output_layer%n_alloc = output_layer%n_used
        output_layer%device_resident = .false.
-       output_layer%layerState = LAYER_STATE_HEAL
+       output_layer%layerState = LAYER_STATE_NONE
     end if
   end subroutine CalculateTopologicalEdgeSelect
 
@@ -618,16 +620,41 @@ contains
     integer(kind=K_COORDINATE_KIND), intent(in) :: ex1,ey1,ex2,ey2
     integer, intent(in) :: edir
     type(Box), intent(out) :: ebox
+    integer(kind=K_COORDINATE_KIND), parameter :: K_MAXC = huge(0_K_COORDINATE_KIND)
+    integer(kind=int64) :: x1, x2, y1, y2
     ! Dummies kept for interface compatibility (silences ifx remark #7712)
     associate(unused_ => edir); end associate
     ! Represent edge as 1-unit-thick box, shrunk by 1 at both ends to avoid corner overlap.
-    if( ey1==ey2 ) then ! horizontal
-       ebox%x1=ex1+1; ebox%x2=ex2-1; ebox%y1=ey1; ebox%y2=ey1+1
-       if( ebox%x2 <= ebox%x1 ) then; ebox%x1=ex1; ebox%x2=ex2; if(ebox%x2<=ebox%x1) ebox%x2=ebox%x1+1; end if
+    ! Arithmetic in int64 + boundary clamp avoids int32 wrap-around at huge(0_int32).
+    if( ey1 == ey2 ) then ! horizontal
+       x1 = int(ex1, int64) + 1_int64; x2 = int(ex2, int64) - 1_int64
+       if( x2 <= x1 ) then
+          x1 = int(ex1, int64); x2 = int(ex2, int64)
+          if( x2 <= x1 ) then
+             if( x1 < int(K_MAXC, int64) ) then; x2 = x1 + 1_int64; else; x1 = x2 - 1_int64; end if
+          end if
+       end if
+       if( ey1 < K_MAXC ) then
+          y1 = int(ey1, int64); y2 = y1 + 1_int64
+       else
+          y2 = int(ey1, int64); y1 = y2 - 1_int64
+       end if
     else ! vertical
-       ebox%x1=ex1; ebox%x2=ex1+1; ebox%y1=ey1+1; ebox%y2=ey2-1
-       if( ebox%y2 <= ebox%y1 ) then; ebox%y1=ey1; ebox%y2=ey2; if(ebox%y2<=ebox%y1) ebox%y2=ebox%y1+1; end if
+       y1 = int(ey1, int64) + 1_int64; y2 = int(ey2, int64) - 1_int64
+       if( y2 <= y1 ) then
+          y1 = int(ey1, int64); y2 = int(ey2, int64)
+          if( y2 <= y1 ) then
+             if( y1 < int(K_MAXC, int64) ) then; y2 = y1 + 1_int64; else; y1 = y2 - 1_int64; end if
+          end if
+       end if
+       if( ex1 < K_MAXC ) then
+          x1 = int(ex1, int64); x2 = x1 + 1_int64
+       else
+          x2 = int(ex1, int64); x1 = x2 - 1_int64
+       end if
     end if
+    ebox%x1 = int(x1, K_COORDINATE_KIND); ebox%x2 = int(x2, K_COORDINATE_KIND)
+    ebox%y1 = int(y1, K_COORDINATE_KIND); ebox%y2 = int(y2, K_COORDINATE_KIND)
   end subroutine edge_to_box
 
   pure subroutine edge_select_decide(topo_op,purely_inside,purely_outside,coinc_in,coinc_out,select_it)

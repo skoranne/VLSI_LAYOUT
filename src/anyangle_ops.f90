@@ -22,6 +22,7 @@ module AnyAngleOpsModule
   use, intrinsic :: iso_c_binding
   use omp_lib
   use DesignModule
+  use GeometryModule, only: reset_to_infinity
   use hash_mod, only: hash_create, hash_put
   use LayerMeasureModule, only: LayerMeasures
   use WideIntModule
@@ -400,7 +401,7 @@ contains
     allocate(d%layers(MAX_LAYERS), d%layerNames(MAX_LAYERS))
     d%layerNames = ''
     call hash_create(d%ht, MAX_LAYERS * 4)
-    call d%DESIGN_EXTENT%reset_to_infinity()
+    call reset_to_infinity(d%DESIGN_EXTENT)
     h = ldb_dxf_load(cpath, tol, dbu, unit, cmap, err, int(size(err), c_size_t))
     if (.not. c_associated(h)) then
        write(*, '(A,A)') 'ERROR: ', trim(c_to_f(err))

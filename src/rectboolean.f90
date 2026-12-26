@@ -54,10 +54,13 @@
 ! physical locations where $A$ and $B$ genuinely collide.
 
 module RectBooleanModule
+  use, intrinsic :: iso_fortran_env, only: int32, int64
   use omp_lib
   implicit none
+  private
 
-  integer, parameter :: K_COORDINATE_KIND = 8
+  integer, parameter :: K_COORDINATE_KIND = int64
+  public :: K_COORDINATE_KIND, Box, RTreeNode, Vector_Box, fracture_rectangle
 
   ! ---------------------------------------------------------
   ! Data Structures
@@ -68,17 +71,17 @@ module RectBooleanModule
 
   type :: RTreeNode
      type(Box) :: mbr
-     integer(kind=4) :: num_children
-     integer(kind=8) :: child_start = -1
-     integer(kind=8), allocatable :: child_indices(:)
+     integer(kind=int32) :: num_children
+     integer(kind=int64) :: child_start = -1_int64
+     integer(kind=int64), allocatable :: child_indices(:)
      ! Added to differentiate between routing nodes and data leaves
-     logical :: is_leaf = .false. 
+     logical :: is_leaf = .false.
   end type RTreeNode
 
   ! Dynamic Array for Box Fragments
   type :: Vector_Box
-     integer :: count = 0
-     integer :: capacity = 0
+     integer(kind=int64) :: count = 0_int64
+     integer(kind=int64) :: capacity = 0_int64
      type(Box), allocatable :: elements(:)
    contains
      procedure :: push => vector_box_push
@@ -95,7 +98,7 @@ contains
     type(Box), allocatable :: temp(:)
 
     if (this%count == this%capacity) then
-       this%capacity = max(16, this%capacity * 2)
+       this%capacity = max(16_int64, this%capacity * 2_int64)
        allocate(temp(this%capacity))
        if (allocated(this%elements)) then
           temp(1:this%count) = this%elements(1:this%count)
@@ -103,22 +106,22 @@ contains
        end if
        call move_alloc(temp, this%elements)
     end if
-    this%count = this%count + 1
+    this%count = this%count + 1_int64
     this%elements(this%count) = r
   end subroutine vector_box_push
 
   subroutine vector_box_append(this, other)
     class(Vector_Box), intent(inout) :: this
     class(Vector_Box), intent(in) :: other
-    integer :: i
-    do i = 1, other%count
+    integer(kind=int64) :: i
+    do i = 1_int64, other%count
        call this%push(other%elements(i))
     end do
   end subroutine vector_box_append
 
   subroutine vector_box_clear(this)
     class(Vector_Box), intent(inout) :: this
-    this%count = 0
+    this%count = 0_int64
   end subroutine vector_box_clear
 
   ! ---------------------------------------------------------
@@ -131,12 +134,12 @@ contains
     type(Vector_Box), intent(inout) :: out_fragments
 
     type(Vector_Box) :: current_frags, next_frags
-    integer :: i, j
+    integer(kind=int64) :: i, j
     type(Box) :: f, b, ix
 
     call current_frags%push(target_rect)
 
-    do i = 1, overlaps%count
+    do i = 1_int64, overlaps%count
        b = overlaps%elements(i)
 
        ! Optimization: If target is fully consumed, abort early
@@ -183,16 +186,18 @@ contains
 end module RectBooleanModule
 
 module rtree_parallel_mod
+  use, intrinsic :: iso_fortran_env, only: int64
   use RectBooleanModule   ! was rtree_boolean_mod (the module was renamed)
   use omp_lib
   implicit none
+  private
+  public :: execute_a_not_b
 
   ! Define the expected signature of the user's SearchTree function
   interface
      function SearchTree(root_b_ptr, qbox) result(overlaps)
-       import :: Box, Vector_Box
-       ! Assuming root_b is passed via whatever structure your codebase uses
-       integer(8), intent(in) :: root_b_ptr 
+       import :: Box, Vector_Box, int64
+       integer(kind=int64), intent(in) :: root_b_ptr
        type(Box), intent(in) :: qbox
        type(Vector_Box) :: overlaps
      end function SearchTree
@@ -204,7 +209,7 @@ contains
   subroutine execute_a_not_b(tree_a, root_a_idx, root_b_ptr, final_output)
     type(RTreeNode), intent(in) :: tree_a(:)
     integer, intent(in) :: root_a_idx
-    integer(8), intent(in) :: root_b_ptr
+    integer(kind=int64), intent(in) :: root_b_ptr
     type(Vector_Box), intent(inout) :: final_output
 
     !$omp parallel
@@ -218,7 +223,7 @@ contains
   recursive subroutine a_not_b_recursive(tree_a, node_idx, root_b_ptr, global_out)
     type(RTreeNode), intent(in) :: tree_a(:)
     integer, intent(in) :: node_idx
-    integer(8), intent(in) :: root_b_ptr
+    integer(kind=int64), intent(in) :: root_b_ptr
     type(Vector_Box), intent(inout) :: global_out
 
     type(Vector_Box) :: local_out, overlaps, fragments

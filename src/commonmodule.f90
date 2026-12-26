@@ -7,7 +7,7 @@ module CommonModule
   private
   integer(kind=int64), parameter :: K_LEAF_CAPACITY = 16 !> 32 is better than 64
   integer,  parameter            :: K_COORDINATE_KIND = int32
-  real(kind=real64), parameter   :: K_SQUARE_DOMINATION_THRESHOLD = 0.8
+  real(kind=real64), parameter   :: K_SQUARE_DOMINATION_THRESHOLD = 0.8_real64
   real(kind=real64), parameter   :: K_SMALL_EPSILON = 1.0e-12_real64
   integer(kind=int64), parameter :: K_BOOST_CONTROL_XOR = 0, K_BOOST_CONTROL_OR = 1, &
        K_BOOST_CONTROL_AND = 2, K_BOOST_CONTROL_NOT = 3,&
@@ -48,7 +48,7 @@ module CommonModule
      integer                         :: temporary_layers = K_TEMPORARY_LAYER_MEMORY
      integer                         :: compression_method = 1
      integer                         :: codec_version = 1
-     logical                         :: profiling_enabled = .true.
+     logical                         :: profiling_enabled = .false.
   end type RuntimeConfig
 
   public:: InitPrecision, GetPrecision, K_COORDINATE_KIND, K_LEAF_CAPACITY, K_SQUARE_DOMINATION_THRESHOLD, XYTracker,&

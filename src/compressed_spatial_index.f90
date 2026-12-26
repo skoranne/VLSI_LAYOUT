@@ -8,7 +8,7 @@ module CompressedSpatialIndexModule
   use, intrinsic :: iso_fortran_env, only: int8, int16, int32, int64, real64
   use, intrinsic :: iso_c_binding,   only: c_int, c_int8_t, c_size_t, c_loc
   use CommonModule,            only: K_COORDINATE_KIND
-  use GeometryModule,          only: Box, mbr_of_array, omt_pack
+  use GeometryModule,          only: Box, mbr_of_array, omt_pack, reset_to_infinity
   use BoxCodecModule,          only: BoxCodec, CompressBoxesUsingCodec, DecompressBoxesUsingCodec
   use SnappyCompressionModule, only: zstd_compress_bound, zstd_compress, zstd_decompress, zstd_is_error
   use CompactLayerModule,      only: CompactLayer, CompactDecodeBlocks, CompactMove, CompactPack, &
@@ -398,7 +398,7 @@ contains
     this%n_chunks   = 0_int64
     this%span_x     = 1_int64
     this%span_y     = 1_int64
-    call this%layer_mbr%reset_to_infinity()
+    call reset_to_infinity(this%layer_mbr)
   end subroutine csi_destroy
 
   pure logical function csi_is_empty(this)
