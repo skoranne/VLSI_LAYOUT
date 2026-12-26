@@ -52,8 +52,8 @@ There is no single test runner. Choose by the area you touched:
 - **Engine (digest-based, GPU/CPU agreement, A/B):**
   `python3 regress/regress.py run --tier quick --modes cpu --bin-dir . --out OUT [--only NAME]`, then
   `regress.py compare BASE/results.json NEW/results.json`. Exit status = number of failures. Tiers are
-  `quick|full|large`. Known failures on HEAD: `ovlp_sq_gds`, `hier_ovlp`, `hier_fft16` ("Design EXTENT is
-  not valid").
+  `quick|full|large`. `KNOWN_FAILURES` in `regress.py` lists the cases
+  that fail on HEAD (none now).
 - **Single CTR:** `./MAGPARSER.exe <ctr> 64`. Self-checking CTRs use `ASSERT_ZERO` / `var abort_on_xor`.
   `abort_on_assert_zero` is a level, not a bool: 2 aborts, 1 only prints.
 - **Unit executables:** `make -f Makefile.ifx check-unit` builds and runs the self-checking set (`check.mk`;

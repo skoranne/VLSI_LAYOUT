@@ -1,0 +1,25 @@
+# A small SoC placed from standard cells, loaded with its hierarchy and flat: the same shapes
+program hier_soc
+systeminfo
+var temp_folder RUN_HIER_SOC/
+var temporary_layers 2
+var abort_on_assert_zero 2
+decl hierdesign d1 = defcheck/data/tiny_soc.oas
+decl design d2 = defcheck/data/tiny_soc.oas
+decl memory m = nothing
+info
+exec hierinfo d1
+exec hierextent d1
+exec run m:hL67_D20 = d1:L67_D20 + d1:L67_D20
+exec run m:xL67_D20 = m:hL67_D20 ^ d2:L67_D20
+exec run m:zL67_D20 = m:xL67_D20 ASSERT_ZERO nothing
+exec run m:hL68_D20 = d1:L68_D20 + d1:L68_D20
+exec run m:xL68_D20 = m:hL68_D20 ^ d2:L68_D20
+exec run m:zL68_D20 = m:xL68_D20 ASSERT_ZERO nothing
+exec run m:hL66_D44 = d1:L66_D44 + d1:L66_D44
+exec run m:xL66_D44 = m:hL66_D44 ^ d2:L66_D44
+exec run m:zL66_D44 = m:xL66_D44 ASSERT_ZERO nothing
+exec run m:hL70_D20 = d1:L70_D20 + d1:L70_D20
+exec run m:xL70_D20 = m:hL70_D20 ^ d2:L70_D20
+exec run m:zL70_D20 = m:xL70_D20 ASSERT_ZERO nothing
+end

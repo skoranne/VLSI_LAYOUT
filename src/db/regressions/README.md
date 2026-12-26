@@ -14,6 +14,7 @@ bash src/db/regressions/xor_regression.sh --quick
 Run with a fully built MAGPARSER (e.g. `make -C src -f Makefile.ifx` or `Makefile.nvf` on target host):
 - `SDT_oasis.ctr`: equivalent flow to `src/SDT.ctr` but loads `/scratch1/.../SMALL_SDT/SDT_16.oas` via OASIS frontend (layers `65:20 diff, 66:20 poly, 67:20 li1, 68:20 met1`) and runs the same boolean/size/XOR/ASSERT_ZERO checks.
 - `MW4x4_HIER_oasis.ctr`: OASIS direct-frontend regression on `/scratch1/.../MW4x4_HIER.oas` with boolean/size/XOR/ASSERT_ZERO checks.
+- `hier_ovlp.ctr`, `hier_soc.ctr`: a design loaded with its hierarchy and flat holds the same shapes.
 - `ovlp_sq_gds.ctr`: GDSII direct-frontend sanity/XOR regression using `src/ovlp_sq.gds`.
 - `ctr_oasis_gds.ctr`: minimal sample showing `decl design ... = file.gds|file.oas` and layer refs.
 
