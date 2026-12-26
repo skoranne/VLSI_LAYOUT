@@ -468,15 +468,22 @@ contains
   !  Layer storage
   !------------------------------------------------------------------
   !> Make room for at least min_capacity boxes, keeping the live ones.
-  subroutine LayerReserve(this, min_capacity)
+  !> done: false when there is no memory for it (without it: an error stop)
+  subroutine LayerReserve(this, min_capacity, done)
     type(Layer), intent(inout)      :: this
+    logical, intent(out), optional  :: done
     integer(kind=int64), intent(in) :: min_capacity
     type(Box), allocatable :: grown(:)
     integer(kind=int64)    :: i
     integer                :: alloc_status
+    if( present(done) ) done = .true.
     if( allocated( this%layer_boxes ) .and. min_capacity <= this%n_alloc ) return
     allocate( grown( min_capacity ), stat=alloc_status )
-    if( alloc_status /= 0 ) error stop "Memory allocation failed"
+    if( alloc_status /= 0 ) then
+       if( .not. present(done) ) error stop "Memory allocation failed"
+       done = .false.
+       return
+    end if
     ! Explicit loop: no array temporary on the stack for huge layers
     !$omp parallel do simd schedule(static) if(this%n_used >= 1048576)
     do i = 1, this%n_used

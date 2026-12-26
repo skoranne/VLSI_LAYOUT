@@ -588,6 +588,65 @@ struct Parser {
         read_xy(s, info, m.geom_x, m.geom_y);
         const Repetition& rep = read_rep(s, info);
         emit(s, rep, 2, m.geom_x, m.geom_y, s.add(m.geom_x, m.geom_w), s.add(m.geom_y, m.geom_h));
+        if (part && (state_only || runs_to) && !top_hook) like_the_last(s);
+    }
+
+    // The RECTANGLEs that follow and have nothing but a position: all else as in the one before.
+    // Fill and vias come as millions of these records, 2 to 8 bytes each.  Does what rectangle()
+    // does for them, and leaves to it any record that is different, near the end of the block,
+    // far out, or over the shape budget.
+    void like_the_last(Reader& s) {
+#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+        constexpr uint32_t all = D_REL | D_GX | D_GY | D_LAYER | D_DT | D_GW | D_GH;
+        constexpr int64_t far = (int64_t)1 << 60;
+        if (state_only ? !((def & D_REL) || rel_used) : (track && (def & all) != all)) return;
+        const int64_t w = m.geom_w, h = m.geom_h; Run* run = nullptr;
+        int64_t lo = -far, hx = far, hy = far; uint64_t most = UINT64_MAX;
+        if (!state_only) {
+            if (w <= 0 || h <= 0 || w > INT32_MAX || h > INT32_MAX || !layer_wanted((int)m.layer, (int)m.datatype)) return;
+            run = &run_of((int)m.layer, (int)m.datatype); lo = -INT32_MAX; hx = INT32_MAX - w; hy = INT32_MAX - h; most = shape_budget - shapes;
+        }
+        // an unsigned integer of up to 8 bytes; 0 bytes: longer
+        auto number = [](const uint8_t* q, uint64_t& v) -> size_t {
+            uint64_t b; std::memcpy(&b, q, 8);
+            const uint64_t end = ~b & 0x8080808080808080ull; if (!end) return 0;
+            b &= (end ^ (end - 1)) & 0x7f7f7f7f7f7f7f7full;            // the bytes up to the first without a high bit
+            b = (b & 0x007f007f007f007full) | ((b & 0x7f007f007f007f00ull) >> 1);
+            b = (b & 0x00003fff00003fffull) | ((b & 0x3fff00003fff0000ull) >> 2);
+            v = (b & 0x000000000fffffffull) | ((b & 0x0fffffff00000000ull) >> 4);
+            return (size_t)__builtin_ctzll(end) / 8 + 1;
+        };
+        const uint8_t* q = s.p + s.off; const uint8_t* const last = s.n >= 18 ? s.p + s.n - 18 : s.p;    // two octets and two numbers
+        const bool rel = m.relative, keep = run && !run->drop;
+        int64_t x = m.geom_x, y = m.geom_y; uint64_t n = 0; unsigned met = 0;
+        int32_t buf[4 * 512]; size_t nb = 0;
+        auto flush = [&] {
+            auto& v = run->xyxy; if (v.capacity() - v.size() < nb) v.reserve(std::max<size_t>(v.size() + nb, 2 * v.capacity()));
+            v.insert(v.end(), buf, buf + nb); nb = 0;
+        };
+        while (q < last && q[0] == 20 && !(q[1] & ~0x18u) && n < most) {
+            const uint8_t* e = q + 2; int64_t nx = x, ny = y; uint64_t u = 0; size_t k;
+            auto moved = [&](int64_t v) { const int64_t d = (int64_t)(u >> 1), t = (u & 1) ? -d : d; return rel ? v + t : t; };
+            if (q[1] & 0x10) { if (!(k = number(e, u))) break; e += k; nx = moved(x); }
+            if (q[1] & 0x08) { if (!(k = number(e, u))) break; e += k; ny = moved(y); }
+            if (nx < lo || ny < lo || nx > hx || ny > hy) break;
+            x = nx; y = ny; met |= q[1]; q = e; ++n;
+            if (keep) {
+                buf[nb] = (int32_t)x; buf[nb + 1] = (int32_t)y; buf[nb + 2] = (int32_t)(x + w); buf[nb + 3] = (int32_t)(y + h);
+                if ((nb += 4) == sizeof buf / sizeof *buf) flush();
+            }
+        }
+        if (!n) return;
+        if (nb) flush();
+        s.off = (size_t)(q - s.p); m.geom_x = x; m.geom_y = y; shapes += n;
+        if (!state_only) { streamed += n; return; }
+        for (const uint32_t b : { (uint32_t)D_GX, (uint32_t)D_GY }) {                     // as coord()
+            if (!(met & (b == D_GX ? 0x10u : 0x08u))) continue;
+            if (rel && !(def & b)) delta |= b; else { delta &= ~b; set(b); }
+        }
+#else
+        (void)s;
+#endif
     }
 
     void polygon(Reader& s) {

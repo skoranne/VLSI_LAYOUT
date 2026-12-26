@@ -247,6 +247,8 @@ contains
     type(Layer), pointer :: L
     integer :: layer_idx
     integer(int64) :: i, i0, m, n0
+    logical :: roomy
+    integer(int64), parameter :: K_ROOMY_BOXES = 4194304_int64
     integer(K_COORDINATE_KIND) :: ex1, ey1, ex2, ey2
 
     drop = 0_c_int
@@ -267,9 +269,18 @@ contains
        !> up to the end of a part; a layer that could not be packed has more than one part open
        if (ctx%part_boxes > L%n_used) m = min(m, ctx%part_boxes - L%n_used)
        n0 = L%n_used
-       !> 1.5x growth reduces peak memory vs 2x while keeping amortized copies low
        if (.not. allocated(L%layer_boxes)) L%n_alloc = 0_int64
-       if (n0 + m > L%n_alloc) call LayerReserve(L, max(n0 + m, L%n_alloc + L%n_alloc / 2_int64, 1024_int64))
+       if (n0 + m > L%n_alloc) then
+          !> A layer that is packed when it is complete: room for 8 times as much.  What is not
+          !> written takes no memory, and the boxes are copied once or twice, not a dozen times.
+          roomy = .false.
+          if (ctx%compact .and. ctx%part_boxes <= 0_int64 .and. n0 + m >= K_ROOMY_BOXES) &
+               call LayerReserve(L, 8_int64 * (n0 + m), roomy)
+          !> 1.5x growth reduces peak memory vs 2x while keeping amortized copies low
+          if (.not. roomy) call LayerReserve(L, max(n0 + m, L%n_alloc + L%n_alloc / 2_int64, 1024_int64))
+       end if
+       !$omp parallel do simd schedule(static) if(m >= 65536_int64) &
+       !$omp& reduction(min:ex1,ey1) reduction(max:ex2,ey2)
        do i = 1_int64, m
           L%layer_boxes(n0 + i)%x1 = b(1, i0 + i)
           L%layer_boxes(n0 + i)%y1 = b(2, i0 + i)
@@ -644,7 +655,7 @@ contains
     type(Design), intent(inout) :: d
     integer, intent(in)         :: n_layers
     integer :: i
-    integer(int64) :: n
+    integer(int64) :: n, k
     type(Box), allocatable :: tmp(:)
 
     if (.not. allocated(d%layers)) return
@@ -657,7 +668,10 @@ contains
                L%n_alloc = 0_int64
             else if (L%n_alloc /= n) then
                allocate(tmp(n))
-               tmp(1:n) = L%layer_boxes(1:n)
+               !$omp parallel do simd schedule(static) if(n >= 1048576_int64)
+               do k = 1_int64, n
+                  tmp(k) = L%layer_boxes(k)
+               end do
                call move_alloc(from=tmp, to=L%layer_boxes)
                L%n_alloc = n
             end if
@@ -1041,7 +1055,6 @@ contains
           call LayerFinishParts(load_design%layers(i))
        end do
     end if
-    call trim_design_layers(load_design, ctx%num_unique_layers)
     if (ctx%compact .and. ctx%part_boxes > 0_int64) then
        continue                                              ! finished above
     else if (ctx%compact .and. ctx%interleaved) then
@@ -1051,6 +1064,7 @@ contains
     else if (ctx%compact .and. ctx%last_layer_idx > 0) then
        call LayerCompact(load_design%layers(ctx%last_layer_idx))
     end if
+    call trim_design_layers(load_design, ctx%num_unique_layers)     ! what was not packed
     write(*,'(A,I0,A,A)') 'INFO: Loaded ', ctx%num_unique_layers, ' unique layers from ', trim(load_design%fileName)
     if (ctx%n_filtered_layers > 0) write(*,'(A,I0,A)') 'INFO: DAG demand-load skipped ', ctx%n_filtered_layers, &
          ' unused OASIS/GDS layer(s)'
