@@ -161,7 +161,7 @@ rpc_socket.o: rpc_socket.c
 snappy_api.o: snappy_api.cpp
 	$(CXX) -O3 -Wall $(CPPFLAGS_EXTRA) -c snappy_api.cpp -o $@
 
-boost_polygon_api.o: boost_polygon_api.cpp
+boost_polygon_api.o: boost_polygon_api.cpp box_merge.hpp
 	$(CXX) -O3 -funroll-loops -I$(BOOST_DIR) $(CPPFLAGS_EXTRA) -c boost_polygon_api.cpp -o $@
 
 # CPU stubs for CUDA sources (same approach as Makefile.ifx)

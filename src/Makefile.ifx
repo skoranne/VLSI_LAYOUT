@@ -171,6 +171,8 @@ test_compact_roundtrip.exe: test_compact_roundtrip.o $(LIBRARY)
 	$(FORTRAN_COMPILER) $(FCFLAGS) $^ -o $@ $(LDFLAGS) $(LDLIBS)
 test_compact_gpu.exe: test_compact_gpu.o $(LIBRARY)
 	$(FORTRAN_COMPILER) $(FCFLAGS) $^ -o $@ $(LDFLAGS) $(LDLIBS)
+test_box_merge.exe: test_box_merge.cpp box_merge.hpp
+	g++ -O2 -std=c++14 -I$(BOOST_DIR) test_box_merge.cpp -o $@
 test_spill_format.exe: test_spill_format.o $(LIBRARY)
 	$(FORTRAN_COMPILER) $(FCFLAGS) $^ -o $@ $(LDFLAGS) $(LDLIBS)
 test_clw_fuzz.exe: test_clw_fuzz.o $(LIBRARY)
@@ -191,7 +193,7 @@ systeminfo_macos.o: systeminfo_macos.c
 		       $(CC) -O3 -Wall -c systeminfo_macos.c -o $@
 snappy_api.o:	       snappy_api.cpp
 		       g++ -O3 -Wall $(CPPFLAGS_EXTRA) -c snappy_api.cpp 
-boost_polygon_api.o:   boost_polygon_api.cpp
+boost_polygon_api.o:   boost_polygon_api.cpp box_merge.hpp
 		       g++ -O3 -funroll-loops -I$(BOOST_DIR) $(CPPFLAGS_EXTRA) boost_polygon_api.cpp -c
 event_sorter.o:	       event_sorter.cu
 		       g++ -x c++ -O3 -c event_sorter.cu
@@ -323,7 +325,7 @@ test_replmemo.exe: test_replmemo.o repl_trap.o trap_dedup.o $(LIBRARY) db/liblay
 	$(FORTRAN_COMPILER) $(FCFLAGS) test_replmemo.o repl_trap.o trap_dedup.o $(LIBRARY) -o $@ $(LDFLAGS) $(LDLIBS)
 
 # December 2026 review regressions (src/regress/review, docs/review)
-REVIEW_UNIT = test_compact_roundtrip.exe test_compact_gpu.exe test_spill_format.exe test_clw_fuzz.exe test_box_predicates.exe test_w3_units.exe test_trapmorph.exe test_trappred.exe test_trapscan.exe test_traptopo.exe test_replmemo.exe test_crowded.exe test_edge_select.exe
+REVIEW_UNIT = test_compact_roundtrip.exe test_compact_gpu.exe test_box_merge.exe test_spill_format.exe test_clw_fuzz.exe test_box_predicates.exe test_w3_units.exe test_trapmorph.exe test_trappred.exe test_trapscan.exe test_traptopo.exe test_replmemo.exe test_crowded.exe test_edge_select.exe
 CHECK_UNIT_EXTRA ?= $(REVIEW_UNIT)
 # test_qsortgpu.f90 uses CUDA Fortran, which ifx does not accept (test_qsortgpu2 covers the sort)
 CHECK_UNIT_SKIP ?= test_qsortgpu.exe

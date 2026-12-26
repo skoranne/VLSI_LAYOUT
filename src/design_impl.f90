@@ -124,10 +124,11 @@ contains
    !  candidates from input_layer which are interacting with input_box
    !=================================================================
 
-   module subroutine FilterLayer( input_layer, input_box, output_layer )
+   module subroutine FilterLayer( input_layer, input_box, output_layer, boxes_only )
       type(Layer), intent(in)    :: input_layer
       type(Layer), intent(inout) :: output_layer
       type(Box),   intent(in)    :: input_box
+      logical, intent(in), optional :: boxes_only      !> no order, tree or polygon numbers needed
       type(Box)                  :: tempBox, boxK
       integer(kind=int64), parameter :: K_INIT_BOX_COUNT = 1024
       integer(kind=int64) :: dfs_stack(K_RTREE_DFS_STACK)
@@ -179,6 +180,12 @@ contains
       if( output_layer%n_used == 0 ) then
          call ClearLayer( output_layer )
          return
+      end if
+      if( present( boxes_only ) ) then
+         if( boxes_only ) then
+            output_layer%layerState = LAYER_STATE_NONE
+            return
+         end if
       end if
       !> we can choose not to perform some operations later
       call FinalizeLayer( output_layer )
@@ -1121,9 +1128,9 @@ contains
             !> it is possible that AinGrid or BinGrid is empty, then we have to see what to do
             !> thats why we generate AinGrid asap
             call ClearLayer( AinGrid( rows, cols ) )
-            call FilterLayer( input_layer_A, cell_box, AinGrid(rows, cols) )
+            !> the only kernel used here (Boost, one operand) reads the boxes and nothing else
+            call FilterLayer( input_layer_A, cell_box, AinGrid(rows, cols), boxes_only=.true. )
             if( AinGrid(rows,cols)%n_used > 0 ) then
-               call PreprocessLayer( AinGrid(rows,cols) )
                grid_layer_counts(rows,cols,A_IN_GRID) = AinGrid(rows,cols)%n_used
                grid_layer_counts(rows,cols,B_IN_GRID) = 0
                call ClearLayer( outputGrid(rows,cols) )
@@ -1195,8 +1202,9 @@ contains
       end do
       deallocate( outputGrid )
       output_layer%n_used = total_count
-      call LayerMark( output_layer, LAYER_STATE_HEAL )    !> correct by construction in each GRID
-      call PreprocessLayer( output_layer )
+      !> Correct by construction in each GRID. Not sorted, indexed or numbered here: the only
+      !> caller, MergeHealLayer, keeps the boxes and the HEAL state and drops everything else.
+      call LayerMark( output_layer, LAYER_STATE_HEAL )
       if( debug_verbosity > 2 ) write(*,*) '|FRAME| = ', output_layer%n_used
    end subroutine CalculateFrameFunction1
 

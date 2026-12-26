@@ -303,10 +303,11 @@ module DesignModule
        type(Box), intent(in) :: input_box
      end subroutine AssignFromBox
 
-     module subroutine FilterLayer( input_layer, input_box, output_layer )
+     module subroutine FilterLayer( input_layer, input_box, output_layer, boxes_only )
        type(Layer), intent(in)    :: input_layer
        type(Layer), intent(inout) :: output_layer
        type(Box),   intent(in)    :: input_box
+       logical, intent(in), optional :: boxes_only
      end subroutine FilterLayer
 
      module subroutine ConvertLayerToBox( input_layer, output_layer, control_parameter )
