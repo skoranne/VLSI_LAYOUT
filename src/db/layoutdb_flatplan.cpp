@@ -27,7 +27,7 @@
 #include "flat_xform.hpp"
 #include "compact_boxes.hpp"
 #include "cell_split.hpp"
-#include "region_split.hpp"
+#include "kernel_util.hpp"
 #include <atomic>
 #include <memory>
 #include <cstdlib>
@@ -67,7 +67,7 @@ struct SlotRange { int32_t slot; uint64_t begin, end; };   // own boxes [begin, 
 
 struct PCell {
     std::vector<SlotRange> own;    // sorted by slot
-    uint64_t inst_begin = 0, inst_end = 0;   // placements in Plan::insts
+    hb::flat::Raw<PInst> in;       // placements
     uint64_t own_count(int32_t slot) const {
         for (const auto& r : own) if (r.slot == slot) return r.end - r.begin;
         return 0;
@@ -81,6 +81,7 @@ struct PCell {
 struct Task {
     int32_t cell; Map m; uint64_t off, count;
     bool own; uint64_t i0, i1;     // emit own boxes; then placements [i0, i1) of the cell
+    int64_t e0 = 0, e1 = -1;       // e1 >= 0: instead, elements [e0, e1) of the array placement i0
 };
 
 } // namespace
@@ -153,7 +154,6 @@ std::shared_ptr<CellSplit> ldb_split_cells(const std::vector<LdbCell*>& cells) {
 
 struct ldb_flat_plan {
     std::vector<PCell> cells;
-    std::vector<PInst> insts;
     std::vector<PArr> arrs;
     // own boxes of all cells, per slot (local coordinates; a layer of the CellSplit): let go once
     // the layer has been filled
@@ -170,8 +170,8 @@ struct ldb_flat_plan {
         std::vector<uint64_t> n(cells.size(), 0); std::vector<int32_t> met;
         for (size_t c = 0; c < cells.size(); ++c) {
             met.clear();
-            for (uint64_t k = cells[c].inst_begin; k < cells[c].inst_end; ++k) {
-                const PInst& in = insts[k]; uint64_t& x = n[(size_t)in.child]; const uint64_t m = mult(in);
+            for (const PInst& in : cells[c].in) {
+                uint64_t& x = n[(size_t)in.child]; const uint64_t m = mult(in);
                 if (!x) met.push_back(in.child);
                 if (!m || __builtin_add_overflow(x, m, &x)) throw Unsupported("flattened box count overflows 64 bits");
             }
@@ -253,8 +253,51 @@ struct Validator {
     LdbFile* f; const CellSplit* S; const CellList* L;
     std::unordered_map<const LdbCell*, uint8_t> st;          // 1 on the DFS path, 2 done
     std::unordered_map<const LdbCell*, uint64_t> bound;      // flattened boxes, upper bound
-    std::unordered_map<const LdbCell*, std::vector<LdbCell*>> kids;
+    // the placements of a cell, those of missing cells left out; child: index in `ch`, the cells
+    // placed in the order of their first placement; arr: index in `arr`
+    struct Kids { hb::flat::Raw<PInst> in; std::vector<PArr> arr; std::vector<LdbCell*> ch; };
+    std::unordered_map<const LdbCell*, Kids> kids;
     bool can_consume = true;
+
+    // In threads: a data lake has millions of placements in one cell.
+    Kids read(const LdbCell& c, std::vector<uint64_t>& times, bool& over) const {
+        struct Part { std::vector<LdbCell*> ch; std::vector<uint64_t> n; std::vector<PArr> arr; size_t used = 0; bool over = false; const LdbInstance* odd = nullptr; };
+        const auto& v = c.instances; const size_t K = 1u << 14, np = (v.size() + K - 1) / K;
+        Kids r; r.in.resize(v.size()); std::vector<Part> part(np);
+        hb::detail::par_for(np, true, 1, [&](size_t q) {
+            Part& P = part[q]; Resolver R; R.f = f; int32_t at = 0; LdbCell* last = nullptr; std::unordered_map<const LdbCell*, int32_t> id;
+            PInst* o = r.in.data() + q * K;
+            for (size_t k = q * K; k < std::min(v.size(), (q + 1) * K); ++k) {
+                const LdbInstance& in = v[k]; LdbCell* ch = R.find(in.ref_name);
+                if (!ch) continue;                                    // missing cell: skipped
+                int8_t m[4]; if (!R.ortho(in.tr, m)) { P.odd = &in; return; }
+                if (ch != last) { const auto x = id.emplace(ch, (int32_t)P.ch.size()); at = x.first->second; if (x.second) { P.ch.push_back(ch); P.n.push_back(0); } last = ch; }
+                const int64_t cols = std::max<int64_t>(1, in.tr.cols), rows = std::max<int64_t>(1, in.tr.rows); uint64_t e = 0;
+                if (__builtin_mul_overflow((uint64_t)cols, (uint64_t)rows, &e) || __builtin_add_overflow(P.n[(size_t)at], e, &P.n[(size_t)at])) P.over = true;
+                PInst p{}; p.child = at; p.arr = -1; p.a = m[0]; p.b = m[1]; p.c = m[2]; p.d = m[3]; p.ox = in.tr.ox; p.oy = in.tr.oy;
+                if (cols > 1 || rows > 1) { p.arr = (int32_t)P.arr.size(); P.arr.push_back({ cols, rows, in.tr.dx, in.tr.dy, in.tr.row_dx, in.tr.row_dy }); }
+                o[P.used++] = p;
+            }
+        });
+        std::unordered_map<const LdbCell*, int32_t> id; std::vector<std::vector<int32_t>> to(np); std::vector<size_t> at(np + 1, 0), ar(np + 1, 0);
+        for (size_t q = 0; q < np; ++q) {
+            Part& P = part[q];
+            if (P.odd) throw Unsupported("non-orthogonal placement of '" + P.odd->ref_name.str() + "' in '" + c.name + "'");
+            for (size_t j = 0; j < P.ch.size(); ++j) {
+                const auto x = id.emplace(P.ch[j], (int32_t)r.ch.size()); if (x.second) { r.ch.push_back(P.ch[j]); times.push_back(0); }
+                to[q].push_back(x.first->second);
+                uint64_t& n = times[(size_t)x.first->second]; if (__builtin_add_overflow(n, P.n[j], &n)) over = true;
+            }
+            over = over || P.over; at[q + 1] = at[q] + P.used; ar[q + 1] = ar[q] + P.arr.size();
+            r.arr.insert(r.arr.end(), P.arr.begin(), P.arr.end());
+        }
+        hb::detail::par_for(np, true, 1, [&](size_t q) { for (size_t k = 0; k < part[q].used; ++k) { PInst& p = r.in[q * K + k]; p.child = to[q][(size_t)p.child]; if (p.arr >= 0) p.arr += (int32_t)ar[q]; } });
+        if (at[np] < v.size()) {                                      // close the gaps of the missing cells
+            for (size_t q = 0; q < np; ++q) if (at[q] != q * K) std::memmove(r.in.data() + at[q], r.in.data() + q * K, part[q].used * sizeof(PInst));
+            r.in.resize(at[np]);
+        }
+        return r;
+    }
 
     uint64_t visit(LdbCell* cp, size_t depth) {
         auto it = st.find(cp);
@@ -265,20 +308,14 @@ struct Validator {
         ldb_limits::check_depth(depth, "flatten", cp->name);
         st[cp] = 1;
         uint64_t n = S->boxes(L->index(cp));
-        std::vector<LdbCell*> ks;
-        ks.reserve(cp->instances.size());
-        Resolver R{ f };
-        for (const auto& in : cp->instances) {
-            LdbCell* ch = R.find(in.ref_name);
-            ks.push_back(ch);
-            if (!ch) continue;
-            int8_t m[4];
-            if (!R.ortho(in.tr, m)) throw Unsupported("non-orthogonal placement of '" + in.ref_name + "' in '" + cp->name + "'");
-            const uint64_t cb = visit(ch, depth + 1);
-            const uint64_t mult = (uint64_t)std::max<int64_t>(1, in.tr.cols) * (uint64_t)std::max<int64_t>(1, in.tr.rows);
+        std::vector<uint64_t> times;                         // elements of each child
+        bool over = false;
+        Kids ks = read(*cp, times, over);
+        for (size_t c = 0; c < ks.ch.size(); ++c) {
             uint64_t p = 0;
-            if (__builtin_mul_overflow(mult, cb, &p) || __builtin_add_overflow(n, p, &n)) { can_consume = false; n = UINT64_MAX; }
+            if (__builtin_mul_overflow(times[c], visit(ks.ch[c], depth + 1), &p) || __builtin_add_overflow(n, p, &n)) { over = true; n = UINT64_MAX; }
         }
+        if (over) { can_consume = false; n = UINT64_MAX; }
         kids[cp] = std::move(ks);
         st[cp] = 2;
         bound[cp] = n;
@@ -292,7 +329,7 @@ struct Builder {
     std::unordered_map<const LdbCell*, int32_t> id;
     std::vector<uint8_t> state;                        // 1 on the DFS path, 2 done
     std::vector<int32_t> slot_of;
-    const Validator* V;         // placements already resolved
+    Validator* V;               // placements already resolved; taken from there
     bool consume = false;       // free each cell's placements once copied
 
     int32_t slot(int32_t k) {                          // of a layer of the split
@@ -321,35 +358,12 @@ struct Builder {
             std::sort(own.begin(), own.end(), [](const SlotRange& x, const SlotRange& y) { return x.slot < y.slot; });
             P->cells[(size_t)ci].own = std::move(own);
         }
-        // placements: resolve and check them all before recursing (insts stay contiguous per cell)
-        std::vector<std::pair<LdbCell*, PInst>> pl;
-        pl.reserve(cp->instances.size());
-        const std::vector<LdbCell*>& ks = V->kids.at(cp);
-        Resolver R{ f };
-        for (size_t k = 0; k < cp->instances.size(); ++k) {
-            const LdbInstance& in = cp->instances[k];
-            LdbCell* ch = ks[k];
-            if (!ch) continue;                                        // missing cell: skipped
-            int8_t om[4];
-            if (!R.ortho(in.tr, om))
-                throw Unsupported("non-orthogonal placement of '" + in.ref_name + "' in '" + cp->name + "'");
-            PInst p{};
-            p.child = -1; p.arr = -1;
-            p.a = om[0]; p.b = om[1]; p.c = om[2]; p.d = om[3];
-            p.ox = in.tr.ox; p.oy = in.tr.oy;
-            const int64_t cols = std::max<int64_t>(1, in.tr.cols), rows = std::max<int64_t>(1, in.tr.rows);
-            if (cols > 1 || rows > 1) {
-                p.arr = (int32_t)P->arrs.size();
-                P->arrs.push_back({ cols, rows, in.tr.dx, in.tr.dy, in.tr.row_dx, in.tr.row_dy });
-            }
-            pl.push_back({ ch, p });
-        }
-        if (consume) std::vector<LdbInstance>().swap(cp->instances);      // everything of this cell is in the plan now
-        for (auto& e : pl) e.second.child = visit(e.first, depth + 1);
-        PCell& c = P->cells[(size_t)ci];
-        c.inst_begin = P->insts.size();
-        for (auto& e : pl) P->insts.push_back(e.second);
-        c.inst_end = P->insts.size();
+        Validator::Kids ks = std::move(V->kids.at(cp));               // resolved and checked
+        if (consume) std::vector<LdbInstance>().swap(cp->instances);
+        std::vector<int32_t> to; for (LdbCell* ch : ks.ch) to.push_back(visit(ch, depth + 1));
+        const int32_t arr = (int32_t)P->arrs.size(); P->arrs.insert(P->arrs.end(), ks.arr.begin(), ks.arr.end());
+        hb::flat::blocks(ks.in.size(), 1u << 14, [&](size_t k, size_t e) { for (; k < e; ++k) { PInst& p = ks.in[k]; p.child = to[(size_t)p.child]; if (p.arr >= 0) p.arr += arr; } });
+        P->cells[(size_t)ci].in = std::move(ks.in);
         state[(size_t)ci] = 2;
         P->topo.push_back(ci);                                        // post-order
         return ci;
@@ -392,23 +406,30 @@ struct Filler {
         const uint64_t n = cnt[(size_t)ci];
         if (n == 0) return off;
         const PCell& c = P->cells[(size_t)ci];
-        if (n <= grain || c.inst_begin == c.inst_end) {
-            tasks.push_back({ ci, m, off, n, true, c.inst_begin, c.inst_end });
+        if (n <= grain || c.in.empty()) {
+            tasks.push_back({ ci, m, off, n, true, 0, c.in.size() });
             return off + n;
         }
         const uint64_t own = c.own_count(slot);
         if (own) { tasks.push_back({ ci, m, off, own, true, 0, 0 }); off += own; }
-        uint64_t k0 = c.inst_begin, acc = 0, coff = off;
+        uint64_t k0 = 0, acc = 0, coff = off;
         auto flush = [&](uint64_t k1) {
             if (acc) tasks.push_back({ ci, m, coff, acc, false, k0, k1 });
             acc = 0; k0 = k1; coff = off;
         };
-        for (uint64_t k = c.inst_begin; k < c.inst_end; ++k) {
-            const PInst& in = P->insts[k];
+        for (uint64_t k = 0; k < c.in.size(); ++k) {
+            const PInst& in = c.in[k];
             const uint64_t tot = P->mult(in) * cnt[(size_t)in.child];   // no overflow: checked in counts()
             if (tot > grain) {
                 flush(k);
-                const int64_t rows = P->rows(in), cols = P->cols(in);
+                const int64_t rows = P->rows(in), cols = P->cols(in); const uint64_t cn = cnt[(size_t)in.child];
+                if (cn <= grain / 2) {      // an array of a small cell: many elements per task
+                    const int64_t ne = rows * cols, st = (int64_t)(grain / cn);
+                    for (int64_t e = 0; e < ne; e += st) {
+                        const int64_t z = std::min(e + st, ne); const uint64_t nb = (uint64_t)(z - e) * cn;
+                        tasks.push_back({ ci, m, off, nb, false, k, k + 1, e, z }); off += nb;
+                    }
+                } else
                 for (int64_t r = 0; r < rows; ++r)
                     for (int64_t col = 0; col < cols; ++col)
                         off = gen(in.child, compose(m, P->element(in, col, r)), off);
@@ -418,7 +439,7 @@ struct Filler {
                 if (acc >= grain) flush(k + 1);
             }
         }
-        flush(c.inst_end);
+        flush(c.in.size());
         return off;
     }
 };
@@ -461,11 +482,15 @@ struct Sink {
         if (cnt[(size_t)ci] == 0) return;
         const PCell& c = P->cells[(size_t)ci];
         own(ci, m);
-        places(c.inst_begin, c.inst_end, m);
+        places(c, 0, c.in.size(), m);
     }
-    void places(uint64_t k0, uint64_t k1, const Map& m) {
+    void elements(const PCell& c, uint64_t k, int64_t e0, int64_t e1, const Map& m) {
+        const PInst& in = c.in[k]; const int64_t cols = P->cols(in);
+        for (int64_t e = e0; e < e1; ++e) subtree(in.child, compose(m, P->element(in, e % cols, e / cols)));
+    }
+    void places(const PCell& c, uint64_t k0, uint64_t k1, const Map& m) {
         for (uint64_t k = k0; k < k1; ++k) {
-            const PInst& in = P->insts[k];
+            const PInst& in = c.in[k];
             if (cnt[(size_t)in.child] == 0) continue;
             const int64_t rows = P->rows(in), cols = P->cols(in);
             for (int64_t r = 0; r < rows; ++r)
@@ -515,7 +540,6 @@ extern "C" ldb_flat_plan_t* ldb_flat_plan_create(ldb_file_t* fh, const char* top
         ldb_set_last_error((std::string("ldb_flat_plan_create: ") + e.what()).c_str());
         return nullptr;
     }
-    P->insts.shrink_to_fit();
     P->filled.assign(P->slots.size(), 0);
     return P.release();
  LDB_API_CATCH(nullptr) }
@@ -558,7 +582,7 @@ extern "C" int ldb_flat_plan_fill_i32(ldb_flat_plan_t* p, int i, int32_t* dst, i
             Sink s{ dst, p, slot, cnt };
             s.pos = t.off;
             if (t.own) s.own(t.cell, t.m);
-            s.places(t.i0, t.i1, t.m);
+            if (t.e1 >= 0) s.elements(p->cells[(size_t)t.cell], t.i0, t.e0, t.e1, t.m); else s.places(p->cells[(size_t)t.cell], t.i0, t.i1, t.m);
             if (s.pos - t.off != t.count) mismatch = true;
             if (s.xmin < pt.xmin) pt.xmin = s.xmin;
             if (s.ymin < pt.ymin) pt.ymin = s.ymin;

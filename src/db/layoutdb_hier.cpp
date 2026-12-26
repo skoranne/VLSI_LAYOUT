@@ -1,4 +1,5 @@
 #include "cell_split.hpp"
+#include "kernel_util.hpp"
 #include "region_split.hpp"
 #include "layoutdb_internal.hpp"
 #include <mutex>
@@ -11,6 +12,7 @@
 #include <set>
 #include <algorithm>
 #include <unordered_map>
+#include <unordered_set>
 #include <chrono>
 #include <map>
 #include <memory>
@@ -321,18 +323,24 @@ bool ldb_note_hier_stats(LdbFile* f, bool* geometry_flat, const CellSplit* split
         state[c] = 1; sub[c] = own[c];
         if(depth < 256){
             LdbCell& cell = f->cells[(size_t)c];
-            std::unordered_map<int,double> times;             // elements per child
-            int last = -1; double* mult = nullptr;
-            for(size_t k=0;k<cell.instances.size();++k){
-                const int ch = cid[c][k]; if(ch < 0) continue;
-                if(ch != last){ visit(ch, depth + 1); if(shapes[ch]) shapes[c] = 1; last = ch; mult = &times[ch]; }
-                if(state[ch] != 2 || below[ch] == 0) continue;
-                const LdbTransform& tr = cell.instances[k].tr;
-                const int64_t cols = std::max<int64_t>(1, tr.cols), rows = std::max<int64_t>(1, tr.rows);
-                *mult += (double)cols * (double)rows;
-                for(int64_t kc=0; kc<cols; kc+=std::max<int64_t>(1, cols - 1)) for(int64_t kr=0; kr<rows; kr+=std::max<int64_t>(1, rows - 1)){
-                    const HBB e = placed_hull(tr, kc, kr, hull[ch]); if(e.any) hull[c].add(e.x1, e.y1, e.x2, e.y2); }
-            }
+            // The children first, then the placements in threads: a data lake has millions in one cell.
+            const auto& id_of = cid[c]; std::map<int,double> times;       // elements per child
+            const size_t K = 1u << 14, np = (id_of.size() + K - 1) / K;
+            { int last = -1; std::unordered_set<int> met;
+              for(int ch : id_of) if(ch >= 0 && ch != last){ last = ch; if(met.insert(ch).second){ visit(ch, depth + 1); if(shapes[ch]) shapes[c] = 1; } } }
+            struct Part { HBB h; std::unordered_map<int,double> n; }; std::vector<Part> part(np);
+            hb::detail::par_for(np, true, 1, [&](size_t p){
+                int last = -1; double* mult = nullptr;
+                for(size_t k=p*K;k<std::min(id_of.size(), (p+1)*K);++k){
+                    const int ch = id_of[k]; if(ch < 0 || state[ch] != 2 || below[ch] == 0) continue;
+                    if(ch != last){ last = ch; mult = &part[p].n[ch]; }
+                    const LdbTransform& tr = cell.instances[k].tr;
+                    const int64_t cols = std::max<int64_t>(1, tr.cols), rows = std::max<int64_t>(1, tr.rows);
+                    *mult += (double)cols * (double)rows;
+                    for(int64_t kc=0; kc<cols; kc+=std::max<int64_t>(1, cols - 1)) for(int64_t kr=0; kr<rows; kr+=std::max<int64_t>(1, rows - 1)){
+                        const HBB e = placed_hull(tr, kc, kr, hull[ch]); if(e.any) part[p].h.add(e.x1, e.y1, e.x2, e.y2); }
+                } });
+            for(auto& p : part){ if(p.h.any) hull[c].add(p.h.x1, p.h.y1, p.h.x2, p.h.y2); for(auto& t : p.n) times[t.first] += t.second; }
             for(auto& t : times) if(t.second > 0) for(size_t l=0;l<nl;++l) sub[c][l] += t.second * sub[t.first][l];
         }
         for(size_t l=0;l<nl;++l) below[c] += sub[c][l];
@@ -346,11 +354,16 @@ bool ldb_note_hier_stats(LdbFile* f, bool* geometry_flat, const CellSplit* split
         if(state[c] != 2) continue;                           // not below a top
         for(size_t l=0;l<nl;++l) S->stored[l] += own[c][l];
         std::map<int,double> w;                               // per child: what its placements weigh
-        for(size_t k=0;k<cid[c].size();++k){
-            const int ch = cid[c][k]; if(ch < 0 || state[ch] != 2 || below[ch] == 0) continue;
-            const LdbTransform& tr = f->cells[c].instances[k].tr;
-            w[ch] += 0.9 + 0.1 * (double)std::max<int64_t>(1, tr.cols) * (double)std::max<int64_t>(1, tr.rows);
-        }
+        const size_t K = 1u << 14, np = (cid[c].size() + K - 1) / K; std::vector<std::unordered_map<int,double>> part(np);
+        hb::detail::par_for(np, true, 1, [&](size_t p){
+            int last = -1; double* x = nullptr;
+            for(size_t k=p*K;k<std::min(cid[c].size(), (p+1)*K);++k){
+                const int ch = cid[c][k]; if(ch < 0 || state[ch] != 2 || below[ch] == 0) continue;
+                if(ch != last){ last = ch; x = &part[p][ch]; }
+                const LdbTransform& tr = f->cells[c].instances[k].tr;
+                *x += 0.9 + 0.1 * (double)std::max<int64_t>(1, tr.cols) * (double)std::max<int64_t>(1, tr.rows);
+            } });
+        for(auto& p : part) for(auto& t : p) w[t.first] += t.second;
         for(auto& t : w) for(size_t l=0;l<nl;++l) if(sub[t.first][l] > 0) S->elems[l] += t.second * std::min(sub[t.first][l], 32.0);
     }
     struct Ref { int top; size_t k; };
@@ -388,22 +401,36 @@ bool ldb_note_hier_stats(LdbFile* f, bool* geometry_flat, const CellSplit* split
         auto cx = [&](int64_t x){ return (int)std::min<double>(G - 1, std::max<double>(0, std::floor((double)(x - rb.x1) / cw))); };
         auto cy = [&](int64_t y){ return (int)std::min<double>(G - 1, std::max<double>(0, std::floor((double)(y - rb.y1) / chh))); };
         struct RB { int64_t x1, y1, x2, y2; };
-        hb::detail::par_for(nl, true, 1, [&](size_t l){
-            if(S->root_own[l] == 0) return;
-            std::vector<RB> bx; bx.reserve((size_t)S->root_own[l]);
-            for(int t : tops)
-                for(auto& o : split->own[(size_t)t]) if((size_t)o.k == l) for(uint64_t i=o.b;i<o.e;++i){ const auto& b = (*split->box[l])[i]; bx.push_back({b.x1, b.y1, b.x2, b.y2}); }
-            std::vector<uint32_t> start((size_t)G * G + 1, 0);
-            std::vector<uint32_t> big;                          // boxes over many cells: tested against every sample
+        struct Grid { hb::flat::Raw<RB> bx; std::vector<uint32_t> start; hb::flat::Raw<uint32_t> item; std::vector<uint32_t> big; }; std::vector<Grid> grid(nl);
+        for(size_t l=0;l<nl;++l){
+            if(S->root_own[l] == 0) continue;
+            struct From { const hb::flat::B32* p; size_t n, to; }; std::vector<From> from; size_t nb = 0;
+            const size_t KB = std::max<size_t>(1u << 18, (size_t)S->root_own[l] / 32 + 1);
+            for(int t : tops) for(auto& o : split->own[(size_t)t]) if((size_t)o.k == l)
+                for(uint64_t i=o.b;i<o.e;i+=KB){ const size_t n = (size_t)std::min<uint64_t>(KB, o.e - i); from.push_back({ split->box[l]->data() + i, n, nb }); nb += n; }
+            auto& bx = grid[l].bx; bx.resize(nb);
             auto span = [&](const RB& b, int& x0, int& x1, int& y0, int& y1){ x0 = cx(b.x1); x1 = cx(b.x2 - 1); y0 = cy(b.y1); y1 = cy(b.y2 - 1);
                                                                               return (int64_t)(x1 - x0 + 1) * (y1 - y0 + 1); };
-            for(size_t i=0;i<bx.size();++i){ int x0,x1,y0,y1; if(span(bx[i],x0,x1,y0,y1) > 1024){ big.push_back((uint32_t)i); continue; }
-                for(int y=y0;y<=y1;++y) for(int x=x0;x<=x1;++x) ++start[(size_t)y * G + x + 1]; }
-            for(size_t i=1;i<start.size();++i) start[i] += start[i-1];
-            std::vector<uint32_t> item(start.back()), fill(start.begin(), start.end() - 1);
-            for(size_t i=0;i<bx.size();++i){ int x0,x1,y0,y1; if(span(bx[i],x0,x1,y0,y1) > 1024) continue;
-                for(int y=y0;y<=y1;++y) for(int x=x0;x<=x1;++x) item[fill[(size_t)y * G + x]++] = (uint32_t)i; }
-            for(size_t r=0;r<S->rp.size();++r){
+            // in parts, each with its own counts: the items of a cell stay in the order of the boxes
+            const size_t np = from.size(); std::vector<std::vector<uint32_t>> cnt(np), big(np);      // big: over many cells, tested against every sample
+            hb::detail::par_for(np, true, 1, [&](size_t p){
+                cnt[p].assign((size_t)G * G, 0);
+                for(size_t j=0;j<from[p].n;++j){ const auto& b = from[p].p[j]; const size_t i = from[p].to + j; bx[i] = RB{b.x1, b.y1, b.x2, b.y2};
+                    int x0,x1,y0,y1; if(span(bx[i],x0,x1,y0,y1) > 1024){ big[p].push_back((uint32_t)i); continue; }
+                    for(int y=y0;y<=y1;++y) for(int x=x0;x<=x1;++x) ++cnt[p][(size_t)y * G + x]; } });
+            auto& start = grid[l].start; start.assign((size_t)G * G + 1, 0);
+            uint32_t at = 0; for(size_t c=0;c<(size_t)G * G;++c){ start[c] = at; for(size_t p=0;p<np;++p){ const uint32_t n = cnt[p][c]; cnt[p][c] = at; at += n; } } start.back() = at;
+            for(auto& v : big) grid[l].big.insert(grid[l].big.end(), v.begin(), v.end());
+            auto& item = grid[l].item; item.resize(at);
+            hb::detail::par_for(np, true, 1, [&](size_t p){
+                for(size_t i=from[p].to;i<from[p].to + from[p].n;++i){ int x0,x1,y0,y1; if(span(bx[i],x0,x1,y0,y1) > 1024) continue;
+                    for(int y=y0;y<=y1;++y) for(int x=x0;x<=x1;++x) item[cnt[p][(size_t)y * G + x]++] = (uint32_t)i; } });
+        }
+        const size_t K = 256, nr = (S->rp.size() + K - 1) / K;
+        hb::detail::par_for(nl * nr, true, 1, [&](size_t job){
+            const size_t l = job / nr; if(S->root_own[l] == 0) return;
+            const auto& bx = grid[l].bx; const auto& start = grid[l].start; const auto& item = grid[l].item; const auto& big = grid[l].big;
+            for(size_t r=(job % nr)*K;r<std::min(S->rp.size(), (job % nr + 1)*K);++r){
                 double acc = 0; size_t n = 0;
                 for(auto& sm : samples[r]){
                     const HBB& h = sm.h; if(!h.any) continue;
