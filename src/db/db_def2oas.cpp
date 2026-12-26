@@ -331,9 +331,9 @@ int main(int argc, char** argv) {
                 auto it = cell_ref.find(in.ref_name);
                 if (it == cell_ref.end()) continue;
                 o.placement(it->second, in.tr);
-                for (auto& kv : in.props) {
-                    if (kv.first == "S_GDS_PROPERTY" && !in.name.empty())
-                        o.prop(pn["S_GDS_PROPERTY"], {Out::V{-1, "", true, 61}, Out::V{-1, in.name}}, true, "");
+                for (auto& kv : in.info().props) {
+                    if (kv.first == "S_GDS_PROPERTY" && !in.info().name.empty())
+                        o.prop(pn["S_GDS_PROPERTY"], {Out::V{-1, "", true, 61}, Out::V{-1, in.info().name}}, true, "");
                 }
             }
         } else if (oc.lef) {

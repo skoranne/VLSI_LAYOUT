@@ -20,10 +20,12 @@
 #include <cstring>
 #include <cstdio>
 #include <array>
+#include <atomic>
 #include <algorithm>
 #include <cmath>
 #include <chrono>
 #include <cstdlib>
+#include <functional>
 #include <future>
 #include <memory>
 
@@ -37,10 +39,11 @@ using ldbgeom::is_manhattan; using ldbgeom::fracture_manhattan; using ldbgeom::f
 // ---------------------------------------------------------------------------
 // Parser state
 // ---------------------------------------------------------------------------
-struct CellRef { bool by_number = false; uint64_t number = 0; std::string name; };
+struct CellRef { bool by_number = false; uint64_t number = 0; CellName name; };
 struct PInst { CellRef ref; LdbTransform tr; };
 struct PText { size_t index; uint64_t ref; };                    // text string by reference, resolved at finish
-struct PCell { CellRef id; LdbCell cell; std::vector<PInst> insts; std::vector<PText> text_refs; };
+struct PCell { CellRef id; LdbCell cell; std::vector<PInst> insts; std::vector<PText> text_refs;
+               std::vector<std::vector<PInst>> earlier; };       // placements that come before insts
 struct PVal { bool by_number = false; uint64_t number = 0; std::string s; uint8_t type = 0; };
 // kind: 0 file, 1 cell, 2 element, 3 placement (inst_lo..inst_hi: the instances that PLACEMENT made),
 //       4 CELLNAME (cellname_ref: the cell it names)
@@ -61,6 +64,15 @@ struct NameTable {
     const std::string* find(uint64_t ref) const { auto it = names.find(ref); return it == names.end() ? nullptr : &it->second; }
 };
 
+// A modal value that can be large (a list of millions of points): the copies of a Modal, one for
+// each block decoded ahead, share it, and who sets it gets a new one.
+template <class T> class ModalList {
+    std::shared_ptr<T> p_;
+public:
+    const T& get() const { static const T none; return p_ ? *p_ : none; }
+    operator const T&() const { return get(); }
+    T& set() { if (!p_ || p_.use_count() != 1) p_ = std::make_shared<T>(); return *p_; }   // to be overwritten
+};
 struct Modal {
     bool relative = false;
     int64_t place_x = 0, place_y = 0, geom_x = 0, geom_y = 0, text_x = 0, text_y = 0;
@@ -70,8 +82,8 @@ struct Modal {
     uint64_t ctrap_type = 0;
     int64_t radius = 0;
     CellRef place_cell;
-    Repetition rep;
-    std::vector<Pt> polygon_pts, path_pts;
+    ModalList<Repetition> rep;
+    ModalList<std::vector<Pt>> polygon_pts, path_pts;
     multigon::Modal mg;
     bool text_by_ref = false; uint64_t text_ref = 0; std::string text_str;   // modal text-string
     bool prop_by_number = false; uint64_t prop_number = 0; std::string prop_name;
@@ -88,8 +100,15 @@ struct Modal {
 // consuming window k. The real parse fetches block i by index (verifying its file position),
 // so parsing order, modal state and results are identical to the serial path.
 // ---------------------------------------------------------------------------
-struct CblockRef { const uint8_t* src; uint64_t comp_type, uncomp_len, comp_len; };
+// What the records of a block (or of the gap before it) do to the modal state: def says which
+// variables of m they set, delta which coordinates they moved by the value in m (relative mode).  If
+// mode_used, that holds only when the mode at the start was `relative`.  lost: variables made from
+// others that were not set; h_is_w: geom_h is the geom_w of the start (a square without a width).
+// shapes: at least so many.  ok = false: nothing is known.
+struct StateStep { Modal m; uint32_t def = 0, delta = 0, lost = 0; uint64_t shapes = 0; bool ok = true, h_is_w = false, mode_used = false, relative = false; };
+struct CblockRef { const uint8_t* src; uint64_t comp_type, uncomp_len, comp_len; const uint8_t* gap; size_t gap_len; };   // gap: the records since the block before
 
+struct Parser;
 class CblockSource {
 public:
     CblockSource(std::vector<CblockRef> refs, db::CblockBackend be, db::NvcompStatus& st, db::CblockStats* stats = nullptr)
@@ -104,7 +123,7 @@ public:
 
     // Pointer/length of decompressed block i, or nullptr if i does not match the scan
     // (caller then decodes inline). Throws nothing.
-    bool get(size_t i, const uint8_t* src, uint64_t comp_len, uint64_t uncomp_len, const uint8_t*& p, size_t& n) {
+    bool get(size_t i, const uint8_t* src, uint64_t comp_len, uint64_t uncomp_len, const uint8_t*& p, size_t& n, std::shared_ptr<Parser>& done) {
         if (failed_ || i >= refs_.size()) return false;
         const CblockRef& r = refs_[i];
         if (r.src != src || r.comp_len != comp_len || r.uncomp_len != uncomp_len) { failed_ = true; return false; }
@@ -129,16 +148,19 @@ public:
         if (!cur_->jobs[k].ok) return false;
         p = cur_->buf.p + cur_->jobs[k].out_off;
         n = (size_t)r.uncomp_len;
+        if (k < cur_->ahead.size()) done = std::move(cur_->ahead[k]);
         return true;
     }
     size_t count() const { return refs_.size(); }
-
-private:
     struct Window {
         size_t first = 0, last = 0;
         std::vector<db::CblockJob> jobs;
         db::HostBuffer buf;
+        std::vector<std::shared_ptr<Parser>> ahead;   // blocks decoded ahead of their turn; null: not possible
     };
+    std::function<void(Window&, const std::vector<CblockRef>&)> ahead;   // fills Window::ahead (Ahead::run)
+
+private:
     std::unique_ptr<Window> decode(size_t first) {
         std::unique_ptr<Window> w(new Window);
         w->first = first;
@@ -188,6 +210,7 @@ private:
             rate = (double)off / std::max(s, 1e-9);           // bytes/s of decompressed output
         }
         ++windows_done_;
+        if (ahead) ahead(*w, refs_);
         return w;
     }
     // auto: calibrate on the first two windows (CPU, then GPU) and keep the faster backend.
@@ -252,10 +275,22 @@ struct Parser {
     // Shape budget (LDB_MAX_SHAPES): boxes, kept polygons and texts one load may create with
     // repetitions expanded; a repetition bomb fails here before anything is allocated.
     uint64_t shape_budget = ldb_limits::max_shapes(), shapes = 0;
+    // The shapes that all blocks of a window may still create, handed out a million at a time.
+    struct Common {
+        const uint64_t limit; std::atomic<uint64_t> used{0};
+        explicit Common(uint64_t n) : limit(n) {}
+        uint64_t left() const { const uint64_t u = used; return u < limit ? limit - u : 0; }
+        void grant(uint64_t need, uint64_t& to) {
+            const uint64_t q = std::max<uint64_t>(need, 1u << 20);
+            if (used.fetch_add(q) + q <= limit) to += q; else used -= q;
+        }
+    };
+    Common* common = nullptr;
     db::CblockStats cstats;                  // this file's CBLOCK statistics
     void charge(Reader& s, uint64_t per_position, const Repetition& rep) {
         if (scan_only || per_position == 0) return;
         const uint64_t n = rep.count();
+        if (common && n > (shape_budget - shapes) / per_position && n <= common->left() / per_position) common->grant(per_position * n, shape_budget);
         if (n > (shape_budget - shapes) / per_position)
             s.fail("shape budget exceeded: " + std::to_string(per_position) + " x " + std::to_string(n) +
                    " repeated shapes after " + std::to_string(shapes) + " (limit " + std::to_string(shape_budget) +
@@ -290,7 +325,17 @@ struct Parser {
     bool track = false;
     uint32_t def = 0;                        // modal variables defined so far (track mode)
     void use(uint32_t b) const { if (track && (def & b) != b) throw Dependent{}; }
-    void set(uint32_t b) { def |= b; }
+    void set(uint32_t b) { def |= b; lost &= ~b; if (b & D_GH) h_is_w = false; }
+    // State pass (state_step): a variable that is only used does not matter, one that goes into the
+    // value of another, or into how a record is read, does.
+    bool state_only = false, rel_used = false, h_is_w = false; uint32_t delta = 0, lost = 0;
+    void derive(uint32_t b) {
+        if (state_only && (def & b) != b) throw Dependent{};
+    }
+    // set(b), a value made from the variables `from`
+    void set_from(uint32_t b, uint32_t from) {
+        if (state_only && (def & from) != from) { lost |= b; def &= ~b; h_is_w = h_is_w || b == D_GH; } else set(b);
+    }
 
     static const Repetition& single() { static const Repetition one; return one; }
 
@@ -298,18 +343,19 @@ struct Parser {
     size_t boxes_added = 0;                  // model mode: boxes stored (before any low-memory encoding)
     long le_cell = -1; int le_layer = 0, le_dt = 0; ldb_extent_t* le_ptr = nullptr;
     static bool layer_wanted(int layer, int dt) {
-        static int init = 0; static bool on = false; static std::vector<std::pair<int,int>> wl;
-        if (!init) {
-            init = 1;
+        // read once, also when blocks are decoded in threads
+        static const std::pair<bool, std::vector<std::pair<int,int>>> only = [] {
+            bool on = false; std::vector<std::pair<int,int>> wl;
             const char* e = std::getenv("HIERBOOL_ONLY_LAYERS");
             if (e && *e) {
                 on = true;
                 std::string s(e);
                 for (size_t p=0; p<s.size();) { size_t q=s.find(',',p); if(q==std::string::npos) q=s.size(); int l=0,d=0; if(std::sscanf(s.substr(p,q-p).c_str(),"%d:%d",&l,&d)==2) wl.push_back({l,d}); p=q+1; }
             }
-        }
-        if (!on) return true;
-        for (auto &p : wl) if (p.first==layer && p.second==dt) return true;
+            return std::make_pair(on, wl);
+        }();
+        if (!only.first) return true;
+        for (auto &p : only.second) if (p.first==layer && p.second==dt) return true;
         return false;
     }
     void add_box(uint64_t layer, uint64_t dt, int kind, int64_t x1, int64_t y1, int64_t x2, int64_t y2) {
@@ -406,7 +452,9 @@ struct Parser {
     void coord(Reader& s, bool present, int64_t& v, uint32_t b) {
         if (!present) { if (b) use(b); return; }
         const int64_t d = s.sint();
-        if (b) { use(D_REL); if (m.relative) use(b); set(b); }
+        if (b) { use(D_REL); if (!(def & D_REL)) rel_used = true; if (m.relative) use(b);
+                 if (state_only && m.relative && !(def & b)) { delta |= b; v = s.add(v, d); return; }
+                 delta &= ~b; set(b); }
         v = m.relative ? s.add(v, d) : d;
     }
     void modal_u(Reader& s, bool present, uint64_t& v, uint32_t b) {
@@ -420,12 +468,13 @@ struct Parser {
         if (info & 0x02) { m.datatype = (uint64_t)s.int31(); set(D_DT); } else use(D_DT);
     }
     void read_rep_into(Reader& s) {
-        if (track && s.off < s.n && s.p[s.off] == 0) use(D_REP);       // type 0: reuse the modal one
-        read_repetition(s, m.rep); set(D_REP);
+        if (s.off < s.n && s.p[s.off] == 0) { use(D_REP); s.uint_(); return; }   // type 0: reuse the modal one
+        read_repetition(s, m.rep.set()); set(D_REP);
     }
     const Repetition& read_rep(Reader& s, uint8_t info) {              // R = bit 2
-        if (!(info & 0x04)) return single();
-        read_rep_into(s); return m.rep;
+        if (!(info & 0x04)) { if (state_only) ++shapes; return single(); }
+        read_rep_into(s); if (state_only) shapes += std::min(m.rep.get().count(), (uint64_t)1 << 40);
+        return m.rep;
     }
 
     // --- records -------------------------------------------------------------
@@ -450,7 +499,7 @@ struct Parser {
         if (info & 0x80) {
             m.place_cell = CellRef();
             if (info & 0x40) { m.place_cell.by_number = true; m.place_cell.number = s.uint_(); }
-            else m.place_cell.name = s.str();
+            else m.place_cell.name = CellName(s.str());
             set(D_PCELL);
         } else use(D_PCELL);
         double mag = 1.0, angle;
@@ -463,7 +512,7 @@ struct Parser {
         coord(s, (info & 0x20) != 0, m.place_x, D_PX);
         coord(s, (info & 0x10) != 0, m.place_y, D_PY);
         const Repetition* rep = &single();
-        if (info & 0x08) { read_rep_into(s); rep = &m.rep; }
+        if (info & 0x08) { read_rep_into(s); rep = &m.rep.get(); }
         if (scan_only) return;
         if (!rep->regular) charge(s, 1, *rep);
         last_inst_lo = cells[(size_t)cur].insts.size();
@@ -495,9 +544,8 @@ struct Parser {
         const Repetition* rep = &single();
         if (info & 0x04) {                                  // a new repetition is modal for shapes too
             const bool reuse = s.off < s.n && s.p[s.off] == 0;
-            read_repetition(s, m.rep);
-            if (!reuse) set(D_REP);
-            rep = &m.rep;
+            if (reuse) s.uint_(); else { read_repetition(s, m.rep.set()); set(D_REP); }
+            rep = &m.rep.get();
         }
         if (!store) return;
         charge(s, 1, *rep);
@@ -515,7 +563,7 @@ struct Parser {
         read_layer(s, info);
         if ((info & 0x80) && (info & 0x20)) s.fail("RECTANGLE with S = 1 and H = 1");   // 25.7
         modal_i(s, (info & 0x40) != 0, m.geom_w, D_GW);
-        if (info & 0x80) { m.geom_h = m.geom_w; set(D_GH); }           // square
+        if (info & 0x80) { m.geom_h = m.geom_w; set_from(D_GH, D_GW); }           // square
         else modal_i(s, (info & 0x20) != 0, m.geom_h, D_GH);
         read_xy(s, info, m.geom_x, m.geom_y);
         const Repetition& rep = read_rep(s, info);
@@ -525,11 +573,11 @@ struct Parser {
     void polygon(Reader& s) {
         uint8_t info = s.u8();
         read_layer(s, info);
-        if (info & 0x20) { read_point_list(s, true, m.polygon_pts); set(D_PPTS); } else use(D_PPTS);
+        if (info & 0x20) { read_point_list(s, true, m.polygon_pts.set()); set(D_PPTS); } else use(D_PPTS);
         read_xy(s, info, m.geom_x, m.geom_y);
         const Repetition& rep = read_rep(s, info);
         verts.clear(); verts.push_back({ m.geom_x, m.geom_y });
-        for (auto& q : m.polygon_pts) verts.push_back({ s.add(m.geom_x, q.x), s.add(m.geom_y, q.y) });
+        for (auto& q : m.polygon_pts.get()) verts.push_back({ s.add(m.geom_x, q.x), s.add(m.geom_y, q.y) });
         emit_polygon(s, rep);
     }
 
@@ -539,23 +587,23 @@ struct Parser {
         modal_i(s, (info & 0x40) != 0, m.half_width, D_HW);
         if (!(info & 0x80)) use(D_EXT);
         if (info & 0x80) {
-            uint64_t scheme = s.uint_();
-            if (((scheme >> 2) & 3) == 0 || (scheme & 3) == 0) use(D_EXT);
-            if (((scheme >> 2) & 3) == 2 || (scheme & 3) == 2) use(D_HW);
-            set(D_EXT);
+            uint64_t scheme = s.uint_(); uint32_t from = 0;
+            if (((scheme >> 2) & 3) == 0 || (scheme & 3) == 0) { use(D_EXT); from |= D_EXT; }
+            if (((scheme >> 2) & 3) == 2 || (scheme & 3) == 2) { use(D_HW); from |= D_HW; }
+            set_from(D_EXT, from);
             auto ext = [&](unsigned code, int64_t& v) {
                 if (code == 1) v = 0; else if (code == 2) v = m.half_width; else if (code == 3) v = s.sint();
             };
             ext((unsigned)((scheme >> 2) & 3), m.ext_start);
             ext((unsigned)(scheme & 3), m.ext_end);
         }
-        if (info & 0x20) { read_point_list(s, false, m.path_pts); set(D_HPTS); } else use(D_HPTS);
+        if (info & 0x20) { read_point_list(s, false, m.path_pts.set()); set(D_HPTS); } else use(D_HPTS);
         read_xy(s, info, m.geom_x, m.geom_y);
         const Repetition& rep = read_rep(s, info);
         const int64_t hw = m.half_width;
-        if (m.path_pts.empty()) return;
+        if (m.path_pts.get().empty()) return;
         verts.clear(); verts.push_back({ m.geom_x, m.geom_y });
-        for (auto& q : m.path_pts) verts.push_back({ s.add(m.geom_x, q.x), s.add(m.geom_y, q.y) });
+        for (auto& q : m.path_pts.get()) verts.push_back({ s.add(m.geom_x, q.x), s.add(m.geom_y, q.y) });
         keep_poly(s, rep, 1, hw);                       // exact path, zero-width centrelines included
         if (hw == 0) return;                         // no area: no boxes
         rects.clear();
@@ -601,6 +649,7 @@ struct Parser {
         uint8_t info = s.u8();
         read_layer(s, info);
         modal_u(s, (info & 0x80) != 0, m.ctrap_type, D_CT);
+        derive(D_CT);
         const uint64_t t = m.ctrap_type;
         if (t > 25) s.fail("invalid CTRAPEZOID type " + std::to_string(t));
         const oasis_codec::CtrapRule cr = oasis_codec::ctrap_rule(t);      // 29.6
@@ -609,6 +658,7 @@ struct Parser {
         if (no_w && (info & 0x40)) s.fail("CTRAPEZOID type " + std::to_string(t) + " with W = 1");
         if (!no_w) modal_i(s, (info & 0x40) != 0, m.geom_w, D_GW);
         if (!no_h) modal_i(s, (info & 0x20) != 0, m.geom_h, D_GH);
+        derive((no_w ? 0 : D_GW) | (no_h ? 0 : D_GH));
         oasis_codec::ctrap_implied_box(t, m.geom_w, m.geom_h);           // 29.7
         set(D_GW | D_GH);
         read_xy(s, info, m.geom_x, m.geom_y);
@@ -649,7 +699,7 @@ struct Parser {
     void curves(Reader& s) {                                            // MULTIGON
         const uint8_t info = s.u8();
         if (info & 0xe0) s.fail("MULTIGON info-byte with reserved bits");
-        if (track) throw Dependent{};                                  // its modal variables are not tracked
+        if (track || state_only) throw Dependent{};     // its modal variables are not tracked
         read_layer(s, info);
         multigon::read(s, m.mg, mg_shape);
         read_xy(s, info, m.geom_x, m.geom_y);
@@ -710,6 +760,59 @@ struct Parser {
         }
         record_property();
     }
+    // PROPERTY records whose values are not stored: a data lake has several for each placement, more
+    // records than all the rest.  Read in one loop; a record that is not plain
+    // (a name or number of ten bytes, a real, the end of the data) is left to property().
+    // Starts at the record; false: nothing read.
+    bool skip_properties(Reader& s) {
+        if (!(geometry_only || scan_only) || ptarget == 0 || (top_hook && cblock_depth == 0)) return false;
+        const uint8_t *p = s.p + s.off, *const e = s.p + s.n;
+        auto u = [e](const uint8_t*& q, uint64_t& v) {
+            v = 0;
+            for (unsigned sh = 0; q < e && sh < 63; sh += 7) { const uint8_t b = *q++; v |= (uint64_t)(b & 0x7f) << sh; if (!(b & 0x80)) return true; }
+            return false;
+        };
+        for (; p < e; ) {
+            if (*p == 29) { ++p; continue; }
+            if (*p != 28 || e - p < 2) break;
+            const uint8_t* q = p + 1; const uint8_t info = *q++; uint64_t name = 0, t, v, count = info >> 4; bool plain = true;
+            if (info & 0x04) { if (!(info & 0x02) || !u(q, name)) break; }
+            if (!(info & 0x08)) {
+                if (count == 15 && !u(q, count)) break;
+                for (; plain && count; --count) {
+                    plain = u(q, t) && t >= 8 && t <= 15 && u(q, v);
+                    if (plain && t >= 10 && t <= 12) { plain = v <= (uint64_t)(e - q); if (plain) q += v; }
+                }
+                if (!plain) break;
+            }
+            if (info & 0x04) { m.prop_by_number = true; m.prop_number = name; }
+            p = q;
+        }
+        const bool any = p != s.p + s.off;
+        s.off = (size_t)(p - s.p);
+        return any;
+    }
+    // PROPSTRING records of which none is kept (70 million in a data lake), in one loop.
+    bool skip_strings(Reader& s) {
+        if (!state_only && (!propstrings.lean || propstrings.names.size() < 4096)) return false;
+        const bool some = !state_only && !propstrings.wanted.empty();
+        const uint8_t *const p0 = s.p + s.off, *p = p0, *const e = s.p + s.n;
+        auto u = [e](const uint8_t*& q, uint64_t& v) {
+            v = 0;
+            for (unsigned sh = 0; q < e && sh < 63; sh += 7) { const uint8_t b = *q++; v |= (uint64_t)(b & 0x7f) << sh; if (!(b & 0x80)) return true; }
+            return false;
+        };
+        for (; p < e && (*p == 9 || *p == 10); ) {
+            const uint8_t* q = p + 1; uint64_t n;
+            if (!u(q, n) || n > (uint64_t)(e - q)) break;
+            q += n;
+            if (*p == 10) { if (!u(q, n) || (some && propstrings.wanted.count(n))) break; }
+            else { if (some && propstrings.wanted.count(propstrings.next_implicit)) break; ++propstrings.next_implicit; }
+            p = q;
+        }
+        s.off = (size_t)(p - s.p);
+        return p != p0;
+    }
     void record_property() {
         // S_TOP_CELL (file level) in every mode; its name and value may be reference numbers
         if (ptarget == 0 && !scan_only && (m.prop_by_number || m.prop_name == "S_TOP_CELL")) {
@@ -727,7 +830,9 @@ struct Parser {
 
     static void skip_interval(Reader& s) { oasis_codec::skip_interval(s); }
 
+    size_t gap = 0;                          // scan: where the block before ended
     void cblock(Reader& s) {
+        const size_t at = s.off - 1;         // of the record
         uint64_t comp_type = s.uint_(), uncomp_len = s.uint_(), comp_len = s.uint_();
         if (cblock_depth > 0) s.fail("CBLOCK nested in a CBLOCK");                       // 11.4
         if (comp_type != 0) s.fail("CBLOCK comp-type " + std::to_string(comp_type) + " (only 0 = DEFLATE is defined)");
@@ -736,16 +841,21 @@ struct Parser {
             s.fail("CBLOCK uncomp-byte-count " + std::to_string(uncomp_len) + " impossible for " +
                    std::to_string(comp_len) + " compressed bytes");
         if (scan_only) {                     // record and skip: payload is self-contained
-            if (scan_refs) scan_refs->push_back(CblockRef{ s.p + s.off, comp_type, uncomp_len, comp_len });
+            if (scan_refs) {
+                scan_refs->push_back(CblockRef{ s.p + s.off, comp_type, uncomp_len, comp_len, s.p + gap, at - gap });
+                gap = s.off + (size_t)comp_len;
+            }
             s.off += (size_t)comp_len;
             return;
         }
         if (src && cblock_depth == 0) {
             const uint8_t* bp = nullptr; size_t bn = 0;
             const size_t idx = top_cblock++;
-            if (src->get(idx, s.p + s.off, comp_len, uncomp_len, bp, bn)) {
+            std::shared_ptr<Parser> done;
+            if (src->get(idx, s.p + s.off, comp_len, uncomp_len, bp, bn, done)) {
                 s.off += (size_t)comp_len;
                 ++cblocks;
+                if (done && take(*done)) { ++taken; return; }
                 std::string where = "CBLOCK ending at file offset " + std::to_string(s.off) + ", uncompressed";
                 Reader inner(bp, bn, where.c_str());
                 ++cblock_depth;
@@ -767,6 +877,98 @@ struct Parser {
         --cblock_depth;
     }
 
+    // --- blocks decoded ahead of their turn (geometry-only model reads) ----------
+    // The modal state a block starts with is what the blocks before it left, but which values a block
+    // leaves can be told without knowing where it started.  So the threads that inflated a window read
+    // each block twice: once for the state it leaves (state_step), then, with the states put together
+    // in file order, for its shapes and placements (decode_ahead).  The parser takes the blocks in
+    // order, after checking the state they were given (take).  What does not work out -- name tables,
+    // MULTIGONs, an error, a state that is not known -- is decoded in its turn as before.
+    static constexpr uint64_t kAheadShapes = 1u << 29;             // of a window: 2 to 4 GB when encoded
+    size_t taken = 0;
+    void as_part(const Parser& of) {
+        f = of.f; geometry_only = low_memory = propstrings.lean = part = true; low_memory_threshold = of.low_memory_threshold;
+        ptarget = 5; cblock_depth = 1;
+    }
+    static StateStep state_step(const Parser& of, const uint8_t* p, size_t n, bool relative, const Modal* from = nullptr, uint32_t known = 0) {
+        StateStep r; Parser q; q.as_part(of); q.scan_only = q.state_only = true;
+        if (from) { q.m = *from; q.def = known; } else q.m.relative = relative;
+        try { Reader s(p, n, "CBLOCK"); q.parse(s); } catch (const Dependent&) { r.ok = false; } catch (const ParseError&) { r.ok = false; }
+        r.m = std::move(q.m); r.shapes = q.shapes; r.def = q.def; r.delta = q.delta; r.lost = q.lost; r.h_is_w = q.h_is_w; r.mode_used = q.rel_used; r.relative = relative;
+        return r;
+    }
+    static std::shared_ptr<Parser> decode_ahead(const Parser& of, const uint8_t* p, size_t n, const Modal& start, uint32_t known, Common& common) {
+        std::shared_ptr<Parser> q = std::make_shared<Parser>();
+        q->as_part(of); q->shape_budget = 0; q->common = &common; q->track = true; q->m = start; q->def = q->start_def = known; q->start = std::make_shared<Modal>(start);
+        q->cells.emplace_back(); q->cur = 0;                       // what belongs to the cell of the block before
+        try { Reader s(p, n, "CBLOCK"); q->parse(s); q->cell_done(); q->common = nullptr; }
+        catch (const Dependent&) { return nullptr; }
+        catch (const ParseError&) { return nullptr; }
+        return q;
+    }
+    std::shared_ptr<Modal> start; uint32_t start_def = 0;          // the state this block was given
+    static bool same_state(const Modal& a, const Modal& b, uint32_t d) {
+        auto is = [d](uint32_t bit) { return (d & bit) != 0; };
+        auto pts = [](const std::vector<Pt>& x, const std::vector<Pt>& y) { return x.size() == y.size() && std::equal(x.begin(), x.end(), y.begin(), [](const Pt& p, const Pt& q) { return p.x == q.x && p.y == q.y; }); };
+        const Repetition &r = a.rep, &t = b.rep;
+        return !(is(D_REL) && a.relative != b.relative) && !(is(D_GX) && a.geom_x != b.geom_x) && !(is(D_GY) && a.geom_y != b.geom_y) &&
+               !(is(D_PX) && a.place_x != b.place_x) && !(is(D_PY) && a.place_y != b.place_y) && !(is(D_LAYER) && a.layer != b.layer) &&
+               !(is(D_DT) && a.datatype != b.datatype) && !(is(D_GW) && a.geom_w != b.geom_w) && !(is(D_GH) && a.geom_h != b.geom_h) &&
+               !(is(D_HW) && a.half_width != b.half_width) && !(is(D_EXT) && (a.ext_start != b.ext_start || a.ext_end != b.ext_end)) &&
+               !(is(D_CT) && a.ctrap_type != b.ctrap_type) && !(is(D_RAD) && a.radius != b.radius) &&
+               !(is(D_PCELL) && (a.place_cell.by_number != b.place_cell.by_number || a.place_cell.number != b.place_cell.number || a.place_cell.name != b.place_cell.name)) &&
+               !(is(D_REP) && (r.regular != t.regular || r.cols != t.cols || r.rows != t.rows || r.dx != t.dx || r.dy != t.dy || r.rdx != t.rdx || r.rdy != t.rdy || !pts(r.offs, t.offs))) &&
+               !(is(D_PPTS) && !pts(a.polygon_pts, b.polygon_pts)) && !(is(D_HPTS) && !pts(a.path_pts, b.path_pts));
+    }
+    bool part = false;                       // this parser decodes one block ahead
+    // Append a block; false: nothing done, decode it here.
+    bool take(Parser& q) {
+        PCell& head = q.cells[0];
+        const bool some = !head.insts.empty() || !head.cell.boxes_compact.empty();
+        if (ptarget == 0 || (cur < 0 && some) || q.shapes > shape_budget - shapes || !same_state(m, *q.start, q.start_def)) return false;
+        shapes += q.shapes; boxes_added += q.boxes_added; approximated += q.approximated;
+        approx_layers.insert(q.approx_layers.begin(), q.approx_layers.end());
+        if (some) {
+            PCell& c = cells[(size_t)cur];
+            cell_done();                                           // boxes of its own first
+            if (!head.insts.empty()) {
+                if (!c.insts.empty()) { c.earlier.push_back(std::move(c.insts)); c.insts.clear(); }
+                c.earlier.push_back(std::move(head.insts));
+            }
+            ldb_append_compact(c.cell, head.cell);
+        }
+        if (q.cells.size() > 1) cell_done();
+        for (size_t i = 1; i < q.cells.size(); ++i) cells.push_back(std::move(q.cells[i]));
+        if (q.cells.size() > 1) cur = (long)cells.size() - 1;
+        le_cell = -1; last_elem_kind = -1; last_inst_lo = last_inst_hi = 0;
+        overlay(m, q.m, q.def);
+        ptarget = q.ptarget;
+        return true;
+    }
+    // The true state after a unit that never read an undefined variable: its own definitions
+    // over the state it started from.
+    static void overlay(Modal& st, const Modal& e, uint32_t def) {
+        if (def & D_REL) st.relative = e.relative;
+        if (def & D_GX) st.geom_x = e.geom_x;
+        if (def & D_GY) st.geom_y = e.geom_y;
+        if (def & D_PX) st.place_x = e.place_x;
+        if (def & D_PY) st.place_y = e.place_y;
+        if (def & D_LAYER) st.layer = e.layer;
+        if (def & D_DT) st.datatype = e.datatype;
+        if (def & D_GW) st.geom_w = e.geom_w;
+        if (def & D_GH) st.geom_h = e.geom_h;
+        if (def & D_HW) st.half_width = e.half_width;
+        if (def & D_EXT) { st.ext_start = e.ext_start; st.ext_end = e.ext_end; }
+        if (def & D_CT) st.ctrap_type = e.ctrap_type;
+        if (def & D_RAD) st.radius = e.radius;
+        if (def & D_PCELL) st.place_cell = e.place_cell;
+        if (def & D_REP) st.rep = e.rep;
+        if (def & D_PPTS) st.polygon_pts = e.polygon_pts;
+        if (def & D_HPTS) st.path_pts = e.path_pts;
+        // texts are not tracked (no geometry): take the latest values
+        st.text_x = e.text_x; st.text_y = e.text_y; st.textlayer = e.textlayer; st.texttype = e.texttype;
+    }
+
     // Called before each record outside CBLOCKs (sidecar builder: unit boundaries).
     void (*top_hook)(void* ud, size_t off, uint8_t id) = nullptr;
     void* top_hook_ud = nullptr;
@@ -779,6 +981,13 @@ struct Parser {
             size_t nb = 0, np = 0, nt = 0;
             if (element && cur >= 0 && !scan_only && !stream_cb) {
                 const LdbCell& c0 = cells[(size_t)cur].cell; nb = c0.boxes.size(); np = c0.polys.size(); nt = c0.texts.size();
+            }
+            if (part && ((id >= 1 && id <= 10) || id == 34)) {
+                if (!state_only || id == 2 || id == 34) throw Dependent{};
+                if (id == 1) { s.skip_str(); (void)s.real(); if (s.uint_() == 0) for (int i = 0; i < 12; ++i) s.uint_(); continue; }
+                if (id == 9 || id == 10) { --s.off; if (skip_strings(s)) continue; ++s.off; }
+                s.skip_str(); if (id % 2 == 0) s.uint_();               // names do not touch the state
+                continue;
             }
             switch (id) {
             case 0: break;                                              // PAD
@@ -795,17 +1004,21 @@ struct Parser {
             case 7: propnames.add_implicit(s.str()); break;
             case 8: { std::string nm = s.str(); propnames.add(s.uint_(), nm); } break;
             case 9: {
+                --s.off; if (skip_strings(s)) break;
+                ++s.off;
                 const uint64_t ref = propstrings.next_implicit;
                 if (propstrings.keeps(ref)) propstrings.add_implicit(s.str()); else { s.skip_str(); ++propstrings.next_implicit; }
             } break;
             case 10: {
+                --s.off; if (skip_strings(s)) break;
+                ++s.off;
                 if (!propstrings.lean) { std::string nm = s.str(); propstrings.add(s.uint_(), nm); }
                 else { const size_t at = s.off; s.skip_str(); const uint64_t ref = s.uint_();
                        if (propstrings.keeps(ref)) { const size_t end = s.off; s.off = at; std::string nm = s.str(); s.off = end; propstrings.add(ref, nm); } }
             } break;
             case 11: case 12: s.skip_str(); skip_interval(s); skip_interval(s); break;   // LAYERNAME
             case 13: { CellRef id_; id_.by_number = true; id_.number = s.uint_(); start_cell(id_); } break;
-            case 14: { CellRef id_; id_.name = s.str(); start_cell(id_); } break;
+            case 14: { CellRef id_; id_.name = CellName(s.str()); start_cell(id_); } break;
             case 15: m.relative = false; set(D_REL); break;
             case 16: m.relative = true; set(D_REL); break;
             case 17: placement(s, false); break;
@@ -817,7 +1030,7 @@ struct Parser {
             case 23: case 24: case 25: trapezoid(s, id); break;
             case 26: ctrapezoid(s); break;
             case 27: circle(s); break;
-            case 28: property(s); break;
+            case 28: --s.off; if (skip_properties(s)) break; ++s.off; property(s); break;
             case 29: record_property(); break;                          // repeat last property
             case 30: s.uint_(); s.skip_str(); break;                    // XNAME
             case 31: s.uint_(); s.skip_str(); s.uint_(); break;
@@ -870,19 +1083,26 @@ struct Parser {
                 // a dangling reference degrades to a placeholder, like '__cell_N' and 'propstring#N'
                 c.texts[tr.index].str = s ? *s : "textstring#" + std::to_string(tr.ref);
             }
-            const size_t n0 = c.instances.size(), K = 1u << 14, np = (pc.insts.size() + K - 1) / K;
-            c.instances.resize(n0 + pc.insts.size());
-            std::vector<std::set<std::string>> refs(np);
-            hb::detail::par_for(np, true, 1, [&](size_t p) {
-                const std::string* last = nullptr;
-                for (size_t k = p * K; k < std::min(pc.insts.size(), (p + 1) * K); ++k) {
-                    LdbInstance& inst = c.instances[n0 + k]; inst.ref_name = cell_name(pc.insts[k].ref); inst.tr = pc.insts[k].tr;
-                    if (!last || *last != inst.ref_name) refs[p].insert(inst.ref_name);
-                    last = &inst.ref_name;
+            pc.earlier.push_back(std::move(pc.insts)); pc.insts.clear();
+            struct Piece { std::vector<PInst>* v; size_t b, e, to; std::set<std::string> refs; };
+            std::vector<Piece> ps; const size_t K = 1u << 14; size_t n0 = c.instances.size();
+            for (auto& v : pc.earlier) for (size_t b = 0; b < v.size(); b += K) { const size_t e = std::min(v.size(), b + K); ps.push_back({ &v, b, e, n0, {} }); n0 += e - b; }
+            c.instances.reserve(n0);
+            {   // the system hands out the pages (3 GB for 35M placements) to all threads, not to one
+                volatile char* const raw = (volatile char*)(void*)c.instances.data(); const size_t from = c.instances.size() * sizeof(LdbInstance), M = 1u << 22;
+                hb::detail::par_for((n0 * sizeof(LdbInstance) + M - 1) / M, true, 1, [&](size_t i) { for (size_t b = i * M; b < std::min(n0 * sizeof(LdbInstance), (i + 1) * M); b += 4096) if (b >= from) raw[b] = 0; });
+            }
+            c.instances.resize(n0);
+            hb::detail::par_for(ps.size(), true, 1, [&](size_t p) {
+                Piece& P = ps[p]; const CellRef* last = nullptr; CellName nm;
+                for (size_t k = P.b; k < P.e; ++k) {
+                    const PInst& in = (*P.v)[k]; LdbInstance& inst = c.instances[P.to + k - P.b];
+                    if (!last || last->by_number != in.ref.by_number || last->number != in.ref.number || last->name != in.ref.name) { nm = CellName(cell_name(in.ref)); P.refs.insert(nm.str()); }
+                    last = &in.ref; inst.ref_name = nm; inst.tr = in.tr;
                 }
             });
-            for (auto& r : refs) c.refs.insert(r.begin(), r.end());
-            std::vector<PInst>().swap(pc.insts);
+            for (auto& P : ps) c.refs.insert(P.refs.begin(), P.refs.end());
+            std::vector<std::vector<PInst>>().swap(pc.earlier);
             if (f->cell_index.count(name)) throw ParseError{ "cell '" + name + "' is defined twice" };
             f->cell_index[name] = f->cells.size();
             f->cells.push_back(std::move(c));
@@ -928,15 +1148,52 @@ struct Parser {
                 LdbCell& c = f->cells[(size_t)pp.cell];
                 const std::string nm = ldb_instance_name_from_property(lp.name, vals);
                 for (size_t k = pp.inst_lo; k < pp.inst_hi && k < c.instances.size(); ++k) {
-                    if (!nm.empty() && c.instances[k].name.empty()) c.instances[k].name = nm;
-                    c.instances[k].props.push_back({ lp.name, lp.value });
-                    c.instances[k].propv.push_back({ lp.name, vals });
+                    if (!nm.empty() && c.instances[k].info().name.empty()) c.instances[k].edit().name = nm;
+                    c.instances[k].edit().props.push_back({ lp.name, lp.value });
+                    c.instances[k].edit().propv.push_back({ lp.name, vals });
                 }
                 if (want_props) { lp.target_kind = 3; lp.cell = c.name; c.properties.push_back(std::move(lp)); }
             } else {
                 lp.target_kind = pp.kind; lp.cell = f->cells[(size_t)pp.cell].name; f->cells[(size_t)pp.cell].properties.push_back(std::move(lp));
             }
         }
+    }
+};
+
+// Decodes the blocks of a window ahead of their turn, window after window.
+struct Ahead {
+    const Parser& of; Modal st; uint32_t known = 0x1ffff;          // the state so far, and what of it is known
+    explicit Ahead(const Parser& p) : of(p) {}
+    void run(CblockSource::Window& w, const std::vector<CblockRef>& refs) {
+        const size_t n = w.jobs.size();
+        std::vector<StateStep> step(n), at(n);
+        hb::detail::par_for(n, true, 1, [&](size_t k) { step[k].ok = false; if (w.jobs[k].ok) step[k] = Parser::state_step(of, w.buf.p + w.jobs[k].out_off, w.jobs[k].uncomp_len, st.relative); });
+        auto fits = [&](const StateStep& s) { return s.ok && !(s.mode_used && (!(known & Parser::D_REL) || st.relative != s.relative)); };
+        auto lost = [&](const StateStep& s) { return s.lost & ~(s.h_is_w && (known & Parser::D_GW) ? (uint32_t)Parser::D_GH : 0u); };
+        auto go = [&](const StateStep& s) {
+            if (!fits(s)) known = 0;
+            if (!s.ok) return;
+            auto move = [&](uint32_t bit, int64_t& v, int64_t d) { if ((s.delta & bit) && __builtin_add_overflow(v, d, &v)) known &= ~bit; };
+            move(Parser::D_GX, st.geom_x, s.m.geom_x); move(Parser::D_GY, st.geom_y, s.m.geom_y);
+            move(Parser::D_PX, st.place_x, s.m.place_x); move(Parser::D_PY, st.place_y, s.m.place_y);
+            const int64_t w0 = st.geom_w; const uint32_t gone = lost(s);
+            Parser::overlay(st, s.m, s.def); known = (known | s.def | s.lost) & ~gone;
+            if (s.h_is_w) st.geom_h = w0;
+        };
+        for (size_t k = 0; k < n; ++k) {
+            const CblockRef& r = refs[w.first + k];
+            if (r.gap_len) go(Parser::state_step(of, r.gap, r.gap_len, st.relative, &st, known));
+            at[k].m = st; at[k].def = known;
+            // another mode than guessed, or a value it derives from one it did not set (a square as wide as
+            // the last box): with the state that is known by now
+            if ((lost(step[k]) || !fits(step[k])) && known && w.jobs[k].ok) step[k] = Parser::state_step(of, w.buf.p + w.jobs[k].out_off, w.jobs[k].uncomp_len, st.relative, &st, known);
+            go(step[k]);
+        }
+        // a few blocks can hold most shapes of a file: one that is over the limit costs its time twice
+        Parser::Common common(std::min(ldb_limits::max_shapes(), Parser::kAheadShapes)); uint64_t sum = 0;
+        for (size_t k = 0; k < n; ++k) if (step[k].shapes > common.limit - sum) at[k].ok = false; else sum += step[k].shapes;
+        w.ahead.resize(n);
+        hb::detail::par_for(n, true, 1, [&](size_t k) { if (w.jobs[k].ok && at[k].ok) w.ahead[k] = Parser::decode_ahead(of, w.buf.p + w.jobs[k].out_off, w.jobs[k].uncomp_len, at[k].m, at[k].def, common); });
     }
 };
 

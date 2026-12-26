@@ -24,6 +24,7 @@
 #include "oasis_writer.hpp"
 #include "layoutdb_hier.h"
 #include "layoutdb_internal.hpp"
+#include "compact_boxes.hpp"
 #include <zlib.h>
 #include <sys/stat.h>
 #include <cerrno>
@@ -731,6 +732,127 @@ static void part_e(const std::string& dir) {
     }
 }
 
+// ===========================================================================
+// F. CBLOCKs decoded ahead of their turn: random records that lean on the modal state, cut into
+//    blocks anywhere, against the same records without any block (one parser, in order)
+// ===========================================================================
+static std::string model_text(const std::string& path, bool ahead, size_t* taken) {
+    setenv("LDB_OASIS_AHEAD", ahead ? "1" : "0", 1);
+    char err[512] = ""; ldb_open_opts_t oo; memset(&oo, 0, sizeof oo); oo.flags = LDB_OPEN_GEOMETRY_ONLY | LDB_OPEN_LOW_MEMORY; oo.large_cell_box_threshold = UINT64_MAX / 2;
+    LdbFile* f = (LdbFile*)ldb_open_opts(path.c_str(), &oo, err, sizeof err);
+    unsetenv("LDB_OASIS_AHEAD");
+    if (!f) return std::string("ERR ") + err;
+    if (const char* a = strstr(f->error.c_str(), "CBLOCK_AHEAD=")) *taken = (size_t)atoll(a + 13);
+    std::string t; char b[400];
+    auto ext = [&](const ldb_extent_t& e) { snprintf(b, sizeof b, " [%d %lld %lld %lld %lld]", e.valid, (long long)e.xmin, (long long)e.ymin, (long long)e.xmax, (long long)e.ymax); t += b; };
+    for (auto& c : f->cells) {
+        t += "\ncell " + c.name; for (auto& r : c.refs) t += " " + r;
+        ext(c.cell_ext); for (auto& l : c.layer_ext) { t += " " + std::to_string(l.first.first) + "/" + std::to_string(l.first.second); ext(l.second); }
+        const auto boxes = compact::decode_boxes(c.boxes_compact);
+        if (c.compact_chunk_bytes == c.boxes_compact.size() && !c.compact_chunk.empty()) {   // each chunk can be read alone
+            size_t nb = 0; bool same = true;
+            for (size_t k = 0; k < c.compact_chunk.size(); ++k) {
+                const auto b0 = c.boxes_compact.begin(); const uint64_t e = k + 1 < c.compact_chunk.size() ? c.compact_chunk[k + 1] : c.boxes_compact.size();
+                if (c.compact_chunk[k] > e) { same = false; break; }
+                for (auto& x : compact::decode_boxes(std::vector<uint8_t>(b0 + (long)c.compact_chunk[k], b0 + (long)e))) { same = same && nb < boxes.size() && x.x1 == boxes[nb].x1 && x.y1 == boxes[nb].y1 && x.x2 == boxes[nb].x2 && x.y2 == boxes[nb].y2 && x.layer == boxes[nb].layer; ++nb; }
+            }
+            if (!same || nb != boxes.size()) t += " BAD CHUNKS";
+        }
+        for (auto& x : boxes) { snprintf(b, sizeof b, "\n%d %d %d %lld %lld %lld %lld", x.layer, x.datatype, x.kind, (long long)x.x1, (long long)x.y1, (long long)x.x2, (long long)x.y2); t += b; }
+        for (auto& i : c.instances) { const LdbTransform& r = i.tr; snprintf(b, sizeof b, "\n%s %lld %lld %g %g %d %lldx%lld %lld %lld %lld %lld", i.ref_name.c_str(), (long long)r.ox, (long long)r.oy, r.mag, r.angle_deg, r.mirror_x, (long long)r.cols, (long long)r.rows, (long long)r.dx, (long long)r.dy, (long long)r.row_dx, (long long)r.row_dy); t += b; }
+    }
+    ldb_close((ldb_file_t*)f);
+    return t;
+}
+static void part_f(const std::string& dir) {
+    size_t blocks_all = 0, taken_all = 0; long long shapes = 0;
+    for (unsigned seed = 1; seed <= 120; ++seed) {
+        std::mt19937 rng(seed);
+        auto R = [&](int lo, int hi) { return lo + (int)(rng() % (unsigned)(hi - lo + 1)); };
+        auto rep = [&](Asm& a, bool fresh) {
+            switch (R(fresh ? 1 : 0, 4)) {
+            case 0: a.uint_(0); break;                               // the last one again
+            case 1: a.uint_(1); a.uint_(R(0, 2)); a.uint_(R(0, 2)); a.uint_(R(1, 90)); a.uint_(R(1, 90)); break;
+            case 2: a.uint_(2); a.uint_(R(0, 3)); a.uint_(R(1, 90)); break;
+            case 3: a.uint_(3); a.uint_(R(0, 3)); a.uint_(R(1, 90)); break;
+            default: { const int n = R(0, 3); a.uint_(10); a.uint_((uint64_t)n); for (int i = 0; i <= n; ++i) a.gdelta(R(-50, 50), R(-50, 50)); }
+            }
+        };
+        auto points = [&](Asm& a) { const int n = R(1, 3) * 2; a.uint_((uint64_t)R(0, 1)); a.uint_((uint64_t)n); for (int i = 0; i < n; ++i) a.sint((R(0, 1) ? 1 : -1) * R(5, 60)); };
+        std::vector<Asm> recs; int ncell = 0;
+        // p: percent of the fields that are written out rather than left to the modal state
+        const int p = seed % 3 == 0 ? 90 : seed % 3 == 1 ? 50 : 15; const bool rel = seed % 2 != 0;
+        auto start = [&] {
+            { Asm a; a.rec(14); a.str("C" + std::to_string(ncell++)); recs.push_back(a); }
+            if (rel && R(0, 3)) { Asm a; a.rec(16); recs.push_back(a); }
+        };
+        start();
+        if (ncell == 1) {                                             // define every variable once
+            Asm a; a.rec(20); a.u8(0x7f); a.uint_(1); a.uint_(0); a.uint_(10); a.uint_(12); a.sint(5); a.sint(6); rep(a, true);
+            a.rec(22); a.u8(0xf8); a.uint_(4); a.uint_((3 << 2) | 3); a.sint(2); a.sint(-1); a.uint_(0); a.uint_(2); a.sint(30); a.sint(40); a.sint(1); a.sint(1);
+            a.rec(21); a.u8(0x38); a.uint_(0); a.uint_(2); a.sint(20); a.sint(20); a.sint(3); a.sint(3);
+            a.rec(26); a.u8(0x80); a.uint_(24); a.rec(27); a.u8(0x20); a.uint_(9);
+            a.rec(17); a.u8(0xb0); a.str("LEAF"); a.sint(1); a.sint(2);
+            recs.push_back(a);
+        }
+        const int n = R(100, 500);
+        for (int i = 0; i < n; ++i) {
+            Asm a; auto f = [&](int bit) { return R(1, 100) <= p ? bit : 0; };
+            const int ld = f(1) | f(2), xy = f(16) | f(8), r = R(0, 3) ? 0 : 4;
+            auto head = [&] { if (ld & 1) a.uint_(R(1, 3)); if (ld & 2) a.uint_(R(0, 1)); };
+            auto tail = [&] { if (xy & 16) a.sint(R(-900, 900)); if (xy & 8) a.sint(R(-900, 900)); if (r) rep(a, false); };
+            switch (R(0, 13)) {
+            case 0: case 1: { const int w = f(64), h = f(32); a.rec(20); a.u8((uint8_t)(ld | xy | r | w | h)); head(); if (w) a.uint_(R(1, 40)); if (h) a.uint_(R(1, 40)); tail(); } break;
+            case 2: { const int w = f(64); a.rec(20); a.u8((uint8_t)(0x80 | ld | xy | r | w)); head(); if (w) a.uint_(R(1, 40)); tail(); } break;
+            case 3: case 4: { const int e = f(128), w = f(64), v = f(32); a.rec(22); a.u8((uint8_t)(ld | xy | r | w | e | v)); head(); if (w) a.uint_(R(0, 9));
+                if (e) { const int s1 = R(0, 3), s2 = R(0, 3); a.uint_((uint64_t)((s1 << 2) | s2)); if (s1 == 3) a.sint(R(0, 6)); if (s2 == 3) a.sint(R(0, 6)); }
+                if (v) points(a); tail(); } break;
+            case 5: { const int v = f(32); a.rec(21); a.u8((uint8_t)(ld | xy | r | v)); head(); if (v) points(a); tail(); } break;
+            case 6: { const int t = R(16, 25); const bool nw = t == 20 || t == 21, nh = (t >= 16 && t <= 19) || t == 22 || t == 23 || t == 25;
+                const int w = nw ? 0 : f(64), h = nh ? 0 : f(32); a.rec(26); a.u8((uint8_t)(0x80 | ld | xy | r | w | h)); head(); a.uint_((uint64_t)t); if (w) a.uint_(R(1, 40)); if (h) a.uint_(R(1, 40)); tail(); } break;
+            case 7: { const int v = f(32); a.rec(27); a.u8((uint8_t)(ld | xy | r | v)); head(); if (v) a.uint_(R(1, 9)); tail(); } break;
+            case 8: case 9: case 10: { const int c = f(128), x = f(32), y = f(16), q = R(0, 3) ? 0 : 8; const bool num = R(0, 1) != 0;
+                a.rec(17); a.u8((uint8_t)(c | (c && num ? 64 : 0) | x | y | q | (R(0, 3) << 1) | R(0, 1))); if (c) { if (num) a.uint_(R(0, 2)); else a.str(R(0, 1) ? "LEAF" : "OTHER"); }
+                if (x) a.sint(R(-900, 900)); if (y) a.sint(R(-900, 900)); if (q) rep(a, false);
+                for (int k = R(0, 3); k-- > 0; ) { if (R(0, 2) == 0 && k) { a.rec(29); continue; } a.rec(28); a.u8(0x26); a.uint_(0); a.uint_(8); a.uint_(R(0, 300)); a.uint_(R(0, 1) ? 10 : 13); if (a.b.back() == 10) a.str("abc"); else a.uint_(R(0, 5000)); } } break;
+            case 11: if (rel) a.rec(R(0, 1) ? 15 : 16); else a.rec(0); break;
+            case 12: { a.rec(19); a.u8(0x5b | 0x04); a.str("t"); a.uint_(1); a.uint_(0); a.sint(R(-9, 9)); a.sint(R(-9, 9)); rep(a, false); } break;
+            default: if (R(0, 5) == 0) start(); else if (R(0, 9) == 0) {   // a name: its block waits for its turn
+                a.rec(10); a.str("s" + std::to_string(i)); a.uint_((uint64_t)(100000 + i)); }
+            }
+            if (!a.b.empty()) recs.push_back(a);
+        }
+        const bool broken = seed % 10 == 0;                            // an error far in: the same message
+        if (broken) { Asm a; a.rec(26); a.u8(0x80); a.uint_(77); recs.insert(recs.begin() + (long)recs.size() * 3 / 4, a); }
+        std::string text[3]; size_t blocks = 0, taken = 0, none = 0;
+        for (int form = 0; form < 2; ++form) {                         // 0: no blocks, 1: blocks
+            Asm a; a.bytes("%SEMI-OASIS\r\n", 13); a.rec(1); a.str("1.0"); a.uint_(0); a.uint_(1000); a.uint_(1);
+            for (int i = 0; i < 3; ++i) { a.rec(4); a.str("N" + std::to_string(i)); a.uint_((uint64_t)i); }
+            a.rec(8); a.str("PN"); a.uint_(0);
+            std::mt19937 cut(seed * 7);
+            for (size_t i = 0; i < recs.size(); ) {
+                const size_t k = std::min(recs.size() - i, (size_t)(1 + cut() % 25)); Encoder in;
+                for (size_t j = i; j < i + k; ++j) in.b.insert(in.b.end(), recs[j].b.begin(), recs[j].b.end());
+                if (form && cut() % 8) { cblock(a, in); ++blocks; } else a.bytes(in.b.data(), in.b.size());   // some records stay outside
+                i += k;
+            }
+            a.end_record(false, true);
+            const std::string path = dir + (form ? "/ahead_blocks.oas" : "/ahead_plain.oas");
+            FILE* o = fopen(path.c_str(), "wb"); fwrite(a.b.data(), 1, a.b.size(), o); fclose(o);
+            if (form == 0) text[0] = model_text(path, false, &none);
+            else { text[1] = model_text(path, false, &none); text[2] = model_text(path, true, &taken); }
+        }
+        const std::string w = "blocks ahead, seed " + std::to_string(seed);
+        check(text[0].find("BAD CHUNKS") == std::string::npos && text[2].find("BAD CHUNKS") == std::string::npos, w + ": index of the encoded boxes");
+        check(none == 0, w + ": LDB_OASIS_AHEAD=0");
+        check(text[1] == text[2], w + ": differs from block after block");
+        if (broken) check(text[2].compare(0, 4, "ERR ") == 0 && text[2].find("CTRAPEZOID") != std::string::npos, w + ": error lost: " + text[2].substr(0, 120));
+        else { check(text[0] == text[2] && text[2].size() > 1000, w + ": differs from the file without blocks: " + text[2].substr(0, 120)); blocks_all += blocks; taken_all += taken; shapes += (long long)std::count(text[2].begin(), text[2].end(), '\n'); }
+    }
+    printf("      %zu of %zu blocks decoded ahead, %lld shapes and placements\n", taken_all, blocks_all, shapes);
+    if (std::getenv("OMP_NUM_THREADS") == nullptr) check(taken_all * 10 > blocks_all * 8, "most blocks are decoded ahead");
+}
+
 int main(int argc, char** argv) {
     if (argc < 2) { fprintf(stderr, "usage: db_oasis_selftest OUTDIR\n"); return 2; }
     const std::string dir = argv[1];
@@ -811,6 +933,8 @@ int main(int argc, char** argv) {
     part_d(dir);
     printf("E. declared tops (S_TOP_CELL), geometry-only reads\n");
     part_e(dir);
+    printf("F. blocks decoded ahead of their turn\n");
+    part_f(dir);
     printf("selftest: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail;
 }

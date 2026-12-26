@@ -86,7 +86,7 @@ static bool open_lake(const std::string& path, LdbFile*& f, ldb_file_t*& h, std:
     for (auto& p : f->file_properties) dos::join_continuations(p.values);
     for (auto& c : f->cells) {
         for (auto& p : c.properties) dos::join_continuations(p.values);
-        for (auto& in : c.instances) for (auto& pv : in.propv) dos::join_continuations(pv.second);
+        for (auto& in : c.instances) if (!in.info().propv.empty()) for (auto& pv : in.edit().propv) dos::join_continuations(pv.second);
     }
     return true;
 }

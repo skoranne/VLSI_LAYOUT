@@ -54,12 +54,43 @@ struct LdbTransform {
     int64_t row_dx=0, row_dy=0; // step vector for rows
 };
 
+// The name of a placed cell.  A design has hundreds of cells and tens of millions of placements:
+// each name is stored once, for good, and equal names are equal pointers.
+class CellName {
+public:
+    CellName() : s_(empty()) {}
+    CellName(const std::string& s) : s_(intern(s)) {}
+    operator const std::string&() const { return *s_; }
+    const std::string& str() const { return *s_; }
+    const char* c_str() const { return s_->c_str(); }
+    friend std::string operator+(const std::string& a, const CellName& b) { return a + *b.s_; }
+    friend bool operator==(const CellName& a, const CellName& b) { return a.s_ == b.s_; }
+    friend bool operator!=(const CellName& a, const CellName& b) { return a.s_ != b.s_; }
+private:
+    const std::string* s_;
+    static const std::string* empty() { static const std::string* e = intern(std::string()); return e; }
+    static const std::string* intern(const std::string& s);          // layoutdb.cpp
+};
+
 struct LdbInstance {
-    std::string ref_name;
+    CellName ref_name;
     LdbTransform tr;
-    std::string name;    // placement (DEF component) name from its properties, if any
-    std::vector<std::pair<std::string, std::string>> props;   // (property name, values joined by ' ')
-    std::vector<std::pair<std::string, std::vector<std::string>>> propv;   // (property name, each value)
+    struct Props {
+        std::string name;    // placement (DEF component) name from its properties, if any
+        std::vector<std::pair<std::string, std::string>> props;   // (property name, values joined by ' ')
+        std::vector<std::pair<std::string, std::vector<std::string>>> propv;   // (property name, each value)
+    };
+    // most placements have none, and geometry-only reads leave them out: 80 bytes for each of them
+    const Props& info() const { static const Props none; return p_ ? *p_ : none; }
+    Props& edit() { if (!p_) p_.reset(new Props); return *p_; }
+    void clear_info() { p_.reset(); }
+    LdbInstance() = default;
+    LdbInstance(LdbInstance&&) = default;
+    LdbInstance& operator=(LdbInstance&&) = default;
+    LdbInstance(const LdbInstance& o) : ref_name(o.ref_name), tr(o.tr), p_(o.p_ ? new Props(*o.p_) : nullptr) {}
+    LdbInstance& operator=(const LdbInstance& o) { if (this != &o) { LdbInstance c(o); *this = std::move(c); } return *this; }
+private:
+    std::unique_ptr<Props> p_;
 };
 
 // Placement name carried by a property: GDS/Magic attribute 61 (OASIS S_GDS_PROPERTY "61 name")
@@ -161,6 +192,7 @@ static inline bool ldb_cell_nonempty(const LdbCell& c) {
 
 // Low-memory form of one cell (layoutdb.cpp; see LDB_OPEN_LOW_MEMORY): idx names its spill file.
 void ldb_low_memory_cell(LdbCell& c, size_t idx, uint64_t threshold);
+void ldb_append_compact(LdbCell& c, LdbCell& more);
 
 // Throws LdbLimitError when the flat expansion below `top` (placements + shapes, saturating,
 // computed in O(cells + instances)) exceeds LDB_MAX_FLAT (see ldb_guard.hpp; 0 = unlimited).

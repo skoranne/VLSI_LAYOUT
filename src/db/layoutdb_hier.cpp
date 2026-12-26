@@ -305,7 +305,7 @@ bool ldb_note_hier_stats(LdbFile* f, bool* geometry_flat, const CellSplit* split
         hb::detail::par_for((in.size() + K - 1) / K, true, 1, [&](size_t p){
             const std::string* last = nullptr; int last_id = -1;
             for(size_t k=p*K;k<std::min(in.size(), (p+1)*K);++k){
-                if(!last || *last != in[k].ref_name){ auto it = id.find(in[k].ref_name); last = &in[k].ref_name; last_id = it == id.end() ? -1 : it->second; }
+                if(last != &in[k].ref_name.str()){ auto it = id.find(in[k].ref_name); last = &in[k].ref_name.str(); last_id = it == id.end() ? -1 : it->second; }
                 cid[i][k] = last_id;
             } });
     }
@@ -717,7 +717,7 @@ extern "C" int ldb_iterate_placements(ldb_file_t* fh, const char* cell, ldb_plac
             tr.oy = in.tr.oy + k*in.tr.dy + r*in.tr.row_dy;
             int64_t x1,y1,x2,y2;
             transform_bbox(tr, e.xmin,e.ymin,e.xmax,e.ymax, x1,y1,x2,y2);
-            cb(ud, in.ref_name.c_str(), in.name.c_str(), tr.ox, tr.oy, tr.angle_deg, tr.mirror_x, tr.mag,
+            cb(ud, in.ref_name.c_str(), in.info().name.c_str(), tr.ox, tr.oy, tr.angle_deg, tr.mirror_x, tr.mag,
                e.xmin,e.ymin,e.xmax,e.ymax, x1,y1,x2,y2);
         }
     }
@@ -730,6 +730,6 @@ extern "C" int ldb_placement_properties(ldb_file_t* fh, const char* cell, int64_
     if(it == f->cell_index.end()) return -2;
     auto& c = f->cells[it->second];
     if(index < 0 || index >= (int64_t)c.instances.size()) return -3;
-    for(auto& kv : c.instances[(size_t)index].props) cb(ud, kv.first.c_str(), kv.second.c_str());
+    for(auto& kv : c.instances[(size_t)index].info().props) cb(ud, kv.first.c_str(), kv.second.c_str());
     return 0;
  LDB_API_CATCH(-1) }

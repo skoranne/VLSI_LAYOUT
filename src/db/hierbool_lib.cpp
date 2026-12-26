@@ -471,7 +471,7 @@ struct Engine {
             auto iti=inst.find(cname);
             if(iti!=inst.end()) for(auto &in: iti->second){
                 std::string childOut = emit_cell(in.ref_name, out, nameMap, compMemo, cellsOut, cellsFlat);
-                LdbInstance oi = in; oi.ref_name = childOut; oi.name.clear(); oi.props.clear(); oi.propv.clear();
+                LdbInstance oi = in; oi.ref_name = childOut; oi.clear_info();
                 oc.instances.push_back(std::move(oi));
             }
             cellsOut++;
@@ -544,7 +544,7 @@ struct Engine {
                     auto &in = iti->second[i];
                     if(ps[i].disjointAll){
                         std::string childOut = emit_cell(in.ref_name, out, nameMap, compMemo, cellsOut, cellsFlat);
-                        LdbInstance oi = in; oi.ref_name = childOut; oi.name.clear(); oi.props.clear(); oi.propv.clear();
+                        LdbInstance oi = in; oi.ref_name = childOut; oi.clear_info();
                         oc.instances.push_back(std::move(oi));
                     } else {
                         compute_pi(i);
@@ -669,10 +669,10 @@ static std::string build_dag(LdbFile* f,int la,int da,int lb,int db, hb::Dag& g)
         LdbCell& c=f->cells[i]; cid[i].reserve(c.instances.size());
         const std::string* last=nullptr; int last_id=-1;
         for(auto& in:c.instances){
-            if(!last || *last!=in.ref_name){
+            if(last!=&in.ref_name.str()){
                 auto it=id.find(in.ref_name);
                 if(it==id.end()) return "placement of undefined cell '"+in.ref_name+"' in '"+c.name+"' (library not loaded)";
-                last=&in.ref_name; last_id=it->second;
+                last=&in.ref_name.str(); last_id=it->second;
             }
             cid[i].push_back(last_id); ref[(size_t)last_id]=1;
         }
@@ -1386,7 +1386,7 @@ std::shared_ptr<FileParts> file_parts(LdbFile* f){
             const std::string* last=nullptr; int last_id=-1; std::vector<int> o;
             for(size_t k=q*K;k<std::min(v.size(),(q+1)*K);++k){
                 const auto& in=c.instances[k];
-                if(!last || *last!=in.ref_name){ auto it=id.find(in.ref_name); last=&in.ref_name; last_id= it==id.end()? -1 : it->second; if(last_id<0) bad=true; }
+                if(last!=&in.ref_name.str()){ auto it=id.find(in.ref_name); last=&in.ref_name.str(); last_id= it==id.end()? -1 : it->second; if(last_id<0) bad=true; }
                 bool ok=false; const hb::Xf t=hb::Xf::from_ldb(in.tr.angle_deg,in.tr.mirror_x,in.tr.mag,in.tr.ox,in.tr.oy,ok);
                 if(t.m>INT32_MAX) bad=true;
                 v[k]=FileParts::Small{last_id,-1,(int8_t)t.a,(int8_t)t.b,(int8_t)t.c,(int8_t)t.d,(int32_t)t.m,t.tx,t.ty};

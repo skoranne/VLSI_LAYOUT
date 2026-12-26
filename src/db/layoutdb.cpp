@@ -1,6 +1,7 @@
 #include "flat_xform.hpp"
 #include "ldb_guard.hpp"
 #include <unordered_set>
+#include <unordered_map>
 #include "layoutdb_internal.hpp"
 #include "compact_boxes.hpp"
 #include <sys/mman.h>
@@ -33,6 +34,17 @@ extern char** environ;
 static thread_local std::string g_last_error;
 void ldb_set_last_error(const char* msg) { try { g_last_error = msg ? msg : ""; } catch (...) {} }
 extern "C" const char* ldb_last_error(void) { return g_last_error.c_str(); }
+
+const std::string* CellName::intern(const std::string& s) {
+    static thread_local std::unordered_map<std::string, const std::string*> mine;   // no lock for a known name
+    auto it = mine.find(s);
+    if (it != mine.end()) return it->second;
+    static std::mutex* mu = new std::mutex; static auto* all = new std::unordered_set<std::string>;   // left behind on exit
+    const std::string* p;
+    { std::lock_guard<std::mutex> lk(*mu); p = &*all->insert(s).first; }
+    if (mine.size() > 65536) mine.clear();
+    return mine[s] = p;
+}
 
 // Directory for temporary files: $TMPDIR, else /tmp.
 static std::string ldb_tmpdir() {
@@ -143,6 +155,20 @@ void ldb_low_memory_cell(LdbCell& c, size_t i, uint64_t thr){
     else { c.boxes_compact.insert(c.boxes_compact.end(), chunk.begin(), chunk.end()); }
     std::vector<LdbBoxElem>().swap(c.boxes);
     // keep compact in memory (entropy/delta compressed). spilling mid-parse would lose prior chunks.
+}
+
+// Append the encoded boxes and the extents of a later part of the same cell.
+void ldb_append_compact(LdbCell& c, LdbCell& more){
+    for(auto& e : more.layer_ext) ldb_extent_merge(c.layer_ext[e.first], e.second);
+    ldb_extent_merge(c.cell_ext, more.cell_ext);
+    if(more.boxes_compact.empty()) return;
+    const uint64_t at = c.boxes_compact.size();
+    if(!at){ c.boxes_compact.swap(more.boxes_compact); c.compact_chunk.swap(more.compact_chunk); c.compact_chunk_bytes = more.compact_chunk_bytes; return; }
+    if(c.compact_chunk_bytes==at && more.compact_chunk_bytes==more.boxes_compact.size()){
+        for(uint64_t k : more.compact_chunk) c.compact_chunk.push_back(at + k);
+        c.compact_chunk_bytes += more.compact_chunk_bytes;
+    }
+    c.boxes_compact.insert(c.boxes_compact.end(), more.boxes_compact.begin(), more.boxes_compact.end());
 }
 
 void ldb_apply_low_memory_impl(LdbFile* f, uint64_t thr){

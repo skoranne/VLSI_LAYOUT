@@ -130,52 +130,30 @@ void get_pts(const uint8_t*& p, std::vector<Pt>& v) {
     v.resize((size_t)get64(p)); for (auto& q : v) { q.x = get64(p); q.y = get64(p); }
 }
 std::vector<uint8_t> save_modal(const Modal& m) {
-    std::vector<uint8_t> b;
+    std::vector<uint8_t> b; const Repetition& rep = m.rep;
     for (int64_t v : { (int64_t)m.relative, m.place_x, m.place_y, m.geom_x, m.geom_y, m.text_x, m.text_y,
                        (int64_t)m.layer, (int64_t)m.datatype, (int64_t)m.textlayer, (int64_t)m.texttype,
                        m.geom_w, m.geom_h, m.half_width, m.ext_start, m.ext_end, (int64_t)m.ctrap_type, m.radius,
-                       (int64_t)m.rep.regular, m.rep.cols, m.rep.rows, m.rep.dx, m.rep.dy, m.rep.rdx, m.rep.rdy,
+                       (int64_t)rep.regular, rep.cols, rep.rows, rep.dx, rep.dy, rep.rdx, rep.rdy,
                        (int64_t)m.place_cell.by_number, (int64_t)m.place_cell.number })
         put64(b, v);
-    put_pts(b, m.rep.offs); put_pts(b, m.polygon_pts); put_pts(b, m.path_pts);
-    put64(b, (int64_t)m.place_cell.name.size());
-    b.insert(b.end(), m.place_cell.name.begin(), m.place_cell.name.end());
+    put_pts(b, rep.offs); put_pts(b, m.polygon_pts); put_pts(b, m.path_pts);
+    put64(b, (int64_t)m.place_cell.name.str().size());
+    b.insert(b.end(), m.place_cell.name.str().begin(), m.place_cell.name.str().end());
     while (b.size() % 8) b.push_back(0);
     return b;
 }
 void load_modal(const uint8_t* p, Modal& m) {
+    Repetition& rep = m.rep.set();
     m.relative = get64(p) != 0; m.place_x = get64(p); m.place_y = get64(p); m.geom_x = get64(p); m.geom_y = get64(p);
     m.text_x = get64(p); m.text_y = get64(p); m.layer = (uint64_t)get64(p); m.datatype = (uint64_t)get64(p);
     m.textlayer = (uint64_t)get64(p); m.texttype = (uint64_t)get64(p); m.geom_w = get64(p); m.geom_h = get64(p);
     m.half_width = get64(p); m.ext_start = get64(p); m.ext_end = get64(p); m.ctrap_type = (uint64_t)get64(p);
-    m.radius = get64(p); m.rep.regular = get64(p) != 0; m.rep.cols = get64(p); m.rep.rows = get64(p);
-    m.rep.dx = get64(p); m.rep.dy = get64(p); m.rep.rdx = get64(p); m.rep.rdy = get64(p);
+    m.radius = get64(p); rep.regular = get64(p) != 0; rep.cols = get64(p); rep.rows = get64(p);
+    rep.dx = get64(p); rep.dy = get64(p); rep.rdx = get64(p); rep.rdy = get64(p);
     m.place_cell.by_number = get64(p) != 0; m.place_cell.number = (uint64_t)get64(p);
-    get_pts(p, m.rep.offs); get_pts(p, m.polygon_pts); get_pts(p, m.path_pts);
-    const size_t nl = (size_t)get64(p); m.place_cell.name.assign((const char*)p, nl);
-}
-// The true state after a unit that never read an undefined variable: its own definitions
-// over the state it started from.
-void overlay(Modal& st, const Modal& e, uint32_t def) {
-    if (def & Parser::D_REL) st.relative = e.relative;
-    if (def & Parser::D_GX) st.geom_x = e.geom_x;
-    if (def & Parser::D_GY) st.geom_y = e.geom_y;
-    if (def & Parser::D_PX) st.place_x = e.place_x;
-    if (def & Parser::D_PY) st.place_y = e.place_y;
-    if (def & Parser::D_LAYER) st.layer = e.layer;
-    if (def & Parser::D_DT) st.datatype = e.datatype;
-    if (def & Parser::D_GW) st.geom_w = e.geom_w;
-    if (def & Parser::D_GH) st.geom_h = e.geom_h;
-    if (def & Parser::D_HW) st.half_width = e.half_width;
-    if (def & Parser::D_EXT) { st.ext_start = e.ext_start; st.ext_end = e.ext_end; }
-    if (def & Parser::D_CT) st.ctrap_type = e.ctrap_type;
-    if (def & Parser::D_RAD) st.radius = e.radius;
-    if (def & Parser::D_PCELL) st.place_cell = e.place_cell;
-    if (def & Parser::D_REP) st.rep = e.rep;
-    if (def & Parser::D_PPTS) st.polygon_pts = e.polygon_pts;
-    if (def & Parser::D_HPTS) st.path_pts = e.path_pts;
-    // texts are not tracked (no geometry): take the latest values
-    st.text_x = e.text_x; st.text_y = e.text_y; st.textlayer = e.textlayer; st.texttype = e.texttype;
+    get_pts(p, rep.offs); get_pts(p, m.polygon_pts.set()); get_pts(p, m.path_pts.set());
+    const size_t nl = (size_t)get64(p); m.place_cell.name = CellName(std::string((const char*)p, nl));
 }
 
 // ---------------------------------------------------------------- unit decoding
@@ -391,7 +369,7 @@ extern "C" int ldb_mvi_build(const char* oas_path, const char* mvi_path, int gri
             const Unit& u = b.units[i];
             if (u.flags & UF_AFTER_CELL) st.reset_for_cell();
             UnitWork& w = work[i];
-            if (!w.dependent) { overlay(st, w.end, w.def); continue; }
+            if (!w.dependent) { Parser::overlay(st, w.end, w.def); continue; }
             ++ndep;
             w.snap = save_modal(st);
             BuildSink sink{ &b, &w, true, b.density };

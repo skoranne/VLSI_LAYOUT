@@ -162,8 +162,8 @@ bool parse_gdsii(LdbFile* f) {
                 if(!geometry_only) for(auto& pv : elem_props){
                     std::vector<std::string> vals{std::to_string(pv.first), pv.second};
                     std::string nm = ldb_instance_name_from_property("S_GDS_PROPERTY", vals);
-                    if(!nm.empty() && inst.name.empty()) inst.name = nm;
-                    inst.props.push_back({"S_GDS_PROPERTY", vals[0] + " " + pv.second});
+                    if(!nm.empty() && inst.info().name.empty()) inst.edit().name = nm;
+                    inst.edit().props.push_back({"S_GDS_PROPERTY", vals[0] + " " + pv.second});
                 }
                 cur->instances.push_back(std::move(inst));
             }
