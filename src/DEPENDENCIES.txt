@@ -81,14 +81,14 @@ tech_stacks.o: hashtable.o
 exact_predicates.o: wide_int.o
 trapezoid.o: wide_int.o exact_predicates.o
 slab_pairs.o: wide_int.o exact_predicates.o
-trap_merge.o: region_split.o slab_pairs.o wide_int.o exact_predicates.o trapezoid.o compact_layer.o
+trap_merge.o: region_split.o slab_pairs.o wide_int.o exact_predicates.o trapezoid.o compact_layer.o device_registry.o
 test_trapmerge.o: trap_merge.o trapezoid.o
 test_trapbool.o: trap_merge.o trapezoid.o trap_pnum.o
 test_trapscan.o: wide_int.o trapezoid.o trap_merge.o
 trap_pnum.o: slab_pairs.o trapezoid.o wide_int.o compact_layer.o trap_out_capi.o
 trap_out_capi.o: trapezoid.o
 trapbool_main.o: trap_merge.o trapezoid.o trap_pnum.o
-repl_trap.o: trap_merge.o trapezoid.o wide_int.o trap_dedup.o
+repl_trap.o: trap_merge.o trapezoid.o wide_int.o trap_dedup.o device_registry.o
 trapcensus_main.o: repl_trap.o trap_dedup.o trap_merge.o trapezoid.o wide_int.o
 trapfig_main.o: trap_merge.o trapezoid.o
 trapmerge_main.o: trap_merge.o trapezoid.o

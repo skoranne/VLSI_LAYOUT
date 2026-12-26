@@ -329,16 +329,16 @@ contains
   elemental pure logical function trap_less(a, b)
     !$omp declare target
     type(Trapezoid), intent(in) :: a, b
-    integer(int32) :: ka(10), kb(10)
-    integer :: i
-    ka = [a%y1, a%l%ax, a%l%k, a%l%dx, a%l%dy, a%y2, a%r%ax, a%r%k, a%r%dx, a%r%dy]
-    kb = [b%y1, b%l%ax, b%l%k, b%l%dx, b%l%dy, b%y2, b%r%ax, b%r%k, b%r%dx, b%r%dy]
-    trap_less = .false.
-    do i = 1, 10
-       if (ka(i) /= kb(i)) then
-          trap_less = ka(i) < kb(i); return
-       end if
-    end do
+    if (a%y1 /= b%y1) then; trap_less = a%y1 < b%y1; return; end if
+    if (a%l%ax /= b%l%ax) then; trap_less = a%l%ax < b%l%ax; return; end if
+    if (a%l%k  /= b%l%k)  then; trap_less = a%l%k  < b%l%k;  return; end if
+    if (a%l%dx /= b%l%dx) then; trap_less = a%l%dx < b%l%dx; return; end if
+    if (a%l%dy /= b%l%dy) then; trap_less = a%l%dy < b%l%dy; return; end if
+    if (a%y2 /= b%y2) then; trap_less = a%y2 < b%y2; return; end if
+    if (a%r%ax /= b%r%ax) then; trap_less = a%r%ax < b%r%ax; return; end if
+    if (a%r%k  /= b%r%k)  then; trap_less = a%r%k  < b%r%k;  return; end if
+    if (a%r%dx /= b%r%dx) then; trap_less = a%r%dx < b%r%dx; return; end if
+    trap_less = a%r%dy < b%r%dy
   end function trap_less
 
   elemental pure logical function trap_equal(a, b)
@@ -389,7 +389,6 @@ contains
   elemental pure integer function trap_contact(a, b) result(k)
     !$omp declare target
     type(Trapezoid), intent(in) :: a, b
-    integer :: c
     k = 0
     if (b%y1 > a%y2 .or. b%y2 < a%y1) return
     if (trap_overlap_positive(a, b)) then
@@ -418,7 +417,6 @@ contains
     if (outside_side(b%r, b%y1, a, .false.)) then
        k = line_contact(b%r, b%y1, a, b); return
     end if
-    c = 0
     k = 1                                                     ! unreachable for valid input
   end function trap_contact
 
@@ -427,7 +425,7 @@ contains
     !$omp declare target
     type(Trapezoid), intent(in) :: a, b
     integer(int32), intent(in) :: y
-    integer :: c1, c2, c3
+    integer :: c1, c2
     integer(int64) :: y8
     y8 = y
     ! lo = max(a.l, b.l), hi = min(a.r, b.r) at y; positive length iff lo < hi
@@ -436,7 +434,6 @@ contains
     if (c1 > 0 .or. c2 > 0) then
        k = 0; return
     end if
-    c3 = 0
     if (c1 == 0 .or. c2 == 0) then
        k = 1
     else
@@ -561,10 +558,13 @@ contains
     type(SlopeTab), allocatable :: TT(:)     ! one table per chunk (no private derived types:
     type(i128), allocatable :: parts(:)      ! nvfortran 26.1 crashes on allocatable components)
     integer(int64), allocatable :: perm(:), key(:)
-    integer(int64) :: i, h, q, r, j, c, nch, lo, hi, fi, fn, fd
+    integer(int64) :: i, h, q, r, j, c, nch, lo, hi, fi, fn, fd, sl
+    type(i128) :: qi
     logical :: fex
     real(real64) :: frac
     area2 = i128_from_int64(0_int64)
+    is_integer = .true.
+    if (n <= 0_int64) return
     call stab_init(G, 1024_int64)
     nch = max(1_int64, min(256_int64, n / 65536_int64))
     allocate(TT(nch), parts(nch))
@@ -585,30 +585,29 @@ contains
     !$omp end parallel do
     do c = 1, nch
        area2 = i128_add(area2, parts(c))
-       do j = 1, TT(c)%cap
-          if (TT(c)%used(j)) call stab_add(G, TT(c)%key(j), TT(c)%dy(j), TT(c)%acc(j))
+       do j = 1, TT(c)%n
+          sl = TT(c)%slot(j)
+          call stab_add(G, TT(c)%key(sl), TT(c)%dy(sl), TT(c)%acc(sl))
        end do
     end do
     deallocate(TT, parts)
-    is_integer = .true.
     if (G%n == 0) return
     allocate(perm(G%n), key(G%n))
-    j = 0
-    do i = 1, G%cap
-       if (G%used(i)) then
-          j = j + 1; perm(j) = i
-       end if
-    end do
     do i = 1, G%n
+       perm(i) = G%slot(i)
        key(i) = G%key(perm(i))
     end do
     call sort_by_key(key, perm, G%n)
     frac = 0.0_real64; fi = 0_int64; fn = 0_int64; fd = 1_int64; fex = .true.
     do j = 1, G%n
        i = perm(j)
-       call i128_divmod(G%acc(i), G%dy(i), q, r)
-       area2 = i128_add(area2, i128_from_int64(q))
-       call frac_acc_add(r, G%dy(i), fi, fn, fd, frac, fex)
+       if (G%dy(i) == 1_int64) then
+          area2 = i128_add(area2, G%acc(i))
+       else
+          call i128_divmod_i128(G%acc(i), G%dy(i), qi, r)
+          area2 = i128_add(area2, qi)
+          call frac_acc_add(r, G%dy(i), fi, fn, fd, frac, fex)
+       end if
     end do
     call frac_acc_final(fi, fn, fd, frac, fex, q, is_integer)
     area2 = i128_add(area2, i128_from_int64(q))

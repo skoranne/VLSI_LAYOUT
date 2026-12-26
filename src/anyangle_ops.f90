@@ -21,7 +21,6 @@ module AnyAngleOpsModule
   use, intrinsic :: iso_fortran_env, only: int32, int64, real64
   use, intrinsic :: iso_c_binding
   use omp_lib
-  use GeometryModule, only: Box
   use DesignModule
   use hash_mod, only: hash_create, hash_put
   use LayerMeasureModule, only: LayerMeasures
@@ -185,7 +184,7 @@ contains
   end function AnyAngleOpFromChar
 
   !> CTR operator word -> TOP_* (-1: not handled). Single-layer AND (B = nothing) is TOP_SELF2.
-  integer(int32) function AnyAngleOpFromName(w, single) result(op)
+  pure integer(int32) function AnyAngleOpFromName(w, single) result(op)
     character(len=*), intent(in) :: w
     logical, intent(in) :: single
     select case (w)
@@ -195,9 +194,9 @@ contains
     case ('XOR');                  op = TOP_XOR
     case ('AND')                   !> MAGPARSER AND is the single-layer self-overlap (B ignored)
        op = TOP_SELF2
-       if (single) op = TOP_SELF2
     case default;                  op = -1
     end select
+    if (single .and. op == TOP_SELF2) op = TOP_SELF2
   end function AnyAngleOpFromName
 
   ! ------------------------------------------------------------------ loading
@@ -242,9 +241,19 @@ contains
                ' is not named L<n>_D<m>; it keeps the rectilinear strip approximation'
           cycle
        end if
+       read(nm(2:p - 1), *, iostat=ios) lay(nsel + 1)
+       if (ios /= 0) then
+          write(*, '(A,A,A)') 'WARNING: anyangle: layer ', trim(nm), &
+               ' has non-numeric layer id; it keeps the rectilinear strip approximation'
+          cycle
+       end if
+       read(nm(p + 2:), *, iostat=ios) dt(nsel + 1)
+       if (ios /= 0) then
+          write(*, '(A,A,A)') 'WARNING: anyangle: layer ', trim(nm), &
+               ' has non-numeric datatype; it keeps the rectilinear strip approximation'
+          cycle
+       end if
        nsel = nsel + 1
-       read(nm(2:p - 1), *, iostat=ios) lay(nsel)
-       read(nm(p + 2:), *, iostat=ios) dt(nsel)
        idx(nsel) = i
     end do
     if (nsel == 0) return
@@ -747,6 +756,10 @@ contains
     nedge = (poA(npA + 1) - 1) + (poB(npB + 1) - 1)
     bs%edges = nedge
     ymin = minval(py1); ymax = maxval(py2); maxspan = maxval(py2 - py1)
+    if (np >= int(huge(1_int32), int64)) then
+       write(*, '(A,I0,A)') 'ERROR: AnyAngleBandedBoolean: ', np, ' polygons exceed int32 index limit'
+       status = 2; return
+    end if
     allocate(ys(np), perm(np))
     !$omp parallel do
     do ip = 1, np

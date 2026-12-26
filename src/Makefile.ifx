@@ -80,6 +80,7 @@ db/liblayoutdb.a: FORCE
 	$(MAKE) -C db all
 
 include DEPENDENCIES.txt
+LIB_OBJS += omp_target_stubs.o
 
 hdfdata.o:	hdfdata.f90
 	$(FC) $(FCFLAGS) -c $< -o $@
@@ -141,7 +142,7 @@ $(LIBRARY): $(LIB_OBJS) $(TSV_OBJS)
 omp_target_stubs.o: omp_target_stubs.c
 	$(CC) -O2 -c $< -o $@
 
-MAGPARSER.exe: mainmagparser.o $(LIBRARY) db/liblayoutdb.a omp_target_stubs.o
+MAGPARSER.exe: mainmagparser.o $(LIBRARY) db/liblayoutdb.a
 	$(LINKER_FC) $(FCFLAGS) $^ -o $@ $(LDFLAGS) $(LDLIBS)
 
 test_contour.exe: test_contour.o $(LIBRARY)
@@ -177,7 +178,7 @@ test_spill_format.exe: test_spill_format.o $(LIBRARY)
 	$(FORTRAN_COMPILER) $(FCFLAGS) $^ -o $@ $(LDFLAGS) $(LDLIBS)
 test_clw_fuzz.exe: test_clw_fuzz.o $(LIBRARY)
 	$(FORTRAN_COMPILER) $(FCFLAGS) $^ -o $@ $(LDFLAGS) $(LDLIBS)
-test_viewer_index.exe: test_viewer_index.o $(LIBRARY) omp_target_stubs.o
+test_viewer_index.exe: test_viewer_index.o $(LIBRARY)
 	$(FC) $(FCFLAGS) $^ -o $@ $(LDFLAGS) $(LDLIBS)
 generate_bin.exe: generate_bin.o $(LIBRARY)
 	$(LINKER_FC) $(FCFLAGS) $^ -o $@ $(LDFLAGS) $(LDLIBS)
@@ -231,8 +232,8 @@ viewer_tiles.o: viewer_tiles.f90 $(LIBRARY)
 db/oas_nets.o: db/oas_nets.cpp db/oas_nets.hpp db/def_oasis_schema.hpp db/layoutdb_internal.hpp
 	$(CXX) -O2 -std=c++17 -c $< -o $@ -Idb
 include viewer_ui.mk
-MAGVIEWER.exe: magviewer.f90 $(LIBRARY) viewer_gl.o viewer_font.o viewer_tiles.o $(UI_OBJS) db/oas_nets.o db/liblayoutdb.a omp_target_stubs.o
-	$(LINKER_FC) $(FCFLAGS) magviewer.f90 viewer_font.o viewer_tiles.o $(LIBRARY) viewer_gl.o $(UI_OBJS) db/oas_nets.o omp_target_stubs.o -L$(GLFW_LIBDIR) -Wl,-rpath,$(GLFW_LIBDIR) -lglfw -lGL $(UI_LIBS) -ldl -o MAGVIEWER.exe $(LDFLAGS) $(LDLIBS)
+MAGVIEWER.exe: magviewer.f90 $(LIBRARY) viewer_gl.o viewer_font.o viewer_tiles.o $(UI_OBJS) db/oas_nets.o db/liblayoutdb.a
+	$(LINKER_FC) $(FCFLAGS) magviewer.f90 viewer_font.o viewer_tiles.o $(LIBRARY) viewer_gl.o $(UI_OBJS) db/oas_nets.o -L$(GLFW_LIBDIR) -Wl,-rpath,$(GLFW_LIBDIR) -lglfw -lGL $(UI_LIBS) -ldl -o MAGVIEWER.exe $(LDFLAGS) $(LDLIBS)
        
 ALL_EXE:    CONVERT.exe test_interaction.exe test_repetition.exe BOOST_XOR_CHECKER.exe generate_bin.exe MAGVIEWER.exe
 
@@ -249,12 +250,12 @@ test_measure.exe: test_measure.o $(LIBRARY)
 W3_DIR = regress/review/w3
 test_box_predicates.exe: $(W3_DIR)/test_box_predicates.f90 $(LIBRARY)
 	$(FORTRAN_COMPILER) $(FCFLAGS) $^ -o $@ $(LDFLAGS) $(LDLIBS)
-test_edge_select.exe: regress/review/w7/test_edge_select.f90 $(LIBRARY) db/liblayoutdb.a omp_target_stubs.o
-	$(FORTRAN_COMPILER) $(FCFLAGS) regress/review/w7/test_edge_select.f90 $(LIBRARY) omp_target_stubs.o -o $@ $(LDFLAGS) $(LDLIBS)
-test_crowded.exe: regress/review/w7/test_crowded.f90 $(LIBRARY) db/liblayoutdb.a omp_target_stubs.o
-	$(FORTRAN_COMPILER) $(FCFLAGS) regress/review/w7/test_crowded.f90 $(LIBRARY) omp_target_stubs.o -o $@ $(LDFLAGS) $(LDLIBS)
-test_w3_units.exe: $(W3_DIR)/test_w3_units.f90 $(LIBRARY) db/liblayoutdb.a omp_target_stubs.o
-	$(FORTRAN_COMPILER) $(FCFLAGS) $(W3_DIR)/test_w3_units.f90 $(LIBRARY) omp_target_stubs.o -o $@ $(LDFLAGS) $(LDLIBS)
+test_edge_select.exe: regress/review/w7/test_edge_select.f90 $(LIBRARY) db/liblayoutdb.a
+	$(FORTRAN_COMPILER) $(FCFLAGS) regress/review/w7/test_edge_select.f90 $(LIBRARY) -o $@ $(LDFLAGS) $(LDLIBS)
+test_crowded.exe: regress/review/w7/test_crowded.f90 $(LIBRARY) db/liblayoutdb.a
+	$(FORTRAN_COMPILER) $(FCFLAGS) regress/review/w7/test_crowded.f90 $(LIBRARY) -o $@ $(LDFLAGS) $(LDLIBS)
+test_w3_units.exe: $(W3_DIR)/test_w3_units.f90 $(LIBRARY) db/liblayoutdb.a
+	$(FORTRAN_COMPILER) $(FCFLAGS) $(W3_DIR)/test_w3_units.f90 $(LIBRARY) -o $@ $(LDFLAGS) $(LDLIBS)
 
 test_trapmerge.exe: test_trapmerge.o $(LIBRARY)
 	$(FORTRAN_COMPILER) $(FCFLAGS) $^ -o $@ $(LDFLAGS) $(LDLIBS)
@@ -268,15 +269,15 @@ test_trapoverlap.exe: test_trapoverlap.o $(LIBRARY)
 test_trapmorph.exe: test_trapmorph.o $(LIBRARY) db/liblayoutdb.a
 	$(FORTRAN_COMPILER) $(FCFLAGS) test_trapmorph.o $(LIBRARY) -o $@ $(LDFLAGS) $(LDLIBS)
 
-test_trappred.exe: test_trappred.o $(LIBRARY) db/liblayoutdb.a omp_target_stubs.o
-	$(FORTRAN_COMPILER) $(FCFLAGS) test_trappred.o $(LIBRARY) omp_target_stubs.o -o $@ $(LDFLAGS) $(LDLIBS)
+test_trappred.exe: test_trappred.o $(LIBRARY) db/liblayoutdb.a
+	$(FORTRAN_COMPILER) $(FCFLAGS) test_trappred.o $(LIBRARY) -o $@ $(LDFLAGS) $(LDLIBS)
 
 test_trapstream.exe: test_trapstream.o $(LIBRARY) db/liblayoutdb.a
 	$(FORTRAN_COMPILER) $(FCFLAGS) test_trapstream.o $(LIBRARY) -o $@ $(LDFLAGS) $(LDLIBS)
 
 # review regressions of the any-angle scanline (docs/review/resolution_w4.md)
-test_trapscan.exe: test_trapscan.o $(LIBRARY) db/liblayoutdb.a omp_target_stubs.o
-	$(FORTRAN_COMPILER) $(FCFLAGS) test_trapscan.o $(LIBRARY) omp_target_stubs.o -o $@ $(LDFLAGS) $(LDLIBS)
+test_trapscan.exe: test_trapscan.o $(LIBRARY) db/liblayoutdb.a
+	$(FORTRAN_COMPILER) $(FCFLAGS) test_trapscan.o $(LIBRARY) -o $@ $(LDFLAGS) $(LDLIBS)
 
 test_nurbs.exe: test_nurbs.o $(LIBRARY) db/liblayoutdb.a
 	$(FORTRAN_COMPILER) $(FCFLAGS) test_nurbs.o $(LIBRARY) -o $@ $(LDFLAGS) $(LDLIBS)
@@ -309,8 +310,8 @@ TRAPCENSUS.exe: trapcensus_main.o repl_trap.o trap_dedup.o $(LIBRARY) db/liblayo
 	$(FORTRAN_COMPILER) $(FCFLAGS) trapcensus_main.o repl_trap.o trap_dedup.o $(LIBRARY) -o $@ $(LDFLAGS) $(LDLIBS)
 
 # Content-deduplicated trapezoid store (TRAP_DEDUP.md): unit test + real-data measurement driver
-test_trap_dedup.exe: test_trap_dedup.o trap_dedup.o repl_trap.o $(LIBRARY) db/liblayoutdb.a omp_target_stubs.o
-	$(FORTRAN_COMPILER) $(FCFLAGS) test_trap_dedup.o trap_dedup.o repl_trap.o $(LIBRARY) omp_target_stubs.o -o $@ $(LDFLAGS) $(LDLIBS)
+test_trap_dedup.exe: test_trap_dedup.o trap_dedup.o repl_trap.o $(LIBRARY) db/liblayoutdb.a
+	$(FORTRAN_COMPILER) $(FCFLAGS) test_trap_dedup.o trap_dedup.o repl_trap.o $(LIBRARY) -o $@ $(LDFLAGS) $(LDLIBS)
 
 # TRAPFIG.exe: stage dumps of the any-angle Boolean pipeline for docs/anyangle/figs/make_figs.py
 TRAPFIG.exe: trapfig_main.o $(LIBRARY) db/liblayoutdb.a
@@ -329,5 +330,5 @@ REVIEW_UNIT = test_compact_roundtrip.exe test_compact_gpu.exe test_box_merge.exe
 CHECK_UNIT_EXTRA ?= $(REVIEW_UNIT)
 # test_qsortgpu.f90 uses CUDA Fortran, which ifx does not accept (test_qsortgpu2 covers the sort)
 CHECK_UNIT_SKIP ?= test_qsortgpu.exe
-OMP_STUBS = omp_target_stubs.o
+OMP_STUBS =
 include check.mk

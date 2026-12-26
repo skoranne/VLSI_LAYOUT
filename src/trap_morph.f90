@@ -380,8 +380,9 @@ contains
              ! rosette: 35 dbu at d = 500). The vertex is dropped and the triangle (prev, v, next)
              ! goes into the collar, so GROW = A OR C and SHRINK = A NOT C move by at most 1 unit.
              ! Real 1-unit jogs (turn 90 deg) and staircases (both edges short) are kept.
-             kink = kinks .and. ((16 * s1 <= s2 .and. s2 >= 100) .or. (16 * s2 <= s1 .and. s1 >= 100)) .and. &
-                    e1x * e2x + e1y * e2y > 0
+             kink = kinks .and. ((s1 <= s2 / 16_int64 .and. s2 >= 100_int64) .or. &
+                    (s2 <= s1 / 16_int64 .and. s1 >= 100_int64)) .and. &
+                    e1x * e2x + e1y * e2y > 0_int64
              if (kink) then
                 kink = 2.0_real64 * abs(real(e1x * e2y - e1y * e2x, real64)) <= &
                        sqrt(real(s1, real64) * real(s2, real64)) .and. &
@@ -389,14 +390,12 @@ contains
                        real(cx - ax, real64)**2 + real(cy - ay, real64)**2
              end if
              if (m - (i - 1 - k) > 3 .and. (ear .or. kink)) then
-                changed = .true.          ! drop tx(i)
-                if (ear .or. kink) then          ! the dropped triangle goes into the collar
-                   if (3 * (nkt + 1) > size(ktx)) call grow_i64(ktx, kty, 6 * (nkt + 1))
-                   ktx(3 * nkt + 1) = ax; kty(3 * nkt + 1) = ay
-                   ktx(3 * nkt + 2) = bx; kty(3 * nkt + 2) = by
-                   ktx(3 * nkt + 3) = cx; kty(3 * nkt + 3) = cy
-                   nkt = nkt + 1
-                end if
+                changed = .true.          ! drop tx(i); the dropped triangle goes into the collar
+                if (3 * (nkt + 1) > size(ktx)) call grow_i64(ktx, kty, 6 * (nkt + 1))
+                ktx(3 * nkt + 1) = ax; kty(3 * nkt + 1) = ay
+                ktx(3 * nkt + 2) = bx; kty(3 * nkt + 2) = by
+                ktx(3 * nkt + 3) = cx; kty(3 * nkt + 3) = cy
+                nkt = nkt + 1
              else
                 k = k + 1; tx(k) = bx; ty(k) = by
              end if
@@ -569,14 +568,23 @@ contains
   !> (MAGPARSER_MORPH_CONTOUR=1; other corner modes always use the contours).
   logical function use_contour()
     character(len=8) :: v
-    integer :: ln, ist
-    logical, save :: init = .false., on = .false.
-    if (.not. init) then
-       call get_environment_variable('MAGPARSER_MORPH_CONTOUR', v, ln, ist)
-       on = (ist == 0 .and. ln > 0 .and. v(1:1) /= '0')
-       init = .true.
+    integer :: ln, ist, s
+    integer, save :: state = -1   ! -1 uninit, 0 off, 1 on
+    !$omp atomic read
+    s = state
+    if (s < 0) then
+       !$omp critical (trap_morph_use_contour_init)
+       !$omp atomic read
+       s = state
+       if (s < 0) then
+          call get_environment_variable('MAGPARSER_MORPH_CONTOUR', v, ln, ist)
+          s = merge(1, 0, ist == 0 .and. ln > 0 .and. v(1:1) /= '0')
+          !$omp atomic write
+          state = s
+       end if
+       !$omp end critical (trap_morph_use_contour_init)
     end if
-    use_contour = on
+    use_contour = (s == 1)
   end function use_contour
 
   !> Offset contour of one oriented loop lx/ly(a:b) (material on the left): every edge moves
@@ -627,12 +635,23 @@ contains
              kseg = round_segs(dot, cnseg)
              a1 = atan2(ny1, nx1); a2 = atan2(ny2, nx2)
              dphi = a2 - a1
-             do while (dphi > pi)
-                dphi = dphi - 2.0_real64 * pi
-             end do
-             do while (dphi < -pi)
-                dphi = dphi + 2.0_real64 * pi
-             end do
+             ! Diverging turns are always CCW (+dphi in (0, pi]) for GROW and CW (-dphi in [-pi, 0))
+             ! for SHRINK; enforcing turn sign fixes exact 180-deg hairpins (dphi == +-pi).
+             if (.not. is_shrink) then
+                do while (dphi <= 0.0_real64)
+                   dphi = dphi + 2.0_real64 * pi
+                end do
+                do while (dphi > 2.0_real64 * pi)
+                   dphi = dphi - 2.0_real64 * pi
+                end do
+             else
+                do while (dphi >= 0.0_real64)
+                   dphi = dphi - 2.0_real64 * pi
+                end do
+                do while (dphi < -2.0_real64 * pi)
+                   dphi = dphi + 2.0_real64 * pi
+                end do
+             end if
              call put(q1x, q1y)
              do k = 1, kseg - 1
                 ang = a1 + dphi * real(k, real64) / real(kseg, real64)
@@ -840,22 +859,33 @@ contains
     integer(int64) :: dx1, dy1, dx2, dy2, ox1, oy1, ox2, oy2, icross
     integer(int64) :: bx1, bx2, by1, by2
     integer(int64) :: pinx, piny, poutx, pouty, ex, ey, fx, fy, t1x, t1y, t2x, t2y
+    integer(int64) :: f_pinx, f_piny, f_poutx, f_pouty, f_ox1, f_oy1, f_ox2, f_oy2
     real(real64) :: nx2, ny2, l2
-    integer :: kind, kind_q
+    integer :: kind, kind_q, f_kind
 
     m = b - a + 1
     if (m < 3) return
     ip = pbase
     iv = vbase
+    if (iso) then
+       ! Compute corner 0 once, then advance corner jp -> corner j around the loop (1 call/vertex).
+       call corner_pts(lx, ly, a, m, 0_int64, dE, is_shrink, f_kind, f_pinx, f_piny, f_poutx, f_pouty, &
+                       f_ox1, f_oy1, f_ox2, f_oy2)
+       kind = f_kind; pinx = f_pinx; piny = f_piny; poutx = f_poutx; pouty = f_pouty
+       ox1 = f_ox1; oy1 = f_oy1; ox2 = f_ox2; oy2 = f_oy2
+    end if
     do j = 0, m - 1
        jp = mod(j + 1, m)
        jm = mod(j + m - 1, m)
        vx = lx(a + j);  vy = ly(a + j)
        qx = lx(a + jp); qy = ly(a + jp)
        if (iso) then
-          ! start of edge j's offset at v (corner j), end at q (corner jp)
-          call corner_pts(lx, ly, a, m, j, dE, is_shrink, kind, pinx, piny, poutx, pouty, ox1, oy1, ox2, oy2)
-          call corner_pts(lx, ly, a, m, jp, dE, is_shrink, kind_q, ex, ey, fx, fy, t1x, t1y, t2x, t2y)
+          if (jp == 0_int64) then
+             kind_q = f_kind; ex = f_pinx; ey = f_piny; fx = f_poutx; fy = f_pouty
+             t1x = f_ox1; t1y = f_oy1; t2x = f_ox2; t2y = f_oy2
+          else
+             call corner_pts(lx, ly, a, m, jp, dE, is_shrink, kind_q, ex, ey, fx, fy, t1x, t1y, t2x, t2y)
+          end if
           if (ox2 /= 0 .or. oy2 /= 0) then
              ip = ip + 1; poC(ip) = iv + 1
              xC(iv + 1) = vx;    yC(iv + 1) = vy
@@ -877,6 +907,8 @@ contains
              xC(iv + 3) = vx + ox2; yC(iv + 3) = vy + oy2
              iv = iv + 3
           end if
+          kind = kind_q; pinx = ex; piny = ey; poutx = fx; pouty = fy
+          ox1 = t1x; oy1 = t1y; ox2 = t2x; oy2 = t2y
           cycle
        end if
        ! anisotropic [-W,E]x[-S,N]: exact support-function offsets plus a box at diverging corners

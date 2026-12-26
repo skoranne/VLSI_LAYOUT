@@ -34,7 +34,7 @@ module WideIntModule
   end type i128
 
   public :: i128_from_int64, i128_add, i128_sub, i128_neg, i128_cmp, i128_sign, i128_is_zero
-  public :: i128_mul64, i128_mul_i64, i128_divmod, i128_to_real64, i128_round_div
+  public :: i128_mul64, i128_mul_i64, i128_divmod, i128_divmod_i128, i128_to_real64, i128_round_div
   public :: i128_cmp_prod
 
 contains
@@ -147,8 +147,9 @@ contains
     integer(int64), intent(in) :: c
     type(i128) :: r, plo, phi
     plo = i128_mul64(x%lo, c)           ! x%lo * c
-    phi = i128_mul64(x%hi, c)           ! x%hi * c, times 2**62 below (phi%hi must be 0 or -1)
-    r = i128_norm(plo%hi + phi%lo + shiftl(phi%hi, 62), plo%lo)
+    phi = i128_mul64(x%hi, c)           ! x%hi * c, times 2**62 below (phi%hi in {-1, 0, 1})
+    ! Plain * K_R62 rather than shiftl(phi%hi, 62): nvfortran 26.1 can truncate `+ shiftl(...)`.
+    r = i128_norm(plo%hi + phi%lo + phi%hi * K_R62, plo%lo)
   end function i128_mul_i64
 
   !> Sign of a*b - c*d for int64 factors (exact).
@@ -208,6 +209,51 @@ contains
        q = -q
     end if
   end subroutine i128_divmod
+
+  !> Floor division with i128 quotient and int64 remainder: x = q*d + r, 0 <= r < d, for d > 0.
+  !> Unlike i128_divmod, handles arbitrarily large quotients (|q| up to 2**124) without int64 overflow.
+  elemental pure subroutine i128_divmod_i128(x, d, q, r)
+    !$omp declare target
+    type(i128), intent(in) :: x
+    integer(int64), intent(in) :: d
+    type(i128), intent(out) :: q
+    integer(int64), intent(out) :: r
+    type(i128) :: m
+    integer :: k
+    integer(int64) :: bit, gap, qhi, qlo, carry
+    logical :: negative
+    if (d == 1_int64) then
+       q = x; r = 0_int64; return
+    end if
+    negative = x%hi < 0_int64
+    m = x
+    if (negative) m = i128_neg(x)
+    qhi = 0_int64; qlo = 0_int64; r = 0_int64
+    do k = 123, 0, -1
+       if (k >= 62) then
+          bit = merge(1_int64, 0_int64, btest(m%hi, k - 62))
+       else
+          bit = merge(1_int64, 0_int64, btest(m%lo, k))
+       end if
+       gap = (d - bit) - r
+       carry = shiftr(qlo, 61)
+       qhi = qhi + qhi + carry
+       qlo = iand(qlo + qlo, K_M62)
+       if (r >= gap) then
+          r = r - gap
+          qlo = qlo + 1_int64
+       else
+          r = r + r + bit
+       end if
+    end do
+    q = i128_norm(qhi, qlo)
+    if (negative .and. r /= 0_int64) then
+       q = i128_sub(i128_neg(q), i128_from_int64(1_int64))
+       r = d - r
+    else if (negative) then
+       q = i128_neg(q)
+    end if
+  end subroutine i128_divmod_i128
 
   !> Round x / d to the nearest integer, halves upwards (towards +infinity), for d > 0.
   elemental pure function i128_round_div(x, d) result(q)

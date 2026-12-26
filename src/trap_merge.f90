@@ -45,7 +45,11 @@ module TrapMergeModule
   use CompactLayerModule, only: CompactSortPairs
   use RegionSplitModule
   use SlabPairsModule
+#if defined(MAGPARSER_OFFLOAD)
+  use DeviceRegistryModule, only: DevicePrepare
+#endif
   implicit none
+#include "omp_requires.inc"
   private
 
   integer(int64), parameter :: KB = 1073741824_int64        ! 2**30, key bias
@@ -591,6 +595,7 @@ contains
     logical, allocatable :: hasprev(:), alive(:)
     integer(int64) :: i, ne, ns, a, b, j, m, cur
     if (n < 2 .or. seam <= 0) return
+    if (n >= I32LIM) error stop 'TrapStitchSeams: trapezoid count exceeds int32 index limit'
     allocate(ke(n), ks(n), ie(n), is(n), nxt(n), hasprev(n), alive(n))
     ne = 0; ns = 0
     do i = 1, n
@@ -1451,11 +1456,11 @@ contains
   !> Bits needed for the non-negative key k (radix sort end bit).
   pure integer function key_bits(k) result(b)
     integer(int64), intent(in) :: k
-    b = 1
-    do while (b < 63)
-       if (k < 2_int64**b) exit
-       b = b + 1
-    end do
+    if (k <= 1_int64) then
+       b = 1
+    else
+       b = min(63, 64 - leadz(k))
+    end if
   end function key_bits
 
   !> floor(a / b) for b > 0 (exact; host and device).
@@ -1504,6 +1509,18 @@ contains
   !> equivalent forms silently dropped stores); no shiftl/shiftr in device code. Rerun
   !> MAGPARSER_TRAP_GPU_CHECK=1 after any change here.
   !> rc: 0 ok; > 0 device failure (nothing of F is valid, the caller runs the CPU path).
+  subroutine prep_i64_buf(a, n)
+    integer(int64), intent(in) :: n
+    integer(int64), intent(in), target :: a(*)
+    if (n > 0_int64) call DevicePrepare(c_loc(a(1)), int(n, c_size_t) * 8_c_size_t)
+  end subroutine prep_i64_buf
+
+  subroutine prep_i32_buf(a, n)
+    integer(int64), intent(in) :: n
+    integer(int32), intent(in), target :: a(*)
+    if (n > 0_int64) call DevicePrepare(c_loc(a(1)), int(n, c_size_t) * 4_c_size_t)
+  end subroutine prep_i32_buf
+
   subroutine snap_gpu_chain(n, x1, y1, x2, y2, w, gs, gx0, gy0, ncx, ncy, sg, wlo, whi, windowed, &
                             F, st, rc, cap)
     integer(int64), intent(in) :: n, gs, gx0, gy0, ncx, ncy, sg, wlo, whi
@@ -1514,14 +1531,15 @@ contains
     integer, intent(out) :: rc
     type(SnapCapture), intent(inout), optional :: cap
     integer(int64), allocatable, target :: e4(:,:), nreg(:), roff(:), rkey(:), ucell(:), ustart(:), k1(:)
+    integer(int64), allocatable, target :: cnt(:), coff(:)
     integer(int64), allocatable, target :: nsm(:), soff(:), hk(:), hpx(:), hpy(:), hck(:), hcell(:), hstart(:)
     integer(int64), allocatable, target :: hlo(:), hhi(:), cntp(:), hoffp(:), hits(:), hoff(:), foff(:)
-    integer(int64), allocatable, target :: gx1(:), gy1(:), gx2(:), gy2(:), gw(:), keep(:), pos(:), fo(:)
-    integer(int32), allocatable, target :: rval(:), pu(:), cnt(:), hval(:)
+    integer(int64), allocatable, target :: gx1(:), gy1(:), gx2(:), gy2(:), gw(:), keep(:), pos(:)
+    integer(int32), allocatable, target :: rval(:), pu(:), hval(:)
     integer(int64) :: i, j, c, cy, cy0, cy1, cx, cx0, cx1, yb0, yb1, ya, yb, xa, xb, base
-    integer(int64) :: nr, nu, maxc, nc, ni, np, ctr, nseam, nhot0, nhot, nhu, nh, nf, m, off, la, lb
+    integer(int64) :: nr, nu, maxc, nc, nc_scan, ni, np, nseam, nhot0, nhot, nhu, nh, nf, m, off, la, lb
     integer(int64) :: p, q, u, ea, eb, qe, own, key, c8, lo, hi, mid, h, ks, ksn, ksd, kq, kr, hx, mm, klo, khi
-    integer :: r, cc, k
+    integer :: r, cc
     integer(c_int32_t) :: crc
     real(real64) :: ra, rb, slope, t0, t1, tt(6)
     logical :: prof
@@ -1529,11 +1547,17 @@ contains
     rc = 0; crc = 0
     prof = trap_gpu_profile()
     t0 = omp_get_wtime(); tt = 0
-    nr = 0; nu = 0; maxc = 0; nc = 0; ni = 0; np = 0; ctr = 0; nseam = 0; nhot = 0; nhu = 0; nh = 0
+    nr = 0; nu = 0; maxc = 0; nc = 0; nc_scan = 0; ni = 0; np = 0; nseam = 0; nhot = 0; nhu = 0; nh = 0
     nf = 0; m = 0
 
+    if (.not. sr_gpu_fits(n * 11_int64 * 8_int64)) then
+       rc = 99; return
+    end if
     ! ---- grid: registrations, sorted by cell
     allocate(e4(4, n), nreg(n), roff(n))
+    call prep_i64_buf(x1, n); call prep_i64_buf(y1, n); call prep_i64_buf(x2, n)
+    call prep_i64_buf(y2, n); call prep_i64_buf(w, n)
+    call prep_i64_buf(e4, 4_int64 * n); call prep_i64_buf(nreg, n); call prep_i64_buf(roff, n)
     !$omp target enter data map(to: x1, y1, x2, y2, w) map(alloc: e4, nreg, roff)
     t1 = omp_get_wtime(); tt(1) = t1 - t0
     !$omp target teams distribute parallel do private(c, cy, cy0, cy1, cx0, cx1, yb0, yb1, ya, yb, xa, xb, &
@@ -1571,7 +1595,11 @@ contains
     end if
     !$omp target exit data map(delete: nreg)
     deallocate(nreg)
+    if (.not. sr_gpu_fits(max(nr, 1_int64) * 32_int64)) then
+       rc = 99; goto 900
+    end if
     allocate(rkey(max(nr, 1_int64)), rval(max(nr, 1_int64)))
+    call prep_i64_buf(rkey, max(nr, 1_int64)); call prep_i32_buf(rval, max(nr, 1_int64))
     !$omp target enter data map(alloc: rkey, rval)
     !$omp target teams distribute parallel do private(c, cy, cy0, cy1, cx, cx0, cx1, yb0, yb1, ya, yb, xa, &
     !$omp& xb, ra, rb, slope, base)
@@ -1612,12 +1640,20 @@ contains
        rc = 2; goto 900
     end if
     allocate(ucell(max(nr, 1_int64)), ustart(nr + 1))
+    call prep_i64_buf(ucell, max(nr, 1_int64)); call prep_i64_buf(ustart, nr + 1)
     !$omp target enter data map(alloc: ucell, ustart)
     !$omp target data use_device_addr(rkey, ucell, ustart)
     crc = trap_gpu_runs(c_loc(rkey(1)), nr, c_loc(ucell(1)), c_loc(ustart(1)), nu, maxc)
     !$omp end target data
     if (crc /= 0) then
        rc = 3; goto 900
+    end if
+    if (nu >= I32LIM) then
+       rc = 13; goto 900
+    end if
+    ! Crowded cells would go O(maxc**2) on the GPU; hand back to CPU adaptive grid + SlabCrossings.
+    if (.not. present(cap) .and. maxc > K_CROWDED) then
+       rc = 98; goto 900
     end if
     if (present(cap)) then
        !$omp target update from(rkey, rval)
@@ -1630,8 +1666,13 @@ contains
     t1 = omp_get_wtime(); st%t_grid = t1 - t0; t0 = t1
 
     ! ---- proper crossings (as the CPU loop: each found in the cell containing it)
-    allocate(pu(max(nr, 1_int64)), cnt(max(nr, 1_int64)), k1(max(nr, 1_int64)))
-    !$omp target enter data map(alloc: pu, cnt, k1)
+    if (.not. sr_gpu_fits(max(nr, 1_int64) * 28_int64)) then
+       rc = 99; goto 900
+    end if
+    allocate(pu(max(nr, 1_int64)), cnt(max(nr, 1_int64)), coff(max(nr, 1_int64)), k1(max(nr, 1_int64)))
+    call prep_i32_buf(pu, max(nr, 1_int64)); call prep_i64_buf(cnt, max(nr, 1_int64))
+    call prep_i64_buf(coff, max(nr, 1_int64)); call prep_i64_buf(k1, max(nr, 1_int64))
+    !$omp target enter data map(alloc: pu, cnt, coff, k1)
     !$omp target teams distribute parallel do private(p)
     do u = 1, nu
        do p = ustart(u), ustart(u + 1) - 1
@@ -1640,7 +1681,7 @@ contains
     end do
     !$omp end target teams distribute parallel do
     !$omp target teams distribute parallel do private(ea, eb, u, qe, own, q, r, key, cc) &
-    !$omp& reduction(+:nc, ni, np)
+    !$omp& map(tofrom: nc, ni, np) reduction(+:nc, ni, np)
     do p = 1, nr
        ea = rval(p); u = pu(p); own = ucell(u); qe = ustart(u + 1) - 1
        cc = 0
@@ -1657,12 +1698,21 @@ contains
           cc = cc + 1
           if (cc == 1) k1(p) = key
        end do
-       cnt(p) = cc
+       cnt(p) = int(cc, int64)
     end do
     !$omp end target teams distribute parallel do
+    if (nc > 0) then
+       !$omp target data use_device_addr(cnt, coff)
+       crc = trap_gpu_scan_i64(c_loc(cnt(1)), c_loc(coff(1)), nr, nc_scan)
+       !$omp end target data
+       if (crc /= 0 .or. nc_scan /= nc) then
+          rc = 5; goto 900
+       end if
+    end if
     ! seam pixels: rows y = k*sg strictly inside an edge (and in rows wlo-1..whi+1)
     if (sg > 0) then
        allocate(nsm(n), soff(n))
+       call prep_i64_buf(nsm, n); call prep_i64_buf(soff, n)
        !$omp target enter data map(alloc: nsm, soff)
        !$omp target teams distribute parallel do private(c, klo, khi)
        do i = 1, n
@@ -1684,7 +1734,14 @@ contains
        end if
     end if
     nhot0 = 2*n + nc + nseam
+    if (nhot0 >= I32LIM) then
+       rc = 14; goto 900
+    end if
+    if (.not. sr_gpu_fits(max(nhot0, 1_int64) * 8_int64)) then
+       rc = 99; goto 900
+    end if
     allocate(hk(nhot0))
+    call prep_i64_buf(hk, nhot0)
     !$omp target enter data map(alloc: hk)
     !$omp target teams distribute parallel do
     do i = 1, n
@@ -1694,15 +1751,11 @@ contains
     !$omp end target teams distribute parallel do
     off = 2*n
     if (nc > 0) then
-       !$omp target teams distribute parallel do private(ea, eb, u, qe, own, q, r, key, mm, j, c8) &
-       !$omp& map(tofrom: ctr)
+       !$omp target teams distribute parallel do private(ea, eb, u, qe, own, q, r, key, mm, j, c8)
        do p = 1, nr
           c8 = cnt(p)
           if (c8 == 0) cycle
-          !$omp atomic capture
-          mm = ctr
-          ctr = ctr + c8
-          !$omp end atomic
+          mm = coff(p)
           if (c8 == 1) then
              hk(off + mm + 1) = k1(p)
           else
@@ -1720,9 +1773,6 @@ contains
           end if
        end do
        !$omp end target teams distribute parallel do
-       if (ctr /= nc) then
-          rc = 5; goto 900
-       end if
     end if
     if (nseam > 0) then
        off = 2*n + nc
@@ -1756,8 +1806,8 @@ contains
           cap%cross(1:nc) = hk(2*n + 1:2*n + nc)
        end if
     end if
-    !$omp target exit data map(delete: cnt, k1, e4)
-    deallocate(cnt, k1, e4)
+    !$omp target exit data map(delete: cnt, coff, k1, e4)
+    deallocate(cnt, coff, k1, e4)
     if (allocated(nsm)) then
        !$omp target exit data map(delete: nsm, soff)
        deallocate(nsm, soff)
@@ -1779,8 +1829,14 @@ contains
           cap%hot(1:nhot) = hk(1:nhot)
        end if
     end if
+    if (.not. sr_gpu_fits(max(nhot, 1_int64) * 44_int64)) then
+       rc = 99; goto 900
+    end if
     allocate(hpx(max(nhot, 1_int64)), hpy(max(nhot, 1_int64)), hck(max(nhot, 1_int64)), &
              hval(max(nhot, 1_int64)), hcell(max(nhot, 1_int64)), hstart(nhot + 1))
+    call prep_i64_buf(hpx, max(nhot, 1_int64)); call prep_i64_buf(hpy, max(nhot, 1_int64))
+    call prep_i64_buf(hck, max(nhot, 1_int64)); call prep_i32_buf(hval, max(nhot, 1_int64))
+    call prep_i64_buf(hcell, max(nhot, 1_int64)); call prep_i64_buf(hstart, nhot + 1)
     !$omp target enter data map(alloc: hpx, hpy, hck, hval, hcell, hstart)
     !$omp target data use_device_addr(hk, hpx, hpy, hck, hval, hcell, hstart)
     crc = trap_gpu_hot_cells(c_loc(hk(1)), nhot, gs, gx0, gy0, ncx, ncy, c_loc(hpx(1)), c_loc(hpy(1)), &
@@ -1796,6 +1852,8 @@ contains
 
     ! ---- hits: (edge, hot pixel) for pixels met by the edge other than its own endpoints
     allocate(hlo(max(nu, 1_int64)), hhi(max(nu, 1_int64)), cntp(max(nr, 1_int64)), hoffp(max(nr, 1_int64)))
+    call prep_i64_buf(hlo, max(nu, 1_int64)); call prep_i64_buf(hhi, max(nu, 1_int64))
+    call prep_i64_buf(cntp, max(nr, 1_int64)); call prep_i64_buf(hoffp, max(nr, 1_int64))
     !$omp target enter data map(alloc: hlo, hhi, cntp, hoffp)
     !$omp target teams distribute parallel do private(lo, hi, mid, la, lb)
     do u = 1, nu
@@ -1840,7 +1898,11 @@ contains
     if (crc /= 0) then
        rc = 8; goto 900
     end if
+    if (.not. sr_gpu_fits(max(nh, 1_int64) * 8_int64)) then
+       rc = 99; goto 900
+    end if
     allocate(hits(max(nh, 1_int64)))
+    call prep_i64_buf(hits, max(nh, 1_int64))
     !$omp target enter data map(alloc: hits)
     if (nh > 0) then
        !$omp target teams distribute parallel do private(u, ea, j, q, h, base)
@@ -1882,6 +1944,7 @@ contains
 
     ! ---- fragments and the merge of identical fragments
     allocate(hoff(n + 1), foff(n + 1))
+    call prep_i64_buf(hoff, n + 1); call prep_i64_buf(foff, n + 1)
     !$omp target enter data map(alloc: hoff, foff)
     !$omp target data use_device_addr(y1, y2, hits, hoff, foff)
     crc = trap_gpu_frag_count(n, c_loc(y1(1)), c_loc(y2(1)), c_loc(hits(1)), nh, wlo, whi, &
@@ -1891,8 +1954,14 @@ contains
        rc = 10; goto 900
     end if
     t1 = omp_get_wtime(); tt(2) = t1 - t0
+    if (.not. sr_gpu_fits(max(nf, 1_int64) * 56_int64)) then
+       rc = 99; goto 900
+    end if
     allocate(gx1(max(nf, 1_int64)), gy1(max(nf, 1_int64)), gx2(max(nf, 1_int64)), gy2(max(nf, 1_int64)), &
              gw(max(nf, 1_int64)), keep(nf + 1), pos(nf + 1))
+    call prep_i64_buf(gx1, max(nf, 1_int64)); call prep_i64_buf(gy1, max(nf, 1_int64))
+    call prep_i64_buf(gx2, max(nf, 1_int64)); call prep_i64_buf(gy2, max(nf, 1_int64))
+    call prep_i64_buf(gw, max(nf, 1_int64)); call prep_i64_buf(keep, nf + 1); call prep_i64_buf(pos, nf + 1)
     !$omp target enter data map(alloc: gx1, gy1, gx2, gy2, gw, keep, pos)
     !$omp target data use_device_addr(x1, y1, x2, y2, w, hits, hpx, hpy, hoff, foff, gx1, gy1, gx2, gy2, gw, &
     !$omp& keep, pos)
@@ -1905,47 +1974,23 @@ contains
        rc = 11; goto 900
     end if
     t1 = omp_get_wtime(); tt(3) = t1 - t0
-    call free_set(F)
-    F%n = m
-    do k = 1, 5
-       allocate(fo(max(m, 1_int64)))
-       ! first touch by all host threads: a D2H copy into untouched pageable memory faults
-       ! its pages in one at a time (GB10: ~0.25 GB/s instead of >10 GB/s)
-       !$omp parallel do schedule(static)
-       do i = 1, m
-          fo(i) = 0
-       end do
-       !$omp end parallel do
-       !$omp target data use_device_addr(gx1, gy1, gx2, gy2, gw, keep, pos)
-       select case (k)
-       case (1)
-          crc = trap_gpu_compact_d2h(c_loc(gx1(1)), c_loc(keep(1)), c_loc(pos(1)), nf, m, c_loc(fo(1)))
-       case (2)
-          crc = trap_gpu_compact_d2h(c_loc(gy1(1)), c_loc(keep(1)), c_loc(pos(1)), nf, m, c_loc(fo(1)))
-       case (3)
-          crc = trap_gpu_compact_d2h(c_loc(gx2(1)), c_loc(keep(1)), c_loc(pos(1)), nf, m, c_loc(fo(1)))
-       case (4)
-          crc = trap_gpu_compact_d2h(c_loc(gy2(1)), c_loc(keep(1)), c_loc(pos(1)), nf, m, c_loc(fo(1)))
-       case default
-          crc = trap_gpu_compact_d2h(c_loc(gw(1)), c_loc(keep(1)), c_loc(pos(1)), nf, m, c_loc(fo(1)))
-       end select
-       !$omp end target data
-       select case (k)
-       case (1)
-          call move_alloc(fo, F%x1)
-       case (2)
-          call move_alloc(fo, F%y1)
-       case (3)
-          call move_alloc(fo, F%x2)
-       case (4)
-          call move_alloc(fo, F%y2)
-       case default
-          call move_alloc(fo, F%w)
-       end select
-       if (crc /= 0) then
-          rc = 12; goto 900
-       end if
+    call alloc_set(F, m)
+    ! Single combined first-touch pass over all 5 output arrays before D2H compaction.
+    !$omp parallel do schedule(static) if(m > 32768_int64)
+    do i = 1, m
+       F%x1(i) = 0; F%y1(i) = 0; F%x2(i) = 0; F%y2(i) = 0; F%w(i) = 0
     end do
+    !$omp end parallel do
+    !$omp target data use_device_addr(gx1, gy1, gx2, gy2, gw, keep, pos)
+    crc = trap_gpu_compact_d2h(c_loc(gx1(1)), c_loc(keep(1)), c_loc(pos(1)), nf, m, c_loc(F%x1(1)))
+    if (crc == 0) crc = trap_gpu_compact_d2h(c_loc(gy1(1)), c_loc(keep(1)), c_loc(pos(1)), nf, m, c_loc(F%y1(1)))
+    if (crc == 0) crc = trap_gpu_compact_d2h(c_loc(gx2(1)), c_loc(keep(1)), c_loc(pos(1)), nf, m, c_loc(F%x2(1)))
+    if (crc == 0) crc = trap_gpu_compact_d2h(c_loc(gy2(1)), c_loc(keep(1)), c_loc(pos(1)), nf, m, c_loc(F%y2(1)))
+    if (crc == 0) crc = trap_gpu_compact_d2h(c_loc(gw(1)),  c_loc(keep(1)), c_loc(pos(1)), nf, m, c_loc(F%w(1)))
+    !$omp end target data
+    if (crc /= 0) then
+       rc = 12; goto 900
+    end if
     st%fragments = nf; st%fragments_merged = m
     t1 = omp_get_wtime(); st%t_frag = t1 - t0; t0 = t1
 
@@ -1980,8 +2025,8 @@ contains
        deallocate(pu)
     end if
     if (allocated(cnt)) then
-       !$omp target exit data map(delete: cnt, k1)
-       deallocate(cnt, k1)
+       !$omp target exit data map(delete: cnt, coff, k1)
+       deallocate(cnt, coff, k1)
     end if
     if (allocated(nsm)) then
        !$omp target exit data map(delete: nsm, soff)
@@ -2019,16 +2064,10 @@ contains
        !$omp target exit data map(delete: gx1, gy1, gx2, gy2, gw, keep, pos)
        deallocate(gx1, gy1, gx2, gy2, gw, keep, pos)
     end if
-    if (allocated(fo)) deallocate(fo)
     ! release (not delete): inputs already mapped by the caller (ident_compact_gpu) stay mapped
     !$omp target exit data map(release: x1, y1, x2, y2, w)
     if (rc /= 0) then                                  ! F may be partly built
-       if (allocated(F%x1)) deallocate(F%x1)
-       if (allocated(F%y1)) deallocate(F%y1)
-       if (allocated(F%x2)) deallocate(F%x2)
-       if (allocated(F%y2)) deallocate(F%y2)
-       if (allocated(F%w)) deallocate(F%w)
-       F%n = 0
+       call free_set(F)
     end if
     if (prof) write(*, '(a,i0,a,i0,a,i0,a,i0,a,i0,a,i0,a,f0.4,a,9(f0.4,a))') 'TRAP_GPU chain: rc=', rc, &
          ' edges=', n, ' nr=', nr, ' crossings=', nc, ' hot=', nhot, ' hits=', nh, ' h2d=', tt(1), &
@@ -2283,8 +2322,8 @@ contains
   !> device failure (rep undefined, the caller runs ident_reps).
   subroutine ident_reps_gpu(n, x1, y1, x2, y2, rep, ndup, rc)
     integer(int64), intent(in) :: n
-    integer(int64), intent(in), target :: x1(:), y1(:), x2(:), y2(:)
-    integer(int64), intent(out), target :: rep(:)
+    integer(int64), intent(in), target :: x1(n), y1(n), x2(n), y2(n)
+    integer(int64), intent(out), target :: rep(n)
     integer(int64), intent(out) :: ndup
     integer, intent(out) :: rc
     integer(int64), allocatable, target :: key(:), ukey(:), ustart(:)
@@ -2308,7 +2347,10 @@ contains
        rep(i) = 0
     end do
     !$omp end parallel do
-    !$omp target enter data map(to: x1(1:n), y1(1:n), x2(1:n), y2(1:n)) map(alloc: key, idx, ukey, ustart, rep(1:n))
+    call prep_i64_buf(x1, n); call prep_i64_buf(y1, n); call prep_i64_buf(x2, n); call prep_i64_buf(y2, n)
+    call prep_i64_buf(key, n); call prep_i32_buf(idx, n); call prep_i64_buf(ukey, n)
+    call prep_i64_buf(ustart, n + 1); call prep_i64_buf(rep, n)
+    !$omp target enter data map(to: x1, y1, x2, y2) map(alloc: key, idx, ukey, ustart, rep)
     ! hash (wrapping int64 arithmetic; z / 2**k is not a logical shift but any fixed mixing
     ! works), masked to 63 bits for the radix sort
     tt(2) = omp_get_wtime()
@@ -2337,7 +2379,7 @@ contains
        rc = 2; goto 900
     end if
     tt(5) = omp_get_wtime()
-    !$omp target teams distribute parallel do private(p, q, a, b, r) reduction(+:nd)
+    !$omp target teams distribute parallel do private(p, q, a, b, r) map(tofrom: nd) reduction(+:nd)
     do u = 1, nu
        b = idx(ustart(u))
        rep(b) = b
@@ -2360,14 +2402,15 @@ contains
     end do
     !$omp end target teams distribute parallel do
     tt(6) = omp_get_wtime()
-    !$omp target update from(rep(1:n))
+    !$omp target update from(rep)
     ndup = nd
     tt(7) = omp_get_wtime()
     if (trap_gpu_profile()) write(*, '(a,i0,a,i0,a,i0,6(a,f0.4),a)') 'TRAP_GPU ident: n=', n, ' runs=', nu, &
          ' maxrun=', maxr, ' h2d=', tt(2) - tt(1), ' hash=', tt(3) - tt(2), ' sort=', tt(4) - tt(3), &
          ' runs=', tt(5) - tt(4), ' reps=', tt(6) - tt(5), ' d2h=', tt(7) - tt(6), ' s'
 900 continue
-    !$omp target exit data map(delete: x1(1:n), y1(1:n), x2(1:n), y2(1:n), key, idx, ukey, ustart, rep(1:n))
+    !$omp target exit data map(delete: key, idx, ukey, ustart, rep)
+    !$omp target exit data map(release: x1, y1, x2, y2)
     deallocate(key, idx, ukey, ustart)
   end subroutine ident_reps_gpu
 
@@ -2383,9 +2426,9 @@ contains
     type(FragSet), intent(inout) :: D
     integer(int64), intent(out) :: ndup
     integer, intent(out) :: rc
-    integer(int64) :: n, m
+    integer(int64) :: n
     real(real64) :: t0
-    n = E%n; ndup = 0; m = 0
+    n = E%n; ndup = 0
     t0 = omp_get_wtime()
     if (.not. sr_gpu_fits(n*(5*8 + 8 + 4 + 8 + 8 + 8 + 8))) then
        rc = 99; return
@@ -2414,6 +2457,10 @@ contains
     prof = trap_gpu_profile()
     tt(1) = omp_get_wtime()
     allocate(key(n), idx(n), ukey(n), ustart(n + 1), rep(n))
+    call prep_i64_buf(x1, n); call prep_i64_buf(y1, n); call prep_i64_buf(x2, n)
+    call prep_i64_buf(y2, n); call prep_i64_buf(w, n)
+    call prep_i64_buf(key, n); call prep_i32_buf(idx, n); call prep_i64_buf(ukey, n)
+    call prep_i64_buf(ustart, n + 1); call prep_i64_buf(rep, n)
     !$omp target enter data map(to: x1, y1, x2, y2, w) map(alloc: key, idx, ukey, ustart, rep)
     tt(2) = omp_get_wtime()
     ! any fixed hash works (rep is defined by exact equality); masked to 63 bits for the sort
@@ -2442,7 +2489,7 @@ contains
     tt(3) = omp_get_wtime()
     ! equal keys keep ascending indices (stable sort): the first segment of a run with the same
     ! coordinates is the smallest index of its group
-    !$omp target teams distribute parallel do private(p, q, a, b, r) reduction(+:nd)
+    !$omp target teams distribute parallel do private(p, q, a, b, r) map(tofrom: nd) reduction(+:nd)
     do u = 1, nu
        b = idx(ustart(u))
        rep(b) = b
@@ -2483,6 +2530,9 @@ contains
     tt(4) = omp_get_wtime()
     allocate(dx1(max(m, 1_int64)), dy1(max(m, 1_int64)), dx2(max(m, 1_int64)), dy2(max(m, 1_int64)), &
              dw(max(m, 1_int64)))
+    call prep_i64_buf(dx1, max(m, 1_int64)); call prep_i64_buf(dy1, max(m, 1_int64))
+    call prep_i64_buf(dx2, max(m, 1_int64)); call prep_i64_buf(dy2, max(m, 1_int64))
+    call prep_i64_buf(dw, max(m, 1_int64))
     !$omp target enter data map(alloc: dx1, dy1, dx2, dy2, dw)
     !$omp target teams distribute parallel do private(j)
     do i = 1, n
@@ -2514,10 +2564,6 @@ contains
     !$omp target exit data map(delete: key, ukey, rep)
     deallocate(key, ukey, rep)
     !$omp target exit data map(release: x1, y1, x2, y2, w)
-    if (allocated(dx1)) then                            ! failure after the D allocation
-       !$omp target exit data map(delete: dx1, dy1, dx2, dy2, dw)
-       deallocate(dx1, dy1, dx2, dy2, dw)
-    end if
     tt(6) = omp_get_wtime()
     if (prof) write(*, '(a,i0,a,i0,a,i0,a,i0,6(a,f0.4),a)') 'TRAP_GPU ident: rc=', rc, ' n=', n, &
          ' dups=', nd, ' kept=', m, ' h2d=', tt(2) - tt(1), ' hash_sort_runs=', tt(3) - tt(2), &
@@ -2604,24 +2650,22 @@ contains
     integer(int64), intent(in), optional :: bb(4)
     logical, intent(in), optional :: dev
     integer, intent(out), optional :: devrc
-    integer(int64) :: ks, ksn, ksd, kq, kr, npt_e, klo, khi, nbad
+    integer(int64) :: npt_e, nbad
     type(CellGrid) :: g, g2
     integer :: pass
     real(real64) :: load, last
     integer(int64) :: xmin, xmax, ymin, ymax, i, j, nr, nu, nhu, nhot0, nhot, ncross, ninexact
-    integer(int64) :: u, p, q, ea, eb, h, cnt, tot, npairs, maxc, wbox, hbox, target
+    integer(int64) :: u, p, ea, h, cnt, tot, npairs, maxc, wbox, hbox, target
     integer(int64), allocatable :: nreg(:), roff(:), rkey(:), ucell(:), ustart(:)
     integer(int64), allocatable :: hk(:), hpx(:), hpy(:), hck(:), hcell(:), hstart(:)
     integer(int64), allocatable :: hits(:), hoff(:), foff(:)
     integer(int32), allocatable :: rval(:), hval(:), dummy(:)
-    integer :: skind, gpu_mode, grc
+    integer :: gpu_mode, grc
     type(I64Buf), allocatable :: tb(:)
     integer :: nt, tid
-    integer(int64) :: hx, lo, hi, mid, m
     logical :: capt
     type(SnapCapture) :: cc
     type(FragSet) :: Ec
-    type(SlabCell) :: cell
     logical :: cut
     logical, allocatable :: crowd(:)
     real(real64) :: t0, tg(3)
@@ -2769,34 +2813,12 @@ contains
     t0 = omp_get_wtime()
 
     ! ---- proper crossings: each found in the cell containing the exact crossing point
+    ! Worker subroutines avoid OpenMP private(cell) on allocatable-component SlabCell
+    ! (nvfortran 26.1 crash hazard) and keep per-thread I64Buf stack-local (no false sharing).
     allocate(tb(0:nt - 1))
     ncross = 0; ninexact = 0; npairs = 0
-    !$omp parallel default(shared) private(tid, u, p, q, ea, eb, skind, hx, cell)
-    tid = omp_get_thread_num()
-    !$omp do schedule(dynamic, 64) reduction(+:ncross, ninexact, npairs)
-    do u = 1, nu
-       if (ustart(u + 1) - ustart(u) > K_CROWDED .and. .not. capt) then
-          call crowded_cell(E, g, ucell(u), rval(ustart(u):ustart(u + 1) - 1), cell)
-          call SlabCrossings(cell, tb(tid), ncross, ninexact, npairs)
-          cycle
-       end if
-       do p = ustart(u), ustart(u + 1) - 2
-          ea = rval(p)
-          do q = p + 1, ustart(u + 1) - 1
-             eb = rval(q)
-             call cross_pair(E%x1(ea), E%y1(ea), E%x2(ea), E%y2(ea), &
-                             E%x1(eb), E%y1(eb), E%x2(eb), E%y2(eb), &
-                             g%s, g%gx0, g%gy0, g%ncx, g%ncy, ucell(u), skind, hx)
-             if (skind == 0) cycle
-             npairs = npairs + 1
-             if (skind == 1) cycle
-             ncross = ncross + 1
-             if (skind == 3) ninexact = ninexact + 1
-             call buf_push(tb(tid), hx)
-          end do
-       end do
-    end do
-    !$omp end do
+    !$omp parallel default(shared) reduction(+:ncross, ninexact, npairs)
+    call snap_crossings_worker(E, g, ucell, ustart, rval, nu, capt, tb, ncross, ninexact, npairs)
     !$omp end parallel
     if (capt) then
        cc%ncross = ncross; cc%ninexact = ninexact; cc%npairs = npairs
@@ -2811,27 +2833,8 @@ contains
     ! ---- seam pixels: edge crossings with the rows y = k*sg (strictly inside the edge), the
     ! exact point (x1 + (x2-x1)(y-y1)/(y2-y1), y) rounded half up like the crossings above
     if (sg > 0) then
-       !$omp parallel default(shared) private(tid, i, ks, ksn, ksd, kq, kr, hx, klo, khi)
-       tid = omp_get_thread_num()
-       !$omp do schedule(dynamic, 4096)
-       do i = 1, E%n
-          if (E%y2(i) - E%y1(i) < 2) cycle
-          ! seam rows k*sg strictly inside the edge and inside rows wlo-1 .. whi+1
-          klo = max(fdiv(E%y1(i), sg) + 1, -fdiv(-(wlo - 1), sg))
-          khi = min(-fdiv(-E%y2(i), sg) - 1, fdiv(whi + 1, sg))
-          do ks = klo, khi
-             ksd = E%y2(i) - E%y1(i)
-             ksn = E%x1(i) * ksd + (E%x2(i) - E%x1(i)) * (ks * sg - E%y1(i))
-             kq = ksn / ksd; kr = ksn - kq * ksd
-             if (kr < 0) then
-                kq = kq - 1; kr = kr + ksd
-             end if
-             hx = kq
-             if (kr >= ksd - kr) hx = hx + 1
-             call buf_push(tb(tid), (ks * sg + KB)*K31 + (hx + KB))
-          end do
-       end do
-       !$omp end do
+       !$omp parallel default(shared)
+       call snap_seams_worker(E, sg, wlo, whi, tb)
        !$omp end parallel
     end if
     st%t_cross = omp_get_wtime() - t0; t0 = omp_get_wtime()
@@ -2897,36 +2900,8 @@ contains
     st%t_hot = omp_get_wtime() - t0; t0 = omp_get_wtime()
 
     ! ---- hits: (edge, hot pixel) for pixels met by the edge other than its own endpoints
-    !$omp parallel default(shared) private(tid, u, lo, hi, mid, p, q, ea, h, cnt, m, cell)
-    tid = omp_get_thread_num()
-    !$omp do schedule(dynamic, 64)
-    do u = 1, nu
-       lo = 1; hi = nhu
-       do while (lo < hi)
-          mid = (lo + hi) / 2
-          if (hcell(mid) < ucell(u)) then
-             lo = mid + 1
-          else
-             hi = mid
-          end if
-       end do
-       if (nhu < 1) cycle
-       if (hcell(lo) /= ucell(u)) cycle
-       cnt = ustart(u + 1) - ustart(u); m = hstart(lo + 1) - hstart(lo)
-       if (min(cnt, m) > 8 .and. cnt*m > K_CROWDED**2/2 .and. .not. capt) then
-          call crowded_cell(E, g, ucell(u), rval(ustart(u):ustart(u + 1) - 1), cell)
-          call SlabHits(cell, hpx, hpy, hval(hstart(lo):hstart(lo + 1) - 1), tb(tid))
-          cycle
-       end if
-       do q = hstart(lo), hstart(lo + 1) - 1
-          h = hval(q)
-          do p = ustart(u), ustart(u + 1) - 1
-             ea = rval(p)
-             if (edge_hits_pixel(E%x1(ea), E%y1(ea), E%x2(ea), E%y2(ea), hpx(h), hpy(h))) call buf_push(tb(tid), ea*K31 + h)
-          end do
-       end do
-    end do
-    !$omp end do
+    !$omp parallel default(shared)
+    call snap_hits_worker(E, g, ucell, ustart, rval, nu, hcell, hstart, hval, nhu, hpx, hpy, capt, tb)
     !$omp end parallel
     deallocate(rval, ucell, ustart, hval, hcell, hstart, hck)
     tot = 0
@@ -2969,10 +2944,9 @@ contains
       type(FragSet) :: G
       integer(int64) :: nf, a, b, m, c, r, npt
       integer(int64), allocatable :: ptx(:), pty(:)
-      logical :: vin
       call alloc_set(G, foff(E%n + 1))
       nbad = 0
-      !$omp parallel default(shared) private(i, a, b, m, c, r, npt, ptx, pty, h, j, nf, vin)
+      !$omp parallel default(shared) private(i, a, b, m, c, r, npt, ptx, pty, h, j, nf)
       allocate(ptx(16), pty(16))
       !$omp do schedule(dynamic, 4096) reduction(+:nbad)
       do i = 1, E%n
@@ -3008,7 +2982,6 @@ contains
          if (E%y2(i) >= wlo .and. E%y2(i) <= whi) then
             m = m + 1; ptx(m) = E%x2(i); pty(m) = E%y2(i)
          end if
-         vin = .true.
          do j = 1, m - 1
             nf = foff(i) + j
             if (pty(j) == pty(j + 1)) then
@@ -3040,6 +3013,127 @@ contains
     if (capt) call snap_gpu_check(E, g, sg, wlo, whi, windowed, F, st, cc)
 #endif
   end subroutine snap_core
+
+  !> OpenMP workers for snap_core: stack-local I64Buf eliminates false sharing on tb(tid),
+  !> and local SlabCell avoids OpenMP private(cell) on allocatable-component types.
+  subroutine snap_crossings_worker(E, g, ucell, ustart, rval, nu, capt, tb, ncross, ninexact, npairs)
+    type(FragSet), intent(in) :: E
+    type(CellGrid), intent(in) :: g
+    integer(int64), intent(in) :: ucell(:), ustart(:), nu
+    integer(int32), intent(in) :: rval(:)
+    logical, intent(in) :: capt
+    type(I64Buf), intent(inout) :: tb(0:)
+    integer(int64), intent(inout) :: ncross, ninexact, npairs
+    integer :: tid, skind
+    integer(int64) :: u, p, q, ea, eb, hx, lc, li, lp
+    type(I64Buf) :: lb
+    type(SlabCell) :: cell
+    tid = omp_get_thread_num()
+    lc = 0; li = 0; lp = 0
+    !$omp do schedule(dynamic, 64)
+    do u = 1, nu
+       if (ustart(u + 1) - ustart(u) > K_CROWDED .and. .not. capt) then
+          call crowded_cell(E, g, ucell(u), rval(ustart(u):ustart(u + 1) - 1), cell)
+          call SlabCrossings(cell, lb, lc, li, lp)
+          cycle
+       end if
+       do p = ustart(u), ustart(u + 1) - 2
+          ea = rval(p)
+          do q = p + 1, ustart(u + 1) - 1
+             eb = rval(q)
+             call cross_pair(E%x1(ea), E%y1(ea), E%x2(ea), E%y2(ea), &
+                             E%x1(eb), E%y1(eb), E%x2(eb), E%y2(eb), &
+                             g%s, g%gx0, g%gy0, g%ncx, g%ncy, ucell(u), skind, hx)
+             if (skind == 0) cycle
+             lp = lp + 1
+             if (skind == 1) cycle
+             lc = lc + 1
+             if (skind == 3) li = li + 1
+             call buf_push(lb, hx)
+          end do
+       end do
+    end do
+    !$omp end do
+    if (allocated(lb%v)) call move_alloc(lb%v, tb(tid)%v)
+    tb(tid)%n = lb%n
+    ncross = ncross + lc; ninexact = ninexact + li; npairs = npairs + lp
+  end subroutine snap_crossings_worker
+
+  subroutine snap_seams_worker(E, sg, wlo, whi, tb)
+    type(FragSet), intent(in) :: E
+    integer(int64), intent(in) :: sg, wlo, whi
+    type(I64Buf), intent(inout) :: tb(0:)
+    integer :: tid
+    integer(int64) :: i, ks, ksn, ksd, kq, kr, hx, klo, khi
+    type(I64Buf) :: lb
+    tid = omp_get_thread_num()
+    if (allocated(tb(tid)%v)) call move_alloc(tb(tid)%v, lb%v)
+    lb%n = tb(tid)%n
+    !$omp do schedule(dynamic, 4096)
+    do i = 1, E%n
+       if (E%y2(i) - E%y1(i) < 2) cycle
+       klo = max(fdiv(E%y1(i), sg) + 1, -fdiv(-(wlo - 1), sg))
+       khi = min(-fdiv(-E%y2(i), sg) - 1, fdiv(whi + 1, sg))
+       do ks = klo, khi
+          ksd = E%y2(i) - E%y1(i)
+          ksn = E%x1(i) * ksd + (E%x2(i) - E%x1(i)) * (ks * sg - E%y1(i))
+          kq = ksn / ksd; kr = ksn - kq * ksd
+          if (kr < 0) then
+             kq = kq - 1; kr = kr + ksd
+          end if
+          hx = kq
+          if (kr >= ksd - kr) hx = hx + 1
+          call buf_push(lb, (ks * sg + KB)*K31 + (hx + KB))
+       end do
+    end do
+    !$omp end do
+    if (allocated(lb%v)) call move_alloc(lb%v, tb(tid)%v)
+    tb(tid)%n = lb%n
+  end subroutine snap_seams_worker
+
+  subroutine snap_hits_worker(E, g, ucell, ustart, rval, nu, hcell, hstart, hval, nhu, hpx, hpy, capt, tb)
+    type(FragSet), intent(in) :: E
+    type(CellGrid), intent(in) :: g
+    integer(int64), intent(in) :: ucell(:), ustart(:), nu, hcell(:), hstart(:), nhu, hpx(:), hpy(:)
+    integer(int32), intent(in) :: rval(:), hval(:)
+    logical, intent(in) :: capt
+    type(I64Buf), intent(inout) :: tb(0:)
+    integer :: tid
+    integer(int64) :: u, lo, hi, mid, p, q, ea, h, cnt, m
+    type(I64Buf) :: lb
+    type(SlabCell) :: cell
+    tid = omp_get_thread_num()
+    !$omp do schedule(dynamic, 64)
+    do u = 1, nu
+       lo = 1; hi = nhu
+       do while (lo < hi)
+          mid = (lo + hi) / 2
+          if (hcell(mid) < ucell(u)) then
+             lo = mid + 1
+          else
+             hi = mid
+          end if
+       end do
+       if (nhu < 1) cycle
+       if (hcell(lo) /= ucell(u)) cycle
+       cnt = ustart(u + 1) - ustart(u); m = hstart(lo + 1) - hstart(lo)
+       if (min(cnt, m) > 8 .and. cnt*m > K_CROWDED**2/2 .and. .not. capt) then
+          call crowded_cell(E, g, ucell(u), rval(ustart(u):ustart(u + 1) - 1), cell)
+          call SlabHits(cell, hpx, hpy, hval(hstart(lo):hstart(lo + 1) - 1), lb)
+          cycle
+       end if
+       do q = hstart(lo), hstart(lo + 1) - 1
+          h = hval(q)
+          do p = ustart(u), ustart(u + 1) - 1
+             ea = rval(p)
+             if (edge_hits_pixel(E%x1(ea), E%y1(ea), E%x2(ea), E%y2(ea), hpx(h), hpy(h))) call buf_push(lb, ea*K31 + h)
+          end do
+       end do
+    end do
+    !$omp end do
+    if (allocated(lb%v)) call move_alloc(lb%v, tb(tid)%v)
+    tb(tid)%n = lb%n
+  end subroutine snap_hits_worker
 
 #if defined(MAGPARSER_OFFLOAD)
   !> MAGPARSER_TRAP_GPU_CHECK=1: run the GPU chain on the same edges and compare every phase
@@ -3271,8 +3365,19 @@ contains
        end do
        st%t_sweep = omp_get_wtime() - t0; return
     end if
+    if (omp_in_parallel() .and. omp_get_active_level() >= omp_get_max_active_levels()) then
+       nt = 1
+    else
+       nt = max(1, omp_get_max_threads())
+    end if
     nbw = nbands_req
-    if (nbw <= 0) nbw = 8*omp_get_max_threads()
+    if (nbw <= 0) then
+       if (nt == 1) then
+          nbw = 1
+       else
+          nbw = 8*nt
+       end if
+    end if
     span = ymax - ymin
     ! band rows from an event histogram (equal event counts per band)
     allocate(hist(0:NBIN - 1))
@@ -3327,7 +3432,6 @@ contains
           end do
        end if
     end do
-    nt = max(1, omp_get_max_threads())
     if (omp_in_parallel()) then
        ! called from inside a parallel region (another thread may be using g_sw): own arenas
        block
@@ -4440,11 +4544,7 @@ contains
     end do
     !$omp end parallel do
     st%anomalies = st%anomalies + j
-    m = 0
-    do i = 1, ntrap
-       if (trap_is_box(traps(i))) m = m + 1
-    end do
-    st%boxes = st%boxes + m
+    st%boxes = st%boxes + count(trap_is_box(traps(1:ntrap)), kind=int64)
     call canon_sort(traps, ntrap)
     tp(5) = omp_get_wtime()
     if (sweep_profile()) write(*, '(a,i0,a,i0,5(a,f0.3))') 'STITCHPROFILE n=', n, ' cand=', nc, ' keys=', &
@@ -4520,6 +4620,7 @@ contains
     type(Trapezoid) :: tv
     integer(int64) :: i, p, q, r, iv
     if (n < 2) return
+    if (n >= I32LIM) error stop 'canon_sort: trapezoid count exceeds int32 index limit'
     allocate(key(n), idx(n))
     !$omp parallel do
     do i = 1, n

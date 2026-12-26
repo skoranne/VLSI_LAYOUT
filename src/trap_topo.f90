@@ -504,7 +504,7 @@ contains
     type(CoverWork), intent(inout), target :: ws
     type(Trapezoid) :: pc, g, tmp
     type(TrapSide) :: prev
-    integer(int64) :: nr, j, s, r0, r1, m, ylo, yhi, xlo, xhi, q, nby, ip, na, nn, nbad, i
+    integer(int64) :: nr, j, s, r0, r1, m, ylo, yhi, xlo, xhi, q, nby, ip, na, nbad, i
     integer :: status
     logical :: in_p
     outside = .false.; boundary = .false.
@@ -573,6 +573,7 @@ contains
        end do
        if (in_p) then
           call trap_clip_y(p, r0, r1, pc, status)
+          if (status /= K_TRAP_OK) cycle
        end if
        prev = side_vertical(int(xlo, int32))
        do j = 1, m + 1

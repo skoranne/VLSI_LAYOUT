@@ -144,6 +144,10 @@ test_edge_select.exe: regress/review/w7/test_edge_select.f90 $(LIBRARY) db/libla
 	$(FC) $(FCFLAGS) regress/review/w7/test_edge_select.f90 $(LIBRARY) -o $@ $(LDFLAGS) $(LDLIBS)
 test_crowded.exe: regress/review/w7/test_crowded.f90 $(LIBRARY) db/liblayoutdb.a
 	$(FC) $(FCFLAGS) regress/review/w7/test_crowded.f90 $(LIBRARY) -o $@ $(LDFLAGS) $(LDLIBS)
+test_replmemo.exe: test_replmemo.o repl_trap.o trap_dedup.o $(LIBRARY) db/liblayoutdb.a
+	$(FC) $(FCFLAGS) test_replmemo.o repl_trap.o trap_dedup.o $(LIBRARY) -o $@ $(LDFLAGS) $(LDLIBS)
+test_trap_dedup.exe: test_trap_dedup.o trap_dedup.o repl_trap.o $(LIBRARY) db/liblayoutdb.a
+	$(FC) $(FCFLAGS) test_trap_dedup.o trap_dedup.o repl_trap.o $(LIBRARY) -o $@ $(LDFLAGS) $(LDLIBS)
 
 # --- C/C++ support objects ---
 BOOST_XOR_CHECKER.exe: boost_xor_checker.cpp

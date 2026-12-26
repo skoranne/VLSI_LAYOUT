@@ -36,10 +36,9 @@ contains
     real(kind=real64)   :: chunk_area, chunk_perimeter
     
     integer(kind=int64) :: i, j, k, childidx, currnode
-    integer(kind=int64) :: stackptr, idx
-    ! Children are pushed unpruned (MBR tested at pop): need <= 1 + 15*levels; see K_GPU_DFS_STACK.
-    integer(kind=int64), parameter :: K_STACK_SIZE = 160_int64
-    integer(kind=int64) :: stack(K_STACK_SIZE)
+    integer(kind=int64) :: idx
+    integer(kind=int32), parameter :: K_STACK_SIZE = K_GPU_DFS_STACK
+    integer(kind=int32) :: stack(K_STACK_SIZE), stackptr
     integer(kind=int32) :: stack_overflow
     
     ! RLE Thread-Local Trackers
@@ -53,14 +52,19 @@ contains
     associate(unused_ => capacity); end associate
     num_boxes = size(sorted_boxes, kind=int64)
     num_nodes = size(tree_nodes, kind=int64)
+    overlap_area = 0.0_real64
+    overlap_perimeter = 0.0_real64
+    call uf%init(num_boxes)
+    if (num_boxes <= 1_int64 .or. num_nodes <= 0_int64 .or. root_index <= 0_int64) then
+       call uf%fullreduce()
+       return
+    end if
+    if (num_nodes > int(huge(stackptr), int64)) error stop "PerformRLEMergeGPU: more than 2**31 R-tree nodes"
 
     ! With RLE compression, we need significantly fewer allocated edges.
     ! 10 runs per box per chunk is exceptionally safe for sorted data.
     limit_rle = CHUNK_SIZE * 10_int64
-    allocate(d_rle(3, limit_rle)) 
-    
-    overlap_area = 0.0_real64
-    overlap_perimeter = 0.0_real64
+    allocate(d_rle(3, limit_rle))
 
     ! Map immutable geometry and the RLE buffer
     call prep_nodes(tree_nodes, num_nodes); call prep_boxes(sorted_boxes, num_boxes)
@@ -79,24 +83,22 @@ contains
        chunk_area = 0.0_real64
        chunk_perimeter = 0.0_real64
 
-       ! Explicit tofrom keeps the counter/flag shared (scalars default to firstprivate on target).
-       !$omp target teams distribute parallel do map(tofrom: global_rle_count, stack_overflow) &
+       ! Explicit tofrom keeps the counter/flag/reductions shared across all OpenMP versions.
+       !$omp target teams distribute parallel do map(tofrom: global_rle_count, stack_overflow, chunk_area, chunk_perimeter) &
        !$omp private(i, j, k, childidx, currnode, stack, stackptr, qbox, &
        !$omp   nodembr, targetbox, tempBox, overlapx, overlapy, idx, w, h, j_start, j_end) &
        !$omp reduction(+:chunk_area, chunk_perimeter)
        do i = chunk_start, chunk_end
           qbox = sorted_boxes(i)
-          stackptr = 1
-          stack(stackptr) = root_index
+          nodembr = tree_nodes(root_index)%mbr
+          if (qbox%X1 > nodembr%X2 .or. qbox%X2 < nodembr%X1 .or. &
+              qbox%Y1 > nodembr%Y2 .or. qbox%Y2 < nodembr%Y1) cycle
+          stackptr = 1_int32
+          stack(1) = int(root_index, int32)
 
-          do while (stackptr > 0)
-             currnode = stack(stackptr)
-             stackptr = stackptr - 1
-             nodembr = tree_nodes(currnode)%mbr
-
-             overlapx = max(nodembr%X1, qbox%X1) <= min(nodembr%X2, qbox%X2)
-             overlapy = max(nodembr%Y1, qbox%Y1) <= min(nodembr%Y2, qbox%Y2)
-             if (.not. (overlapx .and. overlapy)) cycle
+          do while (stackptr > 0_int32)
+             currnode = int(stack(stackptr), int64)
+             stackptr = stackptr - 1_int32
 
              if (tree_nodes(currnode)%IsLeaf) then
                 
@@ -109,8 +111,9 @@ contains
                    if (j <= i) cycle 
                    
                    targetbox = sorted_boxes(j)
-                   overlapx = max(targetbox%X1, qbox%X1) < min(targetbox%X2, qbox%X2)
-                   overlapy = max(targetbox%Y1, qbox%Y1) < min(targetbox%Y2, qbox%Y2)
+                   ! Closed contact test (<=): touching boxes belong to the same polygon component
+                   overlapx = max(targetbox%X1, qbox%X1) <= min(targetbox%X2, qbox%X2)
+                   overlapy = max(targetbox%Y1, qbox%Y1) <= min(targetbox%Y2, qbox%Y2)
 
                    if (overlapx .and. overlapy) then
                       tempBox%X1 = max(qbox%X1, targetbox%X1)
@@ -118,8 +121,8 @@ contains
                       tempBox%X2 = min(qbox%X2, targetbox%X2)
                       tempBox%Y2 = min(qbox%Y2, targetbox%Y2)
 
-                      w = max(0_int64, int(tempBox%X2, int64) - tempBox%X1)
-                      h = max(0_int64, int(tempBox%Y2, int64) - tempBox%Y1)
+                      w = real(max(0_int64, int(tempBox%X2, int64) - int(tempBox%X1, int64)), real64)
+                      h = real(max(0_int64, int(tempBox%Y2, int64) - int(tempBox%Y1, int64)), real64)
 
                       if ((w * h) > 0.0_real64) then
                          chunk_area = chunk_area + (w * h)
@@ -170,15 +173,19 @@ contains
                 end if
 
              else
-                ! Internal Node Push
+                ! Internal Node Push (child MBR pruned before push)
                 do k = 0, tree_nodes(currnode)%NumChildren - 1
                    childidx = tree_nodes(currnode)%ChildStart + k
-                   if (stackptr < K_STACK_SIZE) then
-                      stackptr = stackptr + 1
-                      stack(stackptr) = childidx
-                   else
-                      !$omp atomic write
-                      stack_overflow = 1_int32
+                   nodembr = tree_nodes(childidx)%mbr
+                   if (qbox%X1 <= nodembr%X2 .and. qbox%X2 >= nodembr%X1 .and. &
+                       qbox%Y1 <= nodembr%Y2 .and. qbox%Y2 >= nodembr%Y1) then
+                      if (stackptr < K_STACK_SIZE) then
+                         stackptr = stackptr + 1_int32
+                         stack(stackptr) = int(childidx, int32)
+                      else
+                         !$omp atomic write
+                         stack_overflow = 1_int32
+                      end if
                    end if
                 end do
              end if

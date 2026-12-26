@@ -115,9 +115,11 @@ include DEPENDENCIES.txt
 #skiplist_module.o
 # box_codec.f90 is miscompiled by nvfortran at -O3 (see NOTES.txt), so it defaults to -O1.
 # Measured on SDT.ctr: -O2 only gains ~9% in layer flush time, so -O1 stays the safe default.
+# Keep -fopenmp/-mp enabled on GPU=1 builds too (previously omitted, compiling box_codec single-threaded!).
 BOX_CODEC_OPT ?= -O1
+BOX_CODEC_DEBUG_FLAGS := $(if $(filter 1,$(DEBUG)),-O0 -Mbounds -Mchkptr -traceback,$(BOX_CODEC_OPT))
 box_codec.o:	box_codec.f90
-	$(FORTRAN_COMPILER) -Mpreprocess -c $(BOX_CODEC_OPT) -g $(CUDA_FLAG) $(if $(filter 0,$(GPU)),$(FCOMP_GPU)) box_codec.f90
+	$(FORTRAN_COMPILER) -Mpreprocess -c $(BOX_CODEC_DEBUG_FLAGS) -g $(CUDA_FLAG) -mp $(if $(filter 0,$(GPU)),-U_CUDA -U__NVCOMPILER -U__NVCOMPILER_LLVM__) box_codec.f90
 
 # Create a list of all object files that will be compiled
 ALL_OBJS = $(LIB_OBJS) $(TSV_OBJS) mainmagparser.o test_contour.o

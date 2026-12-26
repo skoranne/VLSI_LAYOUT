@@ -93,11 +93,13 @@
                             nn = nn + 1_int32
                             FX1(nn,db) = fx1s; FY1(nn,db) = fy1s; FX2(nn,db) = fx2s; FY2(nn,db) = fy2s
                          else
-                            if (nn + 4_int32 > NOTK_FRAGS) then
-                               ovf = .true.; exit
-                            end if
                             ix1 = max(fx1s, TargetBox%X1); iy1 = max(fy1s, TargetBox%Y1)
                             ix2 = min(fx2s, TargetBox%X2); iy2 = min(fy2s, TargetBox%Y2)
+                            ! Exact count of split pieces avoids spurious overflows when nn >= NOTK_FRAGS - 3
+                            if (nn + merge(1_int32, 0_int32, fx1s < ix1) + merge(1_int32, 0_int32, fx2s > ix2) + &
+                                     merge(1_int32, 0_int32, fy1s < iy1) + merge(1_int32, 0_int32, fy2s > iy2) > NOTK_FRAGS) then
+                               ovf = .true.; exit
+                            end if
                             if (fx1s < ix1) then
                                nn = nn + 1_int32
                                FX1(nn,db) = fx1s; FY1(nn,db) = fy1s; FX2(nn,db) = ix1; FY2(nn,db) = fy2s
@@ -126,10 +128,10 @@
                       end if
                       rx1 = FX1(1,sb); ry1 = FY1(1,sb); rx2 = FX2(1,sb); ry2 = FY2(1,sb)
                       do idx = 2_int32, nf
-                         if (FX1(idx,sb) < rx1) rx1 = FX1(idx,sb)
-                         if (FY1(idx,sb) < ry1) ry1 = FY1(idx,sb)
-                         if (FX2(idx,sb) > rx2) rx2 = FX2(idx,sb)
-                         if (FY2(idx,sb) > ry2) ry2 = FY2(idx,sb)
+                         rx1 = min(rx1, FX1(idx,sb))
+                         ry1 = min(ry1, FY1(idx,sb))
+                         rx2 = max(rx2, FX2(idx,sb))
+                         ry2 = max(ry2, FY2(idx,sb))
                       end do
                    end if
                 end do
