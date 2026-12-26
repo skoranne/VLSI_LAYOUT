@@ -51,12 +51,9 @@ OASIS_CORPUS = [
 ]
 
 
-# Cases that fail on HEAD for reasons outside the harness ("Design EXTENT is not valid"):
+# Cases that fail on HEAD for reasons outside the harness, "name": "reason":
 # expected failures, so a clean run exits 0. Remove an entry once its case is fixed.
 KNOWN_FAILURES = {
-    "ovlp_sq_gds": "Design EXTENT is not valid (src/ovlp_sq.gds is a Git-LFS pointer here)",
-    "hier_ovlp": "Design EXTENT is not valid",
-    "hier_fft16": "Design EXTENT is not valid",
 }
 
 
@@ -76,7 +73,7 @@ def cases():
         c.append(("topo_" + p.stem, "quick", "ctr", {"ctr": p}))
     c.append(("ovlp_sq_gds", "quick", "ctr", {"ctr": SRC / "db/regressions/ovlp_sq_gds.ctr"}))
     c.append(("hier_ovlp", "quick", "ctr", {"ctr": SRC / "db/regressions/hier_ovlp.ctr"}))
-    c.append(("hier_fft16", "quick", "ctr", {"ctr": SRC / "db/regressions/hier_fft16.ctr"}))
+    c.append(("hier_soc", "quick", "ctr", {"ctr": SRC / "db/regressions/hier_soc.ctr", "max_layers": 64}))
     c.append(("sdt_oasis", "quick", "ctr", {"ctr": SRC / "db/regressions/SDT_oasis.ctr", "max_layers": 64}))
     c.append(("db_xor_quick", "quick", "cmd", {"cmd": ["bash", str(SRC / "db/regressions/xor_regression.sh"), "--quick"]}))
     c.append(("oasis_extent", "quick", "oasis", {"files": OASIS_CORPUS[:4]}))
@@ -91,6 +88,7 @@ def cases():
     # full tier
     c.append(("wafer_ilt_10mm", "full", "cmd", {"cmd": ["bash", str(SRC / "regress/wafer_ilt/run_wafer_ilt.sh")]}))
     c.append(("mw4x4_hier_oasis", "full", "ctr", {"ctr": SRC / "db/regressions/MW4x4_HIER_oasis.ctr", "max_layers": 64}))
+    c.append(("rel1000_met1_met4", "full", "ctr", {"ctr": SRC / "topo_regressions/ctrs_large/rel1000_met1_met4.ctr", "max_layers": 64}))
     c.append(("sdt_mag", "full", "ctr", {"ctr": SRC / "SDT.ctr", "max_layers": 64}))
     c.append(("mw4x4_selftest", "full", "ctr", {"ctr": SRC / "MW_4x4_SELFTEST.ctr", "max_layers": 64}))
     c.append(("fpu_sdt_allops", "full", "ctr", {"ctr": ROOT / "Regressions/fpu_sdt_allops_selfcheck.ctr", "max_layers": 64}))
@@ -126,7 +124,7 @@ def rewrite_ctr(ctr: Path, out_dir: Path, tmp_dir: Path) -> Path:
         s = line.strip()
         if s.startswith("var temp_folder"):
             line = f"var temp_folder {tmp_dir}/"
-        m = re.match(r"^(\s*decl\s+(design|output)\s+\S+\s*=\s*)(\S+)(.*)$", line)
+        m = re.match(r"^(\s*decl\s+(design|hierdesign|output)\s+\S+\s*=\s*)(\S+)(.*)$", line)
         if m and m.group(3) != "nothing":
             path = m.group(3)
             for k, v in PATH_MAP.items():

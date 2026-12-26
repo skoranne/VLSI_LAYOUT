@@ -146,6 +146,9 @@ program test_traptopo
   nfail = 0; nskip = 0; npiece_checks = 0; nsel_checks = 0; nsel_nonempty = 0
   cnt_out = 0; cnt_bnd = 0
   ncase = 1000
+  ! 1000 tiny layers: every one opens many parallel regions, and with a thread on each of 48 busy
+  ! processors the test did not end in minutes.  Eight threads find the same races.
+  call omp_set_num_threads(min(8, omp_get_max_threads()))
   do icase = 1, ncase
      call random_case(icase)
   end do

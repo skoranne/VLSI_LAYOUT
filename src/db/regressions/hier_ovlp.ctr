@@ -1,8 +1,16 @@
+# Two overlapping squares, loaded with their hierarchy (src/ovlp_sq.gds)
 program hier_ovlp
 systeminfo
+var temp_folder RUN_HIER_OVLP/
 var temporary_layers 2
-decl hierdesign d1 = ../ovlp_sq.gds
+var abort_on_assert_zero 2
+decl hierdesign d1 = ../../ovlp_sq.gds
+decl design d2 = ../../ovlp_sq.gds
+decl memory m = nothing
 info
 exec hierinfo d1
 exec hierextent d1
+exec run m:h = d1:L67_D20 + d1:L67_D20
+exec run m:x = m:h ^ d2:L67_D20
+exec run m:z = m:x ASSERT_ZERO nothing
 end
