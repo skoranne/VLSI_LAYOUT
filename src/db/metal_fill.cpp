@@ -37,6 +37,7 @@
 //          for DRC/density sign-off runs of the merged file)
 //   report=file  csv=prefix (per-layer window densities)  threads=N  quiet=1
 #include "oasis_codec.hpp"
+#include "thread_count.hpp"
 #include "metal_fill.hpp"
 #include "fracture.hpp"
 #include "layoutdb.h"
@@ -1046,7 +1047,7 @@ static int run(const char* path, const char* opts) {
     E.dbu = E.in.dbu;
     E.grid = std::max<i64>(1, (i64)llround(atof(E.o.get("grid", "0.005").c_str()) / E.dbu));
     E.threads = atoi(E.o.get("threads", "0").c_str());
-    if (E.threads <= 0) E.threads = std::max(1u, std::min(16u, std::thread::hardware_concurrency()));
+    if (E.threads <= 0) E.threads = std::min(16, default_threads());
     E.timing = E.o.get("timing", "1") != "0";
     E.dc_max = atof(E.o.get("dc_max", "0.05").c_str());
     E.s_cut_um = atof(E.o.get("s_cut", "1.5").c_str());

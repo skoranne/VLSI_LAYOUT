@@ -1,5 +1,6 @@
 // OASIS CBLOCK decompression backends (see nvcomp_support.hpp).
 #include "nvcomp_support.hpp"
+#include "thread_count.hpp"
 #include <atomic>
 #include <chrono>
 #include <cstdio>
@@ -304,7 +305,7 @@ size_t decompress_cblock_batch(std::vector<CblockJob>& jobs, uint8_t* out, Cbloc
     for (size_t i = 0; i < jobs.size(); ++i) if (!jobs[i].ok) todo.push_back(i);
     if (gpu_done) n_retry = todo.size();
     if (!todo.empty()) {
-        static const size_t hw = std::max<size_t>(1, std::thread::hardware_concurrency());
+        static const size_t hw = (size_t)default_threads();
         const size_t want = env_size("LDB_CBLOCK_THREADS", hw);
         const size_t nthreads = std::max<size_t>(1, std::min(want, todo.size()));
         std::atomic<size_t> next{0};

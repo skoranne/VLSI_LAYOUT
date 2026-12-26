@@ -14,6 +14,7 @@
 // Polygon generation runs in parallel over routes; the output is independent of the thread
 // count (each route is computed by one thread into its own slot).
 #include "pic_api.h"
+#include "thread_count.hpp"
 #include "oasis_writer.hpp"
 
 #include <algorithm>
@@ -404,7 +405,7 @@ struct Router {
 
     int64_t run(int nthreads) {
         res.assign(specs.size(), Result());
-        int nth = nthreads > 0 ? nthreads : (int)std::thread::hardware_concurrency();
+        int nth = nthreads > 0 ? nthreads : default_threads();
         nth = std::max(1, std::min<int>(nth, (int)std::max<size_t>(1, specs.size() / 4)));
         std::atomic<size_t> next{0};
         auto worker = [&]() {

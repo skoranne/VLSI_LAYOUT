@@ -21,6 +21,7 @@
 // coordinates in int32.  Anything else returns NULL (ldb_last_error says why) and the caller
 // uses ldb_iterate_boxes_hier, whose output this reproduces exactly when the plan exists.
 #include "layoutdb_internal.hpp"
+#include "thread_count.hpp"
 #include "layoutdb_hier.h"
 #include "ldb_guard.hpp"
 #include "flat_xform.hpp"
@@ -375,12 +376,8 @@ std::vector<LdbCell*> plan_tops(LdbFile* f, const char* top_cell) {
 }
 
 int plan_threads() {
-    for (const char* v : { "LDB_THREADS", "OMP_NUM_THREADS" }) {
-        const char* e = std::getenv(v);
-        if (e && *e) { const int n = std::atoi(e); if (n > 0) return std::min(n, 64); }
-    }
-    const unsigned h = std::thread::hardware_concurrency();
-    return h ? (int)std::min(h, 32u) : 4;
+    if (const char* e = std::getenv("LDB_THREADS")) { const int n = std::atoi(e); if (n > 0) return std::min(n, 64); }
+    return std::min(default_threads(), std::getenv("OMP_NUM_THREADS") ? 64 : 32);
 }
 
 struct Filler {
