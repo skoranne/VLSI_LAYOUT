@@ -256,6 +256,8 @@ families), variant sharing and determinism. Environment switches:
   between operations; 0 keeps nothing.
 - `make -C src/db test_hier_flat && src/db/test_hier_flat [seed]`: the tiled and parallel kernels
   against their sequential forms, and the flat pass and kept plans against fresh plans.
+- `make -C src/db test_flat_plan && src/db/test_flat_plan [seed]`: the loader's flatten plan
+  (`src/db/layoutdb_flatplan.cpp`) against the box iterator, box by box, on random files.
 - Mutations (tests must fail): `HB_TOPO_MUTATE=1|2|4` drop the A conflicts, the B conflicts, one
   level of the B view; `HB_DIM_MUTATE=1|2` SPACE halo dmax-1 / none.
 
