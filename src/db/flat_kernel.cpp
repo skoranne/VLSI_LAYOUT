@@ -298,6 +298,73 @@ void merge_boxes(B32* b, size_t n, std::vector<B32>& out) {
         std::swap(open, cur); no = nc;
     }
 }
+// The same for one polygon of very many boxes (a supply net with everything on it), in threads: the
+// plane is cut into bands of y, each is swept on its own, and a box that ends at a cut goes on in the
+// box above when that has the same ends in x.  At a cut the rows on both sides are those of the
+// whole polygon, so this gives the boxes of one sweep.
+const size_t kBigPolygon = 1u << 17;
+std::vector<B32> merge_big(const Boxes& raw, const uint32_t* id, size_t n) {
+    const size_t G = 1u << 16, ng = (n + G - 1) / G;
+    std::vector<int32_t> s; for (size_t i = 0; i < n; i += std::max<size_t>(1, n / 16384)) s.push_back(raw[id[i]].y1);
+    std::sort(s.begin(), s.end());
+    std::vector<int32_t> cut;                       // band k: cut[k-1] .. cut[k]; open at both ends
+    std::vector<std::vector<size_t>> cnt;
+    size_t nk = 1, tot = 0;
+    for (size_t want = std::min<size_t>(256, n / 16384);; want /= 2) {
+        cut.clear();
+        for (size_t k = 1; k < want; ++k) { const int32_t y = s[k * s.size() / want]; if (y > s[0] && (cut.empty() || y > cut.back())) cut.push_back(y); }
+        nk = cut.size() + 1; cnt.assign(ng, std::vector<size_t>(nk, 0));
+        auto lo = [&](const B32& b) { return (size_t)(std::upper_bound(cut.begin(), cut.end(), b.y1) - cut.begin()); };
+        auto hi = [&](const B32& b) { return (size_t)(std::lower_bound(cut.begin(), cut.end(), b.y2) - cut.begin()); };
+        par_for(ng, true, 1, [&](size_t g) { for (size_t i = g * G; i < std::min(n, (g + 1) * G); ++i) { const B32& b = raw[id[i]]; for (size_t k = lo(b), e = hi(b); k <= e; ++k) ++cnt[g][k]; } });
+        tot = 0; for (auto& c : cnt) for (size_t x : c) tot += x;
+        if (tot <= 2 * n || want < 2) break;        // tall boxes are in many bands: fewer bands
+    }
+    std::vector<size_t> at(nk + 1, 0);
+    { size_t o = 0; for (size_t k = 0; k < nk; ++k) { at[k] = o; for (auto& c : cnt) { const size_t x = c[k]; c[k] = o; o += x; } } at[nk] = o; }
+    Boxes v; v.resize(tot);
+    par_for(ng, true, 1, [&](size_t g) {
+        for (size_t i = g * G; i < std::min(n, (g + 1) * G); ++i) {
+            const B32& b = raw[id[i]];
+            for (size_t k = (size_t)(std::upper_bound(cut.begin(), cut.end(), b.y1) - cut.begin()); k < nk && (k == 0 || cut[k - 1] < b.y2); ++k)
+                v[cnt[g][k]++] = B32{ b.x1, k ? std::max(b.y1, cut[k - 1]) : b.y1, b.x2, k + 1 < nk ? std::min(b.y2, cut[k]) : b.y2 };
+        }
+    });
+    std::vector<std::vector<B32>> part(nk);
+    par_for(nk, true, 1, [&](size_t k) {
+        std::vector<TBox> t; std::vector<Box> o; t.reserve(at[k + 1] - at[k]);
+        for (size_t i = at[k]; i < at[k + 1]; ++i) t.push_back(TBox{ v[i].x1, v[i].y1, v[i].x2, v[i].y2, 0 });
+        sweep_merge(t.data(), t.data() + t.size(), o);
+        std::sort(o.begin(), o.end(), [](const Box& p, const Box& q) { return p.y1 != q.y1 ? p.y1 < q.y1 : p.x1 < q.x1; });
+        part[k].reserve(o.size()); for (auto& x : o) part[k].push_back(to32(x));
+    });
+    Boxes().swap(v);
+    // the seams, upwards; `open`: the boxes that end at the last cut, by x, and where they are kept
+    struct End { int32_t x1, x2; size_t k, i; };
+    std::vector<End> open, next;
+    for (size_t k = 0; k < nk; ++k) {
+        auto& p = part[k]; next.clear(); size_t j = 0;
+        const bool below = k > 0, above = k + 1 < nk;
+        for (size_t i = 0; i < p.size(); ++i) {
+            B32& b = p[i]; size_t kk = k, ii = i;
+            if (below && b.y1 == cut[k - 1]) {      // these come first, in the order of x
+                while (j < open.size() && open[j].x1 < b.x1) ++j;
+                if (j < open.size() && open[j].x1 == b.x1 && open[j].x2 == b.x2) { kk = open[j].k; ii = open[j].i; part[kk][ii].y2 = b.y2; }
+            }
+            if (above && b.y2 == cut[k]) next.push_back(End{ b.x1, b.x2, kk, ii });
+            if (kk != k) b.y2 = b.y1;               // it went into the box below
+        }
+        std::sort(next.begin(), next.end(), [](const End& a, const End& b) { return a.x1 < b.x1; });
+        open.swap(next);
+    }
+    std::vector<B32> out; size_t m = 0;
+    std::vector<size_t> o(nk + 1, 0);
+    par_for(nk, true, 1, [&](size_t k) { auto& p = part[k]; p.erase(std::remove_if(p.begin(), p.end(), [](const B32& b) { return b.y1 == b.y2; }), p.end()); });
+    for (size_t k = 0; k < nk; ++k) { o[k] = m; m += part[k].size(); }
+    out.resize(m);
+    par_for(nk, true, 1, [&](size_t k) { std::copy(part[k].begin(), part[k].end(), out.begin() + (long)o[k]); std::vector<B32>().swap(part[k]); });
+    return out;
+}
 // The runs of ENCLOSURE that start at an edge of the inner box b.  oc, ic: the boxes of the outer
 // and inner layer within d + 1 of b, cut there; b is one of ic.  Such a run goes from the edge
 // outwards through the outer layer to the end of it, less than d away, and meets no inner box.
@@ -466,6 +533,16 @@ std::shared_ptr<FlatMerged> merge_layer(Boxes&& raw_in) {
     // merge every polygon
     const std::vector<size_t> cut = even(np, [&](size_t q) { return off[q]; });
     std::vector<std::vector<B32>> part(cut.size() - 1); M->np = np; M->off.resize(np + 1);
+    std::vector<std::pair<size_t, std::vector<B32>>> big;        // one after the other, each in threads
+    if (n >= kBigPolygon) {
+        std::vector<std::vector<size_t>> f(cut.size() - 1);
+        par_for(f.size(), true, 64, [&](size_t k) { for (size_t q = cut[k]; q < cut[k + 1]; ++q) if (off[q + 1] - off[q] >= kBigPolygon) f[k].push_back(q); });
+        for (auto& x : f) for (size_t q : x) {
+            // in the order of the boxes, which does not depend on the threads
+            detail::par_sort(list.begin() + (long)off[q], list.begin() + (long)off[q + 1], [](uint32_t a, uint32_t b) { return a < b; });
+            big.push_back({ q, merge_big(raw, list.data() + off[q], off[q + 1] - off[q]) });
+        }
+    }
     par_for(part.size(), true, 1, [&](size_t k) {
         size_t q = cut[k]; const size_t e = cut[k + 1];
         std::vector<B32>& o = part[k]; std::vector<B32> t;
@@ -473,6 +550,10 @@ std::shared_ptr<FlatMerged> merge_layer(Boxes&& raw_in) {
         for (; q < e; ++q) {
             const size_t o0 = o.size(); const uint32_t a = off[q], z = off[q + 1];
             if (z - a == 1) o.push_back(raw[list[a]]);
+            else if (z - a >= kBigPolygon) {
+                auto& r = std::lower_bound(big.begin(), big.end(), q, [](const std::pair<size_t, std::vector<B32>>& x, size_t y) { return x.first < y; })->second;
+                if (o.empty()) o.swap(r); else { o.insert(o.end(), r.begin(), r.end()); std::vector<B32>().swap(r); }
+            }
             else {
                 std::sort(list.begin() + a, list.begin() + z);
                 t.clear(); for (uint32_t k = a; k < z; ++k) t.push_back(raw[list[k]]);
