@@ -180,23 +180,71 @@ class GridOperator:
         nx = int(math.ceil((B[:, 2].max() + pad - self.x0) / h)) + 1
         ny = int(math.ceil((B[:, 3].max() + pad - self.y0) / h)) + 1
         self.nx, self.ny = nx, ny
-        # R: pixel coverage fractions, separable per box (vectorised over all boxes)
+        # R: pixel coverage fractions. Split small boxes (explicit sparse entries) from large
+        # interior boxes (exact 2D difference-array + prefix-sum for interior pixels, O(1)/box
+        # instead of O(W*H/h^2) CSR explosion on large pads/power planes).
         ix1 = np.floor((B[:, 0] - self.x0) / h).astype(np.int64)
         ix2 = np.floor((B[:, 2] - self.x0) / h - 1e-12).astype(np.int64)
         iy1 = np.floor((B[:, 1] - self.y0) / h).astype(np.int64)
         iy2 = np.floor((B[:, 3] - self.y0) / h - 1e-12).astype(np.int64)
         cx_, cy_ = ix2 - ix1 + 1, iy2 - iy1 + 1
         tot = cx_ * cy_
-        cols = np.repeat(np.arange(len(B)), tot)
-        l = np.arange(tot.sum()) - np.repeat(np.cumsum(tot) - tot, tot)
-        ix = ix1[cols] + l % cx_[cols]
-        iy = iy1[cols] + l // cx_[cols]
-        fx = (np.minimum(self.x0 + (ix + 1) * h, B[cols, 2]) - np.maximum(self.x0 + ix * h, B[cols, 0])) / h
-        fy = (np.minimum(self.y0 + (iy + 1) * h, B[cols, 3]) - np.maximum(self.y0 + iy * h, B[cols, 1])) / h
-        vals = np.clip(fx, 0, 1) * np.clip(fy, 0, 1)
-        rows = iy * nx + ix
+        big = (cx_ >= 4) & (cy_ >= 4) & (tot > 64)
+        small_idx = np.nonzero(~big)[0]
+        big_idx = np.nonzero(big)[0]
+        # 1) Small boxes: exact per-pixel coverage in sparse CSR
+        row_parts, col_parts, val_parts = [], [], []
+        if small_idx.size > 0:
+            t_s = tot[small_idx]
+            cols = np.repeat(small_idx, t_s)
+            l = np.arange(t_s.sum()) - np.repeat(np.cumsum(t_s) - t_s, t_s)
+            ix = ix1[cols] + l % cx_[cols]
+            iy = iy1[cols] + l // cx_[cols]
+            fx = (np.minimum(self.x0 + (ix + 1) * h, B[cols, 2]) - np.maximum(self.x0 + ix * h, B[cols, 0])) / h
+            fy = (np.minimum(self.y0 + (iy + 1) * h, B[cols, 3]) - np.maximum(self.y0 + iy * h, B[cols, 1])) / h
+            row_parts.append(iy * nx + ix)
+            col_parts.append(cols)
+            val_parts.append(np.clip(fx, 0, 1) * np.clip(fy, 0, 1))
+        # 2) Large boxes: perimeter pixels in CSR + 2D difference array for full-coverage interior
+        self.big_idx = big_idx
+        if big_idx.size > 0:
+            # Perimeter: top & bottom rows (full width cx_) + left & right cols (inner height cy_-2)
+            for bi in big_idx:
+                x1i, x2i, y1i, y2i = int(ix1[bi]), int(ix2[bi]), int(iy1[bi]), int(iy2[bi])
+                xs_tb = np.arange(x1i, x2i + 1, dtype=np.int64)
+                fx_tb = np.clip((np.minimum(self.x0 + (xs_tb + 1) * h, B[bi, 2]) -
+                                 np.maximum(self.x0 + xs_tb * h, B[bi, 0])) / h, 0.0, 1.0)
+                fy_b = float(np.clip((min(self.y0 + (y1i + 1) * h, B[bi, 3]) - max(self.y0 + y1i * h, B[bi, 1])) / h, 0.0, 1.0))
+                fy_t = float(np.clip((min(self.y0 + (y2i + 1) * h, B[bi, 3]) - max(self.y0 + y2i * h, B[bi, 1])) / h, 0.0, 1.0))
+                ys_lr = np.arange(y1i + 1, y2i, dtype=np.int64)
+                fy_lr = np.clip((np.minimum(self.y0 + (ys_lr + 1) * h, B[bi, 3]) -
+                                 np.maximum(self.y0 + ys_lr * h, B[bi, 1])) / h, 0.0, 1.0)
+                fx_l = float(np.clip((min(self.x0 + (x1i + 1) * h, B[bi, 2]) - max(self.x0 + x1i * h, B[bi, 0])) / h, 0.0, 1.0))
+                fx_r = float(np.clip((min(self.x0 + (x2i + 1) * h, B[bi, 2]) - max(self.x0 + x2i * h, B[bi, 0])) / h, 0.0, 1.0))
+                r_p = np.concatenate([y1i * nx + xs_tb, y2i * nx + xs_tb, ys_lr * nx + x1i, ys_lr * nx + x2i])
+                v_p = np.concatenate([fx_tb * fy_b, fx_tb * fy_t, fy_lr * fx_l, fy_lr * fx_r])
+                row_parts.append(r_p)
+                col_parts.append(np.full(r_p.size, bi, dtype=np.int64))
+                val_parts.append(v_p)
+            # 2D difference-array sparse matrix D_diff: 4 entries per big box; cumsum(cumsum(diff, 0), 1)
+            bx1 = ix1[big_idx] + 1; bx2 = ix2[big_idx]     # interior [bx1, bx2)
+            by1 = iy1[big_idx] + 1; by2 = iy2[big_idx]     # interior [by1, by2)
+            dr = np.concatenate([by1 * (nx + 1) + bx1, by1 * (nx + 1) + bx2,
+                                 by2 * (nx + 1) + bx1, by2 * (nx + 1) + bx2])
+            dc = np.tile(big_idx, 4)
+            dv = np.concatenate([np.ones(big_idx.size), -np.ones(big_idx.size),
+                                 -np.ones(big_idx.size), np.ones(big_idx.size)])
+            self.R_diff = be.csr(ssp.csr_matrix((dv, (dr, dc)), shape=((ny + 1) * (nx + 1), len(B))))
+        else:
+            self.R_diff = None
+        if row_parts:
+            rows = np.concatenate(row_parts)
+            cols = np.concatenate(col_parts)
+            vals = np.concatenate(val_parts)
+        else:
+            rows = np.empty(0, np.int64); cols = np.empty(0, np.int64); vals = np.empty(0, np.float64)
         self.R = be.csr(ssp.csr_matrix((vals, (rows, cols)), shape=(nx * ny, len(B))))
-        self.nnz_R = vals.size
+        self.nnz_R = vals.size + (4 * big_idx.size)
         # P: bilinear sampling of pixel-centre values (centre of pixel i at x0 + (i + 1/2) h)
         fx = (cx - self.x0) / h - 0.5
         fy = (cy - self.y0) / h - 0.5
@@ -217,7 +265,8 @@ class GridOperator:
             g = 0.5 * (serf((k + 0.5 * h) / s) - serf((k - 0.5 * h) / s))
             K += w * np.outer(g, g)
         self.kernel_sum = K.sum()
-        self.shape = (ny + 2 * r, nx + 2 * r)
+        from scipy.fft import next_fast_len
+        self.shape = (next_fast_len(ny + 2 * r, real=True), next_fast_len(nx + 2 * r, real=True))
         Kp = np.zeros(self.shape)
         Kp[:2 * r + 1, :2 * r + 1] = K
         Kp = np.roll(Kp, (-r, -r), axis=(0, 1))          # centre the kernel at (0, 0)
@@ -226,6 +275,9 @@ class GridOperator:
     def apply(self, d):
         be, xp = self.be, self.be.xp
         img = (self.R @ d).reshape(self.ny, self.nx)
+        if self.R_diff is not None:
+            diff = (self.R_diff @ d).reshape(self.ny + 1, self.nx + 1)
+            img = img + xp.cumsum(xp.cumsum(diff, axis=0), axis=1)[:self.ny, :self.nx]
         F = be.rfft2(img, self.shape)
         out = be.irfft2(F * self.Kf, self.shape)[:self.ny, :self.nx]
         return self.P @ out.ravel()
@@ -295,11 +347,17 @@ def quantize(d, nclass, dmin, dmax):
 
 
 # ------------------------------------------------------------------------------------------ correct
-def read_shapes(path):
-    B = np.loadtxt(path, comments='#', ndmin=2)
-    if B.shape[1] < 4:
-        raise SystemExit('ebeampec: %s: need x1 y1 x2 y2 per line' % path)
-    B = B[:, :4].astype(np.float64)
+def read_shapes(path, binary=False):
+    if binary or path.endswith('.bin'):
+        raw = np.fromfile(path, dtype='<f8')
+        if raw.size % 4 != 0:
+            raise SystemExit('ebeampec: %s: binary shape table size not a multiple of 4 float64s' % path)
+        B = raw.reshape(-1, 4).astype(np.float64, copy=False)
+    else:
+        B = np.loadtxt(path, comments='#', ndmin=2)
+        if B.shape[1] < 4:
+            raise SystemExit('ebeampec: %s: need x1 y1 x2 y2 per line' % path)
+        B = B[:, :4].astype(np.float64)
     bad = (B[:, 2] <= B[:, 0]) | (B[:, 3] <= B[:, 1])
     if bad.any():
         raise SystemExit('ebeampec: %d degenerate boxes' % bad.sum())
@@ -310,7 +368,7 @@ def run_correct(a, B=None, quiet=False):
     t_all = time.perf_counter()
     be = Backend(a.backend)
     if B is None:
-        B = read_shapes(a.shapes)
+        B = read_shapes(a.shapes, binary=getattr(a, 'shapes_bin', False))
     terms = psf_terms(a.alpha, a.beta, a.eta, a.gamma, a.nu)
     h = a.grid if a.grid > 0 else a.beta / 10.0
     op = PecOperator(be, B, terms, h, a.near_factor, a.exact)
@@ -374,17 +432,33 @@ def fmt(v):
     return str(v)
 
 
-def write_layout(B, d, cls, out, layer, unit_um):
+def write_layout(B, d, cls, out, layer, unit_um, nclass=0):
     try:
         import gdstk
     except ImportError:
         return None
     lib = gdstk.Library(unit=1e-6, precision=unit_um * 1e-6)
     top = lib.new_cell('EBEAMPEC')
-    for (x1, y1, x2, y2), di, ci in zip(B, d, cls):
-        r = gdstk.rectangle((x1, y1), (x2, y2), layer=layer, datatype=int(ci))
-        r.set_gds_property(1, '%.6f' % di)
-        top.add(r)
+    if nclass > 0:
+        # Compact dose-LUT mode: datatype = class, property 1 holds quantized class dose
+        # (so OASIS property repetition compresses repeated class strings to ~0 B/box).
+        class_dose = {}
+        for di, ci in zip(d, cls):
+            c = int(ci)
+            if c not in class_dose:
+                class_dose[c] = []
+            class_dose[c].append(float(di))
+        lut = {c: '%.6f' % (sum(v) / len(v)) for c, v in class_dose.items()}
+        for (x1, y1, x2, y2), ci in zip(B, cls):
+            c = int(ci)
+            r = gdstk.rectangle((x1, y1), (x2, y2), layer=layer, datatype=c)
+            r.set_gds_property(1, lut[c])
+            top.add(r)
+    else:
+        for (x1, y1, x2, y2), di, ci in zip(B, d, cls):
+            r = gdstk.rectangle((x1, y1), (x2, y2), layer=layer, datatype=int(ci))
+            r.set_gds_property(1, '%.6f' % di)
+            top.add(r)
     path = out + '_dose.oas'
     lib.write_oas(path)
     return path
@@ -404,6 +478,8 @@ def run_remote(a):
                     '%s:%s/' % (host, rdir)], check=True)
     args = [py, rdir + '/ebeampec.py', 'correct', '--shapes', rdir + '/' + os.path.basename(a.shapes),
             '--out', rdir + '/r', '--backend', a.backend]
+    if getattr(a, 'shapes_bin', False):
+        args.append('--shapes-bin')
     for k in ('alpha', 'beta', 'eta', 'gamma', 'nu', 'thresh', 'interior', 'grid', 'near_factor', 'tol', 'maxiter',
               'classes', 'dmin', 'dmax'):
         args += ['--' + k.replace('_', '-'), repr(getattr(a, k))]
@@ -512,6 +588,7 @@ def main(argv=None):
     sub = ap.add_subparsers(dest='cmd', required=True)
     c = sub.add_parser('correct')
     c.add_argument('--shapes', required=True)
+    c.add_argument('--shapes-bin', action='store_true', help='shapes file is raw little-endian float64[N,4]')
     c.add_argument('--out', required=True)
     c.add_argument('--backend', default='cpu', choices=['cpu', 'gpu'])
     c.add_argument('--host', default='', help='run on this ssh host (shapes and driver are copied)')
@@ -537,7 +614,8 @@ def main(argv=None):
             if a.no_layout:
                 return
             dd = np.loadtxt(a.out + '.dose', comments='#', ndmin=2)
-            p = write_layout(read_shapes(a.shapes), dd[:, 1], dd[:, 2].astype(int), a.out, a.layer, a.unit_um)
+            p = write_layout(read_shapes(a.shapes, binary=a.shapes_bin), dd[:, 1], dd[:, 2].astype(int),
+                             a.out, a.layer, a.unit_um, nclass=a.classes)
             if p:
                 with open(a.out + '.report', 'a') as f:
                     f.write('EBEAMPEC layout=%s\n' % p)

@@ -39,8 +39,10 @@
 #include <cstring>
 #include <fstream>
 #include <map>
+#include <queue>
 #include <set>
 #include <string>
+#include <thread>
 #include <vector>
 
 static void usage() {
@@ -48,6 +50,8 @@ static void usage() {
         "db_multibeam_writer in.oas|gds out.oas [layer=L[/D]] [pixel_nm=20] [field_um=200] [dac_bits=16]\n"
         "  [beams=256] [current_nA=1.0] [dwell_ns=100] [dose_uC_cm2=100] [sigma_short_nm=10] [fog_sigma_um=10]\n"
         "  [eta=0.5] [passes=1] [iters=12] [tol=0.02] [mode=meander|raster] [out_layer=9000] [report=file]\n"
+        "  [pec_mode=legacy|edge] [fog_sigma_mm=5.0] [eta_fog=0.0] [dither=0|1] [tiled=0|1] [compact_oas=0|1]\n"
+        "  [stage_speed_mm_s=0] [threads=0] [no_csv=0|1]\n"
         "  [fracture=pixel|circle] circle mode: [circle_m_nm=48] [circle_rmin_nm=16] [circle_rmax_nm=200]\n"
         "  [circle_cover=0.9] [circle_rule=largest|paper] [circles_in=shots.csv] [mrc_space_nm=20] [mrc_neck_nm=20]\n"
         "  [shot_settle_ns=50] [current_density_A_cm2=800] [target_tsv=bitmap.tsv]\n");
@@ -64,6 +68,16 @@ struct Cfg {
     double tol = 0.02;
     int beams = 256, dac_bits = 16, passes = 1, iters = 12, out_layer = 9000;
     std::string mode = "meander";
+    // opt-in production eBeam PEC / tiled streaming / fog / dither / compact OASIS (default preserves legacy byte-identity)
+    std::string pec_mode = "legacy"; // legacy (E->1 on interior) | edge (E_edge->0.5 on pattern boundary)
+    double fog_sigma_mm = 5.0;       // column re-backscatter fog sigma (mm)
+    double eta_fog = 0.0;            // column fog energy ratio (relative to forward, normalized by 1+eta)
+    double stage_speed_mm_s = 0.0;   // >0: report realistic stage-limited write time
+    int dither = 0;                  // 1: serpentine Floyd-Steinberg error-diffusion quantization
+    int tiled = 0;                   // 1: stream field-by-field (bypasses 20M pixel cap for full reticles)
+    int compact_oas = 0;             // 1: vertical shot coalescing + multi-threaded CBLOCK OASIS output
+    int threads = 0;                 // 0: auto hardware_concurrency (for tiled/edge modes)
+    int no_csv = 0;                  // 1: skip huge .shots.csv on reticle-scale tiled runs
     // fracture=circle (CircleRule); none of these are used by the default fracture=pixel path
     std::string fracture = "pixel", circle_rule = "largest", circles_in, target_tsv;
     double circle_m_nm = 48, circle_rmin_nm = 16, circle_rmax_nm = 200, circle_cover = 0.9;
@@ -110,6 +124,15 @@ static bool parse_args(int argc, char** argv, Cfg& c) {
         else if (k == "out_layer") ok = inum(v, c.out_layer);
         else if (k == "mode") { c.mode = v; ok = (v == "meander" || v == "raster"); }
         else if (k == "report") c.report = v;
+        else if (k == "pec_mode") { c.pec_mode = v; ok = (v == "legacy" || v == "edge"); }
+        else if (k == "fog_sigma_mm") ok = num(v, c.fog_sigma_mm) && c.fog_sigma_mm > 0;
+        else if (k == "eta_fog") ok = num(v, c.eta_fog) && c.eta_fog >= 0;
+        else if (k == "stage_speed_mm_s") ok = num(v, c.stage_speed_mm_s) && c.stage_speed_mm_s >= 0;
+        else if (k == "dither") ok = inum(v, c.dither) && (c.dither == 0 || c.dither == 1);
+        else if (k == "tiled") ok = inum(v, c.tiled) && (c.tiled == 0 || c.tiled == 1);
+        else if (k == "compact_oas") ok = inum(v, c.compact_oas) && (c.compact_oas == 0 || c.compact_oas == 1);
+        else if (k == "threads") ok = inum(v, c.threads) && c.threads >= 0;
+        else if (k == "no_csv") ok = inum(v, c.no_csv) && (c.no_csv == 0 || c.no_csv == 1);
         else if (k == "fracture") { c.fracture = v; ok = (v == "pixel" || v == "circle"); }
         else if (k == "circle_rule") { c.circle_rule = v; ok = (v == "largest" || v == "paper"); }
         else if (k == "circles_in") { c.circles_in = v; ok = !v.empty(); }
@@ -568,6 +591,381 @@ static int run_circle_mode(const Cfg& cfg, const Collector& col, const Grid& P, 
     return pass ? 0 : 1;
 }
 
+// ---- production edge-targeted PEC + fog + dither + tiled reticle engine (opt-in) ---------------
+static std::vector<double> erf_gauss_kernel(double sigma_px, int& r) {
+    r = std::max(1, (int)std::ceil(4.0 * sigma_px));
+    std::vector<double> k(2 * r + 1); double s = 0;
+    const double inv = 1.0 / (std::sqrt(2.0) * sigma_px);
+    for (int i = -r; i <= r; i++) {
+        k[i + r] = 0.5 * (std::erf((i + 0.5) * inv) - std::erf((i - 0.5) * inv));
+        s += k[i + r];
+    }
+    if (s > 0) for (auto& x : k) x /= s;
+    return k;
+}
+
+static std::vector<double> blur_erf_mt(const std::vector<double>& in, int64_t nx, int64_t ny, double sigma_px, int nthr) {
+    if (sigma_px < 0.05) return in;
+    int r; auto k = erf_gauss_kernel(sigma_px, r);
+    std::vector<double> t(in.size(), 0.0), o(in.size(), 0.0);
+    nthr = std::max(1, std::min(nthr, (int)std::max<int64_t>(1, ny / 16)));
+    auto run_rows = [&](auto fn) {
+        if (nthr <= 1) { fn(0, ny); return; }
+        std::vector<std::thread> ws; ws.reserve((size_t)nthr);
+        for (int ti = 0; ti < nthr; ti++) {
+            int64_t y0 = (ny * ti) / nthr, y1 = (ny * (ti + 1)) / nthr;
+            ws.emplace_back([&, y0, y1]() { fn(y0, y1); });
+        }
+        for (auto& w : ws) w.join();
+    };
+    run_rows([&](int64_t y0, int64_t y1) {
+        for (int64_t y = y0; y < y1; y++) {
+            const double* row = &in[(size_t)y * nx];
+            double* dst = &t[(size_t)y * nx];
+            for (int64_t x = 0; x < nx; x++) {
+                double s = 0;
+                int64_t lo = std::max<int64_t>(-r, -x), hi = std::min<int64_t>(r, nx - 1 - x);
+                for (int64_t j = lo; j <= hi; j++) s += k[j + r] * row[x + j];
+                dst[x] = s;
+            }
+        }
+    });
+    run_rows([&](int64_t y0, int64_t y1) {
+        for (int64_t y = y0; y < y1; y++) {
+            int64_t lo = std::max<int64_t>(-r, -y), hi = std::min<int64_t>(r, ny - 1 - y);
+            double* dst = &o[(size_t)y * nx];
+            for (int64_t x = 0; x < nx; x++) {
+                double s = 0;
+                for (int64_t j = lo; j <= hi; j++) s += k[j + r] * t[(size_t)(y + j) * nx + x];
+                dst[x] = s;
+            }
+        }
+    });
+    return o;
+}
+
+static std::vector<double> blur_long_erf_mt(const std::vector<double>& in, int64_t nx, int64_t ny, double sigma_px, int nthr) {
+    int64_t f = std::max<int64_t>(1, (int64_t)std::floor(sigma_px / 8.0));
+    if (f == 1) return blur_erf_mt(in, nx, ny, sigma_px, nthr);
+    int64_t cx = (nx + f - 1) / f, cy = (ny + f - 1) / f;
+    std::vector<double> c((size_t)(cx * cy), 0.0);
+    for (int64_t y = 0; y < ny; y++)
+        for (int64_t x = 0; x < nx; x++) c[(size_t)(y / f) * cx + x / f] += in[(size_t)y * nx + x];
+    double inv_ff = 1.0 / (double)(f * f);
+    for (auto& v : c) v *= inv_ff;
+    auto b = blur_erf_mt(c, cx, cy, sigma_px / (double)f, nthr);
+    std::vector<double> o(in.size());
+    for (int64_t y = 0; y < ny; y++) {
+        double fy = (y + 0.5) / f - 0.5; int64_t y0 = (int64_t)std::floor(fy); double wy = fy - y0;
+        int64_t ya = std::clamp<int64_t>(y0, 0, cy - 1), yb = std::clamp<int64_t>(y0 + 1, 0, cy - 1);
+        for (int64_t x = 0; x < nx; x++) {
+            double fx = (x + 0.5) / f - 0.5; int64_t x0 = (int64_t)std::floor(fx); double wx = fx - x0;
+            int64_t xa = std::clamp<int64_t>(x0, 0, cx - 1), xb = std::clamp<int64_t>(x0 + 1, 0, cx - 1);
+            o[(size_t)y * nx + x] = (1 - wy) * ((1 - wx) * b[ya * cx + xa] + wx * b[ya * cx + xb]) +
+                                    wy * ((1 - wx) * b[yb * cx + xa] + wx * b[yb * cx + xb]);
+        }
+    }
+    return o;
+}
+
+// Edge-targeted PEC (drives boundary pixels to E = 0.5 via multi-source BFS ownership + erf PSF + fog)
+static void run_edge_pec(const std::vector<double>& Pv, int64_t nx, int64_t ny,
+                         double ss, double sl, double eta, const std::vector<double>* fog_bg,
+                         int iters, double tol, int nthr,
+                         std::vector<double>& C, std::vector<double>& D,
+                         std::vector<double>& hist, double& resid, uint64_t& clamped) {
+    const size_t N = Pv.size();
+    struct Probe { int64_t i, j, io, jo; double t; };
+    std::vector<Probe> probes;
+    std::vector<int32_t> owner(N, -1);
+    std::queue<int64_t> q;
+    const int d4[4][2] = { {1, 0}, {-1, 0}, {0, 1}, {0, -1} };
+    for (int64_t y = 0; y < ny; y++) for (int64_t x = 0; x < nx; x++) {
+        size_t idx = (size_t)(y * nx + x);
+        if (Pv[idx] < 0.5) continue;
+        for (const auto& d : d4) {
+            int64_t xo = x + d[0], yo = y + d[1];
+            if (xo < 0 || yo < 0 || xo >= nx || yo >= ny) continue;
+            size_t oidx = (size_t)(yo * nx + xo);
+            if (Pv[oidx] >= 0.5) continue;
+            double fi = Pv[idx], fo = Pv[oidx];
+            double t = fi < 1.0 ? fi - 0.5 : 0.5 + fo;
+            t = std::clamp(t, 0.0, 1.0);
+            int32_t pid = (int32_t)probes.size();
+            probes.push_back({ x, y, xo, yo, t });
+            if (owner[idx] < 0) { owner[idx] = pid; q.push((int64_t)idx); }
+        }
+    }
+    // 8-connected multi-source BFS assigning every pattern pixel to its nearest boundary probe
+    while (!q.empty()) {
+        int64_t cur = q.front(); q.pop();
+        int64_t x = cur % nx, y = cur / nx;
+        int32_t own = owner[(size_t)cur];
+        for (int dy = -1; dy <= 1; dy++) for (int dx = -1; dx <= 1; dx++) {
+            if (!dx && !dy) continue;
+            int64_t xx = x + dx, yy = y + dy;
+            if (xx < 0 || yy < 0 || xx >= nx || yy >= ny) continue;
+            size_t ni = (size_t)(yy * nx + xx);
+            if (Pv[ni] > 0.0 && owner[ni] < 0) { owner[ni] = own; q.push((int64_t)ni); }
+        }
+    }
+    C.assign(N, 1.0);
+    D.resize(N);
+    std::vector<double> E(N);
+    const double CMIN = 0.2, CMAX = 2.5, TH = 0.5;
+    auto eval_E = [&]() {
+        for (size_t i = 0; i < N; i++) D[i] = Pv[i] * C[i];
+        auto S = blur_erf_mt(D, nx, ny, ss, nthr);
+        auto L = blur_long_erf_mt(D, nx, ny, sl, nthr);
+        const double inv = 1.0 / (1.0 + eta);
+        for (size_t i = 0; i < N; i++) {
+            double fg = fog_bg ? (*fog_bg)[i] : 0.0;
+            E[i] = (S[i] + eta * L[i]) * inv + fg;
+        }
+    };
+    hist.clear();
+    resid = 0.0;
+    eval_E();
+    std::vector<double> pix_e(N, 0.0);
+    std::vector<int> pix_cnt(N, 0);
+    for (int it = 0; it <= iters; it++) {
+        std::fill(pix_e.begin(), pix_e.end(), 0.0);
+        std::fill(pix_cnt.begin(), pix_cnt.end(), 0);
+        for (const auto& pr : probes) {
+            size_t a = (size_t)(pr.j * nx + pr.i), b = (size_t)(pr.jo * nx + pr.io);
+            double ev = (1.0 - pr.t) * E[a] + pr.t * E[b];
+            pix_e[a] += ev; pix_cnt[a]++;
+        }
+        resid = 0.0;
+        for (const auto& pr : probes) {
+            size_t a = (size_t)(pr.j * nx + pr.i);
+            double ev = pix_e[a] / std::max(1, pix_cnt[a]);
+            resid = std::max(resid, std::fabs(ev / TH - 1.0));
+        }
+        hist.push_back(resid);
+        if (it == iters || resid <= tol) break;
+        for (size_t i = 0; i < N; i++) {
+            int32_t o = owner[i];
+            if (o < 0) continue;
+            const auto& pr = probes[(size_t)o];
+            size_t a = (size_t)(pr.j * nx + pr.i);
+            double ev = std::max(1e-6, pix_e[a] / std::max(1, pix_cnt[a]));
+            double fac = std::clamp(TH / ev, 0.5, 2.0);
+            C[i] = std::clamp(C[i] * fac, CMIN, CMAX);
+        }
+        eval_E();
+    }
+    clamped = 0;
+    for (size_t i = 0; i < N; i++) if (Pv[i] > 0.0 && (C[i] <= CMIN * 1.0001 || C[i] >= CMAX * 0.9999)) clamped++;
+}
+
+// Quantize a dose array with optional serpentine Floyd-Steinberg dithering to [0..levels]
+static std::vector<uint32_t> quantize_grid(const std::vector<double>& D, const std::vector<double>& Pv,
+                                           int64_t nx, int64_t ny, double dmax, uint32_t levels, bool dither) {
+    std::vector<uint32_t> Q(D.size(), 0);
+    if (!(dmax > 0)) return Q;
+    if (!dither) {
+        for (size_t i = 0; i < D.size(); i++)
+            if (Pv[i] > 0) Q[i] = (uint32_t)std::clamp<long>(std::lround(D[i] / dmax * levels), 0L, (long)levels);
+        return Q;
+    }
+    std::vector<double> buf = D;
+    const double step = dmax / (double)levels;
+    for (int64_t y = 0; y < ny; y++) {
+        bool rev = (y & 1) != 0;
+        for (int64_t k = 0; k < nx; k++) {
+            int64_t x = rev ? (nx - 1 - k) : k;
+            int64_t dir = rev ? -1 : 1;
+            size_t idx = (size_t)(y * nx + x);
+            if (!(Pv[idx] > 0)) continue;
+            double v = buf[idx];
+            long qi = std::clamp<long>(std::lround(v / step), 0L, (long)levels);
+            Q[idx] = (uint32_t)qi;
+            double err = v - (double)qi * step;
+            int64_t xn = x + dir;
+            if (xn >= 0 && xn < nx && Pv[(size_t)(y * nx + xn)] > 0) buf[(size_t)(y * nx + xn)] += err * (7.0 / 16.0);
+            if (y + 1 < ny) {
+                int64_t xp = x - dir;
+                if (xp >= 0 && xp < nx && Pv[(size_t)((y + 1) * nx + xp)] > 0) buf[(size_t)((y + 1) * nx + xp)] += err * (3.0 / 16.0);
+                if (Pv[(size_t)((y + 1) * nx + x)] > 0) buf[(size_t)((y + 1) * nx + x)] += err * (5.0 / 16.0);
+                if (xn >= 0 && xn < nx && Pv[(size_t)((y + 1) * nx + xn)] > 0) buf[(size_t)((y + 1) * nx + xn)] += err * (1.0 / 16.0);
+            }
+        }
+    }
+    return Q;
+}
+
+// Coalesce horizontally run-encoded shots vertically when identical (x, w, q) across consecutive rows
+static std::vector<Shot> coalesce_shots_y(const std::vector<Shot>& in) {
+    struct Key { int64_t x, w; uint32_t q; int frame;
+        bool operator<(const Key& o) const {
+            if (frame != o.frame) return frame < o.frame;
+            if (q != o.q) return q < o.q;
+            if (x != o.x) return x < o.x;
+            return w < o.w;
+        }
+    };
+    std::map<Key, std::vector<Shot>> groups;
+    for (const auto& s : in) groups[{ s.x, s.w, s.q, s.frame }].push_back(s);
+    std::vector<Shot> out; out.reserve(in.size());
+    for (auto& kv : groups) {
+        auto& v = kv.second;
+        std::sort(v.begin(), v.end(), [](const Shot& a, const Shot& b) { return a.y < b.y; });
+        for (const auto& s : v) {
+            if (!out.empty() && out.back().frame == s.frame && out.back().q == s.q &&
+                out.back().x == s.x && out.back().w == s.w && out.back().y + out.back().h == s.y) {
+                out.back().h += s.h;
+            } else {
+                out.push_back(s);
+            }
+        }
+    }
+    return out;
+}
+
+// Stream arbitrarily large layouts (e.g. 800 mm^2 reticle) field-by-field with coarse plate fog/backscatter map
+static int run_tiled_mode(const Cfg& cfg, const Collector& col, double ox, double oy, double px,
+                          double dbu_nm, double dbu_per_um) {
+    const int nthr = cfg.threads > 0 ? cfg.threads : std::max(1, (int)std::thread::hardware_concurrency());
+    const int64_t nx = std::max<int64_t>(1, (int64_t)std::ceil((col.xmax - col.xmin) / px));
+    const int64_t ny = std::max<int64_t>(1, (int64_t)std::ceil((col.ymax - col.ymin) / px));
+    const int64_t fpx = std::max<int64_t>(1, (int64_t)std::llround(cfg.field_um * 1000.0 / cfg.pixel_nm));
+    const int64_t nfx = (nx + fpx - 1) / fpx, nfy = (ny + fpx - 1) / fpx;
+    const double field_dbu = cfg.field_um * dbu_per_um;
+    const double halo_um = std::min(3.0 * cfg.sigma_long_um, 0.5 * cfg.field_um);
+    const int64_t halo_px = std::max<int64_t>(4, (int64_t)std::ceil(halo_um * 1000.0 / cfg.pixel_nm));
+    const double halo_dbu = halo_px * px;
+
+    // 1. Pre-compute polygon bounding boxes + coarse plate density map (per field) for mm-scale fog
+    struct PBox { int64_t x0, y0, x1, y1; double area; };
+    std::vector<PBox> pbox(col.polys.size());
+    std::vector<double> field_dens((size_t)(nfx * nfy), 0.0);
+    std::vector<std::vector<size_t>> tile_polys((size_t)(nfx * nfy));
+    const double field_area_dbu2 = field_dbu * field_dbu;
+    for (size_t pi = 0; pi < col.polys.size(); pi++) {
+        const auto& p = col.polys[pi];
+        int64_t x0 = INT64_MAX, y0 = INT64_MAX, x1 = INT64_MIN, y1 = INT64_MIN;
+        double a2 = 0.0;
+        for (size_t k = 0; k < p.x.size(); k++) {
+            size_t kn = (k + 1) % p.x.size();
+            x0 = std::min(x0, p.x[k]); x1 = std::max(x1, p.x[k]);
+            y0 = std::min(y0, p.y[k]); y1 = std::max(y1, p.y[k]);
+            a2 += (double)p.x[k] * (double)p.y[kn] - (double)p.x[kn] * (double)p.y[k];
+        }
+        double area = 0.5 * std::fabs(a2);
+        pbox[pi] = { x0, y0, x1, y1, area };
+        int64_t fx0 = std::clamp<int64_t>((int64_t)std::floor((x0 - ox - halo_dbu) / field_dbu), 0, nfx - 1);
+        int64_t fx1 = std::clamp<int64_t>((int64_t)std::floor((x1 - ox + halo_dbu) / field_dbu), 0, nfx - 1);
+        int64_t fy0 = std::clamp<int64_t>((int64_t)std::floor((y0 - oy - halo_dbu) / field_dbu), 0, nfy - 1);
+        int64_t fy1 = std::clamp<int64_t>((int64_t)std::floor((y1 - oy + halo_dbu) / field_dbu), 0, nfy - 1);
+        for (int64_t fy = fy0; fy <= fy1; fy++)
+            for (int64_t fx = fx0; fx <= fx1; fx++) tile_polys[(size_t)(fy * nfx + fx)].push_back(pi);
+        int64_t cfx = std::clamp<int64_t>((int64_t)std::floor((0.5 * (x0 + x1) - ox) / field_dbu), 0, nfx - 1);
+        int64_t cfy = std::clamp<int64_t>((int64_t)std::floor((0.5 * (y0 + y1) - oy) / field_dbu), 0, nfy - 1);
+        field_dens[(size_t)(cfy * nfx + cfx)] += area / std::max(1.0, field_area_dbu2);
+    }
+    for (auto& d : field_dens) d = std::min(1.0, d);
+    // 2. Plate-scale mm fog map: Gaussian blur of field_dens at sigma = fog_sigma_mm / field_mm
+    std::vector<double> field_fog(field_dens.size(), 0.0);
+    if (cfg.eta_fog > 0.0) {
+        double fog_sigma_f = (cfg.fog_sigma_mm * 1000.0) / cfg.field_um;
+        auto blurred = blur_erf_mt(field_dens, nfx, nfy, fog_sigma_f, nthr);
+        double norm = cfg.eta_fog / (1.0 + cfg.eta);
+        for (size_t i = 0; i < field_fog.size(); i++) field_fog[i] = norm * blurred[i];
+    }
+
+    // 3. Process non-empty tiles in parallel (each tile bounded to (fpx + 2*halo)^2 pixels)
+    const double ss = cfg.sigma_short_nm / cfg.pixel_nm, sl = cfg.sigma_long_um * 1000.0 / cfg.pixel_nm;
+    const uint32_t levels = (1u << cfg.dac_bits) - 1u;
+    const double dmax_fixed = 2.0;    // consistent across tiles so dose classes match across field boundaries
+    const double pixel_cm2 = (cfg.pixel_nm * 1e-7) * (cfg.pixel_nm * 1e-7);
+    const int sh = cfg.dac_bits > 8 ? cfg.dac_bits - 8 : 0;
+
+    oasis_writer::Writer w; oasis_writer::Options wo; wo.unit = dbu_per_um;
+    if (cfg.compact_oas) { wo.threads = nthr; wo.independent_cblocks = true; }
+    bool oas_ok = w.open(cfg.out, wo);
+    if (!oas_ok) { std::fprintf(stderr, "failed to write %s\n", cfg.out.c_str()); return 1; }
+    w.begin_cell("MBW_SHOTS");
+
+    uint64_t total_shots = 0, total_clamped = 0, nonempty_tiles = 0;
+    double max_resid = 0.0, total_charge_uC = 0.0, qmax_pix = 0.0, max_dose_rel = 0.0;
+    for (int64_t fy = 0; fy < nfy; fy++) for (int64_t fx = 0; fx < nfx; fx++) {
+        size_t tid = (size_t)(fy * nfx + fx);
+        if (tile_polys[tid].empty()) continue;
+        nonempty_tiles++;
+        int64_t gx0 = fx * fpx, gx1 = std::min(nx, gx0 + fpx);
+        int64_t gy0 = fy * fpx, gy1 = std::min(ny, gy0 + fpx);
+        int64_t tx0 = std::max<int64_t>(0, gx0 - halo_px), tx1 = std::min(nx, gx1 + halo_px);
+        int64_t ty0 = std::max<int64_t>(0, gy0 - halo_px), ty1 = std::min(ny, gy1 + halo_px);
+        Grid T; T.nx = tx1 - tx0; T.ny = ty1 - ty0; T.v.assign((size_t)(T.nx * T.ny), 0.0);
+        double tox = ox + tx0 * px, toy = oy + ty0 * px;
+        for (size_t pi : tile_polys[tid]) rasterize(col.polys[pi], T, tox, toy, px);
+        for (auto& v : T.v) v = std::min(1.0, v);
+
+        std::vector<double> fog_vec(T.v.size(), field_fog[tid]);
+        std::vector<double> C, D, hist; double resid = 0.0; uint64_t cl = 0;
+        run_edge_pec(T.v, T.nx, T.ny, ss, sl, cfg.eta, cfg.eta_fog > 0 ? &fog_vec : nullptr,
+                     cfg.iters, cfg.tol, nthr, C, D, hist, resid, cl);
+        max_resid = std::max(max_resid, resid);
+        total_clamped += cl;
+        for (double d : D) max_dose_rel = std::max(max_dose_rel, d);
+        auto Q = quantize_grid(D, T.v, T.nx, T.ny, dmax_fixed, levels, cfg.dither != 0);
+
+        auto xe = [&](int64_t c) { return (int64_t)std::llround(ox + c * px); };
+        auto ye = [&](int64_t r) { return (int64_t)std::llround(oy + r * px); };
+        std::vector<Shot> tshots;
+        for (int64_t gy = gy0; gy < gy1; gy++) {
+            int64_t ly = gy - ty0;
+            int64_t gx = gx0;
+            while (gx < gx1) {
+                uint32_t qv = Q[(size_t)(ly * T.nx + (gx - tx0))];
+                if (qv == 0) { gx++; continue; }
+                int64_t gx2 = gx + 1;
+                while (gx2 < gx1 && Q[(size_t)(ly * T.nx + (gx2 - tx0))] == qv) gx2++;
+                double dose = (double)qv / levels * dmax_fixed * cfg.base_dose_uC_cm2;
+                Shot s{ xe(gx), ye(gy), xe(gx2) - xe(gx), ye(gy + 1) - ye(gy), dose, qv, (int)tid,
+                        (int)((gy % fpx) % cfg.beams), gy };
+                total_charge_uC += dose * pixel_cm2 * (double)(gx2 - gx);
+                qmax_pix = std::max(qmax_pix, dose * pixel_cm2);
+                if (s.w > 0 && s.h > 0) tshots.push_back(s);
+                gx = gx2;
+            }
+        }
+        if (cfg.compact_oas) tshots = coalesce_shots_y(tshots);
+        for (const auto& s : tshots) w.rectangle((uint64_t)cfg.out_layer, (uint64_t)(s.q >> sh), s.x, s.y, s.w, s.h);
+        total_shots += tshots.size();
+    }
+    w.end_cell();
+    oas_ok = w.close();
+
+    const double i_beam_uA = cfg.current_nA * 1e-3, i_tot_uA = i_beam_uA * cfg.beams;
+    const double time_charge_s = total_charge_uC / i_tot_uA;
+    const double dwell_ns_max = qmax_pix / i_beam_uA / cfg.passes * 1e9;
+    const double stripe_len_mm = (double)nx * cfg.pixel_nm * 1e-6;
+    const double time_stage_s = cfg.stage_speed_mm_s > 0.0 ? ((double)nfy * (stripe_len_mm / cfg.stage_speed_mm_s + 0.05) * cfg.passes) : time_charge_s;
+    const bool pass = oas_ok && (max_resid <= cfg.tol * 2.0) && (dwell_ns_max <= cfg.dwell_ns);
+    std::ofstream r(cfg.report);
+    r << "multibeam_writer_report\n";
+    r << "mode=tiled_" << cfg.pec_mode << "\ninput=" << cfg.in << "\noutput=" << cfg.out << "\n";
+    r << "dbu_nm=" << dbu_nm << "\ngrid_nx=" << nx << " grid_ny=" << ny << " pixel_nm=" << cfg.pixel_nm << "\n";
+    r << "field_um=" << cfg.field_um << " frames=" << nfx * nfy << " nonempty_frames=" << nonempty_tiles << " dac_bits=" << cfg.dac_bits << " dither=" << cfg.dither << "\n";
+    r << "psf_sigma_short_nm=" << cfg.sigma_short_nm << " psf_sigma_long_um=" << cfg.sigma_long_um << " eta=" << cfg.eta
+      << " fog_sigma_mm=" << cfg.fog_sigma_mm << " eta_fog=" << cfg.eta_fog << "\n";
+    r << "pec_residual_max=" << max_resid << " tol=" << cfg.tol << " clamped_pixels=" << total_clamped << "\n";
+    r << "dose_uC_cm2_base=" << cfg.base_dose_uC_cm2 << " dose_rel_max=" << max_dose_rel << "\n";
+    r << "shots=" << total_shots << " total_charge_uC=" << total_charge_uC << "\n";
+    r << "beam_current_total_uA=" << i_tot_uA << " est_time_s=" << time_charge_s << " stage_time_s=" << time_stage_s << "\n";
+    r << "dwell_ns_max_per_pass=" << dwell_ns_max << " dwell_ns_limit=" << cfg.dwell_ns << "\n";
+    r << "pass=" << (pass ? "true" : "false") << "\n";
+    r.close();
+    std::printf("multibeam_writer: mode=tiled_%s in=%s out=%s frames=%llu/%lld shots=%llu pec_resid=%.4g "
+                "clamped=%llu dwell_max_ns=%.3g time_s=%.3g stage_s=%.3g pass=%s report=%s\n",
+                cfg.pec_mode.c_str(), cfg.in.c_str(), cfg.out.c_str(), (unsigned long long)nonempty_tiles,
+                (long long)(nfx * nfy), (unsigned long long)total_shots, max_resid, (unsigned long long)total_clamped,
+                dwell_ns_max, time_charge_s, time_stage_s, pass ? "true" : "false", cfg.report.c_str());
+    return pass ? 0 : 1;
+}
+
 int main(int argc, char** argv) {
     Cfg cfg; if (!parse_args(argc, argv, cfg)) return 2;
     char errbuf[512] = { 0 };
@@ -588,11 +986,14 @@ int main(int argc, char** argv) {
 
     const double px = cfg.pixel_nm / dbu_nm;    // pixel in dbu (may be fractional)
     const double ox = (double)col.xmin, oy = (double)col.ymin;
+    if (cfg.tiled && cfg.fracture == "pixel") {
+        return run_tiled_mode(cfg, col, ox, oy, px, dbu_nm, dbu_per_um);
+    }
     Grid P; P.nx = (int64_t)std::ceil((col.xmax - col.xmin) / px); P.ny = (int64_t)std::ceil((col.ymax - col.ymin) / px);
     P.nx = std::max<int64_t>(1, P.nx); P.ny = std::max<int64_t>(1, P.ny);
     const int64_t maxcells = 20000000;
     if (P.nx * P.ny > maxcells) {
-        std::fprintf(stderr, "grid %lld x %lld exceeds %lld pixels: raise pixel_nm or split the layout into fields\n",
+        std::fprintf(stderr, "grid %lld x %lld exceeds %lld pixels: raise pixel_nm or pass tiled=1\n",
                      (long long)P.nx, (long long)P.ny, (long long)maxcells);
         return 3;
     }
@@ -604,33 +1005,46 @@ int main(int argc, char** argv) {
     // ---- proximity correction ----------------------------------------------------------------
     const double ss = cfg.sigma_short_nm / cfg.pixel_nm, sl = cfg.sigma_long_um * 1000.0 / cfg.pixel_nm;
     std::vector<double> C(P.v.size(), 1.0), D(P.v.size()), E;
-    auto exposure = [&]() {
-        for (size_t i = 0; i < D.size(); i++) D[i] = P.v[i] * C[i];
-        auto S = blur(D, P.nx, P.ny, ss); auto L = blur_long(D, P.nx, P.ny, sl);
-        E.resize(D.size());
-        for (size_t i = 0; i < D.size(); i++) E[i] = (S[i] + cfg.eta * L[i]) / (1.0 + cfg.eta);
-    };
-    const double CMIN = 0.1, CMAX = 10.0;
     double resid = 0;
     std::vector<double> hist;
-    exposure();
-    for (int it = 0; it <= cfg.iters; it++) {
-        resid = 0;
-        for (size_t i = 0; i < P.v.size(); i++) if (P.v[i] >= 0.999) resid = std::max(resid, std::fabs(E[i] - 1.0));
-        hist.push_back(resid);
-        if (it == cfg.iters || resid <= cfg.tol * 0.1) break;
-        for (size_t i = 0; i < P.v.size(); i++) if (P.v[i] > 0) {
-            double target = P.v[i], e = std::max(1e-6, E[i]);
-            // partial pixels: drive E toward its covered fraction (edge placement by gray level)
-            C[i] = std::clamp(C[i] * std::clamp(target / e, 0.5, 2.0), CMIN, CMAX);
+    uint64_t clamped = 0;
+    if (cfg.pec_mode == "edge") {
+        const int nthr = cfg.threads > 0 ? cfg.threads : std::max(1, (int)std::thread::hardware_concurrency());
+        std::vector<double> fog_bg;
+        if (cfg.eta_fog > 0.0) {
+            double mean_rho = 0.0; for (double v : P.v) mean_rho += v;
+            mean_rho /= std::max<size_t>(1, P.v.size());
+            fog_bg.assign(P.v.size(), (cfg.eta_fog / (1.0 + cfg.eta)) * mean_rho);
         }
+        run_edge_pec(P.v, P.nx, P.ny, ss, sl, cfg.eta, cfg.eta_fog > 0.0 ? &fog_bg : nullptr,
+                     cfg.iters, cfg.tol, nthr, C, D, hist, resid, clamped);
+    } else {
+        auto exposure = [&]() {
+            for (size_t i = 0; i < D.size(); i++) D[i] = P.v[i] * C[i];
+            auto S = blur(D, P.nx, P.ny, ss); auto L = blur_long(D, P.nx, P.ny, sl);
+            E.resize(D.size());
+            for (size_t i = 0; i < D.size(); i++) E[i] = (S[i] + cfg.eta * L[i]) / (1.0 + cfg.eta);
+        };
+        const double CMIN = 0.1, CMAX = 10.0;
         exposure();
+        for (int it = 0; it <= cfg.iters; it++) {
+            resid = 0;
+            for (size_t i = 0; i < P.v.size(); i++) if (P.v[i] >= 0.999) resid = std::max(resid, std::fabs(E[i] - 1.0));
+            hist.push_back(resid);
+            if (it == cfg.iters || resid <= cfg.tol * 0.1) break;
+            for (size_t i = 0; i < P.v.size(); i++) if (P.v[i] > 0) {
+                double target = P.v[i], e = std::max(1e-6, E[i]);
+                // partial pixels: drive E toward its covered fraction (edge placement by gray level)
+                C[i] = std::clamp(C[i] * std::clamp(target / e, 0.5, 2.0), CMIN, CMAX);
+            }
+            exposure();
+        }
+        for (size_t i = 0; i < P.v.size(); i++) if (P.v[i] > 0) {
+            if (C[i] <= CMIN * 1.0001 || C[i] >= CMAX * 0.9999) clamped++;
+        }
     }
-    uint64_t clamped = 0; double dmax = 0;
-    for (size_t i = 0; i < P.v.size(); i++) if (P.v[i] > 0) {
-        if (C[i] <= CMIN * 1.0001 || C[i] >= CMAX * 0.9999) clamped++;
-        dmax = std::max(dmax, D[i]);
-    }
+    double dmax = 0;
+    for (size_t i = 0; i < P.v.size(); i++) if (P.v[i] > 0) dmax = std::max(dmax, D[i]);
 
     // ---- quantise, shots, schedule ----------------------------------------------------------------
     const uint32_t levels = (1u << cfg.dac_bits) - 1u;
@@ -638,20 +1052,22 @@ int main(int argc, char** argv) {
     const int64_t nfx = (P.nx + fpx - 1) / fpx, nfy = (P.ny + fpx - 1) / fpx;
     auto xe = [&](int64_t c) { return (int64_t)std::llround(ox + c * px); };   // shared pixel edges: no gaps/overlaps
     auto ye = [&](int64_t r) { return (int64_t)std::llround(oy + r * px); };
+    std::vector<uint32_t> Qd;
+    if (cfg.dither) Qd = quantize_grid(D, P.v, P.nx, P.ny, dmax, levels, true);
+    auto q_at = [&](int64_t r, int64_t c) -> uint32_t {
+        size_t idx = (size_t)r * P.nx + c;
+        if (cfg.dither) return Qd[idx];
+        return dmax > 0 ? (uint32_t)std::lround(D[idx] / dmax * levels) : 0;
+    };
     std::vector<Shot> shots;
     double charge_uC = 0, pixel_cm2 = (cfg.pixel_nm * 1e-7) * (cfg.pixel_nm * 1e-7), qmax_pix = 0;
     for (int64_t r = 0; r < P.ny; r++) for (int64_t fx = 0; fx < nfx; fx++) {
         int64_t c = fx * fpx, cend = std::min(P.nx, c + fpx);
         while (c < cend) {
-            double d = D[(size_t)r * P.nx + c];
-            uint32_t q = dmax > 0 ? (uint32_t)std::lround(d / dmax * levels) : 0;
+            uint32_t q = q_at(r, c);
             if (q == 0) { c++; continue; }
             int64_t c2 = c + 1;
-            while (c2 < cend) {
-                double d2 = D[(size_t)r * P.nx + c2];
-                if ((uint32_t)std::lround(d2 / dmax * levels) != q) break;
-                c2++;
-            }
+            while (c2 < cend && q_at(r, c2) == q) c2++;
             double dose = (double)q / levels * dmax * cfg.base_dose_uC_cm2;   // what the DAC delivers
             Shot s{ xe(c), ye(r), xe(c2) - xe(c), ye(r + 1) - ye(r), dose, q, (int)((r / fpx) * nfx + fx),
                     (int)(r % fpx % cfg.beams), r };
@@ -661,6 +1077,7 @@ int main(int argc, char** argv) {
             c = c2;
         }
     }
+    if (cfg.compact_oas) shots = coalesce_shots_y(shots);
     const bool meander = (cfg.mode == "meander");
     std::stable_sort(shots.begin(), shots.end(), [&](const Shot& a, const Shot& b) {
         if (a.frame != b.frame) return a.frame < b.frame;
@@ -676,7 +1093,7 @@ int main(int argc, char** argv) {
 
     // ---- outputs --------------------------------------------------------------------------------
     std::string csv = cfg.out + ".shots.csv";
-    {
+    if (!cfg.no_csv) {
         std::ofstream oc(csv);
         oc << "seq,frame,beam,x_dbu,y_dbu,w_dbu,h_dbu,dose_uC_cm2,dose_q\n";
         for (size_t i = 0; i < shots.size(); i++) { const auto& s = shots[i]; oc << i << "," << s.frame << "," << s.beam << "," << s.x << "," << s.y << "," << s.w << "," << s.h << "," << s.dose << "," << s.q << "\n"; }
@@ -684,6 +1101,10 @@ int main(int argc, char** argv) {
     bool oas_ok;
     {
         oasis_writer::Writer w; oasis_writer::Options wo; wo.unit = dbu_per_um;
+        if (cfg.compact_oas) {
+            wo.threads = cfg.threads > 0 ? cfg.threads : std::max(1, (int)std::thread::hardware_concurrency());
+            wo.independent_cblocks = true;
+        }
         oas_ok = w.open(cfg.out, wo);
         if (oas_ok) {
             w.begin_cell("MBW_SHOTS");

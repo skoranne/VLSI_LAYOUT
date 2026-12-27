@@ -118,19 +118,38 @@ contains
     j2 = int(min(int(D%ny - 1, int64), (int(view%y2, int64) - D%y0) / D%tile)) + 1
   end subroutine tile_range
 
-  !> Boxes of layer i centred in tiles that meet the view, at pyramid level `level`.
+  !> Boxes of layer i estimated inside the view at pyramid level `level`, scaled by exact
+  !> tile-view overlap area fraction so zooming into a dense TB-scale base tile smoothly
+  !> transitions into geometry mode instead of locking out permanently.
   integer(int64) function tl_count_in_view(this, i, view, level) result(n)
     class(TiledLayout), intent(in) :: this
     integer, intent(in) :: i, level
     type(Box), intent(in) :: view
     type(DensityLevel) :: D
-    integer :: i1, i2, j1, j2
+    integer :: i1, i2, j1, j2, ii, jj
+    integer(int64) :: tx1, ty1, ox, oy
+    real(real64) :: acc, inv_ta, cval
     n = 0
     D = this%side%density(i, level)
     if (D%nx == 0) return
     call tile_range(D, view, i1, i2, j1, j2)
     if (i1 > i2 .or. j1 > j2) return
-    n = sum(int(D%count(i1:i2, j1:j2), int64))
+    inv_ta = 1.0_real64 / (real(D%tile, real64) * real(D%tile, real64))
+    acc = 0.0_real64
+    do jj = j1, j2
+       ty1 = D%y0 + int(jj - 1, int64) * D%tile
+       oy = min(int(view%y2, int64), ty1 + D%tile) - max(int(view%y1, int64), ty1)
+       if (oy <= 0_int64) cycle
+       do ii = i1, i2
+          cval = real(D%count(ii, jj), real64)
+          if (cval <= 0.0_real64) cycle
+          tx1 = D%x0 + int(ii - 1, int64) * D%tile
+          ox = min(int(view%x2, int64), tx1 + D%tile) - max(int(view%x1, int64), tx1)
+          if (ox <= 0_int64) cycle
+          acc = acc + cval * (real(ox, real64) * real(oy, real64) * inv_ta)
+       end do
+    end do
+    n = int(ceiling(acc), int64)
   end function tl_count_in_view
 
   !> Geometry when the visible layers have at most frame_boxes boxes in view, else density
@@ -238,6 +257,7 @@ contains
                 this%frame(i)%n = this%frame(i)%n + 1
                 this%frame(i)%s(this%frame(i)%n) = s + int(k) - 1
              end do
+             if (this%bytes > this%budget) call evict(this)
           end if
        end if
        deallocate(miss)

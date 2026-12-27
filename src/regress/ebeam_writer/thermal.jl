@@ -157,7 +157,7 @@ function plate_transient(sub::Substrate, pl, ncol::Int, traj, power_at; dx_mm = 
     dt = min(0.2 * dx^2 / a, 1.0)
     hr = 4 * sub.emissivity * SIGMA_SB * T0^3
     rch = sub.rho * sub.cp * h
-    T = zeros(n, n); Tn = similar(T)
+    T = zeros(n, n); Tn = similar(T); Q = zeros(n, n)
     # displacement kernel (plane stress): grad phi = (1/2pi) int dT (r - r')/|r - r'|^2 dA'
     R = n
     gx = zeros(2R + 1, 2R + 1); gy = zeros(2R + 1, 2R + 1)
@@ -174,8 +174,8 @@ function plate_transient(sub::Substrate, pl, ncol::Int, traj, power_at; dx_mm = 
     Pin = 0.0; Elost = 0.0
     sn = sort(snapshots); si = 1
     while t < t_end
-        # sources
-        Q = zeros(n, n)
+        # sources (preallocated Q avoids per-step heap allocations)
+        fill!(Q, 0.0)
         for c in 1:ncol
             x, y, on = traj(c, t)
             on || continue
@@ -257,4 +257,38 @@ function throttle_schedule(dT_frame::AbstractMatrix{Float64}, dT_limit::Float64)
     t_revisit = maximum(sum(1 / f[c, k] for k in 1:nk if f[c, k] < 1; init = 0.0) for c in 1:nc) / nk
     return (factor = f, shared = fshared, extra_shared = t_shared, extra_revisit = t_revisit,
             hot_frames = count(hot), disabled = count(<(1), f))
+end
+
+"""
+    throttle_schedule_rosenthal(P_frame, sub, v0, W, dT_limit; layers=[(0.0, 1.0)])
+
+Nonlinear Rosenthal thermal throttling: at fixed dose, absorbed power scales as P(f) = f * P0,
+while the Peclet number Pe = v*W/(2*a) also drops with f, increasing thermal soak per watt.
+Solves T_field(f * P0, f * v0) <= dT_limit by bisection per frame (exact vs linear approximation).
+"""
+function throttle_schedule_rosenthal(P_frame::AbstractMatrix{Float64}, sub::Substrate, v0::Float64, W::Float64,
+                                     dT_limit::Float64; layers = [(0.0, 1.0)], nsrc::Int = 8, ngrid::Int = 16)
+    nc, nk = size(P_frame)
+    f = ones(nc, nk)
+    dT0 = zeros(nc, nk)
+    for k in 1:nk, c in 1:nc
+        P0 = P_frame[c, k]
+        P0 <= 0 && continue
+        t_full = field_temperature(P0, sub, v0, W; layers = layers, nsrc = nsrc, ngrid = ngrid).Tfield
+        dT0[c, k] = t_full
+        if t_full > dT_limit
+            lo, hi = 0.01, 1.0
+            for _ in 1:18
+                mid = 0.5 * (lo + hi)
+                tm = field_temperature(mid * P0, sub, mid * v0, W; layers = layers, nsrc = nsrc, ngrid = ngrid).Tfield
+                if tm > dT_limit; hi = mid; else; lo = mid; end
+            end
+            f[c, k] = lo
+        end
+    end
+    fshared = [minimum(f[:, k]) for k in 1:nk]
+    t_shared = sum(1 ./ fshared) / nk - 1
+    t_revisit = maximum(sum(1 / f[c, k] for k in 1:nk if f[c, k] < 1; init = 0.0) for c in 1:nc) / nk
+    return (factor = f, shared = fshared, extra_shared = t_shared, extra_revisit = t_revisit,
+            dT_full = dT0, hot_frames = count(<(1), fshared), disabled = count(<(1), f))
 end

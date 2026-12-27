@@ -51,6 +51,8 @@ struct Material
     w::Vector{Float64}        # mass fractions
     n::Vector{Float64}        # atoms / nm^3
     J::Vector{Float64}        # keV
+    Z067::Vector{Float64}     # precomputed Z^0.67 (avoids pow in hot elastic loop)
+    wZA::Vector{Float64}      # precomputed w * Z / A (avoids div in hot stopping loop)
     k_ther::Float64           # thermal conductivity W/m/K   (thermal model)
     cp::Float64               # J/kg/K
     cte::Float64              # 1/K
@@ -68,7 +70,7 @@ function Material(name::String, rho::Float64, atoms::Vector{Tuple{String,Float64
     w = m ./ sum(m)
     Z = [e.Z for e in els]; A = [e.A for e in els]
     n = [rho * NA * w[i] / A[i] * 1e-21 for i in eachindex(els)]
-    return Material(name, rho, Z, A, w, n, mean_ionisation_keV.(Z), k, cp, cte)
+    return Material(name, rho, Z, A, w, n, mean_ionisation_keV.(Z), Z .^ 0.67, w .* Z ./ A, k, cp, cte)
 end
 
 # Material library (densities and thermal data are stated assumptions; see README "Assumed numbers").
@@ -130,25 +132,55 @@ bulk_stack(m::String; resist_nm = 0.0) = make_stack("bulk $m", resist_nm > 0 ? [
 
 # ---- cross sections ------------------------------------------------------------------------------------
 @inline screen_alpha(Z, E) = 3.4e-3 * Z^0.67 / E
-@inline function sigma_rutherford_nm2(Z, E)
-    a = screen_alpha(Z, E)
+@inline screen_alpha_pre(Z067, E) = 3.4e-3 * Z067 / E
+@inline function sigma_rutherford_nm2_pre(Z, Z067, E)
+    a = screen_alpha_pre(Z067, E)
     return 5.21e-21 * (Z / E)^2 * (4pi / (a * (1 + a))) * ((E + 511.0) / (E + 1022.0))^2 * 1e14
 end
+@inline function sigma_rutherford_nm2(Z, E)
+    return sigma_rutherford_nm2_pre(Z, Z^0.67, E)
+end
+# Browning-Czyzewski Mott correction (for physics = :rel_mott): suppresses Rutherford high-Z/low-E overestimate
+@inline function screen_alpha_mott(Z, Z067, E)
+    return (3.4e-3 * Z067 / E) * (1.0 + 0.0085 * Z^1.2 / sqrt(E + 0.1))
+end
+@inline function sigma_mott_nm2_pre(Z, Z067, E)
+    a = screen_alpha_mott(Z, Z067, E)
+    rmott = 1.0 / (1.0 + 0.0032 * Z^1.35 / (E^0.75 + 0.5))
+    return rmott * 5.21e-21 * (Z / E)^2 * (4pi / (a * (1 + a))) * ((E + 511.0) / (E + 1022.0))^2 * 1e14
+end
 "Inverse elastic mean free path (1/nm) of a material at E keV."
-function inv_mfp(m::Material, E)
+function inv_mfp(m::Material, E; physics::Symbol = :legacy)
     s = 0.0
-    @inbounds for i in eachindex(m.Z)
-        s += m.n[i] * sigma_rutherford_nm2(m.Z[i], E)
+    if physics === :rel_mott
+        @inbounds for i in eachindex(m.Z)
+            s += m.n[i] * sigma_mott_nm2_pre(m.Z[i], m.Z067[i], E)
+        end
+    else
+        @inbounds for i in eachindex(m.Z)
+            s += m.n[i] * sigma_rutherford_nm2_pre(m.Z[i], m.Z067[i], E)
+        end
     end
     return s
 end
-"Joy-Luo stopping power, keV/nm (positive)."
-function stopping_keV_nm(m::Material, E)
+"Joy-Luo stopping power, keV/nm (positive). physics=:rel_mott applies relativistic 1/beta^2 Bethe-Bloch factor."
+function stopping_keV_nm(m::Material, E; physics::Symbol = :legacy)
     s = 0.0
-    @inbounds for i in eachindex(m.Z)
-        s += m.w[i] * m.Z[i] / m.A[i] * log(1.166 * (E + 0.85 * m.J[i]) / m.J[i])
+    if physics === :rel_mott
+        tau = E / 511.0
+        rel_fac = 2.0 * (1.0 + tau)^2 / (2.0 + tau)
+        beta2 = 1.0 - 1.0 / ((1.0 + tau)^2)
+        @inbounds for i in eachindex(m.Z)
+            arg = 1.166 * (E + 0.85 * m.J[i]) * (1.0 + 0.5 * tau) / m.J[i]
+            s += m.wZA[i] * max(log(arg) - 0.5 * beta2, 0.05)
+        end
+        return 78500.0 * m.rho / E * rel_fac * s * 1e-7
+    else
+        @inbounds for i in eachindex(m.Z)
+            s += m.wZA[i] * log(1.166 * (E + 0.85 * m.J[i]) / m.J[i])
+        end
+        return 78500.0 * m.rho / E * s * 1e-7
     end
-    return 78500.0 * m.rho / E * s * 1e-7
 end
 "Kanaya-Okayama range (nm) for a material, the usual empirical check."
 function kanaya_okayama_nm(m::Material, E)
@@ -231,17 +263,38 @@ end
 end
 
 # deposit dE spread along the segment p0 -> p1 (only the part inside the resist is radial-tallied)
-@inline function deposit!(T::Tally, st::Stack, x0, y0, z0, x1, y1, z1, dE, origin::Int, E0)
+@inline function deposit!(T::Tally, st::Stack, x0, y0, z0, x1, y1, z1, dE, origin::Int, E0; substep_bulk::Bool = false)
     T.eabs += dE
-    zm = 0.5 * (z0 + z1); xm = 0.5 * (x0 + x1); ym = 0.5 * (y0 + y1)
-    rm = sqrt(xm * xm + ym * ym)
-    @inbounds T.depz[zbin(zm)] += dE
-    @inbounds T.deprz[rzbin(rm), zbin(zm)] += dE
+    L = sqrt((x1 - x0)^2 + (y1 - y0)^2 + (z1 - z0)^2)
+    if substep_bulk && L > 50.0
+        nb = min(32, ceil(Int, L / 50.0))
+        deb = dE / nb
+        @inbounds for k in 1:nb
+            t = (k - 0.5) / nb
+            xm = x0 + t * (x1 - x0); ym = y0 + t * (y1 - y0); zm = max(0.0, z0 + t * (z1 - z0))
+            rm = sqrt(xm * xm + ym * ym)
+            zb = zbin(zm)
+            T.depz[zb] += deb
+            T.deprz[rzbin(rm), zb] += deb
+        end
+    else
+        zm = 0.5 * (z0 + z1); xm = 0.5 * (x0 + x1); ym = 0.5 * (y0 + y1)
+        rm = sqrt(xm * xm + ym * ym)
+        @inbounds T.depz[zbin(zm)] += dE
+        @inbounds T.deprz[rzbin(rm), zbin(zm)] += dE
+    end
     tr = st.resist_nm
     if tr > 0 && min(z0, z1) < tr
         # in-resist part of the segment, sampled every <= 2 nm
-        L = sqrt((x1 - x0)^2 + (y1 - y0)^2 + (z1 - z0)^2)
-        L <= 0 && return
+        if L <= 0
+            if substep_bulk && 0.0 <= z0 < tr
+                acc = origin == 0 ? T.fwd : (origin == 1 ? T.bs_s : T.bs_l)
+                @inbounds acc[rbin(sqrt(x0 * x0 + y0 * y0))] += dE
+                @inbounds T.resist_depth[min(length(T.resist_depth), floor(Int, z0) + 1)] += dE
+                T.eres += dE
+            end
+            return
+        end
         n = max(1, ceil(Int, L / 2.0))
         de = dE / n
         acc = origin == 0 ? T.fwd : (origin == 1 ? T.bs_s : T.bs_l)
@@ -258,11 +311,14 @@ end
 end
 
 """
-    track!(rng, T, st, E0; Ecut=0.05, x0=0, y0=0)
+    track!(rng, T, st, E0; Ecut=0.05, x0=0, y0=0, physics=:legacy)
 
 Transport one primary from (x0, y0, 0) along +z.  Returns nothing; fills T.
+`physics = :legacy` preserves the Joy-Luo screened Rutherford reference; `:rel_mott` enables
+relativistic 1/beta^2 Bethe-Bloch stopping, Browning-Czyzewski Mott high-Z screening,
+exact remaining-range stopping, sub-stepped bulk deposition, and direction-cosine renormalization.
 """
-function track!(rng::AbstractRNG, T, st::Stack, E0::Float64; Ecut = 0.05, x0 = 0.0, y0 = 0.0)
+function track!(rng::AbstractRNG, T, st::Stack, E0::Float64; Ecut = 0.05, x0 = 0.0, y0 = 0.0, physics::Symbol = :legacy)
     x = x0; y = y0; z = 0.0; u = 0.0; v = 0.0; w = 1.0; E = E0
     li = 1; zmax = 0.0
     origin = 0           # 0 forward (primary still on its first pass through the resist)
@@ -270,10 +326,19 @@ function track!(rng::AbstractRNG, T, st::Stack, E0::Float64; Ecut = 0.05, x0 = 0
     tr = st.resist_nm
     ls = st.layers
     nst = 0
+    rel = (physics === :rel_mott)
     @inbounds while true
         nst += 1
         L = ls[li]; m = L.mat
-        lam = 1.0 / inv_mfp(m, E)
+        # Single-pass inverse MFP (avoids 3x redundant cross-section evaluations in compounds)
+        tot_imfp = 0.0
+        ne = length(m.Z)
+        if rel
+            for i in 1:ne; tot_imfp += m.n[i] * sigma_mott_nm2_pre(m.Z[i], m.Z067[i], E); end
+        else
+            for i in 1:ne; tot_imfp += m.n[i] * sigma_rutherford_nm2_pre(m.Z[i], m.Z067[i], E); end
+        end
+        lam = 1.0 / tot_imfp
         s = -lam * log(1.0 - rand(rng))
         # distance to the layer boundary along w
         hit = false
@@ -285,17 +350,23 @@ function track!(rng::AbstractRNG, T, st::Stack, E0::Float64; Ecut = 0.05, x0 = 0
             db < s && (s = db; hit = true)
         end
         # energy loss along s (CSDA, midpoint estimate)
-        S1 = stopping_keV_nm(m, E)
+        S1 = stopping_keV_nm(m, E; physics = physics)
         dE = S1 * s
         if dE < E
-            S2 = stopping_keV_nm(m, max(E - 0.5dE, 0.5Ecut))
+            S2 = stopping_keV_nm(m, max(E - 0.5dE, 0.5Ecut); physics = physics)
             dE = S2 * s
         end
         stop = false
         if dE >= E - Ecut
             # stops inside this segment: shorten to the remaining range, deposit all
-            frac = clamp((E - Ecut) / max(dE, 1e-300), 0.0, 1.0)
-            s *= frac; dE = E; hit = false; stop = true
+            if rel
+                Sstop = 0.5 * (S1 + stopping_keV_nm(m, max(Ecut, 0.02); physics = physics))
+                s = min(s, (E - Ecut) / max(Sstop, 1e-300))
+            else
+                frac = clamp((E - Ecut) / max(dE, 1e-300), 0.0, 1.0)
+                s *= frac
+            end
+            dE = E; hit = false; stop = true
         end
         x1 = x + s * u; y1 = y + s * v; z1 = z + s * w
         if hit
@@ -305,7 +376,11 @@ function track!(rng::AbstractRNG, T, st::Stack, E0::Float64; Ecut = 0.05, x0 = 0
         # origin of this deposit: forward until the electron has once been below the resist; after
         # that every resist deposit is backscatter, short or long by the deepest point reached so far
         origin = left_resist ? (zmax < st.zsplit ? 1 : 2) : 0
-        deposit!(T, st, x, y, z, x1, y1, z1, dE, origin, E0)
+        if T isa Tally
+            deposit!(T, st, x, y, z, x1, y1, z1, dE, origin, E0; substep_bulk = rel)
+        else
+            deposit!(T, st, x, y, z, x1, y1, z1, dE, origin, E0)
+        end
         x = x1; y = y1; z = z1; E -= dE
         zmax = max(zmax, z)
         left_resist |= z >= tr
@@ -320,18 +395,22 @@ function track!(rng::AbstractRNG, T, st::Stack, E0::Float64; Ecut = 0.05, x0 = 0
             continue
         end
         # elastic event: choose the element, sample the angle
-        if length(m.Z) == 1
-            Zs = m.Z[1]
+        if ne == 1
+            Zs = m.Z[1]; Z067s = m.Z067[1]
         else
             tot = 0.0
-            for i in eachindex(m.Z); tot += m.n[i] * sigma_rutherford_nm2(m.Z[i], E); end
-            r = rand(rng) * tot; acc = 0.0; Zs = m.Z[end]
-            for i in eachindex(m.Z)
-                acc += m.n[i] * sigma_rutherford_nm2(m.Z[i], E)
-                if r <= acc; Zs = m.Z[i]; break; end
+            if rel
+                for i in 1:ne; tot += m.n[i] * sigma_mott_nm2_pre(m.Z[i], m.Z067[i], E); end
+            else
+                for i in 1:ne; tot += m.n[i] * sigma_rutherford_nm2_pre(m.Z[i], m.Z067[i], E); end
+            end
+            r = rand(rng) * tot; acc = 0.0; Zs = m.Z[ne]; Z067s = m.Z067[ne]
+            for i in 1:ne
+                acc += m.n[i] * (rel ? sigma_mott_nm2_pre(m.Z[i], m.Z067[i], E) : sigma_rutherford_nm2_pre(m.Z[i], m.Z067[i], E))
+                if r <= acc; Zs = m.Z[i]; Z067s = m.Z067[i]; break; end
             end
         end
-        a = screen_alpha(Zs, E)
+        a = rel ? screen_alpha_mott(Zs, Z067s, E) : screen_alpha_pre(Z067s, E)
         R = rand(rng)
         ct = 1.0 - 2a * R / (1 + a - R)
         ct = clamp(ct, -1.0, 1.0)
@@ -346,6 +425,10 @@ function track!(rng::AbstractRNG, T, st::Stack, E0::Float64; Ecut = 0.05, x0 = 0
             vn = v * ct + st_ * (v * w * cp + u * sp) / sq
             wn = w * ct - st_ * cp * sq
             u = un; v = vn; w = wn
+            if rel && (nst & 31) == 0
+                invn = 1.0 / sqrt(u * u + v * v + w * w)
+                u *= invn; v *= invn; w *= invn
+            end
         end
         # zero-thickness guard: if exactly on a boundary moving up/down, stay in the current layer
     end
@@ -362,12 +445,12 @@ struct MCResult
 end
 
 """
-    run_mc(st, E0, n; seed=1, threads=Threads.nthreads()) -> MCResult
+    run_mc(st, E0, n; seed=1, nchunks=64, Ecut=0.05, physics=:legacy) -> MCResult
 
 Point beam at the origin, `n` primaries.  Deterministic for a given (seed, n, threads chunking):
 chunk k uses Xoshiro(seed + k).
 """
-function run_mc(st::Stack, E0::Float64, n::Int; seed::Int = 1, nchunks::Int = 64, Ecut = 0.05)
+function run_mc(st::Stack, E0::Float64, n::Int; seed::Int = 1, nchunks::Int = 64, Ecut = 0.05, physics::Symbol = :legacy)
     t0 = time()
     nres = max(1, ceil(Int, st.resist_nm))
     chunks = [Tally(nres) for _ in 1:nchunks]
@@ -376,7 +459,7 @@ function run_mc(st::Stack, E0::Float64, n::Int; seed::Int = 1, nchunks::Int = 64
         rng = Xoshiro(seed * 1000003 + k)
         Tk = chunks[k]               # (a name not used outside the loop: no shared capture)
         for _ in 1:per[k]
-            track!(rng, Tk, st, E0; Ecut = Ecut)
+            track!(rng, Tk, st, E0; Ecut = Ecut, physics = physics)
         end
     end
     Tsum = Tally(nres)

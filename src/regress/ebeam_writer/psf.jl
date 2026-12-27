@@ -20,6 +20,8 @@ struct PSF
 end
 PSF(sf, ss, sl, etas, etal; K = 1.0, sfog = 5e6, etafog = 0.0) = PSF(sf, ss, sl, etas, etal, K, sfog, etafog)
 eta(p::PSF) = p.etas + p.etal
+"Normalised additive fog exposure (consistent with Ktot = 1 + etas + etal) at local plate density rho_plate."
+fog_effective(p::PSF, rho_plate) = (p.etafog / (1.0 + p.etas + p.etal)) * rho_plate
 gauss2(r, s) = exp(-r^2 / (2s^2)) / (2pi * s^2)
 "Unnormalised radial density (forward integrates to 1)."
 psf_density(p::PSF, r; fog = true) = gauss2(r, p.sf) + p.etas * gauss2(r, p.ss) + p.etal * gauss2(r, p.sl) +
@@ -191,6 +193,31 @@ function tabulated_kernel(edges, dens, p::Float64, r0::Float64, r1::Float64; ns:
     return K
 end
 
+"Pre-planned 2-D FFT convolution (avoids recomputing fft(K) across PEC iterations)."
+struct Conv2Plan
+    na::Int
+    ma::Int
+    rk::Int
+    ck::Int
+    N::Int
+    M::Int
+    Kf::Matrix{ComplexF64}
+    Ap::Matrix{Float64}
+end
+function Conv2Plan(K::AbstractMatrix{Float64}, na::Int, ma::Int)
+    nk, mk = size(K)
+    rk, ck = (nk - 1) ÷ 2, (mk - 1) ÷ 2
+    N = nextprod([2, 3, 5], na + nk - 1); M = nextprod([2, 3, 5], ma + mk - 1)
+    Kp = zeros(N, M); Kp[1:nk, 1:mk] .= K
+    return Conv2Plan(na, ma, rk, ck, N, M, rfft(Kp), zeros(N, M))
+end
+function conv2_plan!(P::Conv2Plan, A::AbstractMatrix{Float64})
+    fill!(P.Ap, 0.0)
+    P.Ap[1:P.na, 1:P.ma] .= A
+    C = irfft(rfft(P.Ap) .* P.Kf, P.N)
+    return C[P.rk+1:P.rk+P.na, P.ck+1:P.ck+P.ma]
+end
+
 "Linear 2-D convolution of A with kernel K (odd size), same size as A, zero outside A (FFT)."
 function conv2(A::AbstractMatrix{Float64}, K::AbstractMatrix{Float64})
     na, ma = size(A); nk, mk = size(K)
@@ -198,17 +225,28 @@ function conv2(A::AbstractMatrix{Float64}, K::AbstractMatrix{Float64})
     N = nextprod([2, 3, 5], na + nk - 1); M = nextprod([2, 3, 5], ma + mk - 1)
     Ap = zeros(N, M); Ap[1:na, 1:ma] .= A
     Kp = zeros(N, M); Kp[1:nk, 1:mk] .= K
-    C = real.(ifft(fft(Ap) .* fft(Kp)))
+    C = irfft(rfft(Ap) .* rfft(Kp), N)
     return C[rk+1:rk+na, ck+1:ck+ma]
 end
 
-"Gaussian blur (sigma in pixels), separable, zero outside; exact pixel integrals."
+"Gaussian blur (sigma in pixels), separable, zero outside; exact pixel integrals. Uses 1-D RFFT for large sigma."
 function gblur(A::AbstractMatrix{Float64}, sigma_px::Float64)
     sigma_px < 1e-3 && return copy(A)
     r = max(1, ceil(Int, 4sigma_px))
     g = [0.5 * (erf_((i + 0.5) / (sqrt(2) * sigma_px)) - erf_((i - 0.5) / (sqrt(2) * sigma_px))) for i in -r:r]
     g ./= sum(g)
     n, m = size(A)
+    if sigma_px > 12.0 && r > 16
+        # Exact zero-padded separable 1-D RFFT (O(N log N) instead of O(N * r) for wide BSE/fog footprints)
+        N1 = nextprod([2, 3, 5], n + 2r)
+        g1 = zeros(N1); g1[1:2r+1] .= g; G1 = rfft(g1)
+        P1 = zeros(N1, m); P1[1:n, :] .= A
+        T1 = irfft(rfft(P1, 1) .* G1, N1, 1)[r+1:r+n, :]
+        N2 = nextprod([2, 3, 5], m + 2r)
+        g2 = zeros(N2); g2[1:2r+1] .= g; G2 = reshape(rfft(g2), 1, :)
+        P2 = zeros(n, N2); P2[:, 1:m] .= T1
+        return irfft(rfft(P2, 2) .* G2, N2, 2)[:, r+1:r+m]
+    end
     T = zeros(n, m); O = zeros(n, m)
     @inbounds for j in 1:m, i in 1:n
         s = 0.0
@@ -303,21 +341,23 @@ function exposure_model(mc, psf::PSF; p = 10.0, fc = 32, rsplit = NaN, beam_sigm
 end
 
 """
-    expose(m, D; ctx=nothing, fog=0.0) -> (E, L)
+    expose(m, D; ctx=nothing, fog=0.0, plan_s=nothing, plan_l=nothing) -> (E, L)
 
 D: dose x coverage on the fine window (n x m, n and m multiples of m.fc).  ctx: coarse dose x density
 map covering the window plus m.margin_c cells on every side (default: zero outside the window).
 """
-function expose(m::ExposureModel, D::AbstractMatrix{Float64}; ctx = nothing, fog::Float64 = 0.0)
+function expose(m::ExposureModel, D::AbstractMatrix{Float64}; ctx = nothing, fog::Float64 = 0.0,
+                plan_s = nothing, plan_l = nothing)
     n, k = size(D)
-    Es = conv2(D, m.Ks)
+    Es = plan_s === nothing ? conv2(D, m.Ks) : conv2_plan!(plan_s, D)
     if size(m.Kl, 1) > 1
         Dc = block_mean(D, m.fc)
         mg = m.margin_c
         C = ctx === nothing ? zeros(size(Dc, 1) + 2mg, size(Dc, 2) + 2mg) : copy(ctx)
         @assert size(C) == (size(Dc, 1) + 2mg, size(Dc, 2) + 2mg) "context map size"
         C[mg+1:mg+size(Dc, 1), mg+1:mg+size(Dc, 2)] .= Dc
-        El = conv2(C, m.Kl)[mg+1:mg+size(Dc, 1), mg+1:mg+size(Dc, 2)]
+        El_full = plan_l === nothing ? conv2(C, m.Kl) : conv2_plan!(plan_l, C)
+        El = El_full[mg+1:mg+size(Dc, 1), mg+1:mg+size(Dc, 2)]
         Es .+= upsample_bilinear(El, m.fc, n, k)
     end
     E = Es ./ m.Ktot .+ fog

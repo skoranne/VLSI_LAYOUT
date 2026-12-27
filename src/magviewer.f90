@@ -97,6 +97,9 @@ module DrawUsingOpenGL
   !> PostScript curve overlay (--ps FILE.ps, ps_overlay.f90): the spans are kept as curves and
   !> flattened for the frame, and `v` shows nurbs_offset of them computed in memory.
   logical, public :: ps_on = .true., ps_offset_on = .false.
+  !> Optional eBeam multibeam frame grid overlay (um, set via MAGVIEWER_FRAME_UM).
+  real(c_double), public :: frame_grid_um = 0.0_c_double
+  logical, public :: show_frame_grid = .false.
 
   !> Cell list (hierarchical files): names, current root, depth (-1 = cell view/outlines, >=0 = flatten depth).
   character(len=256), allocatable, public :: cell_list(:)
@@ -174,6 +177,8 @@ module DrawUsingOpenGL
   interface
      subroutine viewer_gfx_init() bind(C, name="viewer_gfx_init")
      end subroutine viewer_gfx_init
+     subroutine viewer_gfx_free_slots() bind(C, name="viewer_gfx_free_slots")
+     end subroutine viewer_gfx_free_slots
      subroutine viewer_gfx_set_viewport(x, y, w, h) bind(C, name="viewer_gfx_set_viewport")
        import :: c_int
        integer(c_int), value :: x, y, w, h
@@ -214,6 +219,11 @@ module DrawUsingOpenGL
        integer(c_int), value :: n
        real(c_float), value :: width
      end subroutine viewer_gfx_draw_line_loop
+     subroutine viewer_gfx_draw_segments(xy, n) bind(C, name="viewer_gfx_draw_segments")
+       import :: c_double, c_int
+       real(c_double), intent(in) :: xy(*)
+       integer(c_int), value :: n
+     end subroutine viewer_gfx_draw_segments
   end interface
   interface
      integer(c_int32_t) function fnx_markers_open(path, unit) bind(C, name="fnx_markers_open")
@@ -937,7 +947,7 @@ contains
        layers(i)%density = .not. geometry
        layers(i)%vbo_count = 0
        if (geometry) call tiled%geometry_quads(i, current_view, min_span, layers(i)%vbo_verts, &
-            layers(i)%vbo_count, K_MAX_OPENGL_CAPACITY * 8)
+            layers(i)%vbo_count, K_MAX_OPENGL_CAPACITY)
        layers(i)%cache_valid = .true.
        layers(i)%vbo_gen = layers(i)%vbo_gen + 1
     end do
@@ -969,7 +979,11 @@ contains
              density_stale = .false.
           end if
           call viewer_draw_rgb(ui_width, 0_c_int, main_width, win_h, density_img)
+          call RenderFrameGrid(cam)
           call RenderChipBox()
+          call RenderErrorMarkers(cam)
+          call RenderNetHighlight(cam)
+          call ps_overlay_draw(cam%zoom / max(vstats%unit_per_um, 1.0_real64), .true., .true.)
           return
        end if
     end if
@@ -1014,6 +1028,7 @@ contains
     if (associated(placements)) then
        if (any(layers(1:n_layers)%outline_only .and. layers(1:n_layers)%visible)) call RenderPlacementMarkers(cam)
     end if
+    call RenderFrameGrid(cam)
     call RenderChipBox()
     if (net_hl_dirty) call RebuildNetHighlight()
     call RenderNetHighlight(cam)
@@ -1746,6 +1761,79 @@ contains
     end if
   end subroutine RenderOverlays
 
+  !> Perceptually uniform Inferno-inspired dose colormap for t in [0, 1].
+  pure subroutine inferno_rgb(t_in, rgb)
+    real(c_float), intent(in)  :: t_in
+    real(c_float), intent(out) :: rgb(3)
+    real(c_float), parameter :: lut(3, 6) = reshape([ &
+         0.10_c_float, 0.05_c_float, 0.25_c_float, &
+         0.38_c_float, 0.08_c_float, 0.48_c_float, &
+         0.72_c_float, 0.19_c_float, 0.36_c_float, &
+         0.93_c_float, 0.42_c_float, 0.16_c_float, &
+         0.98_c_float, 0.72_c_float, 0.15_c_float, &
+         0.99_c_float, 0.98_c_float, 0.65_c_float], [3, 6])
+    real(c_float) :: t, u
+    integer :: k
+    t = max(0.0_c_float, min(1.0_c_float, t_in))
+    u = t * 5.0_c_float
+    k = min(5, max(1, int(u) + 1))
+    u = u - real(k - 1, c_float)
+    rgb = (1.0_c_float - u) * lut(:, k) + u * lut(:, k + 1)
+  end subroutine inferno_rgb
+
+  !> Parse L<layer>_D<dtype> layer names inside DrawUsingOpenGL for dose-map detection.
+  logical function parse_ld_name(nm, l, d)
+    character(len=*), intent(in) :: nm
+    integer, intent(out) :: l, d
+    integer :: p, ios
+    character(len=64) :: t
+    parse_ld_name = .false.; l = -1; d = -1
+    t = adjustl(nm)
+    if (t(1:1) == 'L') then
+       p = index(t, '_D')
+       if (p <= 2) return
+       read(t(2:p-1), *, iostat=ios) l; if (ios /= 0) return
+       read(t(p+2:), *, iostat=ios) d; if (ios /= 0) return
+       parse_ld_name = (l >= 0 .and. d >= 0)
+    end if
+  end function parse_ld_name
+
+  !> Draw eBeam multibeam frame boundaries (MAGVIEWER_FRAME_UM) across the visible layout.
+  subroutine RenderFrameGrid(cam)
+    type(CameraState), intent(in) :: cam
+    real(c_double) :: step, x0, x1, y0, y1, xv, yv
+    integer(int64) :: ix0, ix1, iy0, iy1, nx, ny, k
+    real(c_double), allocatable :: segs(:)
+    integer :: nseg
+    if (.not. show_frame_grid .or. frame_grid_um <= 0.0_c_double) return
+    step = frame_grid_um * max(1.0_c_double, vstats%unit_per_um)
+    if (step / max(1.0e-9_c_double, cam%zoom) < 4.0_c_double) return
+    x0 = max(cam%left, merge(chip_box(1), cam%left, have_chip_box))
+    x1 = min(cam%right, merge(chip_box(3), cam%right, have_chip_box))
+    y0 = max(cam%bottom, merge(chip_box(2), cam%bottom, have_chip_box))
+    y1 = min(cam%top, merge(chip_box(4), cam%top, have_chip_box))
+    if (x1 <= x0 .or. y1 <= y0) return
+    ix0 = ceiling(x0 / step, int64); ix1 = floor(x1 / step, int64)
+    iy0 = ceiling(y0 / step, int64); iy1 = floor(y1 / step, int64)
+    nx = max(0_int64, ix1 - ix0 + 1_int64)
+    ny = max(0_int64, iy1 - iy0 + 1_int64)
+    if (nx + ny <= 0_int64 .or. nx + ny > 2048_int64) return
+    allocate(segs(4 * int(nx + ny)))
+    nseg = 0
+    do k = ix0, ix1
+       xv = real(k, c_double) * step
+       nseg = nseg + 1
+       segs(4*nseg-3:4*nseg) = [xv, y0, xv, y1]
+    end do
+    do k = iy0, iy1
+       yv = real(k, c_double) * step
+       nseg = nseg + 1
+       segs(4*nseg-3:4*nseg) = [x0, yv, x1, yv]
+    end do
+    call viewer_gfx_set_color(0.35_c_float, 0.85_c_float, 1.00_c_float, 0.35_c_float)
+    call viewer_gfx_draw_segments(segs, int(nseg, c_int))
+  end subroutine RenderFrameGrid
+
   !> Visible-box count of the last query (quads in the vertex buffers).
   integer(int64) function drawn_boxes(n_layers, layers)
     integer, intent(in) :: n_layers
@@ -1847,6 +1935,10 @@ contains
     if (env_set('MAGVIEWER_HUD', envv)) show_hud = (envv(1:1) /= '0')
     keys_pending = env_set('MAGVIEWER_KEYS', keys_script)
     if (env_set('MAGVIEWER_HELP', envv)) show_help = (envv(1:1) /= '0')
+    if (env_set('MAGVIEWER_FRAME_UM', envv)) then
+       read(envv, *, iostat=ierr) frame_grid_um
+       if (ierr == 0 .and. frame_grid_um > 0.0_c_double) show_frame_grid = .true.
+    end if
     bench_step = 0
     bench_n = merge(20, 57, bench_redraw)
 
@@ -1868,16 +1960,49 @@ contains
             int(max(1.0_c_double, mbr_span), kind=K_COORDINATE_KIND))
     end if
 
-    ! Palette (golden-angle hues, saturated, readable on the dark background)
-    do idx = 1, n_layers
-       layers(idx)%color(1) = 0.55_c_float + 0.45_c_float * sin(real(idx, c_float) * 2.39996_c_float)
-       layers(idx)%color(2) = 0.55_c_float + 0.45_c_float * sin(real(idx, c_float) * 2.39996_c_float + 2.09_c_float)
-       layers(idx)%color(3) = 0.55_c_float + 0.45_c_float * sin(real(idx, c_float) * 2.39996_c_float + 4.18_c_float)
-       if (layers(idx)%outline_only) layers(idx)%color = [0.80_c_float, 0.80_c_float, 0.80_c_float]
-       layers(idx)%visible     = .true.
-       layers(idx)%cache_valid = .false.
-       call layers(idx)%chunk_cache%init(K_CSI_DEFAULT_CACHE)
-    end do
+    ! Palette (golden-angle hues, or Inferno ramp for eBeam dose-class layers L/D0..Dk)
+    block
+      integer :: lnum, dnum, dom_layer, dom_count, dmin, dmax, l_arr(n_layers), d_arr(n_layers)
+      logical :: has_ld(n_layers), force_dose
+      dom_layer = -1; dom_count = 0; dmin = huge(1); dmax = -1
+      force_dose = env_set('MAGVIEWER_DOSE_CMAP', envv) .and. envv(1:1) /= '0'
+      do idx = 1, n_layers
+         has_ld(idx) = parse_ld_name(layers(idx)%name, l_arr(idx), d_arr(idx))
+      end do
+      ! Find most frequent layer number across datatypes (eBeam dose maps: >=16 datatypes on one layer)
+      do idx = 1, n_layers
+         if (.not. has_ld(idx)) cycle
+         lnum = l_arr(idx)
+         j = count(has_ld .and. l_arr == lnum)
+         if (j > dom_count) then
+            dom_count = j; dom_layer = lnum
+         end if
+      end do
+      if (dom_count >= 16 .or. (force_dose .and. dom_count >= 2)) then
+         do idx = 1, n_layers
+            if (has_ld(idx) .and. l_arr(idx) == dom_layer) then
+               dmin = min(dmin, d_arr(idx)); dmax = max(dmax, d_arr(idx))
+            end if
+         end do
+         write(*,'(A,I0,A,I0,A,I0,A,I0,A)') 'INFO: MAGVIEWER dose colormap (Inferno) on layer ', &
+              dom_layer, ' (', dom_count, ' dose classes, D', dmin, '..D', dmax, ')'
+      else
+         dom_layer = -1
+      end if
+      do idx = 1, n_layers
+         if (dom_layer >= 0 .and. has_ld(idx) .and. l_arr(idx) == dom_layer) then
+            call inferno_rgb(real(d_arr(idx) - dmin, c_float) / real(max(1, dmax - dmin), c_float), layers(idx)%color)
+         else
+            layers(idx)%color(1) = 0.55_c_float + 0.45_c_float * sin(real(idx, c_float) * 2.39996_c_float)
+            layers(idx)%color(2) = 0.55_c_float + 0.45_c_float * sin(real(idx, c_float) * 2.39996_c_float + 2.09_c_float)
+            layers(idx)%color(3) = 0.55_c_float + 0.45_c_float * sin(real(idx, c_float) * 2.39996_c_float + 4.18_c_float)
+         end if
+         if (layers(idx)%outline_only) layers(idx)%color = [0.80_c_float, 0.80_c_float, 0.80_c_float]
+         layers(idx)%visible     = .true.
+         layers(idx)%cache_valid = .false.
+         call layers(idx)%chunk_cache%init(K_CSI_DEFAULT_CACHE)
+      end do
+    end block
 
     if (.not. c_associated(g_window)) then
        call viewer_glfw_errors()
@@ -2283,7 +2408,7 @@ contains
               int(vstats%boxes_drawn, c_long_long), since_ms(tf0), trim(hover_txt), int(len_trim(hover_txt), c_int))
        end block
        call viewer_ui_render()                      ! screenshot requests, then menus / prompt bar on top
-       call viewer_finish()                         ! include GPU time in the draw figure
+       if (bench) call viewer_finish()              ! only stall GPU pipeline during benchmark timing
        td = since_ms(td0)
 
        call record_frame(since_ms(tf0), tq, td)
@@ -2324,6 +2449,7 @@ contains
     do idx = 1, n_layers
        call layers(idx)%destroy()
     end do
+    call viewer_gfx_free_slots()
     if (.not. reload_req) then
        call viewer_ui_shutdown()
        call glfwDestroyWindow(window)

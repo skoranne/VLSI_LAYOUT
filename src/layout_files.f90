@@ -104,7 +104,7 @@ module LayoutFilesModule
   type :: DensityLevel
      integer :: nx = 0, ny = 0
      integer(int64) :: x0 = 0, y0 = 0, tile = 1
-     integer(int32), pointer, contiguous :: count(:, :) => null()   !< boxes centred in the tile
+     integer(int64), pointer, contiguous :: count(:, :) => null()    !< boxes centred in the tile (64-bit)
      real(c_float),  pointer, contiguous :: coverage(:, :) => null() !< covered area / tile area
   end type DensityLevel
 

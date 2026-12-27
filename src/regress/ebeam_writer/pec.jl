@@ -79,8 +79,10 @@ max |L_edge/th - 1| <= tol.  Doses are clamped to [dmin, dmax] (the gray range).
 Returns (D, history, clamped, runtime).
 """
 function pec_iterative(m::ExposureModel, T::AbstractMatrix{Float64}; ctx = nothing, fog = 0.0, iters = 30,
-                       tol = 2e-3, dmax = 1.6, dmin = 0.2, omega = 1.0, D0 = nothing, mask_eval = nothing)
+                       tol = 2e-3, dmax = 1.6, dmin = 0.2, omega = 1.0, D0 = nothing, mask_eval = nothing,
+                       smooth_voronoi::Bool = false)
     t0 = time()
+    n, k = size(T)
     B = boundary_probes(T)
     owner, _ = nearest_boundary(T, B)
     cv, cc = corners(T)
@@ -92,28 +94,114 @@ function pec_iterative(m::ExposureModel, T::AbstractMatrix{Float64}; ctx = nothi
         checkbounds(Bool, near_corner, i + di, j + dj) && (near_corner[i+di, j+dj] = true)
     end
     C = D0 === nothing ? ones(size(T)) : copy(D0)
+    plan_s = Conv2Plan(m.Ks, n, k)
+    plan_l = size(m.Kl, 1) > 1 ? Conv2Plan(m.Kl, cld(n, m.fc) + 2 * m.margin_c, cld(k, m.fc) + 2 * m.margin_c) : nothing
     hist = Float64[]
     nclamp = 0
+    Fbuf = smooth_voronoi ? ones(n, k) : zeros(0, 0)
+    Ftmp = smooth_voronoi ? ones(n, k) : zeros(0, 0)
     for it in 0:iters
-        E, L = expose(m, C .* T; ctx = ctx, fog = fog)
+        E, L = expose(m, C .* T; ctx = ctx, fog = fog, plan_s = plan_s, plan_l = plan_l)
         v = pixel_edge_values(L, B)
-        r = maximum((abs(v[k] / m.th - 1) for k in eachindex(B)
-                     if !near_corner[B[k][1], B[k][2]] && (mask_eval === nothing || mask_eval[B[k][1], B[k][2]])); init = 0.0)
+        r = maximum((abs(v[k2] / m.th - 1) for k2 in eachindex(B)
+                     if !near_corner[B[k2][1], B[k2][2]] && (mask_eval === nothing || mask_eval[B[k2][1], B[k2][2]])); init = 0.0)
         push!(hist, r)
         stalled = length(hist) >= 3 && abs(hist[end] - hist[end-1]) < 1e-4
         (r <= tol || it == iters || stalled) && break
-        f = (m.th ./ v) .^ omega
+        f = (m.th ./ max.(v, 1e-9)) .^ omega
         nclamp = 0
-        @inbounds for j in axes(T, 2), i in axes(T, 1)
-            o = owner[i, j]
-            o == 0 && continue
-            c = C[i, j] * f[o]
-            c > dmax && (c = dmax; nclamp += 1)
-            c < dmin && (c = dmin; nclamp += 1)
-            C[i, j] = c
+        if smooth_voronoi
+            fill!(Fbuf, 1.0)
+            @inbounds for j in axes(T, 2), i in axes(T, 1)
+                o = owner[i, j]
+                o != 0 && (Fbuf[i, j] = f[o])
+            end
+            # 4 Jacobi diffusion sweeps inside pattern interior (keeps boundary pixels pinned)
+            for _ in 1:4
+                @inbounds for j in 2:k-1, i in 2:n-1
+                    if owner[i, j] != 0 && T[i, j] >= 0.999 && T[i-1, j] > 0 && T[i+1, j] > 0 && T[i, j-1] > 0 && T[i, j+1] > 0
+                        Ftmp[i, j] = 0.25 * (Fbuf[i-1, j] + Fbuf[i+1, j] + Fbuf[i, j-1] + Fbuf[i, j+1])
+                    else
+                        Ftmp[i, j] = Fbuf[i, j]
+                    end
+                end
+                Fbuf, Ftmp = Ftmp, Fbuf
+            end
+            @inbounds for j in axes(T, 2), i in axes(T, 1)
+                owner[i, j] == 0 && continue
+                c = C[i, j] * Fbuf[i, j]
+                c > dmax && (c = dmax; nclamp += 1)
+                c < dmin && (c = dmin; nclamp += 1)
+                C[i, j] = c
+            end
+        else
+            @inbounds for j in axes(T, 2), i in axes(T, 1)
+                o = owner[i, j]
+                o == 0 && continue
+                c = C[i, j] * f[o]
+                c > dmax && (c = dmax; nclamp += 1)
+                c < dmin && (c = dmin; nclamp += 1)
+                C[i, j] = c
+            end
         end
     end
     return (D = C, hist = hist, clamped = nclamp, runtime = time() - t0)
+end
+
+"""
+    pec_quantize_dither(D, T; dac_bits=4, dmax=1.6, passes=4, mode=:multipass_fs)
+
+Quantize a continuous PEC dose map `D .* T` onto a `dac_bits`-bit multibeam blanker (levels 0..2^b-1)
+using either nearest rounding (`:round`), spatial Floyd-Steinberg error diffusion (`:floyd_steinberg`),
+or multi-pass temporal+spatial Sigma-Delta dithering (`:multipass_fs`, distributing quantization error
+across `passes` writing passes so a 4-bit DAC achieves ~6-bit effective edge-dose accuracy).
+"""
+function pec_quantize_dither(D::AbstractMatrix{Float64}, T::AbstractMatrix{Float64};
+                             dac_bits::Int = 4, dmax::Float64 = 1.6, passes::Int = 4,
+                             mode::Symbol = :multipass_fs)
+    n, m = size(D)
+    levels = (1 << dac_bits) - 1
+    Dw = D .* T
+    step_p = dmax / (levels * passes)
+    pass_maps = [zeros(n, m) for _ in 1:passes]
+    if mode === :round
+        step = dmax / levels
+        Q = clamp.(round.(Dw ./ step), 0.0, Float64(levels)) .* step
+        for p in 1:passes; pass_maps[p] .= Q ./ passes; end
+        return (Dw_q = Q, pass_maps = pass_maps, rms_err = sqrt(mean((Q .- Dw) .^ 2)))
+    end
+    # Carry temporal quantization residual across passes + spatial Floyd-Steinberg within each pass
+    rem = copy(Dw)
+    buf = zeros(n, m)
+    for p in 1:passes
+        rem_passes = passes - p + 1
+        buf .= rem ./ rem_passes
+        qmap = pass_maps[p]
+        @inbounds for j in 1:m
+            irange = isodd(j) ? (1:n) : (n:-1:1)
+            dir = isodd(j) ? 1 : -1
+            for i in irange
+                T[i, j] > 0 || continue
+                val = buf[i, j]
+                q = clamp(round(val / step_p), 0.0, Float64(levels)) * step_p
+                qmap[i, j] = q
+                if mode === :floyd_steinberg || mode === :multipass_fs
+                    err = val - q
+                    in_ = i + dir
+                    if 1 <= in_ <= n && T[in_, j] > 0; buf[in_, j] += err * (7.0 / 16.0); end
+                    if j < m
+                        ip = i - dir
+                        if 1 <= ip <= n && T[ip, j+1] > 0; buf[ip, j+1] += err * (3.0 / 16.0); end
+                        if T[i, j+1] > 0; buf[i, j+1] += err * (5.0 / 16.0); end
+                        if 1 <= in_ <= n && T[in_, j+1] > 0; buf[in_, j+1] += err * (1.0 / 16.0); end
+                    end
+                end
+            end
+        end
+        rem .-= qmap
+    end
+    Q = sum(pass_maps)
+    return (Dw_q = Q, pass_maps = pass_maps, rms_err = sqrt(mean((Q .- Dw) .^ 2)))
 end
 
 # ---- (a) rule engine -------------------------------------------------------------------------------
@@ -240,7 +328,7 @@ function width_space(T::AbstractMatrix{Float64}, p)
             for (ri, (a, b)) in enumerate(runs)
                 # sub-pixel width from the coverage of the end pixels
                 w = (b - a + 1 - (2 - cov(a) - cov(b)) + (a > 1 ? cov(a - 1) : 0.0) + (b < N ? cov(b + 1) : 0.0)) * p
-                gl = ri > 1 ? (a - runs[ri-1][2] - 1) * p : (a == 1 ? 1e6 : 1e6)
+                gl = ri > 1 ? (a - runs[ri-1][2] - 1) * p : 1e6
                 gr = ri < length(runs) ? (runs[ri+1][1] - b - 1) * p : 1e6
                 s = min(gl, gr)
                 (a == 1 && b == N) && (w = 1e6)   # run spans the whole window line: open
@@ -296,7 +384,8 @@ L_edge ~ D * (A(w,s) + rho_l * klf + fog) must equal th, so D = th / (A + klf*rh
 the corner / line-end factors.  rho_l is the long-range density seen by the pixel (coarse grid,
 from the pattern and the context, uniform dose).
 """
-function pec_rules(m::ExposureModel, rt::RuleTable, T::AbstractMatrix{Float64}; ctx = nothing, fog = 0.0, dmax = 1.6, dmin = 0.2)
+function pec_rules(m::ExposureModel, rt::RuleTable, T::AbstractMatrix{Float64}; ctx = nothing, fog = 0.0, dmax = 1.6, dmin = 0.2,
+                   fog_additive::Bool = false)
     t0 = time()
     n, k = size(T)
     W, S = width_space(T, m.p)
@@ -310,7 +399,7 @@ function pec_rules(m::ExposureModel, rt::RuleTable, T::AbstractMatrix{Float64}; 
     @inbounds for j in 1:k, i in 1:n
         T[i, j] > 0 || continue
         a = interp_A(rt, W[i, j], S[i, j])
-        d = m.th / max(a + bg[i, j] + fog, 1e-6)
+        d = fog_additive ? max(m.th - fog, 0.0) / max(a + bg[i, j], 1e-6) : m.th / max(a + bg[i, j] + fog, 1e-6)
         d *= (1 + rt.b_cvx * min(Ccv[i, j], 1.0)) * (1 - rt.b_ccv * min(Ccc[i, j], 1.0)) * (1 + rt.b_le * (Cle[i, j] >= 2 ? 1.0 : 0.0))
         D[i, j] = clamp(d, dmin, dmax)
     end

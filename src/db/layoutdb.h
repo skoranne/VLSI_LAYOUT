@@ -170,7 +170,7 @@ int        ldb_mvi_layer(const ldb_mvi_t* m, int i, int64_t* layer, int64_t* dat
 /* level 0 = finest; counts/coverage point into the mapped sidecar (row-major, ax*ay);
    coverage = covered area / tile area (can exceed 1 where shapes overlap) */
 int        ldb_mvi_density(const ldb_mvi_t* m, int i, int level, int* ax, int* ay,
-                           const uint32_t** counts, const float** coverage);
+                           const uint64_t** counts, const float** coverage);
 /* units with boxes of layer i (i < 0: any) meeting the window; returns the count, writes up to cap ids */
 int64_t    ldb_mvi_units_in(const ldb_mvi_t* m, int i, int64_t x1, int64_t y1, int64_t x2, int64_t y2,
                             int64_t* ids, int64_t cap);

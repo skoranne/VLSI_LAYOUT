@@ -106,6 +106,7 @@ extern void glPolygonMode(GLenum face, GLenum mode);
     X(void, glGenVertexArrays, (GLsizei n, GLuint* a)) \
     X(void, glBindVertexArray, (GLuint a)) \
     X(void, glGenBuffers, (GLsizei n, GLuint* b)) \
+    X(void, glDeleteBuffers, (GLsizei n, const GLuint* b)) \
     X(void, glBindBuffer, (GLenum t, GLuint b)) \
     X(void, glBufferData, (GLenum t, GLsizeiptr n, const void* d, GLenum u)) \
     X(void, glEnableVertexAttribArray, (GLuint i)) \
@@ -137,6 +138,7 @@ VIEWER_GL_FUNCS(DECLARE_PTR)
 #define glGenVertexArrays p_glGenVertexArrays
 #define glBindVertexArray p_glBindVertexArray
 #define glGenBuffers p_glGenBuffers
+#define glDeleteBuffers p_glDeleteBuffers
 #define glBindBuffer p_glBindBuffer
 #define glBufferData p_glBufferData
 #define glEnableVertexAttribArray p_glEnableVertexAttribArray
@@ -419,7 +421,7 @@ void viewer_gfx_clear(float r, float g, float b, float a) {
 
 /* =================== core back end (OpenGL 3.3) =================== */
 static GLuint box_prog = 0, gen_prog = 0;
-static GLint  box_uOrigin, box_uScale, box_uOffset, box_uMode, box_uColor;
+static GLint  box_uOriginHi, box_uOriginLo, box_uOriginRem, box_uScale, box_uOffset, box_uMode, box_uColor;
 static GLint  gen_uScale, gen_uOffset, gen_uColor, gen_uTex, gen_uSampler;
 static GLuint box_vao = 0, stream_vbo = 0, gen_vao = 0, gen_vbo = 0;
 static GLuint font_tex = 0, img_tex = 0;
@@ -468,13 +470,15 @@ static const char* BOX_VS =
     "#version 330 core\n"
     "layout(location=0) in ivec2 aP1;\n"
     "layout(location=1) in ivec2 aP2;\n"
-    "uniform ivec2 uOrigin; uniform vec2 uScale; uniform vec2 uOffset; uniform int uMode;\n"
+    "uniform ivec2 uOriginHi; uniform ivec2 uOriginLo; uniform vec2 uOriginRem;\n"
+    "uniform vec2 uScale; uniform vec2 uOffset; uniform int uMode;\n"
     "void main() {\n"
     "  int v = gl_VertexID; bool hx, hy;\n"
     "  if (uMode == 0) { hx = (v & 1) != 0; hy = (v & 2) != 0; }\n"
     "  else            { hx = (v == 1 || v == 2); hy = (v >= 2); }\n"
-    "  ivec2 p = ivec2(hx ? aP2.x : aP1.x, hy ? aP2.y : aP1.y) - uOrigin;\n"
-    "  gl_Position = vec4(vec2(p) * uScale + uOffset, 0.0, 1.0);\n"
+    "  ivec2 q = ivec2(hx ? aP2.x : aP1.x, hy ? aP2.y : aP1.y);\n"
+    "  vec2 p = vec2((q >> 16) - uOriginHi) * 65536.0 + vec2((q & 0xFFFF) - uOriginLo) - uOriginRem;\n"
+    "  gl_Position = vec4(p * uScale + uOffset, 0.0, 1.0);\n"
     "}\n";
 static const char* COLOR_FS =
     "#version 330 core\n"
@@ -501,11 +505,13 @@ static const char* GEN_FS =
 static void core_init(void) {
     if (box_prog) return;
     box_prog = link_prog(BOX_VS, COLOR_FS);
-    box_uOrigin = glGetUniformLocation(box_prog, "uOrigin");
-    box_uScale  = glGetUniformLocation(box_prog, "uScale");
-    box_uOffset = glGetUniformLocation(box_prog, "uOffset");
-    box_uMode   = glGetUniformLocation(box_prog, "uMode");
-    box_uColor  = glGetUniformLocation(box_prog, "uColor");
+    box_uOriginHi  = glGetUniformLocation(box_prog, "uOriginHi");
+    box_uOriginLo  = glGetUniformLocation(box_prog, "uOriginLo");
+    box_uOriginRem = glGetUniformLocation(box_prog, "uOriginRem");
+    box_uScale     = glGetUniformLocation(box_prog, "uScale");
+    box_uOffset    = glGetUniformLocation(box_prog, "uOffset");
+    box_uMode      = glGetUniformLocation(box_prog, "uMode");
+    box_uColor     = glGetUniformLocation(box_prog, "uColor");
     gen_prog = link_prog(GEN_VS, GEN_FS);
     gen_uScale   = glGetUniformLocation(gen_prog, "uScale");
     gen_uOffset  = glGetUniformLocation(gen_prog, "uOffset");
@@ -580,7 +586,12 @@ static void core_draw_boxes(int slot, int gen, const int* verts, int nbox, int o
         }
     }
     glUseProgram(box_prog);
-    glUniform2i(box_uOrigin, (GLint)org_x, (GLint)org_y);
+    long long ox_c = org_x < -2147483647LL ? -2147483647LL : (org_x > 2147483647LL ? 2147483647LL : org_x);
+    long long oy_c = org_y < -2147483647LL ? -2147483647LL : (org_y > 2147483647LL ? 2147483647LL : org_y);
+    int oxi = (int)ox_c, oyi = (int)oy_c;
+    glUniform2i(box_uOriginHi, oxi >> 16, oyi >> 16);
+    glUniform2i(box_uOriginLo, oxi & 0xFFFF, oyi & 0xFFFF);
+    glUniform2f(box_uOriginRem, (float)(org_x - ox_c), (float)(org_y - oy_c));
     glUniform2f(box_uScale, gen_scale[0], gen_scale[1]);
     glUniform2f(box_uOffset, gen_offset[0], gen_offset[1]);
     glUniform1i(box_uMode, outline ? 1 : 0);
@@ -770,6 +781,16 @@ void viewer_gfx_init(void) {
     glEnable(GL_BLEND);
     glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
     if (use_core) core_init();
+}
+void viewer_gfx_free_slots(void) {
+    if (use_core && slots) {
+        for (int i = 0; i < nslots; ++i) {
+            if (slots[i].buf) glDeleteBuffers(1, &slots[i].buf);
+        }
+    }
+    free(slots);
+    slots = NULL;
+    nslots = 0;
 }
 int viewer_gfx_is_core(void) { return use_core; }
 void viewer_gfx_set_ortho(double l, double r, double b, double t) {

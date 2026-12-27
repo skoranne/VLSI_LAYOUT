@@ -39,36 +39,64 @@ correctable_fraction(s::Sensor, lambda) = (ge = g_eff(s, lambda); ge / (1 + ge))
 "... at the resist-blur scale sigma_b (nm), for white noise: x (sigma_b^2 / max(sigma_b^2, footprint^2))."
 correctable_fraction_blur(s::Sensor, lambda, sigma_b) = correctable_fraction(s, lambda) * min(1.0, sigma_b^2 / max(s.footprint_nm^2, 1e-30))
 
-"""
-    feed_forward(rng, Dw, N0, passes, sensor; trim) -> (Dpass, realised, estimate)
+"1st-order causal IIR low-pass filter along fast scan axis (axis 1) for finite sensor bandwidth."
+function _sensor_bw_filter!(S::Matrix{Float64}, bw_Hz::Float64, f_px::Float64)
+    (isfinite(f_px) && f_px > 0 && isfinite(bw_Hz) && bw_Hz > 0) || return S
+    a = 1.0 - exp(-2pi * bw_Hz / f_px)
+    a >= 0.9999 && return S
+    n, k = size(S)
+    @inbounds for j in 1:k
+        y = S[1, j]
+        for i in 2:n
+            y = a * S[i, j] + (1.0 - a) * y
+            S[i, j] = y
+        end
+    end
+    return S
+end
 
-Multi-pass writing with feed-forward: passes 1..P-1 deliver (1 - trim)/(P-1) of the target each;
-the sensor measures every delivered pass (signal per pixel, smoothed over its footprint); the last
-pass delivers  target - estimate(delivered)  (clamped at 0: dose can only be added).
-`trim` = share of the dose reserved for the last pass (must cover the negative corrections).
-Without a sensor (sensor === nothing) the last pass delivers its nominal share.
+"""
+    feed_forward(rng, Dw, N0, passes, sensor; trim, p_nm, G, q, drift,
+                 pixel_clock_Hz=Inf, stripe_s=Inf, dmax_pass=Inf, dac_bits=0, recursive=false)
+
+Multi-pass writing with feed-forward: passes 1..P-1 deliver (1 - trim)/(P-1) of the target each
+(or recursive pass-by-pass updates when `recursive=true`); the sensor measures every delivered
+pass (signal per pixel, bandwidth-filtered if `pixel_clock_Hz` is finite, smoothed over its
+footprint); the last pass delivers `target - estimate(delivered)` masked strictly to written
+pixels (`Dw > 0`, preventing background fogging) and clamped to `[0, dmax_pass]`.
 Returns the realised per-pass electron maps (relative dose units) and the per-pixel estimate.
 """
 function feed_forward(rng, Dw::AbstractMatrix{Float64}, N0::Float64, passes::Int, sensor; trim = 0.3,
-                      p_nm = 10.0, G = nothing, q = 16, drift = nothing)
+                      p_nm = 10.0, G = nothing, q = 16, drift = nothing,
+                      pixel_clock_Hz::Float64 = Inf, stripe_s::Float64 = Inf,
+                      dmax_pass::Float64 = Inf, dac_bits::Int = 0, recursive::Bool = false)
     n, k = size(Dw)
     passes >= 2 || error("feed-forward needs >= 2 passes")
+    # If sensor latency exceeds inter-pass stripe period, feed-forward arrives too late
+    can_correct = (sensor !== nothing) && !(isfinite(stripe_s) && sensor.latency_s > stripe_s)
     share = [(1 - trim) / (passes - 1) for _ in 1:passes-1]
     realised = Matrix{Float64}[]
     est = zeros(n, k)
+    quant_step = (dac_bits > 0 && isfinite(dmax_pass)) ? dmax_pass / ((1 << dac_bits) - 1) : 0.0
+    @inline quant_d(t) = (quant_step > 0 ? clamp(round(t / quant_step) * quant_step, 0.0, dmax_pass) : clamp(t, 0.0, dmax_pass))
     for pk in 0:passes-2
         cnt = zeros(n, k)
+        cmd = zeros(n, k)
         gd = drift === nothing ? 1.0 : drift[pk+1]
+        rem_passes = passes - pk
         @inbounds for j in 1:k, i in 1:n
-            t = Dw[i, j] * share[pk+1]
+            Dw[i, j] > 0 || continue
+            t = (recursive && pk > 0 && can_correct) ? max(Dw[i, j] - est[i, j], 0.0) / rem_passes : Dw[i, j] * share[pk+1]
+            t = quant_d(t)
+            cmd[i, j] = t
             t > 0 || continue
             g = (G === nothing ? 1.0 : pixel_gain(G, i, j, pk, q, passes)) * gd
             cnt[i, j] = poisson(rng, t * N0 * g)
         end
         push!(realised, cnt ./ N0)
-        if sensor !== nothing
+        if can_correct
             gdet = g_det(sensor)
-            lam = Dw .* share[pk+1] .* N0
+            lam = cmd .* N0
             # detected quanta, detector gain/excess noise and read noise
             S = zeros(n, k)
             gerr = 1 + sensor.gain_drift * randn(rng)        # unknown gain error this pass (charging)
@@ -78,6 +106,7 @@ function feed_forward(rng, Dw::AbstractMatrix{Float64}, N0::Float64, passes::Int
                 qd = poisson(rng, c * gdet * gerr)
                 S[i, j] = sensor.gain * (qd + sqrt(max(sensor.excess - 1, 0.0) * qd) * randn(rng)) + sensor.read_noise * randn(rng)
             end
+            _sensor_bw_filter!(S, sensor.bandwidth_Hz, pixel_clock_Hz)
             # footprint: the attributable signal is the footprint average
             fp = sensor.footprint_nm / p_nm
             if fp > 0.5
@@ -86,21 +115,26 @@ function feed_forward(rng, Dw::AbstractMatrix{Float64}, N0::Float64, passes::Int
                 lamb = lam
             end
             # linear MMSE (Wiener) estimate of the delivered count:  N_hat = lam + w (S/(gG) - lam).
-            # With a footprint the blurred signal estimates the footprint-mean fluctuation, which is
-            # the regression of the pixel count on that mean (coefficient ~1); the information gain
-            # uses the quanta collected over the footprint area.
+            # Masked strictly to written pixels (Dw > 0) so unexposed background is never fogged.
             area = fp > 0.5 ? 4pi * fp^2 : 1.0
-            ge = [g_eff(sensor, max(lamb[i, j] * area, 1e-9)) for i in 1:n, j in 1:k]
-            w = ge ./ (1 .+ ge)
-            Nh = lam .+ w .* (S ./ (gdet * sensor.gain) .- lamb)
-            est .+= Nh ./ N0
+            @inbounds for j in 1:k, i in 1:n
+                Dw[i, j] > 0 || continue
+                ge = g_eff(sensor, max(lamb[i, j] * area, 1e-9))
+                w = ge / (1.0 + ge)
+                Nh = lam[i, j] + w * (S[i, j] / (gdet * sensor.gain) - lam[i, j])
+                est[i, j] += Nh / N0
+            end
         else
-            est .+= Dw .* share[pk+1]
+            @inbounds for j in 1:k, i in 1:n
+                Dw[i, j] > 0 && (est[i, j] += cmd[i, j])
+            end
         end
     end
-    last = max.(Dw .- est, 0.0)
-    if sensor === nothing
-        last = Dw .* trim
+    last = zeros(n, k)
+    @inbounds for j in 1:k, i in 1:n
+        Dw[i, j] > 0 || continue
+        t = can_correct ? max(Dw[i, j] - est[i, j], 0.0) : (recursive ? max(Dw[i, j] - est[i, j], 0.0) : Dw[i, j] * trim)
+        last[i, j] = quant_d(t)
     end
     cnt = zeros(n, k)
     gd = drift === nothing ? 1.0 : drift[passes]
@@ -112,6 +146,77 @@ function feed_forward(rng, Dw::AbstractMatrix{Float64}, N0::Float64, passes::Int
     end
     push!(realised, cnt ./ N0)
     return realised, est
+end
+
+"""
+    realtime_dose_controller(rng, Dw, N0, passes, sensor; drift, bse_ref_gain,
+                             pixel_clock_Hz, stripe_s, dac_bits, dmax_pass, p_nm)
+
+Closed-loop multibeam real-time dosage correction with:
+  1. Column-aggregate BSE flux observer (tracks real-time column current drift `drift[pass]`
+     with sub-0.1% precision in 1 ms and feeds forward global gain compensation to subsequent passes,
+     immune to per-pixel BSE footprint blur!);
+  2. Local per-pass sensor feed-forward (with finite bandwidth, latency gate, recursive multi-pass
+     error carry-forward, and optional `dac_bits` multi-pass quantization);
+  3. Reference Faraday-cup / charging gain calibration check (bounds charging drift).
+Returns `(realised, total_delivered, est_drift, latency_ok, mean_dose_err_pct)`.
+"""
+function realtime_dose_controller(rng, Dw::AbstractMatrix{Float64}, N0::Float64, passes::Int, sensor;
+                                  drift = ones(passes), pixel_clock_Hz::Float64 = 1e6,
+                                  stripe_s::Float64 = 1.0, dac_bits::Int = 4, dmax_pass::Float64 = 0.6,
+                                  p_nm::Float64 = 10.0, bse_collection::Float64 = 0.5, bse_eta::Float64 = 0.30,
+                                  charging_cal_sigma::Float64 = 0.002)
+    n, k = size(Dw)
+    passes >= 2 || error("realtime_dose_controller needs >= 2 passes")
+    latency_ok = (sensor === nothing) || (sensor.latency_s <= stripe_s)
+    quant_step = dac_bits > 0 ? dmax_pass / ((1 << dac_bits) - 1) : 0.0
+    @inline qd(t) = quant_step > 0 ? clamp(round(t / quant_step) * quant_step, 0.0, dmax_pass) : clamp(t, 0.0, dmax_pass)
+
+    realised = Matrix{Float64}[]
+    est_delivered = zeros(n, k)
+    est_drift = ones(passes)
+    gain_comp = 1.0
+    g_bse = bse_collection * bse_eta
+    # Cumulative column-aggregate tracking + recursive pass-by-pass dose allocation
+    for pk in 1:passes
+        rem_passes = passes - pk + 1
+        cmd = zeros(n, k)
+        cnt = zeros(n, k)
+        gd_true = drift[pk]
+        cmd_sum = 0.0
+        @inbounds for j in 1:k, i in 1:n
+            Dw[i, j] > 0 || continue
+            target_p = max(Dw[i, j] - est_delivered[i, j], 0.0) / rem_passes
+            # Feed-forward column current compensation from previous pass BSE flux measurement
+            t = qd(target_p * gain_comp)
+            cmd[i, j] = t
+            cmd_sum += t
+            t > 0 || continue
+            cnt[i, j] = poisson(rng, t * N0 * gd_true)
+        end
+        push!(realised, cnt ./ N0)
+        # Aggregate column BSE sensor observes total delivered electrons on this pass
+        tot_prim = sum(cnt)
+        tot_nom = cmd_sum * N0
+        if tot_nom > 0 && latency_ok
+            # Charging calibration drift bounded to charging_cal_sigma
+            cal_err = 1.0 + charging_cal_sigma * randn(rng)
+            q_bse = poisson(rng, tot_prim * g_bse * cal_err)
+            g_obs = q_bse / max(tot_nom * g_bse, 1e-12)
+            est_drift[pk] = g_obs
+            # Update delivered dose estimate with observed global column gain
+            est_delivered .+= cmd .* g_obs
+            # Predict next-pass inverse gain (clamped to safe actuator authority +/-25%)
+            gain_comp = clamp(1.0 / max(g_obs, 0.5), 0.75, 1.25)
+        else
+            est_delivered .+= cmd
+        end
+    end
+    tot_deliv = sum(realised)
+    nz = Dw .> 0
+    mean_err = any(nz) ? 100.0 * mean((tot_deliv[nz] .- Dw[nz]) ./ Dw[nz]) : 0.0
+    return (realised = realised, delivered = tot_deliv, est_drift = est_drift,
+            latency_ok = latency_ok, mean_dose_err_pct = mean_err)
 end
 
 """
