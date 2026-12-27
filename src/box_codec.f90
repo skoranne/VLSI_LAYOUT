@@ -531,7 +531,7 @@ contains
     integer(int64), intent(in) :: val
     integer(int64) :: res
     ! If val is negative, maps to (-val * 2) - 1; non-negative maps to val * 2
-    res = ieor(shiftl(val, 1), shifta(val, 63))
+    res = ieor(shiftl(val, 1), merge(-1_int64, 0_int64, val < 0_int64))
   end function zigzag_encode64
 
   pure function zigzag_decode64(val) result(res)
