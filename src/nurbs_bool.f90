@@ -148,7 +148,6 @@ contains
     ! Growable flat (span_id, t) split list -> CSR per span (unbounded splits per span)
     integer(int64), allocatable :: sp_sid(:), sp_cnt(:), sp_off(:), sp_cur(:)
     real(real64),   allocatable :: sp_t(:), csr_t(:), tlist(:)
-    real(real64) :: tmp
     type(BezSpan) :: sub
     logical :: used_gpu_ov
 

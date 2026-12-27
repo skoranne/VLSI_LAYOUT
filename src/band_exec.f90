@@ -211,6 +211,7 @@ contains
     integer :: ip
     type(CompactLayer), pointer :: cp
     type(Box), allocatable :: tmp(:)
+    type(Box) :: b
     logical :: healed
     call ClearLayer(T)
     if (L%is_compact) then
@@ -235,7 +236,7 @@ contains
           end do
        end do
        allocate(tmp(max(1_int64, nsel * K_CL_BLOCK)), cnt(max(1_int64, nsel)), base(max(1_int64, nsel)))
-       !$omp parallel do private(k, i, nout, nkeep) schedule(dynamic, 64)
+       !$omp parallel do private(k, i, nout, nkeep, b) schedule(dynamic, 64)
        do k = 1, nsel
           if (selp(k) == 1) then
              call CompactDecodeBlocks(L%compact, sel(k), sel(k), tmp((k - 1) * K_CL_BLOCK + 1:k * K_CL_BLOCK), nout)
@@ -244,11 +245,10 @@ contains
           end if
           nkeep = 0
           do i = 1, nout
-             associate (b => tmp((k - 1) * K_CL_BLOCK + i))
-               if (int(b%y2, int64) < wlo .or. int(b%y1, int64) > whi) cycle
-               nkeep = nkeep + 1
-               tmp((k - 1) * K_CL_BLOCK + nkeep) = b
-             end associate
+             b = tmp((k - 1) * K_CL_BLOCK + i)
+             if (int(b%y2, int64) < wlo .or. int(b%y1, int64) > whi) cycle
+             nkeep = nkeep + 1
+             tmp((k - 1) * K_CL_BLOCK + nkeep) = b
           end do
           cnt(k) = nkeep
        end do
@@ -465,24 +465,24 @@ contains
     integer(int64) :: i, j, k, nk, i0, i1, m
     integer(int64), parameter :: K_PIECE = 65536
     integer(int64), allocatable :: kept(:)
+    type(Box) :: b
     ! each piece is clipped and closed up on its own, in parallel; then the pieces move together,
     ! in order. Mostly nothing is dropped, and nothing moves.
     nk = (tC%n_used + K_PIECE - 1) / K_PIECE
     allocate(kept(nk))
-    !$omp parallel do private(i, j, i0, i1) schedule(static)
+    !$omp parallel do private(i, j, i0, i1, b) schedule(static)
     do k = 1, nk
        i0 = (k - 1) * K_PIECE + 1; i1 = min(tC%n_used, k * K_PIECE)
        j = i0 - 1
        do i = i0, i1
-          associate (b => tC%layer_boxes(i))
-            if (clip) then
-               if (int(b%y1, int64) < lo) b%y1 = int(lo, K_COORDINATE_KIND)
-               if (int(b%y2, int64) > hi) b%y2 = int(hi, K_COORDINATE_KIND)
-            end if
-            if (b%y2 <= b%y1 .or. b%x2 <= b%x1) cycle
-            j = j + 1
-            if (j /= i) tC%layer_boxes(j) = b
-          end associate
+          b = tC%layer_boxes(i)
+          if (clip) then
+             if (int(b%y1, int64) < lo) b%y1 = int(lo, K_COORDINATE_KIND)
+             if (int(b%y2, int64) > hi) b%y2 = int(hi, K_COORDINATE_KIND)
+          end if
+          if (b%y2 <= b%y1 .or. b%x2 <= b%x1) cycle
+          j = j + 1
+          tC%layer_boxes(j) = b
        end do
        kept(k) = j - i0 + 1
     end do
@@ -648,6 +648,7 @@ contains
     integer :: ip
     type(CompactLayer), pointer :: cp
     type(Box), allocatable :: tmp(:)
+    type(Box) :: b
     logical :: healed
     call ClearLayer(T)
     ymin = huge(0_int64); ymax = -huge(0_int64)
@@ -672,7 +673,7 @@ contains
           end do
        end do
        allocate(tmp(max(1_int64, nsel * K_CL_BLOCK)), cnt(max(1_int64, nsel)), base(max(1_int64, nsel)))
-       !$omp parallel do private(k, i, nout, nkeep, y1) reduction(min:ymin) reduction(max:ymax) &
+       !$omp parallel do private(k, i, nout, nkeep, y1, b) reduction(min:ymin) reduction(max:ymax) &
        !$omp   schedule(dynamic, 64)
        do k = 1, nsel
           if (selp(k) == 1) then
@@ -682,13 +683,12 @@ contains
           end if
           nkeep = 0
           do i = 1, nout
-             associate (b => tmp((k - 1) * K_CL_BLOCK + i))
-               y1 = int(b%y1, int64)
-               if (y1 < lo .or. y1 >= hi) cycle
-               ymin = min(ymin, y1); ymax = max(ymax, int(b%y2, int64))
-               nkeep = nkeep + 1
-               tmp((k - 1) * K_CL_BLOCK + nkeep) = b
-             end associate
+             b = tmp((k - 1) * K_CL_BLOCK + i)
+             y1 = int(b%y1, int64)
+             if (y1 < lo .or. y1 >= hi) cycle
+             ymin = min(ymin, y1); ymax = max(ymax, int(b%y2, int64))
+             nkeep = nkeep + 1
+             tmp((k - 1) * K_CL_BLOCK + nkeep) = b
           end do
           cnt(k) = nkeep
        end do

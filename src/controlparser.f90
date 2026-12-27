@@ -815,6 +815,7 @@ contains
     integer :: evlen, evstat
     integer(kind=int64) :: i, h, hsum, hxor, area, n
     integer(kind=int64), parameter :: M32 = int(z'FFFFFFFF', int64)
+    type(Box) :: b
     if( .not. initialized ) then
        call get_environment_variable( 'MAGPARSER_LAYER_DIGEST', ev, evlen, evstat )
        enabled = ( evstat == 0 .and. evlen > 0 .and. ev(1:1) /= '0' )
@@ -833,17 +834,16 @@ contains
        !> digest describes the geometry whatever its representation (it used to print n=0)
        call compact_digest( lyr, n, area, hsum, hxor )
     else if( n > 0 .and. allocated( lyr%layer_boxes ) ) then
-       !$omp parallel do private(h) reduction(+:area,hsum) reduction(ieor:hxor) schedule(static) if( n > 65536_int64 )
+       !$omp parallel do private(h, b) reduction(+:area,hsum) reduction(ieor:hxor) schedule(static) if( n > 65536_int64 )
        do i = 1, n
-          associate( b => lyr%layer_boxes(i) )
-            area = area + (int(b%x2,int64) - int(b%x1,int64)) * (int(b%y2,int64) - int(b%y1,int64))
-            h = iand( int(b%x1, int64) * 73856093_int64, M32 )
-            h = iand( ieor( h, int(b%y1, int64) * 19349663_int64 ) * 83492791_int64, M32 )
-            h = iand( ieor( h, int(b%x2, int64) * 2654435761_int64 ) * 40503_int64, M32 )
-            h = iand( ieor( h, int(b%y2, int64) * 2246822519_int64 ), M32 )
-            h = iand( ieor( h, ishft( h, -15 ) ) * 668265263_int64, M32 )
-            h = ieor( h, ishft( h, -13 ) )
-          end associate
+          b = lyr%layer_boxes(i)
+          area = area + (int(b%x2,int64) - int(b%x1,int64)) * (int(b%y2,int64) - int(b%y1,int64))
+          h = iand( int(b%x1, int64) * 73856093_int64, M32 )
+          h = iand( ieor( h, int(b%y1, int64) * 19349663_int64 ) * 83492791_int64, M32 )
+          h = iand( ieor( h, int(b%x2, int64) * 2654435761_int64 ) * 40503_int64, M32 )
+          h = iand( ieor( h, int(b%y2, int64) * 2246822519_int64 ), M32 )
+          h = iand( ieor( h, ishft( h, -15 ) ) * 668265263_int64, M32 )
+          h = ieor( h, ishft( h, -13 ) )
           hsum = iand( hsum + h, int(z'FFFFFFFFFFFF', int64) )
           hxor = ieor( hxor, h )
        end do
@@ -862,7 +862,7 @@ contains
     integer :: ip, np
     integer(kind=int64) :: k, i, nout, h, bs, ba, bx
     type(CompactLayer), pointer :: cp
-    type(Box) :: buf(K_CL_BLOCK)
+    type(Box) :: buf(K_CL_BLOCK), b
     n = 0; area = 0; hsum = 0; hxor = 0
     np = 1
     if( allocated( lyr%cextra ) ) np = 1 + size( lyr%cextra )
@@ -874,20 +874,19 @@ contains
        end if
        n = n + cp%n
        bs = 0; ba = 0; bx = 0
-       !$omp parallel do private(k, i, nout, h, buf) reduction(+:ba) reduction(+:bs) reduction(ieor:bx) &
+       !$omp parallel do private(k, i, nout, h, buf, b) reduction(+:ba) reduction(+:bs) reduction(ieor:bx) &
        !$omp   schedule(dynamic, 256)
        do k = 1, cp%nblk
           call CompactDecodeBlocks( cp, k, k, buf, nout )
           do i = 1, nout
-             associate( b => buf(i) )
-               ba = ba + (int(b%x2,int64) - int(b%x1,int64)) * (int(b%y2,int64) - int(b%y1,int64))
-               h = iand( int(b%x1, int64) * 73856093_int64, M32 )
-               h = iand( ieor( h, int(b%y1, int64) * 19349663_int64 ) * 83492791_int64, M32 )
-               h = iand( ieor( h, int(b%x2, int64) * 2654435761_int64 ) * 40503_int64, M32 )
-               h = iand( ieor( h, int(b%y2, int64) * 2246822519_int64 ), M32 )
-               h = iand( ieor( h, ishft( h, -15 ) ) * 668265263_int64, M32 )
-               h = ieor( h, ishft( h, -13 ) )
-             end associate
+             b = buf(i)
+             ba = ba + (int(b%x2,int64) - int(b%x1,int64)) * (int(b%y2,int64) - int(b%y1,int64))
+             h = iand( int(b%x1, int64) * 73856093_int64, M32 )
+             h = iand( ieor( h, int(b%y1, int64) * 19349663_int64 ) * 83492791_int64, M32 )
+             h = iand( ieor( h, int(b%x2, int64) * 2654435761_int64 ) * 40503_int64, M32 )
+             h = iand( ieor( h, int(b%y2, int64) * 2246822519_int64 ), M32 )
+             h = iand( ieor( h, ishft( h, -15 ) ) * 668265263_int64, M32 )
+             h = ieor( h, ishft( h, -13 ) )
              bs = bs + h            !> < 2**32 per box: no int64 overflow below 2**31 boxes
              bx = ieor( bx, h )
           end do

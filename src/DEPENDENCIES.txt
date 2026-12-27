@@ -154,3 +154,4 @@ compact_trap.o: trapezoid.o compact_layer.o
 test_compact_trap.o: compact_trap.o trapezoid.o trap_compact.o trap_merge.o
 
 pic_ctr.o: design.o trapezoid.o trap_merge.o region_capi.o anyangle_ops.o
+test_review_fixes.o: commonmodule.o wide_int.o trapezoid.o trap_merge.o trap_pred.o trap_morph.o geometry.o datastructures.o contour.o polygon_fracture.o design.o compact_layer.o compact_trap.o box_codec.o nurbs_curve.o nurbs_bool.o hobby_curves.o ps_curves.o hier_topo_de9im.o

@@ -311,7 +311,7 @@ contains
     integer(int64) :: cmin(6), cmax(6), cv(6)
     integer(int32) :: cwid(6)
     integer :: md, jc
-    integer(int64), allocatable :: key(:), skey(:), shp(:), mk(:)
+    integer(int64), allocatable :: skey(:), shp(:), mk(:)
     integer(int32), allocatable :: idx(:), slope_of(:), sid(:), ord(:), rep(:), first(:)
     integer(int64) :: i, j, p, r, q, ns, nsh, xmax, ymax, nb, b, i0, m, kmax, smin, smax, pos
     integer(int64) :: x1, y1, x2, y2, bx1, by1, bx2, by2, nwords, xmin, ymin

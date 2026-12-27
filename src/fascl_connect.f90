@@ -348,40 +348,36 @@ contains
        do while( sp > 0 )
           curr = stack(sp)
           sp = sp - 1
-          associate( nd => R%tree%tree_nodes(curr) )
-            if( nd%IsLeaf ) then
-               c_end = min( nd%ChildStart + int( nd%NumChildren, int64 ) - 1_int64, numR )
-               do k = nd%ChildStart, c_end
-                  b = R%layer_boxes(k)
-                  !> positive-area overlap only
-                  if( max( a%x1, b%x1 ) >= min( a%x2, b%x2 ) ) cycle
-                  if( max( a%y1, b%y1 ) >= min( a%y2, b%y2 ) ) cycle
-                  orr = offr + R%props%box_ord(k)
-                  if( np > 0 ) then
-                     if( pc(np) == oc .and. pr(np) == orr ) cycle
-                  end if
-                  if( np == size(pc, kind=int64) ) then
-                     allocate( tmp(2*np) ); tmp(1:np) = pc(1:np); call move_alloc( tmp, pc )
-                     allocate( tmp(2*np) ); tmp(1:np) = pr(1:np); call move_alloc( tmp, pr )
-                  end if
-                  np = np + 1
-                  pc(np) = oc
-                  pr(np) = orr
-               end do
-            else
-               c_end = nd%ChildStart + int( nd%NumChildren, int64 ) - 1_int64
-               do child = nd%ChildStart, c_end
-                  associate( cn => R%tree%tree_nodes(child) )
-                    if( a%x1 <= cn%mbr%x2 .and. a%x2 >= cn%mbr%x1 .and. &
-                        a%y1 <= cn%mbr%y2 .and. a%y2 >= cn%mbr%y1 ) then
-                       if( sp >= K_STACK ) error stop 'CONNECT: R-tree DFS stack overflow'
-                       sp = sp + 1
-                       stack(sp) = child
-                    end if
-                  end associate
-               end do
-            end if
-          end associate
+          if( R%tree%tree_nodes(curr)%IsLeaf ) then
+             c_end = min( R%tree%tree_nodes(curr)%ChildStart + int( R%tree%tree_nodes(curr)%NumChildren, int64 ) - 1_int64, numR )
+             do k = R%tree%tree_nodes(curr)%ChildStart, c_end
+                b = R%layer_boxes(k)
+                !> positive-area overlap only
+                if( max( a%x1, b%x1 ) >= min( a%x2, b%x2 ) ) cycle
+                if( max( a%y1, b%y1 ) >= min( a%y2, b%y2 ) ) cycle
+                orr = offr + R%props%box_ord(k)
+                if( np > 0 ) then
+                   if( pc(np) == oc .and. pr(np) == orr ) cycle
+                end if
+                if( np == size(pc, kind=int64) ) then
+                   allocate( tmp(2*np) ); tmp(1:np) = pc(1:np); call move_alloc( tmp, pc )
+                   allocate( tmp(2*np) ); tmp(1:np) = pr(1:np); call move_alloc( tmp, pr )
+                end if
+                np = np + 1
+                pc(np) = oc
+                pr(np) = orr
+             end do
+          else
+             c_end = R%tree%tree_nodes(curr)%ChildStart + int( R%tree%tree_nodes(curr)%NumChildren, int64 ) - 1_int64
+             do child = R%tree%tree_nodes(curr)%ChildStart, c_end
+                if( a%x1 <= R%tree%tree_nodes(child)%mbr%x2 .and. a%x2 >= R%tree%tree_nodes(child)%mbr%x1 .and. &
+                    a%y1 <= R%tree%tree_nodes(child)%mbr%y2 .and. a%y2 >= R%tree%tree_nodes(child)%mbr%y1 ) then
+                   if( sp >= K_STACK ) error stop 'CONNECT: R-tree DFS stack overflow'
+                   sp = sp + 1
+                   stack(sp) = child
+                end if
+             end do
+          end if
        end do
     end do
     !$omp end do
@@ -431,7 +427,7 @@ contains
     integer(int64), intent(in) :: offc, offr
     integer(int64), intent(inout) :: par(:)
     integer(int64), intent(inout) :: ncontacts
-    integer(int64) :: gx0, gy0, gx1, gy1, cs, nx, ny, ncell, i, j, k, cx, cy, cxa, cxb, cya, cyb
+    integer(int64) :: gx0, gy0, gx1, gy1, cs, nx, ny, ncell, i, j, k, q, cx, cy, cxa, cxb, cya, cyb
     integer(int64) :: oc, orr, np, sw, sh
     integer(int64), allocatable :: cstart(:), cfill(:), citem(:), pc(:), pr(:), tmp(:)
     if( C%n == 0 .or. R%n == 0 ) return
@@ -475,7 +471,7 @@ contains
           end do
        end do
     end do
-    !$omp parallel private(pc, pr, tmp, np, i, j, k, cx, cy, cxa, cxb, cya, cyb, oc, orr)
+    !$omp parallel private(pc, pr, tmp, np, i, j, k, q, cx, cy, cxa, cxb, cya, cyb, oc, orr)
     allocate( pc(256), pr(256) )
     np = 0
     !$omp do schedule(dynamic, 1024)
@@ -488,15 +484,14 @@ contains
           do cx = cxa, cxb
              k = cy * nx + cx + 1
              do j = cstart(k), cstart(k + 1) - 1
-                associate( q => citem(j) )
-                  if( max( C%x1(i), R%x1(q) ) >= min( C%x2(i), R%x2(q) ) ) cycle
-                  if( max( C%y1(i), R%y1(q) ) >= min( C%y2(i), R%y2(q) ) ) cycle
-                  !> test the pair once: in the cell holding the low corner of the bbox intersection
-                  if( ( max( C%x1(i), R%x1(q) ) - gx0 ) / cs /= cx ) cycle
-                  if( ( max( C%y1(i), R%y1(q) ) - gy0 ) / cs /= cy ) cycle
-                  if( .not. trap_overlap_positive( C%t(i), R%t(q) ) ) cycle
-                  orr = offr + R%ord(q)
-                end associate
+                q = citem(j)
+                if( max( C%x1(i), R%x1(q) ) >= min( C%x2(i), R%x2(q) ) ) cycle
+                if( max( C%y1(i), R%y1(q) ) >= min( C%y2(i), R%y2(q) ) ) cycle
+                !> test the pair once: in the cell holding the low corner of the bbox intersection
+                if( ( max( C%x1(i), R%x1(q) ) - gx0 ) / cs /= cx ) cycle
+                if( ( max( C%y1(i), R%y1(q) ) - gy0 ) / cs /= cy ) cycle
+                if( .not. trap_overlap_positive( C%t(i), R%t(q) ) ) cycle
+                orr = offr + R%ord(q)
                 if( np > 0 ) then
                    if( pc(np) == oc .and. pr(np) == orr ) cycle
                 end if
