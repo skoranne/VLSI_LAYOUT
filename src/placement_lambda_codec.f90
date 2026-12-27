@@ -117,7 +117,7 @@ contains
 
   pure integer(int64) function zigzag_encode(x) result(z)
     integer(int64), intent(in) :: x
-    z = ieor(shiftl(x, 1), shifta(x, 63))   ! arithmetic shift: 0 or all ones
+    z = ieor(shiftl(x, 1), merge(-1_int64, 0_int64, x < 0_int64))
   end function zigzag_encode
 
   pure integer(int64) function zigzag_decode(z) result(x)

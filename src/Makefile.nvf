@@ -377,6 +377,9 @@ test_traptopo.exe: test_traptopo.o $(LIBRARY) db/liblayoutdb.a
 test_replmemo.exe: test_replmemo.o repl_trap.o trap_dedup.o $(LIBRARY) db/liblayoutdb.a
 	$(FORTRAN_COMPILER) $(FCFLAGS) test_replmemo.o repl_trap.o trap_dedup.o $(LIBRARY) -o $@ $(LDFLAGS) $(LDLIBS)
 
+test_trap_dedup.exe: test_trap_dedup.o trap_dedup.o repl_trap.o $(LIBRARY) db/liblayoutdb.a
+	$(FORTRAN_COMPILER) $(FCFLAGS) test_trap_dedup.o trap_dedup.o repl_trap.o $(LIBRARY) -o $@ $(LDFLAGS) $(LDLIBS)
+
 test_trappred.exe: test_trappred.o $(LIBRARY) db/liblayoutdb.a
 	$(FORTRAN_COMPILER) $(FCFLAGS) test_trappred.o $(LIBRARY) -o $@ $(LDFLAGS) $(LDLIBS)
 
