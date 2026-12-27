@@ -320,6 +320,42 @@ int main(int argc, char** argv) {
         if (refs > 6) FAIL("strip over array: %zu references, expected a few arrays", refs);
         for (int op = 0; op < 4; ++op) check_bool(g, op, -1, "strip_over_array_100x100");
     }
+    {   // 100M-element reticle array (10,000 x 10,000 > old 50M maxel cliff) with sparse external B hit
+        Dag g; g.cells.resize(2);
+        g.cells[1].name = "TILE"; g.cells[1].a = { Box{ 0, 0, 10, 10 }, Box{ 12, 0, 16, 10 } }; g.cells[1].b = { Box{ 2, 2, 8, 8 } };
+        g.cells[0].name = "RETICLE";
+        g.cells[0].b = { Box{ 100000, 100000, 100060, 100060 } }; // hits a 3x3 patch out of 100M elements
+        Place p; p.child = 1; p.cols = 10000; p.rows = 10000; p.ux = 20; p.vy = 20; g.cells[0].pl.push_back(p);
+        TopoResult r = hier_topo(g, T_INTERACT);
+        if (!r.error.empty()) FAIL("100M reticle array error: %s", r.error.c_str());
+        if (r.st.elements != 100000000ull || r.st.partial == 0 || r.st.partial > 25)
+            FAIL("100M reticle array: elements=%llu partial=%llu", (unsigned long long)r.st.elements, (unsigned long long)r.st.partial);
+        size_t refs = 0; for (auto& c : r.cells) refs += c.inst.size();
+        if (refs > 12) FAIL("100M reticle array: %zu refs, expected <= 12", refs);
+        TopoResult b = hier_bool_min(g, OP_NOT);
+        if (!b.error.empty()) FAIL("100M reticle array OP_NOT error: %s", b.error.c_str());
+        DimResult w = hier_dim(g, D_WIDTH, { 12 });
+        if (!w.error.empty()) FAIL("100M reticle array D_WIDTH error: %s", w.error.c_str());
+    }
+    {   // 3-level nested collapsed array with grandparent override hitting a slice of the child array
+        Dag g; g.cells.resize(3);
+        g.cells[2].name = "LEAF"; g.cells[2].a = { Box{ 0, 0, 8, 8 }, Box{ 10, 0, 14, 8 } }; g.cells[2].b = { Box{ 1, 1, 7, 7 } };
+        g.cells[1].name = "BANK";
+        Place p1; p1.child = 2; p1.cols = 16; p1.rows = 16; p1.ux = 20; p1.vy = 20; g.cells[1].pl.push_back(p1);
+        g.cells[0].name = "CHIP";
+        Place p0; p0.child = 1; p0.cols = 2; p0.rows = 2; p0.ux = 400; p0.vy = 400; g.cells[0].pl.push_back(p0);
+        g.cells[0].b = { Box{ 40, 40, 100, 100 } }; // hits BANK(0,0)'s inner array only
+        for (int op : { (int)T_INTERACT, (int)T_INSIDE, (int)T_INSIDE_EDGE }) {
+            TopoResult r = hier_topo(g, op);
+            if (!r.error.empty()) FAIL("3-level nested array %s error: %s", topo_name(op), r.error.c_str());
+            bool ov = false;
+            auto A = flatten_dag(g, 0, true, 50000000, ov), B = flatten_dag(g, 0, false, 50000000, ov);
+            TopoOut F = topo_flat(A, B, op), H = flatten_topo(r, 0, 50000000, ov);
+            if (F.npoly != H.npoly || F.edges.size() != H.edges.size() || region_area(region_op(F.region, H.region, OP_XOR)) != 0)
+                FAIL("3-level nested array %s != flat", topo_name(op));
+        }
+        for (int op = 0; op < 4; ++op) check_bool(g, op, -1, "nested_collapsed_3lvl");
+    }
     // ---- 4. determinism
     {
         int nm = 0; Dag g = random_dag(rng, nm);

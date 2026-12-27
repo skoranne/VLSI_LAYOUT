@@ -1,6 +1,7 @@
 // C API over the streaming OASIS writer: write the in-memory model (ldb_write_oasis,
 // ldb_write_oasis_opts) and the synthetic gear test layout.
 #include "oasis_writer.hpp"
+#include "thread_count.hpp"
 #include "ldb_guard.hpp"
 #include "layoutdb_internal.hpp"
 #include <algorithm>
@@ -89,6 +90,7 @@ extern "C" int ldb_write_oasis_opts(const ldb_file_t* fh, const char* out_path, 
     wo.validation = o.validation;
     wo.independent_cblocks = o.independent_cblocks != 0;
     wo.deflate_level = o.deflate_level > 0 ? o.deflate_level : 6;
+    wo.threads = default_threads();
     for (auto& c : f->cells) wo.curves = wo.curves || !c.curves.empty();
     Writer w;
     auto fail = [&]() { if (errbuf) snprintf(errbuf, errbuf_sz, "%s", w.error().c_str()); return -1; };

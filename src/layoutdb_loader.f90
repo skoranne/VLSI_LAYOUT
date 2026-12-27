@@ -994,6 +994,12 @@ contains
        if (.not. c_associated(fh)) return
        if (present(compact)) ctx%compact = compact
        if (present(part_boxes)) ctx%part_boxes = part_boxes
+       if (present(filter_ht) .and. present(filter_prefix)) then
+          ctx%use_filter    = .true.
+          ctx%filter_ht     => filter_ht
+          ctx%filter_prefix = trim(filter_prefix)
+          ctx%fh            = fh
+       end if
        if (present(info)) info%hierarchical = .false.
        if (present(info)) then
           if (ldb_is_hierarchical_c(fh) /= 0_c_int) then

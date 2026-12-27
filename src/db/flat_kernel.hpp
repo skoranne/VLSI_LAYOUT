@@ -67,8 +67,9 @@ struct FlatMerged {
     uint32_t poly(size_t i) const { if (off.empty()) return (uint32_t)i; uint32_t q = mark[i >> 4]; while (off[q + 1] <= i) ++q; return q; }
     size_t bytes() const;
 };
-// merged form of a set of boxes (any overlap; boxes without area are dropped); raw is used up
-std::shared_ptr<FlatMerged> merge_layer(Boxes&& raw);
+// merged form of a set of boxes (any overlap; boxes without area are dropped); raw is used up.
+// need_grid: false skips building the spatial lookup grid when only the merged boxes (`keep`) are wanted.
+std::shared_ptr<FlatMerged> merge_layer(Boxes&& raw, bool need_grid = true);
 
 // what flat_op can run: Booleans (Op), most polygon selectors and predicates (TopoOp), DimOp
 bool supported_bool(int op);

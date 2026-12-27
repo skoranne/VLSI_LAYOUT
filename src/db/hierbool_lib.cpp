@@ -10,6 +10,11 @@
 #include "flat_kernel.hpp"
 #include "box_select.hpp"
 #include "region_split.hpp"
+#include "oasis_writer.hpp"
+#include "thread_count.hpp"
+#if defined(__APPLE__)
+#include <mach/mach.h>
+#endif
 #include <atomic>
 #include <memory>
 #include <thread>
@@ -789,7 +794,17 @@ static ldb_file_t* hier_file_open(const char* in, const ldb_open_opts_t* o, char
 static std::atomic<int> g_adopt_want{0};
 // bytes, or def where the system does not tell
 static double mem_available(double def=0){
-    double a=def; if(FILE* f=fopen("/proc/meminfo","r")){ char ln[160]; long long k; while(fgets(ln,sizeof ln,f)) if(sscanf(ln,"MemAvailable: %lld",&k)==1) a=1024.0*(double)k; fclose(f); }
+    double a=def;
+#if defined(__APPLE__)
+    vm_size_t psz=4096;
+    host_page_size(mach_host_self(), &psz);
+    vm_statistics64_data_t vm{};
+    mach_msg_type_number_t cnt=HOST_VM_INFO64_COUNT;
+    if(host_statistics64(mach_host_self(), HOST_VM_INFO64, (host_info64_t)&vm, &cnt)==KERN_SUCCESS)
+        a=(double)(vm.free_count + vm.inactive_count) * (double)psz;
+#else
+    if(FILE* f=fopen("/proc/meminfo","r")){ char ln[160]; long long k; while(fgets(ln,sizeof ln,f)) if(sscanf(ln,"MemAvailable: %lld",&k)==1) a=1024.0*(double)k; fclose(f); }
+#endif
     return a;
 }
 extern "C" void ldb_hier_adopt_want(int on){ g_adopt_want = on; }
@@ -937,7 +952,7 @@ static long dag_selfcheck(const hb::Dag& g){
 struct ldb_hier_result {
     bool disjoint=false;                           // flat, and no two boxes overlap
     hb::flat::Result flat; bool is_flat=false;     // the flat boxes themselves (flat_kernel_op), no cells
-    struct C { std::vector<hb::Box> box; std::vector<hb::TopoInst> inst; int64_t n=-1; bool has=false; hb::Box bb; };
+    struct C { std::vector<hb::Box> box; std::vector<hb::TopoInst> inst; std::string name; int64_t n=-1; bool has=false; hb::Box bb; };
     std::vector<C> cells; std::vector<int> roots; int64_t n=0;
     // flat box count and hull of cell c, children first
     void measure(int c){
@@ -976,9 +991,14 @@ static int mem_take(const hb::Dag& g, std::vector<ldb_hier_result::C>&& cells, c
     }
     return 0;
 }
-static std::vector<ldb_hier_result::C> mem_cells(hb::TopoResult& R, bool edges){
+static std::vector<ldb_hier_result::C> mem_cells(const hb::Dag& g, hb::TopoResult& R, bool edges){
     std::vector<ldb_hier_result::C> v(R.cells.size());
-    for(size_t i=0;i<v.size();++i){ auto& t=R.cells[i]; v[i].box = edges? hb::edges_to_boxes(t.edges) : std::move(t.region); v[i].inst=std::move(t.inst); }
+    for(size_t i=0;i<v.size();++i){
+        auto& t=R.cells[i];
+        v[i].box = edges? hb::edges_to_boxes(t.edges) : std::move(t.region);
+        v[i].inst=std::move(t.inst);
+        v[i].name = !t.name.empty() ? t.name : (i < g.cells.size() ? g.cells[i].name : ("C" + std::to_string(i)));
+    }
     return v;
 }
 // one line of plan statistics for the minimal-promotion engine (hier_min.cpp)
@@ -1063,7 +1083,7 @@ extern "C" int ldb_hierbool_ex(const char* in, const char* outp, const char* op_
         if(!R.error.empty()){ if(errbuf) snprintf(errbuf,errbuf_sz,"hier engine: %s",R.error.c_str()); hier_file_close(fh); return 5; }
         if(g_mem){
             hier_min_report("hierbool", op_name(op), g, R.st, R.cells.size(), 0);
-            const int mrc=mem_take(g,mem_cells(R,false),errbuf,errbuf_sz); hier_file_close(fh); return mrc;
+            const int mrc=mem_take(g,mem_cells(g,R,false),errbuf,errbuf_sz); hier_file_close(fh); return mrc;
         }
         LdbFile out; out.format=2; out.dbu_per_micron = f->dbu_per_micron>0? f->dbu_per_micron : 1000.0;
         uint64_t n_inst=0;
@@ -1173,7 +1193,7 @@ extern "C" int ldb_hiertopo_ex(const char* in, const char* outp, const char* op_
     if(!R.error.empty()){ if(errbuf) snprintf(errbuf,errbuf_sz,"hier topo: %s",R.error.c_str()); hier_file_close(fh); return 5; }
     if(g_mem){
         hier_min_report("hiertopo", hb::topo_name(op), g, R.st, R.cells.size(), 0);
-        const int mrc=mem_take(g,mem_cells(R,hb::topo_is_edge(op)),errbuf,errbuf_sz); hier_file_close(fh); return mrc;
+        const int mrc=mem_take(g,mem_cells(g,R,hb::topo_is_edge(op)),errbuf,errbuf_sz); hier_file_close(fh); return mrc;
     }
     LdbFile out; out.format=2; out.dbu_per_micron = f->dbu_per_micron>0? f->dbu_per_micron : 1000.0;
     uint64_t n_inst=0;
@@ -1243,6 +1263,7 @@ extern "C" int ldb_hierdim_ex(const char* in, const char* outp, const char* op_s
         std::vector<ldb_hier_result::C> v(R.cells.size());
         for(size_t i=0;i<v.size();++i){
             auto& t=R.cells[i]; v[i].inst=std::move(t.inst);
+            v[i].name = !t.name.empty() ? t.name : (i < g.cells.size() ? g.cells[i].name : ("C" + std::to_string(i)));
             if(t.res.empty()) continue;
             std::vector<hb::Box> u=std::move(t.res[0].h);
             if(t.res[0].v.empty()){ v[i].box=std::move(u); continue; }      // canonical already
@@ -1571,15 +1592,181 @@ extern "C" int ldb_hierop_mem(const char* in, const char* op_s, int la,int da,in
     int rc; { MemScope ms(R.get()); rc=ldb_hierop_file2(in,"",op_s,la,da,lb,db,la,da,lo,hi,errbuf,errbuf_sz); }
     // Cells may overlap: those of a union hold the boxes of A and the boxes of B (A + A: everything
     // twice), and in any Boolean two placements may cover the same place.  The caller's areas and
-    // files would count that twice.
+    // files would count that twice.  Keep the hierarchical cells alongside flat when they achieve
+    // >= 2x compression so a subsequent `exec oasout` can emit compact hierarchical OASIS directly.
     if(rc==0 && oc>=0 && oc<=3 && !R->is_flat && R->n>0 && (double)R->n<=env_num("HIERBOOL_KERNEL_MAX",150e6)){
         hb::flat::Boxes b; b.resize((size_t)R->n);
         if(ldb_hier_result_fill(R.get(),(int32_t*)b.data(),R->n)==0){
-            R.reset(new ldb_hier_result); R->flat.add(hb::flat::merge_layer(std::move(b))->keep);
-            R->is_flat=true; R->n=(int64_t)R->flat.size(); R->disjoint=true; }
+            uint64_t hboxes=0; for(auto& c:R->cells) hboxes+=c.box.size();
+            std::vector<ldb_hier_result::C> saved_cells; std::vector<int> saved_roots;
+            if(R->cells.size()>1 && hboxes>0 && hboxes*2 < (uint64_t)R->n){
+                saved_cells=std::move(R->cells); saved_roots=std::move(R->roots);
+            }
+            R.reset(new ldb_hier_result);
+            R->flat.add(hb::flat::merge_layer(std::move(b), false)->keep);
+            R->is_flat=true; R->n=(int64_t)R->flat.size(); R->disjoint=true;
+            if(!saved_cells.empty()){ R->cells=std::move(saved_cells); R->roots=std::move(saved_roots); }
+        }
     }
     if(rc==0) *res=R.release();
     return rc;
+ LDB_API_CATCH_EB(-1, errbuf, errbuf_sz) }
+
+// ---------------------------------------------------------------------------------------------
+// Kept hierarchical outputs for direct hierarchical `exec oasout` without flattening.
+// Bounded by HIERBOOL_OUT_CACHE_MB (default 512 MB); invalidated when a layer is overwritten/freed.
+// ---------------------------------------------------------------------------------------------
+namespace {
+struct KeptHierOut {
+    std::vector<ldb_hier_result::C> cells;
+    std::vector<int> roots;
+    int64_t flat_n = 0;
+    size_t bytes = 0;
+};
+static std::mutex g_kept_hier_mu;
+static std::map<std::pair<int,int>, KeptHierOut> g_kept_hier;
+static size_t g_kept_hier_bytes = 0;
+}
+
+extern "C" int ldb_hier_keep_result(int db_id, int layer_id, ldb_hier_result_t* r){ LDB_API_TRY
+    if(db_id<=0 || layer_id<=0 || !r || r->cells.size()<=1 || r->roots.empty()) return 0;
+    const size_t lim = (size_t)std::max(0.0, env_num("HIERBOOL_OUT_CACHE_MB", 512.0)) << 20;
+    if(lim == 0) return 0;
+    uint64_t hboxes=0; size_t bytes=0;
+    for(auto& c: r->cells){ hboxes += c.box.size(); bytes += c.box.size()*sizeof(hb::Box) + c.inst.size()*sizeof(hb::TopoInst) + c.name.size() + sizeof(c); }
+    if(hboxes==0 || (r->n > 0 && hboxes*2 >= (uint64_t)r->n) || bytes > lim) return 0;
+    KeptHierOut kh;
+    kh.cells = std::move(r->cells);
+    kh.roots = std::move(r->roots);
+    kh.flat_n = r->n;
+    kh.bytes = bytes;
+    std::lock_guard<std::mutex> lk(g_kept_hier_mu);
+    auto key = std::make_pair(db_id, layer_id);
+    auto it = g_kept_hier.find(key);
+    if(it != g_kept_hier.end()){ g_kept_hier_bytes -= it->second.bytes; g_kept_hier.erase(it); }
+    while(g_kept_hier_bytes + bytes > lim && !g_kept_hier.empty()){
+        g_kept_hier_bytes -= g_kept_hier.begin()->second.bytes;
+        g_kept_hier.erase(g_kept_hier.begin());
+    }
+    g_kept_hier_bytes += bytes;
+    g_kept_hier.emplace(key, std::move(kh));
+    return 1;
+ LDB_API_CATCH(0) }
+
+extern "C" void ldb_hier_drop_result(int db_id, int layer_id){ LDB_API_TRY
+    std::lock_guard<std::mutex> lk(g_kept_hier_mu);
+    if(db_id<=0){ g_kept_hier.clear(); g_kept_hier_bytes=0; return; }
+    if(layer_id<=0){
+        for(auto it=g_kept_hier.begin(); it!=g_kept_hier.end(); ){
+            if(it->first.first == db_id){ g_kept_hier_bytes -= it->second.bytes; it = g_kept_hier.erase(it); }
+            else ++it;
+        }
+        return;
+    }
+    auto it = g_kept_hier.find({db_id, layer_id});
+    if(it != g_kept_hier.end()){ g_kept_hier_bytes -= it->second.bytes; g_kept_hier.erase(it); }
+ LDB_API_CATCH_VOID }
+
+extern "C" int ldb_hier_has_result(int db_id, int layer_id){ LDB_API_TRY
+    std::lock_guard<std::mutex> lk(g_kept_hier_mu);
+    return g_kept_hier.count({db_id, layer_id}) ? 1 : 0;
+ LDB_API_CATCH(0) }
+
+extern "C" int ldb_hier_write_oasis(int db_id, int layer_id, const char* path, int64_t layer_no, int64_t datatype,
+                                    int64_t grid_per_micron, const char* lname, char* errbuf, size_t errbuf_sz){ LDB_API_TRY
+    if(errbuf && errbuf_sz) errbuf[0]='\0';
+    if(!path || !*path){ if(errbuf) snprintf(errbuf,errbuf_sz,"empty path"); return -1; }
+    KeptHierOut kh;
+    {
+        std::lock_guard<std::mutex> lk(g_kept_hier_mu);
+        auto it = g_kept_hier.find({db_id, layer_id});
+        if(it == g_kept_hier.end()){ if(errbuf) snprintf(errbuf,errbuf_sz,"no hierarchical result kept"); return 1; }
+        kh = it->second;
+    }
+    const size_t nc = kh.cells.size();
+    std::vector<char> done(nc, 0), nonempty(nc, 0), emitted(nc, 0);
+    std::function<bool(int)> ne = [&](int c) -> bool {
+        if(c < 0 || (size_t)c >= nc) return false;
+        if(done[(size_t)c]) return nonempty[(size_t)c];
+        done[(size_t)c] = 1;
+        bool r = !kh.cells[(size_t)c].box.empty();
+        for(auto& in : kh.cells[(size_t)c].inst) r = ne(in.cell) || r;
+        return nonempty[(size_t)c] = r;
+    };
+    // Ensure unique valid cell names
+    std::vector<std::string> cname(nc);
+    std::set<std::string> used_names;
+    for(size_t i=0;i<nc;++i){
+        std::string nm = !kh.cells[i].name.empty() ? kh.cells[i].name : ("C" + std::to_string(i));
+        for(char& ch : nm) if((unsigned char)ch < 0x21 || (unsigned char)ch > 0x7e) ch = '_';
+        if(used_names.count(nm)){
+            size_t sfx = 1;
+            while(used_names.count(nm + "$" + std::to_string(sfx))) ++sfx;
+            nm += "$" + std::to_string(sfx);
+        }
+        used_names.insert(nm);
+        cname[i] = std::move(nm);
+    }
+    oasis_writer::Options wo;
+    wo.unit = grid_per_micron > 0 ? (double)grid_per_micron : 1000.0;
+    wo.strict = true;
+    wo.cblock_bytes = 4u << 20;
+    wo.deflate_level = 6;
+    wo.threads = default_threads();
+    wo.validation = 1;
+    oasis_writer::Writer w;
+    if(!w.open(path, wo)){ if(errbuf) snprintf(errbuf,errbuf_sz,"%s",w.error().c_str()); return -1; }
+    if(lname && *lname){
+        std::string ln = lname;
+        for(char& ch : ln) if((unsigned char)ch < 0x21 || (unsigned char)ch > 0x7e) ch = '_';
+        if(!ln.empty()) w.layer_name(ln, (uint64_t)layer_no, (uint64_t)datatype);
+    }
+    uint64_t n_cells=0, n_boxes=0, n_inst=0;
+    std::function<void(int)> emit = [&](int c){
+        if(emitted[(size_t)c]) return;
+        emitted[(size_t)c] = 1;
+        for(auto& in : kh.cells[(size_t)c].inst) if(ne(in.cell)) emit(in.cell);
+        auto& C = kh.cells[(size_t)c];
+        w.begin_cell(cname[(size_t)c]);
+        for(auto& in : C.inst){
+            if(!ne(in.cell)) continue;
+            LdbTransform tr; xf_to_ldb(in.t, tr);
+            oasis_writer::Transform t;
+            t.x = tr.ox; t.y = tr.oy; t.mag = tr.mag; t.angle = tr.angle_deg; t.mirror = tr.mirror_x != 0;
+            if(in.cols * in.rows > 1){
+                oasis_writer::Repetition rep = oasis_writer::Repetition::lattice(in.cols, in.ux, in.uy, in.rows, in.vx, in.vy);
+                w.placement(cname[(size_t)in.cell], t, &rep);
+            } else {
+                w.placement(cname[(size_t)in.cell], t);
+            }
+            ++n_inst;
+        }
+        if(!C.box.empty()){
+            std::vector<hb::Box>& bx = C.box;
+            std::sort(bx.begin(), bx.end(), [](const hb::Box& a, const hb::Box& b){
+                const int64_t aw=a.x2-a.x1, bw=b.x2-b.x1, ah=a.y2-a.y1, bh=b.y2-b.y1;
+                if(aw!=bw) return aw<bw;
+                if(ah!=bh) return ah<bh;
+                if(a.y1!=b.y1) return a.y1<b.y1;
+                return a.x1<b.x1;
+            });
+            oasis_writer::RectArrays ra(w, (uint64_t)layer_no, (uint64_t)datatype);
+            for(auto& b : bx) if(b.x2 > b.x1 && b.y2 > b.y1){ ra.add(b.x1, b.y1, b.x2 - b.x1, b.y2 - b.y1); ++n_boxes; }
+            ra.finish();
+        }
+        w.end_cell();
+        ++n_cells;
+    };
+    for(int r : kh.roots) if(ne(r)) emit(r);
+    if(n_cells == 0){
+        std::string tn = (!kh.roots.empty() && (size_t)kh.roots.back() < nc) ? cname[(size_t)kh.roots.back()] : "TOP";
+        w.begin_cell(tn); w.end_cell(); ++n_cells;
+    }
+    if(!w.close()){ if(errbuf) snprintf(errbuf,errbuf_sz,"%s",w.error().c_str()); return -1; }
+    fprintf(stdout, "INFO: OASIS hierarchical layer %s -> %lld/%lld : %llu cells, %llu boxes (vs %lld flat), %llu placements\n",
+            lname ? lname : "", (long long)layer_no, (long long)datatype,
+            (unsigned long long)n_cells, (unsigned long long)n_boxes, (long long)kh.flat_n, (unsigned long long)n_inst);
+    return 0;
  LDB_API_CATCH_EB(-1, errbuf, errbuf_sz) }
 // ---- the same on boxes the caller has (results of earlier operations, layers of other files) ----
 extern "C" int ldb_flat_op_wanted(const char* op_s,int64_t n){
