@@ -7,9 +7,9 @@ using CUDA
 @inline function _pcg32_next(state::UInt64, inc::UInt64)
     old = state
     state = old * UInt64(6364136223846793005) + inc
-    xorshifted = UInt32(((old >> 18) ⊻ old) >> 27)
-    rot = UInt32(old >> 59)
-    val = (xorshifted >> rot) | (xorshifted << ((-rot) & UInt32(31)))
+    xorshifted = (((old >> 18) ⊻ old) >> 27) % UInt32
+    rot = (old >> 59) % UInt32
+    val = (xorshifted >> rot) | (xorshifted << ((UInt32(32) - rot) & UInt32(31)))
     return state, Float32(val >> 8) * Float32(5.9604645e-8)   # 2^-24, in [0, 1)
 end
 
@@ -36,14 +36,14 @@ function _simulate_gpu_cuda(mask, x0, y0, nx, ny, pixel_nm, thickness_nm, nprima
     function kernel!(dose, phonon, photon, counts, written_d, nwritten, nprimary, nx, ny, x0, y0, pixel_nm, thickness_nm, energy_keV, seed64)
         tid = Int32((blockIdx().x - 1) * blockDim().x + threadIdx().x)
         stride = Int32(gridDim().x * blockDim().x)
-        inc = (UInt64(UInt32(tid)) << 1) | UInt64(1)
-        st = (seed64 ⊻ (UInt64(UInt32(tid)) * UInt64(0x9E3779B97F4A7C15))) + inc
+        inc = (UInt64(tid % UInt32) << 1) | UInt64(1)
+        st = (seed64 ⊻ (UInt64(tid % UInt32) * UInt64(0x9E3779B97F4A7C15))) + inc
         st, _ = _pcg32_next(st, inc)
         local_phn = Int32(0); local_pho = Int32(0); local_back = Int32(0)
         p = tid
         while p <= nprimary
             st, rpick = _pcg32_next(st, inc)
-            idx = Int32(floor(rpick * Float32(nwritten))) + Int32(1)
+            idx = unsafe_trunc(Int32, floor(rpick * Float32(nwritten))) + Int32(1)
             idx = idx < Int32(1) ? Int32(1) : (idx > nwritten ? nwritten : idx)
             lin = written_d[idx]
             ix = (lin % nx) + Int32(1)
@@ -67,9 +67,10 @@ function _simulate_gpu_cuda(mask, x0, y0, nx, ny, pixel_nm, thickness_nm, nprima
                 phi = 6.283185307f0 * rph
                 ct = cval; stt = sqrt(max(0.0f0, 1.0f0 - ct * ct)); cp = cos(phi); sp = sin(phi)
                 auz = abs(uz)
-                if auz < 0.999f0
+                u2xy = ux * ux + uy * uy
+                if auz < 0.999f0 && u2xy > 1.0f-12
                     nxv = -uy; nyv = ux
-                    nl = sqrt(nxv * nxv + nyv * nyv)
+                    nl = sqrt(u2xy)
                     nxv /= nl; nyv /= nl
                     vx = nyv * uz; vy = -nxv * uz; vz = nxv * uy - nyv * ux
                     ux2 = ux * ct + (nxv * cp + vx * sp) * stt
@@ -77,7 +78,7 @@ function _simulate_gpu_cuda(mask, x0, y0, nx, ny, pixel_nm, thickness_nm, nprima
                     uz2 = uz * ct + (vz * sp) * stt
                     ux, uy, uz = ux2, uy2, uz2
                     if (steps & Int32(31)) == Int32(0)
-                        invl = 1.0f0 / sqrt(ux * ux + uy * uy + uz * uz)
+                        invl = 1.0f0 / sqrt(max(1.0f-12, ux * ux + uy * uy + uz * uz))
                         ux *= invl; uy *= invl; uz *= invl
                     end
                 else
@@ -92,12 +93,14 @@ function _simulate_gpu_cuda(mask, x0, y0, nx, ny, pixel_nm, thickness_nm, nprima
                 st, rp = _pcg32_next(st, inc)
                 pho = rp < 0.02f0 ? 0.10f0 * dE : 0.0f0
                 if pho > 0.0f0; local_pho += Int32(1); end
-                ixp = Int32(floor((x - x0) / pixel_nm)) + Int32(1)
-                iyp = Int32(floor((y - y0) / pixel_nm)) + Int32(1)
-                if ixp >= Int32(1) && ixp <= nx && iyp >= Int32(1) && iyp <= ny
-                    CUDA.@atomic dose[ixp, iyp] += dE
-                    CUDA.@atomic phonon[ixp, iyp] += phn
-                    if pho > 0.0f0; CUDA.@atomic photon[ixp, iyp] += pho; end
+                if isfinite(x) && isfinite(y)
+                    ixp = unsafe_trunc(Int32, floor((x - x0) / pixel_nm)) + Int32(1)
+                    iyp = unsafe_trunc(Int32, floor((y - y0) / pixel_nm)) + Int32(1)
+                    if ixp >= Int32(1) && ixp <= nx && iyp >= Int32(1) && iyp <= ny
+                        CUDA.@atomic dose[ixp, iyp] += dE
+                        CUDA.@atomic phonon[ixp, iyp] += phn
+                        if pho > 0.0f0; CUDA.@atomic photon[ixp, iyp] += pho; end
+                    end
                 end
                 if z < 0.0f0
                     local_back += Int32(1)

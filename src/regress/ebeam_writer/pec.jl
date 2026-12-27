@@ -103,8 +103,19 @@ function pec_iterative(m::ExposureModel, T::AbstractMatrix{Float64}; ctx = nothi
     for it in 0:iters
         E, L = expose(m, C .* T; ctx = ctx, fog = fog, plan_s = plan_s, plan_l = plan_l)
         v = pixel_edge_values(L, B)
-        r = maximum((abs(v[k2] / m.th - 1) for k2 in eachindex(B)
-                     if !near_corner[B[k2][1], B[k2][2]] && (mask_eval === nothing || mask_eval[B[k2][1], B[k2][2]])); init = 0.0)
+        r = -1.0
+        @inbounds for k2 in eachindex(B)
+            if !near_corner[B[k2][1], B[k2][2]] && (mask_eval === nothing || mask_eval[B[k2][1], B[k2][2]])
+                d = abs(v[k2] / m.th - 1)
+                d > r && (r = d)
+            end
+        end
+        if r < 0.0
+            # Purely curvilinear mask where every boundary pixel lies within 5 px of a staircase turn:
+            # use all evaluated boundary pixels rather than returning r = 0 and halting prematurely.
+            r = maximum((abs(v[k2] / m.th - 1) for k2 in eachindex(B)
+                         if mask_eval === nothing || mask_eval[B[k2][1], B[k2][2]]); init = 0.0)
+        end
         push!(hist, r)
         stalled = length(hist) >= 3 && abs(hist[end] - hist[end-1]) < 1e-4
         (r <= tol || it == iters || stalled) && break
