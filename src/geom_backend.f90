@@ -193,7 +193,13 @@ contains
     integer(int32), intent(in) :: width
     integer(int64), intent(out) :: keys(:)
     integer(int64) :: i, pos, word, off, v, mask, key
-    mask = maskr(width, int64)
+    if (width <= 0) then
+       mask = 0_int64
+    else if (width >= 64) then
+       mask = -1_int64
+    else
+       mask = shiftr(-1_int64, 64 - width)
+    end if
     pos = bitoff
     key = base
     keys(1) = key

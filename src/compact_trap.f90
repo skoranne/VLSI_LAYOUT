@@ -153,7 +153,7 @@ contains
     off = int(mod(pos, 64_int64))
     r = shiftr(p(iw), off)
     if (off + w > 64) r = ior(r, shiftl(p(iw + 1), 64 - off))
-    r = iand(r, maskr(w, int64))
+    if (w < 64) r = iand(r, shiftr(-1_int64, 64 - w))
   end function get_bits
 
   integer(int64) function CompactTrapBytes(C) result(nb)

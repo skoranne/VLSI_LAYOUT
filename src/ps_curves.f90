@@ -201,7 +201,7 @@ contains
        do while (i <= n)
           ! Continue multi-line strings or procedure bodies across lines
           if (in_string) then
-             if (line(i:i) == '\') then
+             if (line(i:i) == achar(92)) then
                 i = i + 2
              else if (line(i:i) == ')') then
                 in_string = .false.; i = i + 1

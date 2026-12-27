@@ -221,13 +221,13 @@ contains
     integer(kind=int32), intent(in) :: w
     integer(kind=int64) :: pos, word, off
     v = 0
-    if (w == 0) return
+    if (w <= 0) return
     pos = (i - 1) * w
     word = pos / 64 + 1
     off = mod(pos, 64_int64)
     v = shiftr(buf(word), int(off))
     if (off + w > 64) v = ior(v, shiftl(buf(word + 1), int(64 - off)))
-    v = iand(v, maskr(w, int64))
+    if (w < 64) v = iand(v, shiftr(-1_int64, 64 - w))
   end function get_field
 
   !> Shape-id stream (wide layers) of box i: hot array or cold bit stream.
