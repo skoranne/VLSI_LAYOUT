@@ -74,13 +74,13 @@ contains
     deallocate(sl%header)
     nullify(sl%header)
   end subroutine destroy_skiplist
-  ! 2. SAFE DELETE FUNCTION (Using native coordinates)
+  ! 2. SAFE DELETE FUNCTION (Using native coordinates; handles duplicate y1 safely without UAF)
   subroutine delete_node(sl, target_x1, target_x2, target_y1, target_y2)
     type(SkipList), intent(inout) :: sl
     integer(kind=K_COORDINATE_KIND), intent(in) :: target_x1, target_x2, target_y1, target_y2
-    type(SkipListNode), pointer :: curr
+    type(SkipListNode), pointer :: curr, pred
     type(SkipListPointer) :: update(sl%max_level)
-    integer :: i
+    integer :: i, lvl
 
     curr => sl%header
     do i = sl%max_level, 1, -1
@@ -102,10 +102,17 @@ contains
        ! Strict topological match
        if (curr%x1 == target_x1 .and. curr%x2 == target_x2 .and. &
             curr%y1 == target_y1 .and. curr%y2 == target_y2) then
-
-          do i = 1, sl%max_level
-             if (.not. associated(update(i)%ptr%forward(i)%ptr, curr)) exit
-             update(i)%ptr%forward(i)%ptr => curr%forward(i)%ptr
+          lvl = size(curr%forward)
+          do i = 1, lvl
+             pred => update(i)%ptr
+             do while (associated(pred%forward(i)%ptr))
+                if (associated(pred%forward(i)%ptr, curr)) then
+                   pred%forward(i)%ptr => curr%forward(i)%ptr
+                   exit
+                end if
+                if (pred%forward(i)%ptr%y1 > target_y1) exit
+                pred => pred%forward(i)%ptr
+             end do
           end do
 
           if (allocated(curr%forward)) deallocate(curr%forward)
@@ -274,30 +281,23 @@ contains
     type(Box), allocatable, intent(inout) :: boxes(:)
     type(ScanBox), allocatable :: ScanBoxes(:)
     type(Box), allocatable :: temp_boxes(:)
-    integer(kind=int64)    :: i, write_idx
-    if( size(boxes) == 0 ) then
-       return
-       error stop "ZERO INPUT"
-    end if
-    allocate(ScanBoxes(size(boxes)))
-    !$KOMP PARALLEL DO
-    do i = 1, size(boxes)
+    integer(kind=int64)    :: i, n, write_idx
+    n = size(boxes, kind=int64)
+    if (n == 0_int64) return
+    allocate(ScanBoxes(n))
+    !$omp parallel do default(none) shared(ScanBoxes, boxes, n) private(i) if(n >= 65536_int64)
+    do i = 1_int64, n
        ScanBoxes(i)%pbox = boxes(i)
        ScanBoxes(i)%active = .true.
     end do
-    !$KOMP END PARALLEL DO
-    !ScanBoxes = [ (ScanBox( boxes(i) ), i = 1, size(boxes)) ]
-    !call merge_all_boxes( ScanBoxes )
+    !$omp end parallel do
     call merge_all_boxes_skiplist( ScanBoxes )
-    !temp_boxes = pack( ScanBoxes%pbox, mask=ScanBoxes%active ) !>> This is why Fortran is used <<!
-    ! --- In-Place Compaction (Replaces PACK) ---
-    allocate(temp_boxes(count(ScanBoxes%active)))
-    write(*,*) 'Allocated : ', size( temp_boxes)    
-    write_idx = 1
-    do i = 1, size(ScanBoxes)
+    allocate(temp_boxes(count(ScanBoxes%active, kind=int64)))
+    write_idx = 1_int64
+    do i = 1_int64, n
        if (ScanBoxes(i)%active) then
           temp_boxes(write_idx) = ScanBoxes(i)%pbox
-          write_idx = write_idx + 1
+          write_idx = write_idx + 1_int64
        end if
     end do
     call move_alloc(from=temp_boxes, to=boxes)
@@ -305,43 +305,36 @@ contains
 
   !> Main subroutine to scan and merge all perfectly rectangular overlaps
   subroutine merge_all_boxes(ScanBoxes)
-    type(ScanBox), allocatable,intent(inout) :: ScanBoxes(:)    
-    integer(int32)           :: i, j, n, merges_this_pass
+    type(ScanBox), allocatable, intent(inout) :: ScanBoxes(:)
+    integer(int64)           :: i, j, n, merges_this_pass
     type(ScanBox)            :: merged_ScanBox
-    n = size(ScanBoxes)
+    n = size(ScanBoxes, kind=int64)
+    if (n <= 1_int64) return
     ! 1. Sort ScanBoxes by xmin, then ymin for the sweep-line
-    !call quicksort_ScanBoxes(ScanBoxes, 1, n)
-    call sort_ScanBoxes( ScanBoxes, 1, n )
+    call sort_ScanBoxes( ScanBoxes, 1_int64, n )
     do
-       merges_this_pass = 0
+       merges_this_pass = 0_int64
        ! 2. Sweep-line phase
-       do i = 1, n
+       do i = 1_int64, n
           if (.not. ScanBoxes(i)%active) cycle
-          ! Look ahead in the sorted array
-          do j = i + 1, n
+          do j = i + 1_int64, n
              if (.not. ScanBoxes(j)%active) cycle
-             ! SCANLINE OPTIMIZATION:
-             ! Since array is sorted by xmin, if ScanBox(j) is entirely to the 
-             ! right of ScanBox(i), no subsequent ScanBoxes can intersect ScanBox(i).
              if (ScanBoxes(j)%pbox%x1 > ScanBoxes(i)%pbox%x2) exit
-             ! Check if they can be merged into a perfect rectangle
              if (can_merge(ScanBoxes(i), ScanBoxes(j), merged_ScanBox)) then
                 if (box_area(merged_ScanBox%pbox) > (box_area(ScanBoxes(i)%pbox)+box_area(ScanBoxes(j)%pbox))) then
                    error stop "INCORRECT AREA CALCULATION"
-                   cycle 
                 end if
                 ScanBoxes(i) = merged_ScanBox       ! Update current ScanBox
-                ScanBoxes(j)%active = .false.   ! Deactivate merged ScanBox
-                merges_this_pass = merges_this_pass + 1
+                ScanBoxes(j)%active = .false.       ! Deactivate merged ScanBox
+                merges_this_pass = merges_this_pass + 1_int64
              end if
           end do
        end do
-       ! If no merges happened in this pass, the geometry is fully simplified
-       if (merges_this_pass == 0) exit
+       if (merges_this_pass == 0_int64) exit
     end do
   end subroutine merge_all_boxes
 
-  !> Checks if two ScanBoxes touch/overlap and form exactly a larger rectangle
+  !> Checks if two ScanBoxes touch and form exactly a larger rectangle
   function can_merge(a, b, res) result(mergeable)
     type(ScanBox), intent(in)  :: a, b
     type(ScanBox), intent(out) :: res
@@ -356,26 +349,14 @@ contains
     iymin = max(a%pbox%y1, b%pbox%y1)
     ixmax = min(a%pbox%x2, b%pbox%x2)
     iymax = min(a%pbox%y2, b%pbox%y2)
-    ! 1. PRE-CHECK: Confirm absolute non-overlap
-    ! If they overlap, this function returns .false. immediately,
-    ! effectively forcing your algorithm to handle the overlap as an error.
-    ixmin = max(a%pbox%x1, b%pbox%x1)
-    iymin = max(a%pbox%y1, b%pbox%y1)
-    ixmax = min(a%pbox%x2, b%pbox%x2)
-    iymax = min(a%pbox%y2, b%pbox%y2)
 
     ! If they have any positive intersection area, they are overlapping
     if (ixmin < ixmax .and. iymin < iymax) then
        error stop "THIS CODE ASSUMES NON-OVLP"
-       return
     end if
-    ! 2. Calculate Intersection Area
-    ! If ixmin < ixmax and iymin < iymax, they overlap.
-    ! If they are exactly equal on one axis, they touch (collinear boundary).
-    if (ixmin < ixmax .and. iymin < iymax) then
-       area_intersect = int(ixmax - ixmin, int64) * int(iymax - iymin, int64)
-    else if (ixmin == ixmax .and. iymin <= iymax .or. &
-         iymin == iymax .and. ixmin <= ixmax) then
+    ! 2. Calculate Intersection Area (collinear touch only)
+    if ((ixmin == ixmax .and. iymin <= iymax) .or. &
+        (iymin == iymax .and. ixmin <= ixmax)) then
        area_intersect = 0_int64 ! Touching borders
     else
        return ! Strictly disjoint, cannot merge
@@ -400,11 +381,12 @@ contains
 
   recursive subroutine sort_ScanBoxes(a, first, last)
     type(ScanBox), intent(inout) :: a(:)
-    integer(int32), intent(in) :: first, last
-    integer(int32), parameter  :: K_THRESHOLD = 64
-    integer(int32) :: i, j
+    integer(int64), intent(in) :: first, last
+    integer(int64), parameter  :: K_THRESHOLD = 64_int64
+    integer(int64) :: i, j
     type(ScanBox) :: temp, pivot
 
+    if (first >= last) return
     ! Base case: Use insertion sort for small arrays
     if (last - first < K_THRESHOLD) then
        call insertion_sort_ScanBoxes(a, first, last)
@@ -412,21 +394,21 @@ contains
     end if
 
     ! Standard Quicksort partition logic
-    pivot = a((first + last) / 2)
+    pivot = a(first + (last - first) / 2_int64)
     i = first
     j = last
     do while (i <= j)
        do while (a(i)%pbox%x1 < pivot%pbox%x1 .or. &
             (a(i)%pbox%x1 == pivot%pbox%x1 .and. a(i)%pbox%y1 < pivot%pbox%y1))
-          i = i + 1
+          i = i + 1_int64
        end do
        do while (a(j)%pbox%x1 > pivot%pbox%x1 .or. &
             (a(j)%pbox%x1 == pivot%pbox%x1 .and. a(j)%pbox%y1 > pivot%pbox%y1))
-          j = j - 1
+          j = j - 1_int64
        end do
        if (i <= j) then
           temp = a(i); a(i) = a(j); a(j) = temp
-          i = i + 1; j = j - 1
+          i = i + 1_int64; j = j - 1_int64
        end if
     end do
 
@@ -436,71 +418,40 @@ contains
 
   subroutine insertion_sort_ScanBoxes(a, first, last)
     type(ScanBox), intent(inout) :: a(:)
-    integer(int32), intent(in) :: first, last
-    integer(int32) :: i, j
+    integer(int64), intent(in) :: first, last
+    integer(int64) :: i, j
     type(ScanBox) :: key
 
-    do i = first + 1, last
+    do i = first + 1_int64, last
        key = a(i)
-       j = i - 1
-       do while (j >= first .and. (a(j)%pbox%x1 > key%pbox%x1 .or. &
-            (a(j)%pbox%x1 == key%pbox%x1 .and. a(j)%pbox%y1 > key%pbox%y1)))
+       j = i - 1_int64
+       do while (j >= first)
+          if (.not. (a(j)%pbox%x1 > key%pbox%x1 .or. &
+               (a(j)%pbox%x1 == key%pbox%x1 .and. a(j)%pbox%y1 > key%pbox%y1))) exit
           a(j + 1) = a(j)
-          j = j - 1
+          j = j - 1_int64
        end do
        a(j + 1) = key
     end do
   end subroutine insertion_sort_ScanBoxes
 
-  !> Fast recursive QuickSort optimized for Type(ScanBox)
-  recursive subroutine quicksort_ScanBoxes(a, first, last)
-    type(ScanBox), intent(inout) :: a(:)
-    integer(int32), intent(in) :: first, last
-    integer(int32) :: i, j
-    type(ScanBox) :: temp, pivot
-    if (first >= last) return
-    pivot = a((first + last) / 2)
-    i = first
-    j = last
-    do while (i <= j)
-       ! Sort by xmin primarily, then ymin
-       do while (a(i)%pbox%x1 < pivot%pbox%x1 .or. &
-            (a(i)%pbox%x1 == pivot%pbox%x1 .and. a(i)%pbox%y1 < pivot%pbox%y1))
-          i = i + 1
-       end do
-       do while (a(j)%pbox%x1 > pivot%pbox%x1 .or. &
-            (a(j)%pbox%x1 == pivot%pbox%x1 .and. a(j)%pbox%y1 > pivot%pbox%y1))
-          j = j - 1
-       end do
-       if (i <= j) then
-          temp = a(i)
-          a(i) = a(j)
-          a(j) = temp
-          i = i + 1
-          j = j - 1
-       end if
-    end do
-    if (first < j) call quicksort_ScanBoxes(a, first, j)
-    if (i < last) call quicksort_ScanBoxes(a, i, last)
-  end subroutine quicksort_ScanBoxes
-
   !> Helper utility to print active ScanBoxes
   subroutine print_ScanBoxes(ScanBoxes, title)
     type(ScanBox), intent(in) :: ScanBoxes(:)
     character(len=*), intent(in) :: title
-    integer(int32) :: i, count
+    integer(int64) :: i, cnt
 
     print *, "--- ", trim(title), " ---"
-    count = 0
-    do i = 1, size(ScanBoxes)
+    cnt = 0_int64
+    do i = 1_int64, size(ScanBoxes, kind=int64)
        if (ScanBoxes(i)%active) then
-          count = count + 1
-          print "(A,I3,A,I5,A,I5,A,I5,A,I5,A)",  &
+          cnt = cnt + 1_int64
+          print "(A,I12,A,I12,A,I12,A,I12,A)", &
                " [", ScanBoxes(i)%pbox%x1, ",", ScanBoxes(i)%pbox%y1, " -> ", &
                ScanBoxes(i)%pbox%x2, ",", ScanBoxes(i)%pbox%y2, "]"
        end if
     end do
-    print *, "Total Active ScanBoxes: ", count
+    print *, "Total Active ScanBoxes: ", cnt
     print *, ""
   end subroutine print_ScanBoxes
   ! 5. 2D LIVE-MAPPED MERGE LOOP
@@ -508,12 +459,14 @@ contains
     type(ScanBox), intent(inout) :: ScanBoxes(:)
     type(SkipList)               :: active_slabs
     type(SkipListNode), pointer  :: current_node
-    integer(int64)               :: i
+    integer(int64)               :: i, n
 
-    call sort_ScanBoxes(ScanBoxes, 1, size(ScanBoxes))
+    n = size(ScanBoxes, kind=int64)
+    if (n <= 1_int64) return
+    call sort_ScanBoxes(ScanBoxes, 1_int64, n)
     call init_skiplist(active_slabs)
 
-    do i = 1, size(ScanBoxes)
+    do i = 1_int64, n
 
        current_node => find_merge_candidate(active_slabs, &
             ScanBoxes(i)%pbox%x1, ScanBoxes(i)%pbox%x2, &

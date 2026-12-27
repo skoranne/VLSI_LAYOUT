@@ -111,7 +111,10 @@ contains
        if (ios /= 0) exit
        select case (line(1:2))
        case ('LA')
-          nm = [character(len=64) :: names, line(7:)]; call move_alloc(nm, names)
+          allocate(nm(size(names) + 1))
+          if (size(names) > 0) nm(1:size(names)) = names
+          nm(size(names) + 1) = line(7:)
+          call move_alloc(nm, names)
        case ('LO')
           if (nl + 1 == size(lfirst)) then
              lf = [lfirst, lfirst]; call move_alloc(lf, lfirst); la = [layer, layer]; call move_alloc(la, layer)

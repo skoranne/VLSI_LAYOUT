@@ -237,18 +237,20 @@ contains
 
   subroutine TrapDedupRelease(S)
     type(TrapDedup), intent(inout) :: S
+    type(TrapDedup) :: empty
     call TrapColdRelease(S%dict)
     if (allocated(S%dch)) deallocate(S%dch)
     if (allocated(S%rch)) deallocate(S%rch)
     if (allocated(S%zsz)) deallocate(S%zsz)
     if (allocated(S%zpat)) deallocate(S%zpat)
     if (allocated(S%zrec)) deallocate(S%zrec)
-    S = TrapDedup()
+    S = empty
   end subroutine TrapDedupRelease
 
   subroutine TrapDedupViewRelease(V)
     type(TrapDedupView), intent(inout) :: V
-    V = TrapDedupView()
+    type(TrapDedupView) :: empty
+    V = empty
   end subroutine TrapDedupViewRelease
 
   function TrapDedupStatsLine(S) result(s_)
@@ -365,14 +367,14 @@ contains
   end subroutine zpack
 
   subroutine zunpack(z, n, b, status)
-    integer(int8), intent(in), target :: z(:)
+    integer(int8), intent(in), target, contiguous :: z(:)
     integer(int64), intent(in) :: n
     integer(int8), allocatable, target, intent(out) :: b(:)
     integer, intent(inout) :: status
     integer(c_size_t) :: r
     allocate(b(max(1_int64, n)))
     if (n == 0) return
-    r = ZSTD_decompress(c_loc(b), int(n, c_size_t), c_loc(z), int(size(z), c_size_t))
+    r = ZSTD_decompress(c_loc(b), int(n, c_size_t), c_loc(z), int(size(z, kind=int64), c_size_t))
     if (ZSTD_isError(r) /= 0 .or. r /= int(n, c_size_t)) status = 1
   end subroutine zunpack
 
@@ -2636,7 +2638,8 @@ contains
 
   subroutine TrapDedupStreamRelease(Z)
     type(TrapDedupStream), intent(inout) :: Z
-    Z = TrapDedupStream()
+    type(TrapDedupStream) :: empty
+    Z = empty
   end subroutine TrapDedupStreamRelease
 
   !> Bytes the stored set would have now (sealed dictionary + record chunks + pending raw bytes;

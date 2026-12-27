@@ -708,23 +708,38 @@ void Writer::polygon(uint64_t layer, uint64_t datatype, const Pt* pts, size_t n,
 }
 
 // CTRAPEZOID type (0-23) whose figure is the horizontal trapezoid with corners (bl,0) (br,0)
-// (tr,h) (tl,h) inside the box w x h, or -1.
+// (tr,h) (tl,h) inside the box w x h, or -1. Zero heap allocation; fast reject on non-45 slopes.
 static int ctrap_match(int64_t bl, int64_t br, int64_t tl, int64_t tr, int64_t w, int64_t h) {
-    std::vector<std::pair<int64_t, int64_t>> a = { {bl, 0}, {br, 0}, {tr, h}, {tl, h} };
-    std::sort(a.begin(), a.end());
-    a.erase(std::unique(a.begin(), a.end()), a.end());
+    // Every horizontal CTRAPEZOID has left/right slopes in {-1, 0, +1} (i.e. |dx| in {0, h}).
+    const int64_t dl = tl - bl, dr = tr - br;
+    if ((dl != 0 && dl != h && dl != -h) || (dr != 0 && dr != h && dr != -h)) return -1;
+    auto sort_uniq4 = [](int64_t v[4][2]) -> int {
+        for (int i = 1; i < 4; ++i) {
+            int64_t x = v[i][0], y = v[i][1]; int j = i - 1;
+            while (j >= 0 && (v[j][0] > x || (v[j][0] == x && v[j][1] > y))) {
+                v[j + 1][0] = v[j][0]; v[j + 1][1] = v[j][1]; --j;
+            }
+            v[j + 1][0] = x; v[j + 1][1] = y;
+        }
+        int n = 1;
+        for (int i = 1; i < 4; ++i)
+            if (v[i][0] != v[n - 1][0] || v[i][1] != v[n - 1][1]) { v[n][0] = v[i][0]; v[n][1] = v[i][1]; ++n; }
+        return n;
+    };
+    int64_t a[4][2] = { {bl, 0}, {br, 0}, {tr, h}, {tl, h} };
+    const int na = sort_uniq4(a);
     for (int t = 0; t < 24; ++t) {
         const oasis_codec::CtrapRule cr = oasis_codec::ctrap_rule((uint64_t)t);
         if (cr.no_h && h != ((t == 22 || t == 23) ? 2 * w : w)) continue;
         if (cr.no_w && w != 2 * h) continue;
         if (!oasis_codec::ctrap_consistent((uint64_t)t, w, h)) continue;
-        int64_t V[4][2];
-        oasis_codec::ctrap_vertices((uint64_t)t, w, h, V);
-        std::vector<std::pair<int64_t, int64_t>> b;
-        for (int i = 0; i < 4; ++i) b.push_back({V[i][0], V[i][1]});
-        std::sort(b.begin(), b.end());
-        b.erase(std::unique(b.begin(), b.end()), b.end());
-        if (a == b) return t;
+        int64_t b[4][2];
+        oasis_codec::ctrap_vertices((uint64_t)t, w, h, b);
+        const int nb = sort_uniq4(b);
+        if (na != nb) continue;
+        bool eq = true;
+        for (int i = 0; i < na; ++i) if (a[i][0] != b[i][0] || a[i][1] != b[i][1]) { eq = false; break; }
+        if (eq) return t;
     }
     return -1;
 }

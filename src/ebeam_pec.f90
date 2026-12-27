@@ -42,6 +42,7 @@ module EbeamPecModule
      logical :: exact = .false.           !> all Gaussians exact (small patterns)
      logical :: correct = .true.          !> correct=0: only report the uniform-dose exposure
      logical :: run = .true.              !> run=0: write the shape table only
+     logical :: binary = .false.          !> binary=1: binary float64 IPC (.shapes.bin) instead of ASCII
      character(len=8) :: backend = 'cpu'  !> cpu | gpu
      character(len=256) :: host = ''      !> ssh host for the solve (driver and shapes are copied)
      character(len=512) :: python = 'python3'                         !> local interpreter
@@ -67,7 +68,7 @@ contains
     write(output_unit,'(A)') 'usage: exec ebeampec <db:layer> [alpha=um beta=um eta= gamma=um nu= thresh=0.5', &
          '         interior=2 grid=um tol= classes=N layer_out=L exact=0|1 correct=0|1 unit=um', &
          '         backend=cpu|gpu host=<ssh host> python=<exe> remote_python=<exe> driver=<ebeampec.py>', &
-         '         out=<prefix> run=0|1 assert_resid=r assert_dose=lo:hi]'
+         '         out=<prefix> run=0|1 binary=0|1 assert_resid=r assert_dose=lo:hi]'
   end subroutine EbeamPecUsage
 
   subroutine EbeamPecParseArgs( args, p, status, msg )
@@ -117,6 +118,7 @@ contains
        case( 'exact' );    read(val,*,iostat=ios) x; p%exact = ( x /= 0 )
        case( 'correct' );  read(val,*,iostat=ios) x; p%correct = ( x /= 0 )
        case( 'run' );      read(val,*,iostat=ios) x; p%run = ( x /= 0 )
+       case( 'binary' );   read(val,*,iostat=ios) x; p%binary = ( x /= 0 )
        case( 'backend' );  p%backend = val
        case( 'host' );     p%host = val
        case( 'python' );   p%python = val
@@ -155,16 +157,26 @@ contains
     integer(int64) :: i
     logical :: ok
     status = 0; msg = ''
-    ! --- shape table
-    open( newunit=u, file=trim(p%out)//'.shapes', status='replace', action='write', iostat=ios )
-    if( ios /= 0 ) then
-       status = 1; msg = 'ebeampec: cannot write '//trim(p%out)//'.shapes'; return
+    ! --- shape table (binary float64 stream when binary=1, else legacy ASCII)
+    if( p%binary ) then
+       open( newunit=u, file=trim(p%out)//'.shapes.bin', access='stream', form='unformatted', &
+            status='replace', action='write', iostat=ios )
+       if( ios /= 0 ) then
+          status = 1; msg = 'ebeampec: cannot write '//trim(p%out)//'.shapes.bin'; return
+       end if
+       if( nbox > 0_int64 ) write(u) box(1:4, 1:nbox)
+       close(u)
+    else
+       open( newunit=u, file=trim(p%out)//'.shapes', status='replace', action='write', iostat=ios )
+       if( ios /= 0 ) then
+          status = 1; msg = 'ebeampec: cannot write '//trim(p%out)//'.shapes'; return
+       end if
+       write(u,'(A,I0,A)') '# ebeampec shape table: ', nbox, ' boxes, x1 y1 x2 y2 in um'
+       do i = 1, nbox
+          write(u,'(4ES24.16)') box(1:4, i)
+       end do
+       close(u)
     end if
-    write(u,'(A,I0,A)') '# ebeampec shape table: ', nbox, ' boxes, x1 y1 x2 y2 in um'
-    do i = 1, nbox
-       write(u,'(4ES24.16)') box(1:4, i)
-    end do
-    close(u)
     res%shapes = int( nbox )
     if( .not. p%run ) return
     ! --- driver
@@ -183,11 +195,19 @@ contains
     end if
     lo = layer
     if( p%layer_out >= 0 ) lo = p%layer_out
-    write(cmd,'(*(A))') trim(p%python), ' ', trim(drv), ' correct --shapes ', trim(p%out), '.shapes --out ', &
-         trim(p%out), ' --backend ', trim(p%backend), ' --alpha ', g(p%alpha), ' --beta ', g(p%beta), &
-         ' --eta ', g(p%eta), ' --gamma ', g(p%gamma), ' --nu ', g(p%nu), ' --thresh ', g(p%thresh), &
-         ' --interior ', g(p%interior), ' --grid ', g(p%grid_um), ' --tol ', g(p%tol), &
-         ' --classes ', i0(p%classes), ' --layer ', i0(lo), ' --unit-um ', g(p%unit_um)
+    if( p%binary ) then
+       write(cmd,'(*(A))') trim(p%python), ' ', trim(drv), ' correct --shapes ', trim(p%out), '.shapes.bin --shapes-bin --out ', &
+            trim(p%out), ' --backend ', trim(p%backend), ' --alpha ', g(p%alpha), ' --beta ', g(p%beta), &
+            ' --eta ', g(p%eta), ' --gamma ', g(p%gamma), ' --nu ', g(p%nu), ' --thresh ', g(p%thresh), &
+            ' --interior ', g(p%interior), ' --grid ', g(p%grid_um), ' --tol ', g(p%tol), &
+            ' --classes ', i0(p%classes), ' --layer ', i0(lo), ' --unit-um ', g(p%unit_um)
+    else
+       write(cmd,'(*(A))') trim(p%python), ' ', trim(drv), ' correct --shapes ', trim(p%out), '.shapes --out ', &
+            trim(p%out), ' --backend ', trim(p%backend), ' --alpha ', g(p%alpha), ' --beta ', g(p%beta), &
+            ' --eta ', g(p%eta), ' --gamma ', g(p%gamma), ' --nu ', g(p%nu), ' --thresh ', g(p%thresh), &
+            ' --interior ', g(p%interior), ' --grid ', g(p%grid_um), ' --tol ', g(p%tol), &
+            ' --classes ', i0(p%classes), ' --layer ', i0(lo), ' --unit-um ', g(p%unit_um)
+    end if
     if( p%exact ) cmd = trim(cmd)//' --exact'
     if( .not. p%correct ) cmd = trim(cmd)//' --no-correct'
     if( len_trim(p%host) > 0 ) cmd = trim(cmd)//' --host '//trim(p%host)//' --remote-python '//trim(p%remote_python)

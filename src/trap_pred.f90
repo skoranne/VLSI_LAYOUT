@@ -562,6 +562,8 @@ contains
           end do
           steps = 0
           do while (steps < nh)
+             d2 = (dx(itop) - dx(i))**2 + (dy(itop) - dy(i))**2
+             if (d2 > dmax2) dmax2 = d2
              nxt = itop + 1; if (nxt > nh) nxt = 1
              pv   = -dx(itop) * uy + dy(itop) * ux
              pv_n = -dx(nxt)  * uy + dy(nxt)  * ux
@@ -584,13 +586,15 @@ contains
           end do
        end if
 
-       ! Diameter from antipodal pair (edge i..inext vs itop and next(itop))
+       ! Diameter from antipodal pair (edge i..inext vs itop and next(itop), incl. parallel opposite edges)
        d2 = (dx(itop) - dx(i))**2 + (dy(itop) - dy(i))**2
        if (d2 > dmax2) dmax2 = d2
        d2 = (dx(itop) - dx(inext))**2 + (dy(itop) - dy(inext))**2
        if (d2 > dmax2) dmax2 = d2
        nxt = itop + 1; if (nxt > nh) nxt = 1
        d2 = (dx(nxt) - dx(i))**2 + (dy(nxt) - dy(i))**2
+       if (d2 > dmax2) dmax2 = d2
+       d2 = (dx(nxt) - dx(inext))**2 + (dy(nxt) - dy(inext))**2
        if (d2 > dmax2) dmax2 = d2
 
        ! MABR at this edge orientation
@@ -648,13 +652,17 @@ contains
     s = i128_cmp_prod(bx - ax, cy - ay, by - ay, cx - ax)
   end function cross_sign_i64
 
-  subroutine sort_pts_xy(px, py, n)
+  !> Pure Knuth-sequence Shell sort (O(n^(3/2)) worst case vs O(n^2) for n/2 halving).
+  pure subroutine sort_pts_xy(px, py, n)
     integer(int64), intent(inout) :: px(:), py(:)
     integer(int64), intent(in) :: n
     integer(int64) :: gap, i, j, tx, ty
-    gap = n / 2
-    do while (gap > 0)
-       do i = gap + 1, n
+    gap = 1_int64
+    do while (gap < n / 3_int64)
+       gap = 3_int64 * gap + 1_int64
+    end do
+    do while (gap > 0_int64)
+       do i = gap + 1_int64, n
           tx = px(i); ty = py(i); j = i
           do while (j > gap)
              if (px(j - gap) > tx .or. (px(j - gap) == tx .and. py(j - gap) > ty)) then
@@ -666,7 +674,7 @@ contains
           end do
           px(j) = tx; py(j) = ty
        end do
-       gap = gap / 2
+       gap = gap / 3_int64
     end do
   end subroutine sort_pts_xy
 
@@ -706,10 +714,13 @@ contains
        end do
     end do
 
-    ! Sort segments by sxmin for sweep-line early exit
-    gap = ns / 2
-    do while (gap > 0)
-       do i = gap + 1, ns
+    ! Sort segments by sxmin for sweep-line early exit (Knuth gap sequence)
+    gap = 1_int64
+    do while (gap < ns / 3_int64)
+       gap = 3_int64 * gap + 1_int64
+    end do
+    do while (gap > 0_int64)
+       do i = gap + 1_int64, ns
           t1 = sx1(i); t2 = sy1(i); t3 = sx2(i); t4 = sy2(i)
           t5 = sloop(i); t6 = sidx(i); t7 = slen(i); t8 = sxmin(i)
           j = i
@@ -727,7 +738,7 @@ contains
           sx1(j) = t1; sy1(j) = t2; sx2(j) = t3; sy2(j) = t4
           sloop(j) = t5; sidx(j) = t6; slen(j) = t7; sxmin(j) = t8
        end do
-       gap = gap / 2
+       gap = gap / 3_int64
     end do
 
     do i = 1, ns
@@ -878,7 +889,9 @@ contains
     end if
     wmin = min(rw, rh); wmax = max(rw, rh)
     if (area_dbu + 2.0_real64 * (rw + rh) < rw * rh) return
-    if (mabr_w + 1.5_real64 < wmin .or. mabr_l + 1.5_real64 < wmax) return
+    ! Note: wmin <= mabr_w is necessary (caliper width monotonicity), whereas wmax <= mabr_l
+    ! is NOT (e.g. a 120x10 rectangle fits diagonally inside a 100x100 square).
+    if (mabr_w + 1.5_real64 < wmin) return
     if (diam + 1.5_real64 < hypot(rw, rh)) return
 
     ! Candidate angles in [0, pi): MABR angle + polygon edge angles + uniform 5-deg grid
@@ -1153,9 +1166,12 @@ contains
     integer(int64), intent(in) :: n
     integer(int64) :: gap, i, j
     real(real64) :: tmp
-    gap = n / 2
-    do while (gap > 0)
-       do i = gap + 1, n
+    gap = 1_int64
+    do while (gap < n / 3_int64)
+       gap = 3_int64 * gap + 1_int64
+    end do
+    do while (gap > 0_int64)
+       do i = gap + 1_int64, n
           tmp = a(i); j = i
           do while (j > gap)
              if (a(j - gap) > tmp) then
@@ -1166,7 +1182,7 @@ contains
           end do
           a(j) = tmp
        end do
-       gap = gap / 2
+       gap = gap / 3_int64
     end do
   end subroutine sort_r64
 

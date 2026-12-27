@@ -27,8 +27,8 @@
 !   TileClip     the tile result clipped to [lo, hi] (exact for region operations)
 !   TileCommit   per-tile compact parts merged into the output layer
 module BandExecModule
-  use iso_fortran_env, only: int32, int64, real64
-  use iso_c_binding, only: c_int
+  use, intrinsic :: iso_fortran_env, only: int32, int64, real64
+  use, intrinsic :: iso_c_binding, only: c_int
   use omp_lib
   use CommonModule
   use GeometryModule, only: Box
@@ -47,6 +47,8 @@ module BandExecModule
        K_BAND_SHRINK = 10, K_BAND_HEAL = 11
   integer, save :: heal_once_flag = -1           !> MAGPARSER_BAND_HEAL_ONCE (default 1)
   integer(int64), parameter :: K_HUGE_COORD = int(huge(0_K_COORDINATE_KIND), int64)
+  integer(int64), parameter :: K_MIN_COORD  = -K_HUGE_COORD - 1_int64
+  integer(int64), parameter :: K_COORD_BIAS = K_HUGE_COORD + 1_int64
   integer(int64), save :: band_override = -1    !> CTR `var band_boxes N` (wins over the env)
 
 contains
@@ -171,13 +173,13 @@ contains
           cp => part_of(L, ip)
           do k = 1, cp%nblk
              ns = ns + 1
-             ys(ns) = (int(cp%blk_mbr(k)%y1, int64) + int(cp%blk_mbr(k)%y2, int64)) / 2 + K_HUGE_COORD
+             ys(ns) = (int(cp%blk_mbr(k)%y1, int64) + int(cp%blk_mbr(k)%y2, int64)) / 2 + K_COORD_BIAS
           end do
        end do
     else
        do k = 1, L%n_used, K_CL_BLOCK
           ns = ns + 1
-          ys(ns) = (int(L%layer_boxes(k)%y1, int64) + int(L%layer_boxes(k)%y2, int64)) / 2 + K_HUGE_COORD
+          ys(ns) = (int(L%layer_boxes(k)%y1, int64) + int(L%layer_boxes(k)%y2, int64)) / 2 + K_COORD_BIAS
        end do
     end if
   end subroutine add_samples
@@ -209,6 +211,7 @@ contains
     integer :: ip
     type(CompactLayer), pointer :: cp
     type(Box), allocatable :: tmp(:)
+    type(Box) :: b
     logical :: healed
     call ClearLayer(T)
     if (L%is_compact) then
@@ -233,17 +236,19 @@ contains
           end do
        end do
        allocate(tmp(max(1_int64, nsel * K_CL_BLOCK)), cnt(max(1_int64, nsel)), base(max(1_int64, nsel)))
-       !$omp parallel do private(k, i, nout, nkeep, cp) schedule(dynamic, 64)
+       !$omp parallel do private(k, i, nout, nkeep, b) schedule(dynamic, 64)
        do k = 1, nsel
-          cp => part_of(L, selp(k))
-          call CompactDecodeBlocks(cp, sel(k), sel(k), tmp((k - 1) * K_CL_BLOCK + 1:k * K_CL_BLOCK), nout)
+          if (selp(k) == 1) then
+             call CompactDecodeBlocks(L%compact, sel(k), sel(k), tmp((k - 1) * K_CL_BLOCK + 1:k * K_CL_BLOCK), nout)
+          else
+             call CompactDecodeBlocks(L%cextra(selp(k) - 1), sel(k), sel(k), tmp((k - 1) * K_CL_BLOCK + 1:k * K_CL_BLOCK), nout)
+          end if
           nkeep = 0
           do i = 1, nout
-             associate (b => tmp((k - 1) * K_CL_BLOCK + i))
-               if (int(b%y2, int64) < wlo .or. int(b%y1, int64) > whi) cycle
-               nkeep = nkeep + 1
-               tmp((k - 1) * K_CL_BLOCK + nkeep) = b
-             end associate
+             b = tmp((k - 1) * K_CL_BLOCK + i)
+             if (int(b%y2, int64) < wlo .or. int(b%y1, int64) > whi) cycle
+             nkeep = nkeep + 1
+             tmp((k - 1) * K_CL_BLOCK + nkeep) = b
           end do
           cnt(k) = nkeep
        end do
@@ -366,10 +371,10 @@ contains
     if (use_b) call add_samples(B, ys, ns)
     call CompactSortU64(ys, ns)
     allocate(edges(0:max(1_int64, nb)))
-    edges(0) = -K_HUGE_COORD
+    edges(0) = K_MIN_COORD
     do k = 1, nb - 1
        if (ns > 0) then
-          edges(k) = ys(max(1_int64, min(ns, (k * ns) / nb))) - K_HUGE_COORD
+          edges(k) = ys(max(1_int64, min(ns, (k * ns) / nb))) - K_COORD_BIAS
        else
           edges(k) = edges(k - 1)
        end if
@@ -460,24 +465,24 @@ contains
     integer(int64) :: i, j, k, nk, i0, i1, m
     integer(int64), parameter :: K_PIECE = 65536
     integer(int64), allocatable :: kept(:)
+    type(Box) :: b
     ! each piece is clipped and closed up on its own, in parallel; then the pieces move together,
     ! in order. Mostly nothing is dropped, and nothing moves.
     nk = (tC%n_used + K_PIECE - 1) / K_PIECE
     allocate(kept(nk))
-    !$omp parallel do private(i, j, i0, i1) schedule(static)
+    !$omp parallel do private(i, j, i0, i1, b) schedule(static)
     do k = 1, nk
        i0 = (k - 1) * K_PIECE + 1; i1 = min(tC%n_used, k * K_PIECE)
        j = i0 - 1
        do i = i0, i1
-          associate (b => tC%layer_boxes(i))
-            if (clip) then
-               if (int(b%y1, int64) < lo) b%y1 = int(lo, K_COORDINATE_KIND)
-               if (int(b%y2, int64) > hi) b%y2 = int(hi, K_COORDINATE_KIND)
-            end if
-            if (b%y2 <= b%y1 .or. b%x2 <= b%x1) cycle
-            j = j + 1
-            if (j /= i) tC%layer_boxes(j) = b
-          end associate
+          b = tC%layer_boxes(i)
+          if (clip) then
+             if (int(b%y1, int64) < lo) b%y1 = int(lo, K_COORDINATE_KIND)
+             if (int(b%y2, int64) > hi) b%y2 = int(hi, K_COORDINATE_KIND)
+          end if
+          if (b%y2 <= b%y1 .or. b%x2 <= b%x1) cycle
+          j = j + 1
+          tC%layer_boxes(j) = b
        end do
        kept(k) = j - i0 + 1
     end do
@@ -579,9 +584,25 @@ contains
        lo = edges(k - 1); hi = edges(k)
        if (hi <= lo) cycle                            ! empty band (repeated quantile)
        tband = PhaseBegin('band.extract')
-       call TileExtract(A, lo, hi, halo, tA)
-       ! A op A: the second operand is the same window (an empty B would make A ^ A = A)
-       if (present(B)) call TileExtract(B, lo, hi, halo, tB)
+       if (op == K_BAND_INTERACT) then
+          block
+            integer(int64) :: lo_own, hi_own, ymin, ymax
+            lo_own = lo; hi_own = hi
+            if (k == 1) lo_own = -huge(0_int64)
+            if (k == nb) hi_own = huge(0_int64)
+            call extract_owned(A, lo_own, hi_own, tA, ymin, ymax)
+            if (tA%n_used == 0) then
+               call ClearLayer(tA)
+               call PhaseEnd('band.extract', tband, 0_int64)
+               cycle
+            end if
+            if (present(B)) call TileExtract(B, ymin, ymax, max(halo, 2_int64), tB)
+          end block
+       else
+          call TileExtract(A, lo, hi, halo, tA)
+          ! A op A: the second operand is the same window (an empty B would make A ^ A = A)
+          if (present(B)) call TileExtract(B, lo, hi, halo, tB)
+       end if
        call PhaseEnd('band.extract', tband, tA%n_used + tB%n_used)
        nin_max = max(nin_max, tA%n_used + tB%n_used)
        if (.not. TileApply(op, tA, tB, tC, present(B), ivar, cval)) then
@@ -627,6 +648,7 @@ contains
     integer :: ip
     type(CompactLayer), pointer :: cp
     type(Box), allocatable :: tmp(:)
+    type(Box) :: b
     logical :: healed
     call ClearLayer(T)
     ymin = huge(0_int64); ymax = -huge(0_int64)
@@ -651,20 +673,22 @@ contains
           end do
        end do
        allocate(tmp(max(1_int64, nsel * K_CL_BLOCK)), cnt(max(1_int64, nsel)), base(max(1_int64, nsel)))
-       !$omp parallel do private(k, i, nout, nkeep, cp, y1) reduction(min:ymin) reduction(max:ymax) &
+       !$omp parallel do private(k, i, nout, nkeep, y1, b) reduction(min:ymin) reduction(max:ymax) &
        !$omp   schedule(dynamic, 64)
        do k = 1, nsel
-          cp => part_of(L, selp(k))
-          call CompactDecodeBlocks(cp, sel(k), sel(k), tmp((k - 1) * K_CL_BLOCK + 1:k * K_CL_BLOCK), nout)
+          if (selp(k) == 1) then
+             call CompactDecodeBlocks(L%compact, sel(k), sel(k), tmp((k - 1) * K_CL_BLOCK + 1:k * K_CL_BLOCK), nout)
+          else
+             call CompactDecodeBlocks(L%cextra(selp(k) - 1), sel(k), sel(k), tmp((k - 1) * K_CL_BLOCK + 1:k * K_CL_BLOCK), nout)
+          end if
           nkeep = 0
           do i = 1, nout
-             associate (b => tmp((k - 1) * K_CL_BLOCK + i))
-               y1 = int(b%y1, int64)
-               if (y1 < lo .or. y1 >= hi) cycle
-               ymin = min(ymin, y1); ymax = max(ymax, int(b%y2, int64))
-               nkeep = nkeep + 1
-               tmp((k - 1) * K_CL_BLOCK + nkeep) = b
-             end associate
+             b = tmp((k - 1) * K_CL_BLOCK + i)
+             y1 = int(b%y1, int64)
+             if (y1 < lo .or. y1 >= hi) cycle
+             ymin = min(ymin, y1); ymax = max(ymax, int(b%y2, int64))
+             nkeep = nkeep + 1
+             tmp((k - 1) * K_CL_BLOCK + nkeep) = b
           end do
           cnt(k) = nkeep
        end do
@@ -721,7 +745,7 @@ contains
   !> Compact encoding drops exact duplicate boxes. If an output has duplicates (inside a band
   !> or across merged bands) the banded result would differ from the unbanded multiset, so
   !> ok = .false. is returned with C untouched and the caller runs the unbanded op.
-  recursive subroutine BandedSelect(A, B, C, topo_op, ok)
+  subroutine BandedSelect(A, B, C, topo_op, ok)
     type(Layer), intent(inout), target :: A, B, C
     integer(int64), intent(in) :: topo_op
     logical, intent(out) :: ok
@@ -933,9 +957,10 @@ contains
     integer, intent(out) :: st
     type(Box), allocatable :: work(:), rest(:)
     integer(int64), allocatable :: keys(:)
-    integer(int32), allocatable :: idx(:)
+    integer(int32), allocatable :: idx(:), sids(:)
     type(CompactLayer) :: P
-    integer(int64) :: m, j, r
+    integer(int64) :: m, j, r, p0, p1, q
+    integer(int32) :: iv
     integer :: nmp0, ip
     nmp0 = nmp
     st = 0
@@ -976,27 +1001,47 @@ contains
           call mp_push(mp, nmp, P)
           exit
        end if
-       allocate(keys(m), idx(m))
+       allocate(keys(m), idx(m), sids(m))
        !$omp parallel do schedule(static)
        do j = 1, m
-          keys(j) = CompactKeyOf(P, work(j))
+          call CompactKeySidOf(P, work(j), keys(j), sids(j))
           idx(j) = int(j, int32)
        end do
        call CompactSortPairs(keys, idx, m)
+       if (P%wide) then
+          ! Secondary sort of equal-Morton runs by shape id so exact duplicates are adjacent
+          p0 = 1
+          do while (p0 <= m)
+             p1 = p0
+             do while (p1 < m)
+                if (keys(p1 + 1) /= keys(p0)) exit
+                p1 = p1 + 1
+             end do
+             do q = p0 + 1, p1
+                iv = idx(q); j = q - 1
+                do while (j >= p0)
+                   if (sids(idx(j)) <= sids(iv)) exit
+                   idx(j + 1) = idx(j); j = j - 1
+                end do
+                idx(j + 1) = iv
+             end do
+             p0 = p1 + 1
+          end do
+       end if
        call CompactPack(P)
        call mp_push(mp, nmp, P)
        r = 0
        do j = 2, m
-          if (keys(j) == keys(j - 1)) r = r + 1
+          if (keys(j) == keys(j - 1) .and. sids(idx(j)) == sids(idx(j - 1))) r = r + 1
        end do
        allocate(rest(r))
        r = 0
        do j = 2, m
-          if (keys(j) /= keys(j - 1)) cycle
+          if (keys(j) /= keys(j - 1) .or. sids(idx(j)) /= sids(idx(j - 1))) cycle
           r = r + 1
           rest(r) = work(idx(j))
        end do
-       deallocate(keys, idx)
+       deallocate(keys, idx, sids)
        call move_alloc(rest, work)
        m = r
     end do
@@ -1022,7 +1067,7 @@ contains
   !> 4. C_1 is computed by the unchanged CalculateTopologicalSelect; each translate C_1 + t_c is
   !>    encoded as one compact part. Copies cannot share an output box (cells are apart).
   !> Anything else (one cell, unequal cells, duplicates) returns ok = .false. with C untouched.
-  recursive subroutine OrbitSelect(A, B, C, topo_op, ok)
+  subroutine OrbitSelect(A, B, C, topo_op, ok)
     type(Layer), intent(inout), target :: A, B, C
     integer(int64), intent(in) :: topo_op
     logical, intent(out) :: ok
@@ -1301,10 +1346,33 @@ contains
   pure integer function cell_of(b, cutx, cuty)
     type(Box), intent(in) :: b
     integer(int64), intent(in) :: cutx(:), cuty(:)
-    integer :: ix, iy
-    ix = 1 + count(cutx < int(b%x1, int64))
-    iy = 1 + count(cuty < int(b%y1, int64))
-    cell_of = (iy - 1) * (size(cutx) + 1) + ix
+    integer :: ix, iy, lo, hi, mid, nx, ny
+    integer(int64) :: x1, y1
+    ! Half-open cells [cut(i-1), cut(i)), matching blk_off_cell exactly.
+    x1 = int(b%x1, int64); y1 = int(b%y1, int64)
+    nx = size(cutx)
+    lo = 1; hi = nx + 1
+    do while (lo < hi)
+       mid = (lo + hi) / 2
+       if (cutx(mid) <= x1) then
+          lo = mid + 1
+       else
+          hi = mid
+       end if
+    end do
+    ix = lo
+    ny = size(cuty)
+    lo = 1; hi = ny + 1
+    do while (lo < hi)
+       mid = (lo + hi) / 2
+       if (cuty(mid) <= y1) then
+          lo = mid + 1
+       else
+          hi = mid
+       end if
+    end do
+    iy = lo
+    cell_of = (iy - 1) * (nx + 1) + ix
   end function cell_of
 
   !> Per cell: min x1, min y1 (folded into mnx / mny) and box count of L.
@@ -1312,21 +1380,29 @@ contains
     type(Layer), intent(in), target :: L
     integer(int64), intent(in) :: cutx(:), cuty(:)
     integer(int64), intent(inout) :: mnx(:), mny(:), cnt(:)
-    type(CompactLayer), pointer :: cp
     type(Box) :: buf(K_CL_BLOCK)
     integer(int64), allocatable :: lx(:), ly(:), lc(:)
-    integer(int64) :: k, i, nout
-    integer :: ip, c, nc
+    integer(int64) :: k, i, nout, nblk_p
+    integer :: ip, c, nc, np
     nc = size(mnx)
-    !$omp parallel private(lx, ly, lc, buf, nout, i, c, ip, cp, k)
+    np = n_parts(L)
+    !$omp parallel private(lx, ly, lc, buf, nout, i, c, ip, k, nblk_p)
     allocate(lx(nc), ly(nc), lc(nc))
     lx = huge(0_int64); ly = huge(0_int64); lc = 0
     if (L%is_compact) then
-       do ip = 1, n_parts(L)
-          cp => part_of(L, ip)
+       do ip = 1, np
+          if (ip == 1) then
+             nblk_p = L%compact%nblk
+          else
+             nblk_p = L%cextra(ip - 1)%nblk
+          end if
           !$omp do schedule(dynamic, 256)
-          do k = 1, cp%nblk
-             call CompactDecodeBlocks(cp, k, k, buf, nout)
+          do k = 1, nblk_p
+             if (ip == 1) then
+                call CompactDecodeBlocks(L%compact, k, k, buf, nout)
+             else
+                call CompactDecodeBlocks(L%cextra(ip - 1), k, k, buf, nout)
+             end if
              do i = 1, nout
                 c = cell_of(buf(i), cutx, cuty)
                 lx(c) = min(lx(c), int(buf(i)%x1, int64)); ly(c) = min(ly(c), int(buf(i)%y1, int64))
@@ -1391,10 +1467,13 @@ contains
           end do
        end do
        allocate(tmp(max(1_int64, nsel * K_CL_BLOCK)), cnt(max(1_int64, nsel)), base(max(1_int64, nsel)))
-       !$omp parallel do private(i, nout, nkeep, cp) schedule(dynamic, 64)
+       !$omp parallel do private(i, nout, nkeep) schedule(dynamic, 64)
        do k = 1, nsel
-          cp => part_of(L, selp(k))
-          call CompactDecodeBlocks(cp, sel(k), sel(k), tmp((k - 1) * K_CL_BLOCK + 1:k * K_CL_BLOCK), nout)
+          if (selp(k) == 1) then
+             call CompactDecodeBlocks(L%compact, sel(k), sel(k), tmp((k - 1) * K_CL_BLOCK + 1:k * K_CL_BLOCK), nout)
+          else
+             call CompactDecodeBlocks(L%cextra(selp(k) - 1), sel(k), sel(k), tmp((k - 1) * K_CL_BLOCK + 1:k * K_CL_BLOCK), nout)
+          end if
           nkeep = 0
           do i = 1, nout
              if (cell_of(tmp((k - 1) * K_CL_BLOCK + i), cutx, cuty) /= c) cycle
@@ -1487,15 +1566,25 @@ contains
 
   logical function heal_once_enabled()
     character(len=8) :: v
-    integer :: l, st
-    if (heal_once_flag < 0) then
-       heal_once_flag = 1
-       call get_environment_variable('MAGPARSER_BAND_HEAL_ONCE', v, length=l, status=st)
-       if (st == 0 .and. l > 0) then
-          if (v(1:1) == '0') heal_once_flag = 0
+    integer :: l, st, fl
+    !$omp atomic read
+    fl = heal_once_flag
+    if (fl < 0) then
+       !$omp critical (band_heal_once_init)
+       if (heal_once_flag < 0) then
+          fl = 1
+          call get_environment_variable('MAGPARSER_BAND_HEAL_ONCE', v, length=l, status=st)
+          if (st == 0 .and. l > 0) then
+             if (v(1:1) == '0') fl = 0
+          end if
+          !$omp atomic write
+          heal_once_flag = fl
+       else
+          fl = heal_once_flag
        end if
+       !$omp end critical (band_heal_once_init)
     end if
-    heal_once_enabled = heal_once_flag == 1
+    heal_once_enabled = (fl == 1)
   end function heal_once_enabled
 
   !> Heal-once rewrites the caller's input layer X in place: its boxes are replaced by a
@@ -1534,7 +1623,7 @@ contains
 
   pure integer(int64) function sat_coord(v)
     integer(int64), intent(in) :: v
-    sat_coord = max(-K_HUGE_COORD, min(K_HUGE_COORD, v))
+    sat_coord = max(K_MIN_COORD, min(K_HUGE_COORD, v))
   end function sat_coord
 
   function layer_ptr(L) result(pl)

@@ -186,11 +186,125 @@ struct RT {
     }
 };
 
-struct UF {
+struct ParUF {
     std::vector<uint32_t> p;
-    explicit UF(size_t n) : p(n) { for (size_t i = 0; i < n; ++i) p[i] = (uint32_t)i; }
-    uint32_t f(uint32_t x) { while (p[x] != x) { p[x] = p[p[x]]; x = p[x]; } return x; }
-    void u(uint32_t a, uint32_t b) { a = f(a); b = f(b); if (a != b) p[std::max(a, b)] = std::min(a, b); }
+    explicit ParUF(size_t n) : p(n) {
+        par_for(n, n >= (1u << 16), 1u << 15, [&](size_t i) { p[i] = (uint32_t)i; });
+    }
+    std::atomic<uint32_t>& at(uint32_t i) { return *reinterpret_cast<std::atomic<uint32_t>*>(&p[i]); }
+    uint32_t f(uint32_t x) {
+        for (;;) {
+            uint32_t q = at(x).load(std::memory_order_relaxed);
+            if (q == x) return x;
+            const uint32_t r = at(q).load(std::memory_order_relaxed);
+            if (r != q) at(x).compare_exchange_weak(q, r, std::memory_order_relaxed);
+            x = r;
+        }
+    }
+    void u(uint32_t a, uint32_t b) {
+        for (;;) {
+            a = f(a); b = f(b);
+            if (a == b) return;
+            if (a < b) std::swap(a, b);
+            uint32_t expected = a;
+            if (at(a).compare_exchange_strong(expected, b, std::memory_order_relaxed)) return;
+        }
+    }
+};
+
+// Closed 1-D interval overlap: all integer k in [lo, hi] such that [a1 + k*step, a2 + k*step]
+// intersects [b1, b2] (closed). Uses __int128 to avoid overflow near kAll.
+static bool range1d_closed(int64_t a1, int64_t a2, int64_t step, int64_t b1, int64_t b2,
+                           int64_t lo, int64_t hi, int64_t& k0, int64_t& k1) {
+    if (lo > hi) return false;
+    if (step == 0) {
+        if (a1 <= b2 && a2 >= b1) { k0 = lo; k1 = hi; return true; }
+        return false;
+    }
+    auto floor_div = [](__int128 num, __int128 den) -> __int128 {
+        __int128 q = num / den, r = num % den;
+        if (r != 0 && (num < 0)) --q;
+        return q;
+    };
+    auto ceil_div = [](__int128 num, __int128 den) -> __int128 {
+        __int128 q = num / den, r = num % den;
+        if (r != 0 && (num > 0)) ++q;
+        return q;
+    };
+    __int128 lnum, rnum, s;
+    if (step > 0) {
+        lnum = (__int128)b1 - (__int128)a2;
+        rnum = (__int128)b2 - (__int128)a1;
+        s = (__int128)step;
+    } else {
+        lnum = (__int128)a1 - (__int128)b2;
+        rnum = (__int128)a2 - (__int128)b1;
+        s = -(__int128)step;
+    }
+    __int128 c0 = ceil_div(lnum, s);
+    __int128 c1 = floor_div(rnum, s);
+    if (c0 < (__int128)lo) c0 = lo;
+    if (c1 > (__int128)hi) c1 = hi;
+    if (c0 > c1) return false;
+    k0 = (int64_t)c0; k1 = (int64_t)c1;
+    return true;
+}
+
+// Separable orthogonal array check: 1 if ux along x & vy along y (uy==0, vx==0),
+// 2 if uy along y & vx along x (ux==0, vy==0), 0 otherwise.
+static int array_sep(const Place& p) {
+    if (p.t.m != 1) return 0;
+    if (p.cols <= 1 && p.rows <= 1) return 0;
+    const bool u_x = (p.cols <= 1) || (p.uy == 0 && p.ux != 0);
+    const bool v_y = (p.rows <= 1) || (p.vx == 0 && p.vy != 0);
+    if (u_x && v_y) return 1;
+    const bool u_y = (p.cols <= 1) || (p.ux == 0 && p.uy != 0);
+    const bool v_x = (p.rows <= 1) || (p.vy == 0 && p.vx != 0);
+    if (u_y && v_x) return 2;
+    return 0;
+}
+
+// Compact exact variant map for a collapsed regular array placement (lattice orbit equivalence):
+// unhit elements with identical boundary-clamped intra-array neighbor presence share one variant.
+struct ArrPlan {
+    uint32_t pi = 0;
+    int64_t cols = 1, rows = 1;
+    int64_t mk = 0, mr = 0;
+    int32_t interior_var = -1;
+    struct Seg { int64_t lo, hi; };
+    struct OrbitInfo {
+        uint64_t key = 0;
+        int64_t k0 = 0, k1 = 0, r0 = 0, r1 = 0;
+        uint64_t non_ext = 0;
+        int32_t var = -1;
+    };
+    std::vector<OrbitInfo> orbits;                       // sorted by key; small (<= 64)
+    std::vector<std::pair<uint64_t, int32_t>> ext_vars;  // sorted by local l = r*cols + k
+
+    uint64_t pack_orbit(int64_t k, int64_t r) const {
+        const uint64_t kl = (uint64_t)std::min(k, mk);
+        const uint64_t kr = (uint64_t)std::min(cols - 1 - k, mk);
+        const uint64_t rl = (uint64_t)std::min(r, mr);
+        const uint64_t rr = (uint64_t)std::min(rows - 1 - r, mr);
+        return (kl << 48) | (kr << 32) | (rl << 16) | rr;
+    }
+    int32_t orbit_var(int64_t k, int64_t r) const {
+        if (k >= mk && k < cols - mk && r >= mr && r < rows - mr) return interior_var;
+        const uint64_t key = pack_orbit(k, r);
+        auto it = std::lower_bound(orbits.begin(), orbits.end(), key,
+                                   [](const OrbitInfo& a, uint64_t b) { return a.key < b; });
+        return (it != orbits.end() && it->key == key) ? it->var : interior_var;
+    }
+    int32_t lookup(uint64_t l) const {
+        auto it = std::lower_bound(ext_vars.begin(), ext_vars.end(), l,
+                                   [](const std::pair<uint64_t, int32_t>& a, uint64_t b) { return a.first < b; });
+        if (it != ext_vars.end() && it->first == l) return it->second;
+        const int64_t r = (int64_t)(l / (uint64_t)cols), k = (int64_t)(l % (uint64_t)cols);
+        return orbit_var(k, r);
+    }
+    size_t bytes() const {
+        return sizeof(ArrPlan) + orbits.capacity() * sizeof(OrbitInfo) + ext_vars.capacity() * 16;
+    }
 };
 
 // ---------------------------------------------------------------------------- plan objects
@@ -264,9 +378,20 @@ struct MCell {
     std::vector<uint32_t> rpoly;                        // polygon of each box
     std::vector<uint32_t> poff, pbox;                   // polygon q = rb[pbox[j]], j in [poff[q], poff[q+1])
     RT irb;
-    std::vector<int32_t> evar;                          // variant each element keeps (-1: nothing / inlined)
+    std::vector<int32_t> evar;                          // variant each dense element keeps (-1: nothing / inlined)
+    std::vector<uint64_t> dense_off;                    // offset into evar for each placement (when arr_idx[pi] < 0)
+    std::vector<int32_t> arr_idx;                       // index into arrs for collapsed array placement, else -1
+    std::vector<ArrPlan> arrs;                          // sparse orbit-collapsed array variant maps
     int base = -1;
     std::vector<int> live;                              // reachable variants
+    int32_t base_var(uint32_t pi, uint64_t l) const {
+        const int32_t ai = arr_idx[pi];
+        return ai >= 0 ? arrs[(size_t)ai].lookup(l) : evar[(size_t)(dense_off[pi] + l)];
+    }
+    int32_t base_var_at(uint64_t e) const {
+        const uint32_t pi = (uint32_t)(std::upper_bound(eoff.begin(), eoff.end(), e) - eoff.begin() - 1);
+        return base_var(pi, e - eoff[pi]);
+    }
 };
 
 struct OCell { std::string name; int src = -1; Res res; std::vector<TopoInst> inst; bool used = false; };
@@ -284,8 +409,10 @@ struct Plan {
         auto rt = [&](const RT& t) { n += t.perm.capacity() * 4; for (auto& g : t.gs) for (auto& l : g.lv) n += l.capacity() * sizeof(Box); };
         for (auto& m : mc) {
             rt(m.ia); rt(m.ib); rt(m.ipa); rt(m.ipb); rt(m.irb);
-            n += (m.phA.capacity() + m.phB.capacity() + m.rb.capacity()) * sizeof(Box) + m.eoff.capacity() * 8 +
-                 (m.rpoly.capacity() + m.poff.capacity() + m.pbox.capacity() + m.evar.capacity()) * 4 + sizeof(MCell);
+            n += (m.phA.capacity() + m.phB.capacity() + m.rb.capacity()) * sizeof(Box) +
+                 (m.eoff.capacity() + m.dense_off.capacity()) * 8 +
+                 (m.rpoly.capacity() + m.poff.capacity() + m.pbox.capacity() + m.evar.capacity() + m.arr_idx.capacity()) * 4 + sizeof(MCell);
+            for (auto& a : m.arrs) n += a.bytes();
         }
         for (auto& v : vars) n += sizeof(Var) + v.removed.capacity() * 4 + v.over.capacity() * 16;
         return n;
@@ -434,8 +561,10 @@ struct ME {
     void flush_tls() { a_gathers += tl_gathers; a_view += tl_view; tl_gathers = tl_view = 0; }
     template <class Fn> void pfor(size_t n, bool par, size_t grain, Fn&& f) {
         const int nt = n_threads();
-        if (!par || nt <= 1 || n < 2) { for (size_t j = 0; j < n; ++j) f(j); flush_tls(); return; }
+        if (!par || nt <= 1 || n < 2 || in_worker()) { for (size_t j = 0; j < n; ++j) f(j); flush_tls(); return; }
         if (grain == 0) grain = std::max<size_t>(1, n / ((size_t)nt * 16));
+        const int helpers = (int)std::min<size_t>((size_t)(nt - 1), (n + grain - 1) / grain - 1);
+        if (helpers <= 0) { for (size_t j = 0; j < n; ++j) f(j); flush_tls(); return; }
         std::atomic<size_t> next(0); std::exception_ptr ep; std::mutex emu;
         auto work = [&] {
             WorkerScope ws;
@@ -444,8 +573,7 @@ struct ME {
             } catch (...) { std::lock_guard<std::mutex> lk(emu); if (!ep) ep = std::current_exception(); next = n; }
             flush_tls();
         };
-        std::vector<std::thread> th; for (int t = 1; t < nt; ++t) th.emplace_back(work);
-        work(); for (auto& t : th) t.join();
+        Pool::get().run(helpers, [](void* w) { (*(decltype(work)*)w)(); }, &work);
         if (ep) std::rethrow_exception(ep);
     }
 
@@ -474,7 +602,8 @@ struct ME {
     }
     void statics() {
         mc.resize(g.cells.size());
-        uint64_t nel = 0;
+        const bool allow_orbit = !getenv("HB_MIN_NO_ORBIT");
+        uint64_t nel = 0, nel_budget = 0;
         for (int c : topo) {
             const Cell& C = g.cells[c]; MCell& M = mc[c];
             for (auto& b : LA(C)) if (okb(b)) { M.fbA = M.hA ? hull(M.fbA, b) : b; M.hA = true; }
@@ -482,6 +611,7 @@ struct ME {
             M.phA.assign(C.pl.size(), kNone); M.phB.assign(C.pl.size(), kNone);
             M.eoff.assign(C.pl.size() + 1, 0);
             double wt = (double)(C.a.size() + C.b.size()) + 1, cw = 0;
+            uint64_t c_budget = 0;
             for (size_t pi = 0; pi < C.pl.size(); ++pi) {
                 const Place& p = C.pl[pi]; const MCell& D = mc[p.child];
                 for (int L = 0; L < (useB ? 2 : 1); ++L) {
@@ -500,11 +630,14 @@ struct ME {
                 const uint64_t ne = D.hA ? (uint64_t)p.cols * (uint64_t)p.rows : 0;
                 M.eoff[pi + 1] = M.eoff[pi] + ne;
                 wt += 1; cw += (double)ne * std::min(D.wt, 1e7);
+                const bool orbit_cand = allow_orbit && ne >= 64 && array_sep(p) != 0;
+                c_budget += orbit_cand ? 1 : ne;
             }
             M.wt = wt + std::min(cw, 1e12);
             M.heavy = M.eoff.back() >= 256 || cw >= 20000;
             nel += M.eoff.back();
-            if (nel > maxel) throw std::runtime_error("element budget exceeded");
+            nel_budget += c_budget;
+            if (nel_budget > maxel) throw std::runtime_error("element budget exceeded");
         }
         st.elements = nel;
         // indices: the four trees of a cell are independent, and so are the cells
@@ -568,7 +701,7 @@ struct ME {
     int child_var(const Var& w, const MCell& M, uint64_t e) const {
         auto it = std::lower_bound(w.over.begin(), w.over.end(), e, [](const std::pair<uint64_t, int>& a, uint64_t b) { return a.first < b; });
         if (it != w.over.end() && it->first == e) return it->second;
-        return M.evar[e];
+        return M.base_var_at(e);
     }
 
     // ------------------------------------------------------------------ conflicts of a variant
@@ -774,23 +907,19 @@ struct ME {
             M.poff[n] = (uint32_t)n;
             return;
         }
-        UF uf(n);
+        ParUF uf(n);
         const bool par = n > 20000;
         const size_t nb = par ? (size_t)n_threads() * 8 : 1;
-        std::vector<std::vector<std::pair<uint32_t, uint32_t>>> prs(nb);
         pfor(nb, par, 1, [&](size_t b) {
-            auto& out = prs[b];
             for (size_t i = n * b / nb; i < n * (b + 1) / nb; ++i)
                 M.irb.query(rb[i], [&](uint32_t j) {
                     if (j <= i) return;
                     int64_t dx, dy; cdims(rb[i], rb[j], dx, dy);
-                    if (dx >= 0 && dy >= 0 && (dx > 0 || dy > 0)) out.push_back({ (uint32_t)i, j });   // shared segment or area
+                    if (dx >= 0 && dy >= 0 && (dx > 0 || dy > 0)) uf.u((uint32_t)i, j);   // shared segment or area
                 });
         });
-        double tq2 = now(); size_t npr = 0;
-        for (auto& v : prs) { npr += v.size(); for (auto& pr : v) uf.u(pr.first, pr.second); std::vector<std::pair<uint32_t, uint32_t>>().swap(v); }
-        double tq3 = now();
-        if (prof && n > 100000) fprintf(stderr, "[hier_min]   polygons n=%zu: tree %.2fs pairs %.2fs (%zu) union %.2fs\n", n, tq1 - tq0, tq2 - tq1, npr, tq3 - tq2);
+        double tq2 = now();
+        if (prof && n > 100000) fprintf(stderr, "[hier_min]   polygons n=%zu: tree %.2fs unite %.2fs\n", n, tq1 - tq0, tq2 - tq1);
         // canonical polygon numbering: by the least box of each polygon (independent of the order
         // the boxes arrived in, and of the thread count)
         auto less = [](const Box& a, const Box& b) {
@@ -799,8 +928,8 @@ struct ME {
             if (a.y2 != b.y2) return a.y2 < b.y2;
             return a.x2 < b.x2; };
         std::vector<uint32_t> root(n), least(n, UINT32_MAX), reps;
+        par_for(n, par, 1u << 14, [&](size_t i) { root[i] = uf.f((uint32_t)i); });
         for (size_t i = 0; i < n; ++i) {
-            root[i] = uf.f((uint32_t)i);
             uint32_t& m = least[root[i]];
             if (m == UINT32_MAX) { m = (uint32_t)i; reps.push_back(root[i]); }
             else if (less(rb[i], rb[m])) m = (uint32_t)i;
@@ -817,28 +946,307 @@ struct ME {
         std::vector<uint32_t> fill(M.poff.begin(), M.poff.end() - 1);
         for (size_t i = 0; i < n; ++i) M.pbox[fill[M.rpoly[i]]++] = (uint32_t)i;
     }
+    // Attempt exact lattice-orbit collapsing for placement pi of cell c.
+    // Returns true if pi was collapsed into M.arrs (updating st and pushing any promoted boxes into res).
+    bool try_collapse_array(int c, uint32_t pi, std::vector<Box>& res) {
+        MCell& M = mc[c]; const Cell& C = g.cells[c]; const Place& p = C.pl[pi];
+        const uint64_t ne = M.eoff[pi + 1] - M.eoff[pi];
+        if (ne < 64) return false;
+        const int sep = array_sep(p);
+        if (sep == 0) return false;
+        const int d = p.child; const MCell& D = mc[d];
+        const Box fa0 = p.t.apply(D.fbA);
+        const Box wA0 = grow(fa0, hA), wB0 = grow(fa0, hB);
+        // 1. Intra-array neighbor reach (mk, mr)
+        int64_t mk = 0, mr = 0;
+        auto check_nbr = [&](const Box& e0, const Box& w0) -> bool {
+            int64_t k0, k1, r0, r1; bool okk, okr;
+            if (sep == 1) {
+                okk = range1d_closed(e0.x1, e0.x2, p.ux, w0.x1, w0.x2, -(p.cols - 1), p.cols - 1, k0, k1);
+                okr = range1d_closed(e0.y1, e0.y2, p.vy, w0.y1, w0.y2, -(p.rows - 1), p.rows - 1, r0, r1);
+            } else {
+                okk = range1d_closed(e0.y1, e0.y2, p.uy, w0.y1, w0.y2, -(p.cols - 1), p.cols - 1, k0, k1);
+                okr = range1d_closed(e0.x1, e0.x2, p.vx, w0.x1, w0.x2, -(p.rows - 1), p.rows - 1, r0, r1);
+            }
+            if (!okk || !okr) return true;
+            const int64_t amk = std::max(std::llabs(k0), std::llabs(k1));
+            const int64_t amr = std::max(std::llabs(r0), std::llabs(r1));
+            if (amk > 4 || amr > 4 || (2 * amk + 1) * (2 * amr + 1) > 49) return false;
+            mk = std::max(mk, amk); mr = std::max(mr, amr);
+            return true;
+        };
+        if (useA && !(mutate & 1)) { if (!check_nbr(fa0, wA0)) return false; }
+        if (useB && !(mutate & 2) && D.hB) { if (!check_nbr(p.t.apply(D.fbB), wB0)) return false; }
+        // 2. External hits (local boxes + other placements)
+        const uint64_t max_ext = std::min<uint64_t>(std::max<uint64_t>(ne / 4, 4096), 2000000);
+        std::vector<uint64_t> ext;
+        bool overflow = false;
+        auto mark_src = [&](const Box& w0, const Box& src) {
+            if (overflow) return;
+            int64_t k0, k1, r0, r1; bool okk, okr;
+            if (sep == 1) {
+                okk = range1d_closed(w0.x1, w0.x2, p.ux, src.x1, src.x2, 0, p.cols - 1, k0, k1);
+                okr = range1d_closed(w0.y1, w0.y2, p.vy, src.y1, src.y2, 0, p.rows - 1, r0, r1);
+            } else {
+                okk = range1d_closed(w0.y1, w0.y2, p.uy, src.y1, src.y2, 0, p.cols - 1, k0, k1);
+                okr = range1d_closed(w0.x1, w0.x2, p.vx, src.x1, src.x2, 0, p.rows - 1, r0, r1);
+            }
+            if (!okk || !okr) return;
+            const uint64_t cnt = (uint64_t)(k1 - k0 + 1) * (uint64_t)(r1 - r0 + 1);
+            if (ext.size() + cnt > max_ext * 2) { overflow = true; return; }
+            for (int64_t r = r0; r <= r1; ++r)
+                for (int64_t k = k0; k <= k1; ++k)
+                    ext.push_back((uint64_t)r * (uint64_t)p.cols + (uint64_t)k);
+        };
+        if (useA && !(mutate & 1)) {
+            const Box wt = grow(M.phA[pi], hA);
+            const auto& la = LA(C);
+            M.ia.query(wt, [&](uint32_t i) { mark_src(wA0, la[i]); });
+            M.ipa.query(wt, [&](uint32_t pj) { if (pj != pi) mark_src(wA0, M.phA[pj]); });
+        }
+        if (useB && !(mutate & 2) && !overflow) {
+            const Box wt = grow(M.phA[pi], hB);
+            const auto& lb = LB(C);
+            M.ib.query(wt, [&](uint32_t i) { mark_src(wB0, lb[i]); });
+            M.ipb.query(wt, [&](uint32_t pj) { if (pj != pi) mark_src(wB0, M.phB[pj]); });
+        }
+        if (overflow) return false;
+        std::sort(ext.begin(), ext.end());
+        ext.erase(std::unique(ext.begin(), ext.end()), ext.end());
+        if (ext.size() > max_ext && ne <= maxel) return false;
+        // 3. Partition [0..cols) x [0..rows) into exact orbit rectangles
+        auto make_segs = [](int64_t N, int64_t m) {
+            std::vector<ArrPlan::Seg> s;
+            if (N <= 2 * m + 1) {
+                for (int64_t i = 0; i < N; ++i) s.push_back({ i, i });
+            } else {
+                for (int64_t i = 0; i < m; ++i) s.push_back({ i, i });
+                s.push_back({ m, N - m - 1 });
+                for (int64_t i = N - m; i < N; ++i) s.push_back({ i, i });
+            }
+            return s;
+        };
+        const auto ksegs = make_segs(p.cols, mk), rsegs = make_segs(p.rows, mr);
+        ArrPlan AP; AP.pi = pi; AP.cols = p.cols; AP.rows = p.rows; AP.mk = mk; AP.mr = mr;
+        struct OrbitJob { ArrPlan::OrbitInfo info; int64_t rep_k = -1, rep_r = -1; bool is_int = false; };
+        std::vector<OrbitJob> ojobs;
+        for (auto& rs : rsegs) for (auto& ks : ksegs) {
+            // Count ext entries in [ks.lo..ks.hi] x [rs.lo..rs.hi] and pick first unhit (rep_k, rep_r)
+            uint64_t hit_in = 0;
+            for (uint64_t l : ext) {
+                const int64_t r = (int64_t)(l / (uint64_t)p.cols), k = (int64_t)(l % (uint64_t)p.cols);
+                if (r >= rs.lo && r <= rs.hi && k >= ks.lo && k <= ks.hi) ++hit_in;
+            }
+            const uint64_t area = (uint64_t)(ks.hi - ks.lo + 1) * (uint64_t)(rs.hi - rs.lo + 1);
+            if (hit_in >= area) continue;
+            int64_t rk = -1, rr = -1;
+            for (int64_t r = rs.lo; r <= rs.hi && rk < 0; ++r)
+                for (int64_t k = ks.lo; k <= ks.hi; ++k) {
+                    const uint64_t l = (uint64_t)r * (uint64_t)p.cols + (uint64_t)k;
+                    if (!std::binary_search(ext.begin(), ext.end(), l)) { rk = k; rr = r; break; }
+                }
+            OrbitJob oj;
+            oj.info.key = AP.pack_orbit(rk, rr);
+            oj.info.k0 = ks.lo; oj.info.k1 = ks.hi; oj.info.r0 = rs.lo; oj.info.r1 = rs.hi;
+            oj.info.non_ext = area - hit_in;
+            oj.rep_k = rk; oj.rep_r = rr;
+            oj.is_int = (ks.lo == mk && ks.hi == p.cols - mk - 1 && rs.lo == mr && rs.hi == p.rows - mr - 1 && p.cols > 2 * mk && p.rows > 2 * mr);
+            ojobs.push_back(oj);
+        }
+        // 4. Classify ONLY orbit representatives + external hits (in parallel)
+        const size_t n_orb = ojobs.size(), n_ext = ext.size(), n_jobs = n_orb + n_ext;
+        std::vector<Slot> slots(n_jobs);
+        const uint64_t e0 = M.eoff[pi];
+        pfor(n_jobs, n_jobs >= 32 || D.wt >= 5000, 1, [&](size_t j) {
+            const uint64_t l = j < n_orb ? ((uint64_t)ojobs[j].rep_r * (uint64_t)p.cols + (uint64_t)ojobs[j].rep_k) : ext[j - n_orb];
+            classify(c, e0 + l, slots[j]);
+        });
+        // 5. Intern variants deterministically and materialize any promoted boxes
+        for (size_t j = 0; j < n_orb; ++j) {
+            Slot& s = slots[j];
+            const int v = apply_desc(mc[d].base, s.d);
+            ojobs[j].info.var = v;
+            if (ojobs[j].is_int) AP.interior_var = v;
+            const uint64_t cnt = ojobs[j].info.non_ext;
+            st.promoted_polys += count_rem(s.d) * cnt;
+            if (v != mc[d].base) st.partial += cnt; else st.clean_refs += cnt;
+            if (!s.up.empty()) {
+                // Exact abutting-array periodic seam coalescing (lean/HierBoolean/GroupRebuild.lean:
+                // periodic_seam_coalesce_x): when promoted boxes abut along an orthogonal array axis
+                // (ux > 0, uy == 0, b.x2 - b.x1 == ux; or vx == 0, vy > 0, b.y2 - b.y1 == vy) on
+                // uninterrupted runs of non-ext elements, coalesce K abutting strips into 1 box
+                // before pushing into parent res. Preserves exact pixel set while avoiding O(cols*rows)
+                // promoted-box blowup on abutting standard-cell/SRAM power rails.
+                const int64_t rk = ojobs[j].rep_k, rr = ojobs[j].rep_r;
+                const int64_t k0 = ojobs[j].info.k0, k1 = ojobs[j].info.k1;
+                const int64_t r0 = ojobs[j].info.r0, r1 = ojobs[j].info.r1;
+                const bool axis_k_x = (p.uy == 0 && p.ux > 0);
+                const bool axis_k_y = (p.ux == 0 && p.uy > 0);
+                const bool axis_r_x = (p.vy == 0 && p.vx > 0);
+                const bool axis_r_y = (p.vx == 0 && p.vy > 0);
+                auto is_ext = [&](int64_t k, int64_t r) -> bool {
+                    if (ext.empty()) return false;
+                    return std::binary_search(ext.begin(), ext.end(), (uint64_t)r * (uint64_t)p.cols + (uint64_t)k);
+                };
+                // Partition promoted template boxes into coalescable-along-k, coalescable-along-r, and general
+                std::vector<Box> coal_k, coal_r, gen_b;
+                for (const auto& b : s.up) {
+                    if ((axis_k_x && (b.x2 - b.x1) == p.ux) || (axis_k_y && (b.y2 - b.y1) == p.uy))
+                        coal_k.push_back(b);
+                    else if ((axis_r_x && (b.x2 - b.x1) == p.vx) || (axis_r_y && (b.y2 - b.y1) == p.vy))
+                        coal_r.push_back(b);
+                    else
+                        gen_b.push_back(b);
+                }
+                const uint64_t est_k = (uint64_t)coal_k.size() * (uint64_t)(r1 - r0 + 1);
+                const uint64_t est_r = (uint64_t)coal_r.size() * (uint64_t)(k1 - k0 + 1);
+                const uint64_t est_g = (uint64_t)gen_b.size() * cnt;
+                const uint64_t est_tot = est_k + est_r + est_g;
+                const uint64_t budget = (uint64_t)maxel * 4;
+                if (est_tot > budget)
+                    throw std::runtime_error("promoted box budget exceeded");
+                const size_t res_before = res.size();
+                res.reserve(res_before + (size_t)est_tot);
+                auto emit_k_run = [&](int64_t r, int64_t ks, int64_t ke) {
+                    if (res.size() - res_before + coal_k.size() > budget)
+                        throw std::runtime_error("promoted box budget exceeded");
+                    const int64_t dx0 = (ks - rk) * p.ux + (r - rr) * p.vx;
+                    const int64_t dy0 = (ks - rk) * p.uy + (r - rr) * p.vy;
+                    const int64_t span = ke - ks;
+                    for (const auto& b : coal_k) {
+                        if (axis_k_x) res.push_back(Box{ b.x1 + dx0, b.y1 + dy0, b.x2 + dx0 + span * p.ux, b.y2 + dy0 });
+                        else          res.push_back(Box{ b.x1 + dx0, b.y1 + dy0, b.x2 + dx0, b.y2 + dy0 + span * p.uy });
+                    }
+                };
+                auto emit_r_run = [&](int64_t k, int64_t rs, int64_t re) {
+                    if (res.size() - res_before + coal_r.size() > budget)
+                        throw std::runtime_error("promoted box budget exceeded");
+                    const int64_t dx0 = (k - rk) * p.ux + (rs - rr) * p.vx;
+                    const int64_t dy0 = (k - rk) * p.uy + (rs - rr) * p.vy;
+                    const int64_t span = re - rs;
+                    for (const auto& b : coal_r) {
+                        if (axis_r_x) res.push_back(Box{ b.x1 + dx0, b.y1 + dy0, b.x2 + dx0 + span * p.vx, b.y2 + dy0 });
+                        else          res.push_back(Box{ b.x1 + dx0, b.y1 + dy0, b.x2 + dx0, b.y2 + dy0 + span * p.vy });
+                    }
+                };
+                // Coalesce contiguous non-ext k-runs for each row r in O((r1-r0+1) + |ext|)
+                if (!coal_k.empty()) {
+                    for (int64_t r = r0; r <= r1; ++r) {
+                        if (ext.empty()) {
+                            emit_k_run(r, k0, k1);
+                            continue;
+                        }
+                        const uint64_t row_lo = (uint64_t)r * (uint64_t)p.cols + (uint64_t)k0;
+                        const uint64_t row_hi = (uint64_t)r * (uint64_t)p.cols + (uint64_t)k1;
+                        auto it = std::lower_bound(ext.begin(), ext.end(), row_lo);
+                        int64_t cur = k0;
+                        while (it != ext.end() && *it <= row_hi) {
+                            const int64_t ek = (int64_t)(*it - (uint64_t)r * (uint64_t)p.cols);
+                            if (ek > cur) emit_k_run(r, cur, ek - 1);
+                            if (ek >= cur) cur = ek + 1;
+                            ++it;
+                        }
+                        if (cur <= k1) emit_k_run(r, cur, k1);
+                    }
+                }
+                // Coalesce contiguous non-ext r-runs for each col k in O((k1-k0+1) + |ext| log |ext|)
+                if (!coal_r.empty()) {
+                    if (ext.empty()) {
+                        for (int64_t k = k0; k <= k1; ++k) emit_r_run(k, r0, r1);
+                    } else {
+                        std::vector<std::pair<int64_t, int64_t>> ext_kr;
+                        for (uint64_t l : ext) {
+                            const int64_t er = (int64_t)(l / (uint64_t)p.cols);
+                            const int64_t ek = (int64_t)(l % (uint64_t)p.cols);
+                            if (ek >= k0 && ek <= k1 && er >= r0 && er <= r1) ext_kr.push_back({ ek, er });
+                        }
+                        std::sort(ext_kr.begin(), ext_kr.end());
+                        size_t ei = 0;
+                        for (int64_t k = k0; k <= k1; ++k) {
+                            int64_t cur = r0;
+                            while (ei < ext_kr.size() && ext_kr[ei].first == k) {
+                                const int64_t er = ext_kr[ei].second;
+                                if (er > cur) emit_r_run(k, cur, er - 1);
+                                if (er >= cur) cur = er + 1;
+                                ++ei;
+                            }
+                            if (cur <= r1) emit_r_run(k, cur, r1);
+                        }
+                    }
+                }
+                // General non-abutting promoted boxes
+                if (!gen_b.empty()) {
+                    for (int64_t r = r0; r <= r1; ++r) {
+                        for (int64_t k = k0; k <= k1; ++k) {
+                            if (is_ext(k, r)) continue;
+                            const int64_t dx = (k - rk) * p.ux + (r - rr) * p.vx;
+                            const int64_t dy = (k - rk) * p.uy + (r - rr) * p.vy;
+                            for (const auto& b : gen_b) res.push_back(Box{ b.x1 + dx, b.y1 + dy, b.x2 + dx, b.y2 + dy });
+                        }
+                    }
+                }
+                st.promoted_boxes += (uint64_t)(res.size() - res_before);
+            }
+            AP.orbits.push_back(ojobs[j].info);
+            s = Slot();
+        }
+        std::sort(AP.orbits.begin(), AP.orbits.end(), [](const ArrPlan::OrbitInfo& a, const ArrPlan::OrbitInfo& b) { return a.key < b.key; });
+        AP.ext_vars.reserve(n_ext);
+        for (size_t j = 0; j < n_ext; ++j) {
+            Slot& s = slots[n_orb + j];
+            const int v = apply_desc(mc[d].base, s.d);
+            AP.ext_vars.push_back({ ext[j], v });
+            st.promoted_polys += count_rem(s.d);
+            if (v != mc[d].base) ++st.partial; else ++st.clean_refs;
+            if (!s.up.empty()) { st.promoted_boxes += s.up.size(); res.insert(res.end(), s.up.begin(), s.up.end()); }
+            s = Slot();
+        }
+        M.arr_idx[pi] = (int32_t)M.arrs.size();
+        M.arrs.push_back(std::move(AP));
+        return true;
+    }
     void plan_cell(int c) {
         MCell& M = mc[c]; const Cell& C = g.cells[c];
+        const bool allow_orbit = !getenv("HB_MIN_NO_ORBIT");
         const uint64_t NE = M.eoff.back();
-        M.evar.assign(NE, -1);
+        M.arr_idx.assign(C.pl.size(), -1);
+        M.dense_off.assign(C.pl.size() + 1, 0);
         std::vector<Box> res;
         for (auto& b : LA(C)) if (okb(b)) res.push_back(b);
-        const size_t BL = 1 << 16;
-        std::vector<Slot> slot(std::min<uint64_t>(BL, NE));
         double tc = 0, ti = 0, tp = 0, t0 = now();
-        for (uint64_t e0 = 0; e0 < NE; e0 += BL) {
-            const size_t nb = (size_t)std::min<uint64_t>(BL, NE - e0);
+        // First pass: collapse eligible regular arrays by exact lattice orbit
+        std::vector<uint32_t> dense_pls;
+        uint64_t dense_total = 0;
+        for (uint32_t pi = 0; pi < C.pl.size(); ++pi) {
+            M.dense_off[pi] = dense_total;
+            const uint64_t ne = M.eoff[pi + 1] - M.eoff[pi];
+            if (ne == 0) continue;
+            if (allow_orbit && try_collapse_array(c, pi, res)) continue;
+            dense_pls.push_back(pi);
+            dense_total += ne;
+            if (dense_total > maxel) throw std::runtime_error("element budget exceeded");
+        }
+        M.dense_off[C.pl.size()] = dense_total;
+        tc += now() - t0;
+        M.evar.assign((size_t)dense_total, -1);
+        const size_t BL = 1 << 16;
+        std::vector<Slot> slot(std::min<uint64_t>(BL, dense_total));
+        std::vector<uint64_t> batch_e; batch_e.reserve(std::min<uint64_t>(BL, dense_total));
+        std::vector<uint64_t> batch_d; batch_d.reserve(std::min<uint64_t>(BL, dense_total));
+        auto flush_batch = [&]() {
+            const size_t nb = batch_e.size();
+            if (nb == 0) return;
             t0 = now();
-            pfor(nb, M.heavy, 0, [&](size_t j) { classify(c, e0 + j, slot[j]); });
+            pfor(nb, M.heavy, 0, [&](size_t j) { classify(c, batch_e[j], slot[j]); });
             tc += now() - t0; t0 = now();
             for (size_t j = 0; j < nb; ++j) {      // sequential, in element order: variant ids are deterministic
                 Slot& s = slot[j];
-                uint32_t pi; int64_t k, r; decode(M, C, e0 + j, pi, k, r);
+                uint32_t pi; int64_t k, r; decode(M, C, batch_e[j], pi, k, r);
                 const int d = C.pl[pi].child;
                 if (s.inl) { ++st.inlined; if (elem_xf(C.pl[pi], k, r).m != 1) ++st.mag_dirty; }
                 else {
                     const int v = apply_desc(mc[d].base, s.d);
-                    M.evar[e0 + j] = v;
+                    M.evar[(size_t)batch_d[j]] = v;
                     st.promoted_polys += count_rem(s.d);
                     if (v != mc[d].base) ++st.partial; else ++st.clean_refs;
                 }
@@ -846,7 +1254,17 @@ struct ME {
                 s = Slot();
             }
             ti += now() - t0;
+            batch_e.clear(); batch_d.clear();
+        };
+        for (uint32_t pi : dense_pls) {
+            const uint64_t e0 = M.eoff[pi], ne = M.eoff[pi + 1] - e0, d0 = M.dense_off[pi];
+            for (uint64_t l = 0; l < ne; ++l) {
+                batch_e.push_back(e0 + l);
+                batch_d.push_back(d0 + l);
+                if (batch_e.size() == BL) flush_batch();
+            }
         }
+        flush_batch();
         st.residual_a += res.size();
         const size_t nres = res.size();
         t0 = now();
@@ -854,8 +1272,8 @@ struct ME {
         tp = now() - t0;
         st.polys += M.poff.size() - 1;
         if (prof && tc + ti + tp > 0.05)
-            fprintf(stderr, "[hier_min] plan %-28s elements=%llu held boxes=%zu polygons=%zu  classify %.2fs intern %.2fs polygons %.2fs\n",
-                    C.name.c_str(), (unsigned long long)NE, nres, M.poff.size() - 1, tc, ti, tp);
+            fprintf(stderr, "[hier_min] plan %-28s elements=%llu (collapsed %zu arrays) held boxes=%zu polygons=%zu  classify %.2fs intern %.2fs polygons %.2fs\n",
+                    C.name.c_str(), (unsigned long long)NE, M.arrs.size(), nres, M.poff.size() - 1, tc, ti, tp);
         Var b; b.cell = c;
         M.base = intern_var(std::move(b));
     }
@@ -968,15 +1386,48 @@ struct ME {
         for (int r : roots) mark(mc[r].base);
         std::vector<std::vector<uint64_t>> ovr(nc);      // elements some live variant overrides
         for (auto it = topo.rbegin(); it != topo.rend(); ++it) {
-            const int c = *it; MCell& M = mc[c];
+            const int c = *it; MCell& M = mc[c]; const Cell& C = g.cells[c];
             if (M.live.empty()) continue;
             std::sort(M.live.begin(), M.live.end());
             st.live_variants += M.live.size();
             std::vector<uint64_t>& O = ovr[c];
             for (int v : M.live) for (auto& kv : vars[v].over) O.push_back(kv.first);
             std::sort(O.begin(), O.end()); O.erase(std::unique(O.begin(), O.end()), O.end());
-            size_t oi = 0;
-            for (uint64_t e = 0; e < M.evar.size(); ++e) { if (oi < O.size() && O[oi] == e) { ++oi; continue; } mark(M.evar[e]); }
+            for (uint32_t pi = 0; pi < C.pl.size(); ++pi) {
+                const uint64_t e0 = M.eoff[pi], ne = M.eoff[pi + 1] - e0;
+                if (ne == 0) continue;
+                const size_t lo = std::lower_bound(O.begin(), O.end(), e0) - O.begin();
+                const size_t hi = std::lower_bound(O.begin(), O.end(), e0 + ne) - O.begin();
+                const int32_t ai = M.arr_idx[pi];
+                if (ai < 0) {
+                    const uint64_t d0 = M.dense_off[pi];
+                    size_t oi = lo;
+                    for (uint64_t l = 0; l < ne; ++l) {
+                        if (oi < hi && O[oi] == e0 + l) { ++oi; continue; }
+                        mark(M.evar[(size_t)(d0 + l)]);
+                    }
+                } else {
+                    const ArrPlan& A = M.arrs[(size_t)ai];
+                    for (auto& kv : A.ext_vars) {
+                        if (!std::binary_search(O.begin() + (long)lo, O.begin() + (long)hi, e0 + kv.first))
+                            mark(kv.second);
+                    }
+                    std::vector<uint64_t> ov_cnt(A.orbits.size(), 0);
+                    for (size_t oi = lo; oi < hi; ++oi) {
+                        const uint64_t l = O[oi] - e0;
+                        auto eit = std::lower_bound(A.ext_vars.begin(), A.ext_vars.end(), l,
+                            [](const std::pair<uint64_t, int32_t>& a, uint64_t b) { return a.first < b; });
+                        if (eit != A.ext_vars.end() && eit->first == l) continue;
+                        const int64_t r = (int64_t)(l / (uint64_t)A.cols), k = (int64_t)(l % (uint64_t)A.cols);
+                        const uint64_t key = A.pack_orbit(k, r);
+                        auto oit = std::lower_bound(A.orbits.begin(), A.orbits.end(), key,
+                            [](const ArrPlan::OrbitInfo& a, uint64_t b) { return a.key < b; });
+                        if (oit != A.orbits.end() && oit->key == key) ++ov_cnt[(size_t)(oit - A.orbits.begin())];
+                    }
+                    for (size_t qi = 0; qi < A.orbits.size(); ++qi)
+                        if (ov_cnt[qi] < A.orbits[qi].non_ext) mark(A.orbits[qi].var);
+                }
+            }
             for (int v : M.live) for (uint64_t e : O) mark(child_var(vars[v], M, e));
         }
         // ---- tasks: polygons no live variant removes (core, in chunks) and polygons only some
@@ -1025,6 +1476,123 @@ struct ME {
             const std::vector<uint64_t>& O = ovr[c];
             Res core; for (auto& r : E.cres) core.add(r);
             std::vector<Res>().swap(E.cres);
+            // Sparse array emission for collapsed ArrPlan without allocating a C*R array:
+            // processes uniform row bands [r0, r1) in O(mk) and special rows in O(mk + hits_on_row).
+            auto emit_collapsed = [&](const Place& p, const ArrPlan& A, uint64_t e0, size_t lo, size_t hi,
+                                      int mode, int v, std::vector<TopoInst>& out) {
+                auto outof = [&](int cv) { return cv >= 0 ? vout[cv] : -1; };
+                struct Run { int64_t k0, len; int var; bool operator<(const Run& o) const { return k0 != o.k0 ? k0 < o.k0 : len != o.len ? len < o.len : var < o.var; } };
+                std::vector<std::pair<Run, int64_t>> open, nxt;
+                auto close_run = [&](const Run& u, int64_t r0, int64_t r1) {
+                    out.push_back(TopoInst{ u.var, p.t.translated(u.k0 * p.ux + r0 * p.vx, u.k0 * p.uy + r0 * p.vy), u.len, r1 - r0, p.ux, p.uy, p.vx, p.vy });
+                };
+                auto push_band = [&](int64_t r0, int64_t r1, const std::vector<Run>& row) {
+                    if (r0 >= r1) return;
+                    nxt.clear(); size_t i = 0;
+                    for (auto& u : row) {
+                        while (i < open.size() && open[i].first < u) { close_run(open[i].first, open[i].second, r0); ++i; }
+                        if (i < open.size() && !(u < open[i].first)) { nxt.push_back(open[i]); ++i; }
+                        else nxt.push_back({ u, r0 });
+                    }
+                    for (; i < open.size(); ++i) close_run(open[i].first, open[i].second, r0);
+                    open.swap(nxt);
+                };
+                auto flush_open = [&](int64_t r_end) {
+                    for (auto& op : open) close_run(op.first, op.second, r_end);
+                    open.clear();
+                };
+                if (mode == 2) {
+                    std::vector<Run> row;
+                    size_t i = lo;
+                    int64_t prev_r = -1;
+                    while (i < hi) {
+                        const int64_t r = (int64_t)((O[i] - e0) / (uint64_t)A.cols);
+                        if (prev_r >= 0 && r > prev_r + 1) flush_open(prev_r + 1);
+                        row.clear();
+                        while (i < hi && (int64_t)((O[i] - e0) / (uint64_t)A.cols) == r) {
+                            const int64_t k = (int64_t)((O[i] - e0) % (uint64_t)A.cols);
+                            const int xv = outof(child_var(vars[v], M, O[i]));
+                            if (xv >= 0) {
+                                if (!row.empty() && row.back().var == xv && row.back().k0 + row.back().len == k)
+                                    ++row.back().len;
+                                else row.push_back(Run{ k, 1, xv });
+                            }
+                            ++i;
+                        }
+                        push_band(r, r + 1, row);
+                        prev_r = r;
+                    }
+                    if (prev_r >= 0) flush_open(prev_r + 1);
+                    return;
+                }
+                // mode == 0 or mode == 1: collect special rows (border rows, ext_vars rows, O rows)
+                std::vector<int64_t> srows;
+                const int64_t mr = std::min(A.mr, A.rows);
+                for (int64_t r = 0; r < mr; ++r) srows.push_back(r);
+                for (int64_t r = std::max(mr, A.rows - mr); r < A.rows; ++r) srows.push_back(r);
+                for (auto& kv : A.ext_vars) srows.push_back((int64_t)(kv.first / (uint64_t)A.cols));
+                for (size_t oi = lo; oi < hi; ++oi) srows.push_back((int64_t)((O[oi] - e0) / (uint64_t)A.cols));
+                std::sort(srows.begin(), srows.end());
+                srows.erase(std::unique(srows.begin(), srows.end()), srows.end());
+                auto add_seg = [](std::vector<Run>& row, int64_t k0, int64_t len, int xv) {
+                    if (xv < 0 || len <= 0) return;
+                    if (!row.empty() && row.back().var == xv && row.back().k0 + row.back().len == k0)
+                        row.back().len += len;
+                    else row.push_back(Run{ k0, len, xv });
+                };
+                // Uniform interior row template (no ext_vars, no O overrides, r in [mr, rows-mr))
+                std::vector<Run> int_row;
+                if (A.rows > 2 * mr) {
+                    const int64_t mk = std::min(A.mk, A.cols);
+                    const int64_t rm = mr;
+                    for (int64_t k = 0; k < mk; ++k) add_seg(int_row, k, 1, outof(A.orbit_var(k, rm)));
+                    if (A.cols > 2 * mk) add_seg(int_row, mk, A.cols - 2 * mk, outof(A.interior_var));
+                    for (int64_t k = std::max(mk, A.cols - mk); k < A.cols; ++k) add_seg(int_row, k, 1, outof(A.orbit_var(k, rm)));
+                }
+                size_t ei = 0, oi = lo;
+                std::vector<int64_t> scols;
+                std::vector<Run> row;
+                int64_t cur_r = 0;
+                for (int64_t sr : srows) {
+                    if (cur_r < sr) push_band(cur_r, sr, int_row);
+                    scols.clear(); row.clear();
+                    const int64_t mk = std::min(A.mk, A.cols);
+                    for (int64_t k = 0; k < mk; ++k) scols.push_back(k);
+                    for (int64_t k = std::max(mk, A.cols - mk); k < A.cols; ++k) scols.push_back(k);
+                    const uint64_t row_lo = (uint64_t)sr * (uint64_t)A.cols, row_hi = row_lo + (uint64_t)A.cols;
+                    while (ei < A.ext_vars.size() && A.ext_vars[ei].first < row_lo) ++ei;
+                    const size_t ei0 = ei;
+                    while (ei < A.ext_vars.size() && A.ext_vars[ei].first < row_hi) { scols.push_back((int64_t)(A.ext_vars[ei].first - row_lo)); ++ei; }
+                    while (oi < hi && O[oi] < e0 + row_lo) ++oi;
+                    const size_t oi0 = oi;
+                    while (oi < hi && O[oi] < e0 + row_hi) { scols.push_back((int64_t)(O[oi] - e0 - row_lo)); ++oi; }
+                    std::sort(scols.begin(), scols.end());
+                    scols.erase(std::unique(scols.begin(), scols.end()), scols.end());
+                    auto eval_col = [&](int64_t k) -> int {
+                        const uint64_t l = row_lo + (uint64_t)k;
+                        const bool inO = oi > oi0 && std::binary_search(O.begin() + (long)oi0, O.begin() + (long)oi, e0 + l);
+                        if (mode == 1) { if (inO) return -1; }
+                        else if (inO) return outof(child_var(vars[v], M, e0 + l));
+                        if (ei > ei0) {
+                            auto it = std::lower_bound(A.ext_vars.begin() + (long)ei0, A.ext_vars.begin() + (long)ei, l,
+                                [](const std::pair<uint64_t, int32_t>& a, uint64_t b) { return a.first < b; });
+                            if (it != A.ext_vars.begin() + (long)ei && it->first == l) return outof(it->second);
+                        }
+                        return outof(A.orbit_var(k, sr));
+                    };
+                    int64_t ck = 0;
+                    for (int64_t sk : scols) {
+                        if (ck < sk) add_seg(row, ck, sk - ck, outof(A.orbit_var(ck, sr)));
+                        add_seg(row, sk, 1, eval_col(sk));
+                        ck = sk + 1;
+                    }
+                    if (ck < A.cols) add_seg(row, ck, A.cols - ck, outof(A.orbit_var(ck, sr)));
+                    push_band(sr, sr + 1, row);
+                    cur_r = sr + 1;
+                }
+                if (cur_r < A.rows) push_band(cur_r, A.rows, int_row);
+                flush_open(A.rows);
+            };
             // mode 0: every element as variant v keeps it; 1: the elements no live variant
             // overrides; 2: the overridden elements as variant v keeps them
             auto place = [&](int mode, int v, std::vector<TopoInst>& out) {
@@ -1036,9 +1604,15 @@ struct ME {
                     const size_t hi = std::lower_bound(O.begin(), O.end(), e0 + n) - O.begin();
                     if (mode == 2 && lo == hi) continue;
                     auto outof = [&](int cv) { return cv >= 0 ? vout[cv] : -1; };
+                    const int32_t ai = M.arr_idx[pi];
+                    if (ai >= 0) {
+                        emit_collapsed(p, M.arrs[(size_t)ai], e0, lo, hi, mode, v, out);
+                        continue;
+                    }
+                    const uint64_t d0 = M.dense_off[pi];
                     if (n == 1) {
                         if (mode == 1 && lo != hi) continue;
-                        const int x = outof(mode == 1 ? M.evar[e0] : child_var(vars[v], M, e0));
+                        const int x = outof(mode == 1 ? M.evar[(size_t)d0] : child_var(vars[v], M, e0));
                         if (x >= 0) out.push_back(TopoInst{ x, p.t });
                         continue;
                     }
@@ -1049,8 +1623,8 @@ struct ME {
                         for (uint64_t l = 0; l < n; ++l) {
                             const bool inO = oi < hi && O[oi] == e0 + l;
                             if (inO) ++oi;
-                            if (mode == 1) { if (!inO) ev[(size_t)l] = outof(M.evar[e0 + l]); }
-                            else ev[(size_t)l] = outof(inO ? child_var(vars[v], M, e0 + l) : M.evar[e0 + l]);
+                            if (mode == 1) { if (!inO) ev[(size_t)l] = outof(M.evar[(size_t)(d0 + l)]); }
+                            else ev[(size_t)l] = outof(inO ? child_var(vars[v], M, e0 + l) : M.evar[(size_t)(d0 + l)]);
                         }
                     }
                     emit_array(p, ev, out);

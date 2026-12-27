@@ -18,7 +18,7 @@ CHECK_UNIT ?= test_size.exe test_hash_table.exe test_datastructures.exe test_box
               test_bitonic.exe test_qsortgpu.exe test_qsortgpu2.exe test_viewer_index.exe \
               test_compact_layer.exe test_geom_backend.exe test_wide_int.exe \
               test_predicates.exe test_measure.exe test_trapmerge.exe test_trapbool.exe test_trapoverlap.exe \
-              test_compact_trap.exe test_trapezoid.exe test_placement_lambda.exe $(CHECK_UNIT_EXTRA)
+              test_compact_trap.exe test_trapezoid.exe test_placement_lambda.exe test_review_fixes.exe $(CHECK_UNIT_EXTRA)
 # CHECK_UNIT_SKIP: tests a compiler cannot build (set by the including makefile)
 CHECK_RUN = $(filter-out $(CHECK_UNIT_SKIP),$(CHECK_UNIT))
 # (test_contour.exe is not listed: it needs a .bin layer dump as input)

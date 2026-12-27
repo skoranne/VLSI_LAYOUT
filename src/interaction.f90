@@ -198,17 +198,15 @@ contains
     !$omp end critical (gpu_offload_mode_init)
     mode = m
   end function gpu_offload_mode
-#if defined(MAGPARSER_OFFLOAD)
-  !$omp declare target
-#endif
   subroutine DO_INTERACTION(I, J)
-    integer(kind=int64) :: I, J
+#if defined(MAGPARSER_OFFLOAD)
+    !$omp declare target
+#endif
+    integer(kind=int64), intent(in) :: I, J
     ! Dummies kept for interface compatibility (silences ifx remark #7712)
     associate(unused_ => I); end associate
     associate(unused_ => J); end associate
     ! Interaction logic goes here
-    !$komp atomic
-    !count_interactions = count_interactions + 1
   end subroutine DO_INTERACTION
 
   !> GPU Offloaded All-Query Interaction Generator
@@ -246,8 +244,8 @@ contains
     call prep_nodes(TreeNodes, NumNodes); call prep_boxes(SortedBoxes, NumBoxes)
     !$omp target enter data map(to: TreeNodes(1:NumNodes), SortedBoxes(1:NumBoxes))
 
-    ! Launch kernel (explicit tofrom so the flag is not firstprivate)
-    !$omp target teams distribute parallel do map(tofrom: StackOverflow) &
+    ! Launch kernel (explicit tofrom so scalar flag and reduction are portable across OpenMP 4.5/5.x)
+    !$omp target teams distribute parallel do map(tofrom: StackOverflow, KernelCount) &
     !$omp private(I, J, K, ChildIdx, CurrNode, Stack, StackPtr, &
     !$omp         QBox, NodeMbr, TargetBox, OverlapX, OverlapY) &
     !$omp reduction(+:KernelCount)
@@ -352,7 +350,7 @@ contains
     integer(kind=int64), intent(in) :: RootIndex
     integer(kind=int64) :: I, J, K, ChildIdx, CurrNode
 
-    integer(kind=int32), parameter :: K_STACK_SIZE = 128_int32
+    integer(kind=int32), parameter :: K_STACK_SIZE = K_GPU_DFS_STACK
     integer(kind=int32) :: Stack(K_STACK_SIZE), StackPtr
     integer(kind=int64) :: Width64, Height64
 
@@ -468,7 +466,7 @@ contains
 
     integer(kind=int64), allocatable, target :: Counts(:), Offsets(:)
     integer(kind=int64) :: I, J, K, ChildIdx, CurrNode, LocalCount, WriteIdx
-    integer(kind=int32), parameter :: K_STACK_SIZE = 128_int32
+    integer(kind=int32), parameter :: K_STACK_SIZE = K_GPU_DFS_STACK
     integer(kind=int32) :: Stack(K_STACK_SIZE), StackPtr
     integer :: alloc_status
     integer(c_int32_t) :: scan_rc
@@ -669,12 +667,12 @@ contains
     OutCount2 = 0_int64
     NumFlagged = 0_int64
 
+    Dummy(1) = Box(0, 0, 0, 0)
     tp = PhaseBegin('not.gpu.map')
-    call first_touch_i8(Flags, NumBoxesA)
     call prep_nodes(TreeNodes, NumNodes); call prep_boxes(SortedBoxesB, NumBoxesB); call prep_boxes(BoxesA, NumBoxesA)
     call prep_i64(Counts, NumBoxesA); call prep_i64(Offsets, NumBoxesA); call prep_i8(Flags, NumBoxesA)
     !$omp target data map(to: TreeNodes(1:NumNodes), SortedBoxesB(1:NumBoxesB), BoxesA(1:NumBoxesA)) &
-    !$omp map(alloc: Counts(1:NumBoxesA), Offsets(1:NumBoxesA), Flags(1:NumBoxesA))
+    !$omp map(alloc: Counts(1:NumBoxesA), Offsets(1:NumBoxesA), Flags(1:NumBoxesA), Dummy(1:1))
     call PhaseEnd('not.gpu.map', tp, NumBoxesA)
 
     tp = PhaseBegin('not.gpu.count')
@@ -684,11 +682,12 @@ contains
     !> (797 of the 799 NOTs of a 1000-relation deck): then the flags are not copied back and the
     !> host does not walk them, which was most of the fixed cost of a NOT on a small result.
     NumFlagged = 0_int64
-    !$omp target teams distribute parallel do reduction(+:NumFlagged)
+    !$omp target teams distribute parallel do map(tofrom: NumFlagged) reduction(+:NumFlagged)
     do I = 1, NumBoxesA
        if (Flags(I) /= 0_int8) NumFlagged = NumFlagged + 1_int64
     end do
     if (NumFlagged > 0_int64) then
+       call first_touch_i8(Flags, NumBoxesA)
        !$omp target update from(Flags(1:NumBoxesA))
     end if
     call PhaseEnd('not.gpu.count', tp, NumBoxesA)
@@ -827,20 +826,28 @@ contains
 
   !> MAGPARSER_NOT_GPU_BIG: 0 = no second NOT pass, 64 = mid budget, 256 = large budget.
   integer function not_gpu_big_mode() result(mode)
-    logical, save :: initialized = .false.
-    integer, save :: cached = 0
-    character(len=8) :: ev
+    integer, save :: cached = -1
+    integer :: m
+    character(len=16) :: ev
     integer :: evlen, evstat
-    if (.not. initialized) then
-       call get_environment_variable('MAGPARSER_NOT_GPU_BIG', ev, evlen, evstat)
-       cached = 0
-       if (evstat == 0 .and. evlen > 0) then
-          if (ev(1:2) == '64') cached = 64
-          if (ev(1:3) == '256') cached = 256
-       end if
-       initialized = .true.
-    end if
+    !$omp atomic read
     mode = cached
+    if (mode >= 0) return
+    !$omp critical (not_gpu_big_mode_init)
+    !$omp atomic read
+    m = cached
+    if (m < 0) then
+       m = 0
+       call get_environment_variable('MAGPARSER_NOT_GPU_BIG', ev, evlen, evstat)
+       if (evstat == 0 .and. evlen > 0) then
+          if (trim(ev) == '64') m = 64
+          if (trim(ev) == '256') m = 256
+       end if
+       !$omp atomic write
+       cached = m
+    end if
+    !$omp end critical (not_gpu_big_mode_init)
+    mode = m
   end function not_gpu_big_mode
 
   !> Instances of the GPU NOT kernel, body in not_kernel_pass.inc (pass 1; opt-in pass 1b).
@@ -882,7 +889,7 @@ contains
     integer(kind=int32), intent(out):: OverflowFlag
 
     integer(kind=int64) :: I, J, K, ChildIdx, CurrNode
-    integer(kind=int32), parameter :: K_STACK_SIZE = 128_int32
+    integer(kind=int32), parameter :: K_STACK_SIZE = K_GPU_DFS_STACK
     integer(kind=int32) :: Stack(K_STACK_SIZE), StackPtr
     type(Box) :: QBox, NodeMbr, TargetBox
     integer(kind=K_COORDINATE_KIND) :: ix1, iy1, ix2, iy2
@@ -954,8 +961,6 @@ contains
                    else if (has_1d) then
                       touch_any = .true.
                       outside_all = .false.
-                      if (b_contains_a) coveredby_any = .true.
-                      if (a_contains_b) covers_any = .true.
                    else if (ix1 == ix2 .and. iy1 == iy2) then
                       point_touch_any = .true.
                       outside_all = .false.
@@ -965,29 +970,28 @@ contains
                    if (a_contains_b .and. (QBox%X1 == TargetBox%X1 .or. QBox%X2 == TargetBox%X2 .or. &
                        QBox%Y1 == TargetBox%Y1 .or. QBox%Y2 == TargetBox%Y2)) covers_any = .true.
 
-                   if (TopoOp == K_TOPO_INTERACT .or. TopoOp == K_TOPO_NOT_INTERACT) then
+                   select case (TopoOp)
+                   case (K_TOPO_INTERACT, K_TOPO_NOT_INTERACT)
                       if (overlap_any) then; early_done = .true.; exit; end if
-                   else if (TopoOp == K_TOPO_INSIDE .or. TopoOp == K_TOPO_NOT_INSIDE) then
+                   case (K_TOPO_INSIDE, K_TOPO_NOT_INSIDE)
                       if (inside_any) then; early_done = .true.; exit; end if
-                   else if (TopoOp == K_TOPO_OUTSIDE .or. TopoOp == K_TOPO_NOT_OUTSIDE .or. &
-                            TopoOp == K_TOPO_DISJOINT .or. TopoOp == K_TOPO_NOT_DISJOINT) then
+                   case (K_TOPO_OUTSIDE, K_TOPO_NOT_OUTSIDE, K_TOPO_DISJOINT, K_TOPO_NOT_DISJOINT)
                       if (.not. outside_all) then; early_done = .true.; exit; end if
-                   else if (TopoOp == K_TOPO_TOUCH .or. TopoOp == K_TOPO_NOT_TOUCH .or. &
-                            TopoOp == K_TOPO_MEET .or. TopoOp == K_TOPO_NOT_MEET) then
+                   case (K_TOPO_TOUCH, K_TOPO_NOT_TOUCH, K_TOPO_MEET, K_TOPO_NOT_MEET)
                       if (overlap_any) then; early_done = .true.; exit; end if
-                   else if (TopoOp == K_TOPO_CUT .or. TopoOp == K_TOPO_NOT_CUT) then
+                   case (K_TOPO_CUT, K_TOPO_NOT_CUT)
                       if (inside_any) then; early_done = .true.; exit; end if
-                   else if (TopoOp == K_TOPO_EQUAL .or. TopoOp == K_TOPO_NOT_EQUAL) then
+                   case (K_TOPO_EQUAL, K_TOPO_NOT_EQUAL)
                       if (equal_any) then; early_done = .true.; exit; end if
-                   else if (TopoOp == K_TOPO_CONTAINS .or. TopoOp == K_TOPO_NOT_CONTAINS) then
+                   case (K_TOPO_CONTAINS, K_TOPO_NOT_CONTAINS)
                       if (contains_any) then; early_done = .true.; exit; end if
-                   else if (TopoOp == K_TOPO_COVERS .or. TopoOp == K_TOPO_NOT_COVERS) then
+                   case (K_TOPO_COVERS, K_TOPO_NOT_COVERS)
                       if (covers_any) then; early_done = .true.; exit; end if
-                   else if (TopoOp == K_TOPO_COVEREDBY .or. TopoOp == K_TOPO_NOT_COVEREDBY) then
+                   case (K_TOPO_COVEREDBY, K_TOPO_NOT_COVEREDBY)
                       if (coveredby_any) then; early_done = .true.; exit; end if
-                   else if (TopoOp == K_TOPO_OVERLAPS .or. TopoOp == K_TOPO_NOT_OVERLAPS) then
+                   case (K_TOPO_OVERLAPS, K_TOPO_NOT_OVERLAPS)
                       if (proper_overlap_any) then; early_done = .true.; exit; end if
-                   end if
+                   end select
                 end do
              else
                 do K = 0_int64, int(TreeNodesB(CurrNode)%NumChildren, kind=int64) - 1_int64
@@ -1010,57 +1014,33 @@ contains
           end do
        end if
 
-       if (TopoOp == K_TOPO_INTERACT) then
-          select_it = overlap_any
-       else if (TopoOp == K_TOPO_NOT_INTERACT) then
-          select_it = .not. overlap_any
-       else if (TopoOp == K_TOPO_INSIDE) then
-          select_it = inside_any
-       else if (TopoOp == K_TOPO_NOT_INSIDE) then
-          select_it = .not. inside_any
-       else if (TopoOp == K_TOPO_OUTSIDE) then
-          select_it = outside_all
-       else if (TopoOp == K_TOPO_NOT_OUTSIDE) then
-          select_it = .not. outside_all
-       else if (TopoOp == K_TOPO_TOUCH) then
-          select_it = touch_any .and. .not. overlap_any
-       else if (TopoOp == K_TOPO_NOT_TOUCH) then
-          select_it = .not. (touch_any .and. .not. overlap_any)
-       else if (TopoOp == K_TOPO_CUT) then
-          select_it = overlap_any .and. .not. inside_any
-       else if (TopoOp == K_TOPO_NOT_CUT) then
-          select_it = .not. (overlap_any .and. .not. inside_any)
-       else if (TopoOp == K_TOPO_DISJOINT) then
-          select_it = outside_all
-       else if (TopoOp == K_TOPO_NOT_DISJOINT) then
-          select_it = .not. outside_all
-       else if (TopoOp == K_TOPO_MEET) then
-          select_it = (touch_any .or. point_touch_any) .and. .not. overlap_any
-       else if (TopoOp == K_TOPO_NOT_MEET) then
-          select_it = .not. ((touch_any .or. point_touch_any) .and. .not. overlap_any)
-       else if (TopoOp == K_TOPO_EQUAL) then
-          select_it = equal_any
-       else if (TopoOp == K_TOPO_NOT_EQUAL) then
-          select_it = .not. equal_any
-       else if (TopoOp == K_TOPO_CONTAINS) then
-          select_it = contains_any
-       else if (TopoOp == K_TOPO_NOT_CONTAINS) then
-          select_it = .not. contains_any
-       else if (TopoOp == K_TOPO_COVERS) then
-          select_it = covers_any
-       else if (TopoOp == K_TOPO_NOT_COVERS) then
-          select_it = .not. covers_any
-       else if (TopoOp == K_TOPO_COVEREDBY) then
-          select_it = coveredby_any
-       else if (TopoOp == K_TOPO_NOT_COVEREDBY) then
-          select_it = .not. coveredby_any
-       else if (TopoOp == K_TOPO_OVERLAPS) then
-          select_it = proper_overlap_any
-       else if (TopoOp == K_TOPO_NOT_OVERLAPS) then
-          select_it = .not. proper_overlap_any
-       else
-          select_it = .false.
-       end if
+       select case (TopoOp)
+       case (K_TOPO_INTERACT);       select_it = overlap_any
+       case (K_TOPO_NOT_INTERACT);   select_it = .not. overlap_any
+       case (K_TOPO_INSIDE);         select_it = inside_any
+       case (K_TOPO_NOT_INSIDE);     select_it = .not. inside_any
+       case (K_TOPO_OUTSIDE);        select_it = outside_all
+       case (K_TOPO_NOT_OUTSIDE);    select_it = .not. outside_all
+       case (K_TOPO_TOUCH);          select_it = touch_any .and. .not. overlap_any
+       case (K_TOPO_NOT_TOUCH);      select_it = .not. (touch_any .and. .not. overlap_any)
+       case (K_TOPO_CUT);            select_it = overlap_any .and. .not. inside_any
+       case (K_TOPO_NOT_CUT);        select_it = .not. (overlap_any .and. .not. inside_any)
+       case (K_TOPO_DISJOINT);       select_it = outside_all
+       case (K_TOPO_NOT_DISJOINT);   select_it = .not. outside_all
+       case (K_TOPO_MEET);           select_it = (touch_any .or. point_touch_any) .and. .not. overlap_any
+       case (K_TOPO_NOT_MEET);       select_it = .not. ((touch_any .or. point_touch_any) .and. .not. overlap_any)
+       case (K_TOPO_EQUAL);          select_it = equal_any
+       case (K_TOPO_NOT_EQUAL);      select_it = .not. equal_any
+       case (K_TOPO_CONTAINS);       select_it = contains_any
+       case (K_TOPO_NOT_CONTAINS);   select_it = .not. contains_any
+       case (K_TOPO_COVERS);         select_it = covers_any
+       case (K_TOPO_NOT_COVERS);     select_it = .not. covers_any
+       case (K_TOPO_COVEREDBY);      select_it = coveredby_any
+       case (K_TOPO_NOT_COVEREDBY);  select_it = .not. coveredby_any
+       case (K_TOPO_OVERLAPS);       select_it = proper_overlap_any
+       case (K_TOPO_NOT_OVERLAPS);   select_it = .not. proper_overlap_any
+       case default;                 select_it = .false.
+       end select
 
        if (select_it) then
           KeepMask(I) = 1_int8
@@ -1151,7 +1131,7 @@ contains
 
     integer(kind=int64), allocatable, target :: Counts(:), Offsets(:)
     integer(kind=int64), parameter :: K_MAX_GPU_EDGES = 250000000_int64
-    integer(kind=int32), parameter :: K_STACK_SIZE = 128_int32
+    integer(kind=int32), parameter :: K_STACK_SIZE = K_GPU_DFS_STACK
     integer(kind=int32) :: Stack(K_STACK_SIZE), StackPtr
     integer(kind=int64) :: I, J, K, ChildIdx, CurrNode, LocalCount, WriteIdx
     integer(kind=K_COORDINATE_KIND) :: ix1, iy1, ix2, iy2
@@ -1184,7 +1164,7 @@ contains
     !$omp map(tofrom: OverflowFlag)
 
     ! --- Pass 1: count interacting pairs (J > I) + accumulate area/perimeter ---
-    !$omp target teams distribute parallel do map(tofrom: OverflowFlag) &
+    !$omp target teams distribute parallel do map(tofrom: OverflowFlag, OverlapArea, OverlapPerimeter) &
     !$omp private(I,J,K,ChildIdx,CurrNode,Stack,StackPtr,LocalCount,QBox,NodeMbr,TargetBox,ix1,iy1,ix2,iy2,w,h) &
     !$omp reduction(+:OverlapArea, OverlapPerimeter)
     do I = 1, NumBoxes

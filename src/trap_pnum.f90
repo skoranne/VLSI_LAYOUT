@@ -113,6 +113,7 @@ contains
        s = 2*s; ncx = (xmax - xmin) / s + 1; ncy = (ymax - ymin) / s + 1
     end do
     ! ---- register every piece in the cells of its bounding box
+    if (n >= int(huge(1_int32), int64)) error stop 'TrapPNum: trapezoid count exceeds int32 index limit'
     allocate(nreg(n), roff(n + 1))
     !$omp parallel do
     do i = 1, n
@@ -251,23 +252,23 @@ contains
     integer(int32), intent(in) :: pid(:)
     integer(int64), intent(in) :: cstart(:)
     type(SlopeTab) :: TT
-    integer(int64) :: i, j, c, h, q, rr, ip, ya
+    integer(int64) :: i, j, c, h, q, rr, ya
     real(real64) :: frac
     integer(int64) :: fi, fn, fd
     logical :: fex, is_int
-    type(i128) :: v
+    type(i128) :: v, ip128, q128
     call stab_init(TT, 64_int64)
     !$omp do schedule(dynamic, 256)
     do c = 1, P%np
        call stab_clear(TT)                          ! O(slopes of the previous polygon)
-       ip = 0
+       ip128 = i128_from_int64(0_int64)
        P%x1(c) = huge(1_int64); P%y1(c) = huge(1_int64); P%x2(c) = -huge(1_int64); P%y2(c) = -huge(1_int64)
        P%npieces(c) = cstart(c + 1) - cstart(c)
        do j = cstart(c), cstart(c + 1) - 1
           i = pid(j)
           ya = t(i)%y1
           h = int(t(i)%y2, int64) - ya
-          ip = ip + 2_int64*h*(int(t(i)%r%ax, int64) - t(i)%l%ax)
+          ip128 = i128_add(ip128, i128_mul64(2_int64*h, int(t(i)%r%ax, int64) - t(i)%l%ax))
           P%y1(c) = min(P%y1(c), ya); P%y2(c) = max(P%y2(c), int(t(i)%y2, int64))
           P%x1(c) = min(P%x1(c), side_x_floor(t(i)%l, ya, ya), side_x_floor(t(i)%l, ya, int(t(i)%y2, int64)))
           P%x2(c) = max(P%x2(c), side_x_ceil(t(i)%r, ya, ya), side_x_ceil(t(i)%r, ya, int(t(i)%y2, int64)))
@@ -283,37 +284,25 @@ contains
        frac = 0; fi = 0; fn = 0; fd = 1; fex = .true.
        do h = 1, TT%n                          ! occupied slots only (exact sums: order-free)
           j = TT%slot(h)
-          call i128_divmod(TT%acc(j), TT%dy(j), q, rr)
-          ip = ip + q
-          call frac_acc_add(rr, TT%dy(j), fi, fn, fd, frac, fex)
+          if (TT%dy(j) == 1_int64) then
+             ip128 = i128_add(ip128, TT%acc(j))
+          else
+             call i128_divmod_i128(TT%acc(j), TT%dy(j), q128, rr)
+             ip128 = i128_add(ip128, q128)
+             call frac_acc_add(rr, TT%dy(j), fi, fn, fd, frac, fex)
+          end if
        end do
        call frac_acc_final(fi, fn, fd, frac, fex, q, is_int)
        if (.not. is_int) then
           !$omp atomic
           P%anomalies = P%anomalies + 1
        end if
-       P%area2(c) = ip + q
+       ip128 = i128_add(ip128, i128_from_int64(q))
+       ! Final polygon 2A fits int64 (<= 8*K_SAFE_COORD**2 < 2**63); combine canonical limbs.
+       P%area2(c) = ip128%hi * 4611686018427387904_int64 + ip128%lo
     end do
     !$omp end do
   end subroutine poly_props_worker
-
-
-  integer(int64) function stab_find(T, k) result(s)
-    type(SlopeTab), intent(in) :: T
-    integer(int64), intent(in) :: k
-    integer(int64) :: z
-    z = k + (-7046029254386353131_int64)
-    z = ieor(z, shiftr(z, 30)) * (-4658895280553007687_int64)
-    z = ieor(z, shiftr(z, 27)) * (-7723592293110705685_int64)
-    z = ieor(z, shiftr(z, 31))
-    z = shiftr(z, 1)
-    s = iand(z, T%cap - 1) + 1
-    do while (T%used(s))
-       if (T%key(s) == k) return
-       s = iand(s, T%cap - 1) + 1
-    end do
-    s = 0
-  end function stab_find
 
   subroutine alloc_props(P, m)
     type(TrapPolys), intent(inout) :: P
@@ -441,6 +430,12 @@ contains
     type(PairBuf), intent(inout) :: pb(0:)
     integer(int64), allocatable :: list(:)
     integer(int64) :: u, k, n, y0
+    integer :: tid
+    type(PairBuf) :: lb
+    tid = omp_get_thread_num()
+    lb%n = pb(tid)%n
+    if (allocated(pb(tid)%a)) call move_alloc(pb(tid)%a, lb%a)
+    if (allocated(pb(tid)%b)) call move_alloc(pb(tid)%b, lb%b)
     !$omp do schedule(dynamic, 1)
     do u = 1, nu
        n = cstart(u + 1) - cstart(u)
@@ -450,10 +445,13 @@ contains
           list(k) = rval(cstart(u) + k - 1)
        end do
        y0 = gy0 + (ukey(u)/ncx)*s
-       call contacts_slab(t, list, n, y0 - 1, y0 + s - 1, pb(omp_get_thread_num()))
+       call contacts_slab(t, list, n, y0 - 1, y0 + s - 1, lb)
        deallocate(list)
     end do
     !$omp end do
+    pb(tid)%n = lb%n
+    if (allocated(lb%a)) call move_alloc(lb%a, pb(tid)%a)
+    if (allocated(lb%b)) call move_alloc(lb%b, pb(tid)%b)
   end subroutine crowded_worker
 
   !> Contacts on the rows a+1 .. b between the pieces list(1:n). O(n log**2 n): the pieces that span

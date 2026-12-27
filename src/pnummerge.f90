@@ -10,7 +10,7 @@
 
 module PNumMergeModule
   use ProfilerModule, only: PhaseBegin, PhaseEnd
-  use iso_fortran_env, only : int32, int64, real64
+  use, intrinsic :: iso_fortran_env, only : int32, int64, real64
   use CommonModule
   use GeometryModule
   use RTreeBuilder
@@ -21,15 +21,14 @@ module PNumMergeModule
   use Utilities
   use omp_lib
   implicit none
-#include "omp_requires.inc"
   ! Explicitly define what is exposed to the rest of the program
   private
   public :: EdgeBuffer, init_buffer, push_edge, PerformMerge, FindSingletonsCPU, ComputeInteractionsCPU,&
        PerformMergeWithOverlapDetection
   type :: EdgeBuffer
-     integer(8), allocatable :: pairs(:,:) ! 2 x Capacity
-     integer(8) :: count
-     integer(8) :: capacity
+     integer(kind=int64), allocatable :: pairs(:,:) ! 2 x Capacity
+     integer(kind=int64) :: count
+     integer(kind=int64) :: capacity
   end type EdgeBuffer
   type :: IntBuffer
      integer(kind=int64), allocatable :: data(:)
@@ -65,20 +64,20 @@ contains
   ! ---------------------------------------------------------
   subroutine init_buffer(buffer, initial_capacity)
     type(EdgeBuffer), intent(out) :: buffer
-    integer(8), intent(in) :: initial_capacity
+    integer(kind=int64), intent(in) :: initial_capacity
 
     buffer%capacity = initial_capacity
-    buffer%count = 0
+    buffer%count = 0_int64
 
     ! Fix the first dimension to 2 here
     allocate(buffer%pairs(2, buffer%capacity))
   end subroutine init_buffer
   subroutine push_edge(buffer, i, j)
     type(EdgeBuffer), intent(inout) :: buffer
-    integer(8), intent(in) :: i, j
+    integer(kind=int64), intent(in) :: i, j
 
-    integer(8) :: new_capacity
-    integer(8), allocatable :: temp_pairs(:,:)
+    integer(kind=int64) :: new_capacity
+    integer(kind=int64), allocatable :: temp_pairs(:,:)
 
     ! 1. Check if the buffer has reached its capacity limit
     if (buffer%count == buffer%capacity) then
@@ -119,16 +118,17 @@ contains
     type(EdgeBuffer) :: eb
     type(IntBuffer) :: ib
     real(kind=real64) :: oa, op
-    integer(kind=int64) :: i, k, Stack(K_RTREE_DFS_STACK), StackPtr, lo, hi
+    integer(kind=int64) :: i, k, Stack(K_RTREE_DFS_STACK), StackPtr, lo, hi, dx, dy
     logical             :: overlapx, overlapy, got, ovf, lovf
-    type(Box)           :: tempBox, boxI, boxK
+    type(Box)           :: boxI, boxK
+    integer(kind=K_COORDINATE_KIND) :: ix1, iy1, ix2, iy2
     integer :: tid
     tid = omp_get_thread_num() + 1
     call move_alloc(buffers(tid)%pairs, eb%pairs)
     eb%count = buffers(tid)%count; eb%capacity = buffers(tid)%capacity
     call move_alloc(area_buffers(tid)%data, ib%data); ib%count = area_buffers(tid)%count
     oa = overlap_areas(tid); op = overlap_perimeters(tid); lovf = .false.
-    !$omp do schedule(dynamic)
+    !$omp do schedule(dynamic, 1024)
     do i = 1, num_boxes
        boxI = sorted_boxes(i)
 
@@ -141,28 +141,22 @@ contains
                    if (k <= i) cycle
                    boxK = sorted_boxes(k)
 
-                   ! Inlined box_interact
-                   overlapx = max(boxI%x1, boxK%x1) <= min(boxI%x2, boxK%x2)
-                   overlapy = max(boxI%y1, boxK%y1) <= min(boxI%y2, boxK%y2)
+                   ix1 = max(boxI%x1, boxK%x1); ix2 = min(boxI%x2, boxK%x2)
+                   iy1 = max(boxI%y1, boxK%y1); iy2 = min(boxI%y2, boxK%y2)
+                   overlapx = ix1 <= ix2
+                   overlapy = iy1 <= iy2
 
                    if (overlapx .and. overlapy) then
                       call push_edge(eb, i, k)
 
-                      ! Calculate intersection box manually
-                      tempBox%x1 = max(boxI%x1, boxK%x1)
-                      tempBox%y1 = max(boxI%y1, boxK%y1)
-                      tempBox%x2 = min(boxI%x2, boxK%x2)
-                      tempBox%y2 = min(boxI%y2, boxK%y2)
-
-                      ! Inlined area/perimeter logic
-                      if (box_area(tempBox) > 0.0) then
-                         oa = oa + box_area(tempBox)
-
-                         ! --- NEW: Record sparse overlap IDs ---
+                      dx = int(ix2, int64) - int(ix1, int64)
+                      dy = int(iy2, int64) - int(iy1, int64)
+                      if (dx > 0_int64 .and. dy > 0_int64) then
+                         oa = oa + real(dx, real64) * real(dy, real64)
                          call push_int(ib, i)
                          call push_int(ib, k)
                       else
-                         op = op + box_perimeter(tempBox)
+                         op = op + 2.0_real64 * real(dx + dy, real64)
                       end if
                    end if
                 end do
@@ -195,9 +189,10 @@ contains
     logical, intent(inout) :: any_ovf
     type(EdgeBuffer) :: eb
     real(kind=real64) :: oa, op
-    integer(kind=int64) :: i, k, Stack(K_RTREE_DFS_STACK), StackPtr, lo, hi
+    integer(kind=int64) :: i, k, Stack(K_RTREE_DFS_STACK), StackPtr, lo, hi, dx, dy
     logical             :: overlapx, overlapy, got, ovf, lovf
-    type(Box)           :: tempBox, boxI, boxK
+    type(Box)           :: boxI, boxK
+    integer(kind=K_COORDINATE_KIND) :: ix1, iy1, ix2, iy2
     integer :: tid
     tid = omp_get_thread_num() + 1
     call move_alloc(buffers(tid)%pairs, eb%pairs)
@@ -216,24 +211,20 @@ contains
                    if (k <= i) cycle
                    boxK = sorted_boxes(k)
 
-                   ! Inlined box_interact
-                   overlapx = max(boxI%x1, boxK%x1) <= min(boxI%x2, boxK%x2)
-                   overlapy = max(boxI%y1, boxK%y1) <= min(boxI%y2, boxK%y2)
+                   ix1 = max(boxI%x1, boxK%x1); ix2 = min(boxI%x2, boxK%x2)
+                   iy1 = max(boxI%y1, boxK%y1); iy2 = min(boxI%y2, boxK%y2)
+                   overlapx = ix1 <= ix2
+                   overlapy = iy1 <= iy2
 
                    if (overlapx .and. overlapy) then
                       call push_edge(eb, i, k)
 
-                      ! Calculate intersection box manually
-                      tempBox%x1 = max(boxI%x1, boxK%x1)
-                      tempBox%y1 = max(boxI%y1, boxK%y1)
-                      tempBox%x2 = min(boxI%x2, boxK%x2)
-                      tempBox%y2 = min(boxI%y2, boxK%y2)
-
-                      ! Inlined area/perimeter logic
-                      if (box_area(tempBox) > 0.0) then
-                         oa = oa + box_area(tempBox)
+                      dx = int(ix2, int64) - int(ix1, int64)
+                      dy = int(iy2, int64) - int(iy1, int64)
+                      if (dx > 0_int64 .and. dy > 0_int64) then
+                         oa = oa + real(dx, real64) * real(dy, real64)
                       else
-                         op = op + box_perimeter(tempBox)
+                         op = op + 2.0_real64 * real(dx + dy, real64)
                       end if
                    end if
                 end do
@@ -254,12 +245,9 @@ contains
     ! We fix the first dimension to 2, and leave the second as assumed-shape
     type(UnionFind), intent(inout) :: uf
     type(EdgeBuffer), intent(in) :: eb
-    integer :: k
-    do k = 1, eb%count
-       call uf%insert( eb%pairs(1,k) )
-       call uf%insert( eb%pairs(2, k) )
-       !write(*,*) 'Merging: ', eb%pairs(1, k), ' with ', eb%pairs(2, k)
-       call uf%merge(eb%pairs(1, k), eb%pairs(2, k))
+    integer(kind=int64) :: k
+    do k = 1_int64, eb%count
+       call uf_merge_arr(uf%arr, eb%pairs(1, k), eb%pairs(2, k))
     end do
   end subroutine process_edges
   recursive subroutine PerformMergeWithOverlapDetection(uf, sorted_boxes, capacity, tree_nodes, &
@@ -274,10 +262,8 @@ contains
     ! --- NEW OUTPUT: Returns unique roots of components with finite area overlap ---
     integer(kind=int64), allocatable, intent(out) :: area_overlap_roots(:) 
 
-    integer(kind=int64) :: num_boxes, i, k, j
-    integer(kind=int64) :: Stack(K_RTREE_DFS_STACK), StackPtr, lo, hi
-    logical             :: overlapx, overlapy, got, ovf, any_ovf
-    type(Box)           :: tempBox, boxI, boxK
+    integer(kind=int64) :: num_boxes, i, j
+    logical             :: any_ovf
     type(EdgeBuffer), allocatable :: buffers(:)
 
     real(kind=real64), allocatable :: overlap_areas(:), overlap_perimeters(:)
@@ -396,10 +382,8 @@ contains
     real(kind=real64), intent(out)  :: overlap_area
     real(kind=real64), intent(out)  :: overlap_perimeter
 
-    integer(kind=int64) :: num_boxes, i, k
-    integer(kind=int64) :: Stack(K_RTREE_DFS_STACK), StackPtr, lo, hi
-    logical             :: overlapx, overlapy, got, ovf, any_ovf
-    type(Box)           :: tempBox, boxI, boxK
+    integer(kind=int64) :: num_boxes, i
+    logical             :: any_ovf
     type(EdgeBuffer), allocatable :: buffers(:)
 
     real(kind=real64), allocatable :: overlap_areas(:), overlap_perimeters(:)
@@ -453,9 +437,7 @@ contains
                     cc_impl, cc_iters)
           if (.not. cc_ok) then
              do e = 1_int64, gpu_edge_count
-                call uf%insert(gpu_edges(1, e))
-                call uf%insert(gpu_edges(2, e))
-                call uf%merge(gpu_edges(1, e), gpu_edges(2, e))
+                call uf_merge_arr(uf%arr, gpu_edges(1, e), gpu_edges(2, e))
              end do
              call uf%fullreduce()
           end if
@@ -539,7 +521,7 @@ contains
     num_singletons = 0
     any_ovf = .false.
 
-    !$omp parallel do schedule(dynamic) private(i, j, lo, hi, sp, stack, qbox, targetbox, got, ovf) &
+    !$omp parallel do schedule(dynamic, 1024) private(i, j, lo, hi, sp, stack, qbox, targetbox, got, ovf) &
     !$omp reduction(.or.:any_ovf)
     do i = 1, num_boxes
        qbox = sorted_boxes(i)
@@ -562,7 +544,7 @@ contains
     end do
     if (any_ovf) call RTreeDfsOverflow('FindSingletonsCPU')
 
-    num_singletons = count(is_singleton)
+    num_singletons = count(is_singleton, kind=int64)
   end subroutine FindSingletonsCPU
   !> Number of pairs (i<k) of boxes whose interiors overlap (touching pairs are not counted).
   subroutine ComputeInteractionsCPU( tree_nodes, number_nodes, sorted_boxes, num_boxes, root_index, interaction_count )
@@ -581,14 +563,14 @@ contains
     if( number_nodes == 0 ) return
     any_ovf = .false.
 
-    !$omp parallel do schedule(dynamic) private(i, k, lo, hi, sp, Stack, qbox, got, ovf) &
+    !$omp parallel do schedule(dynamic, 1024) private(i, k, lo, hi, sp, Stack, qbox, got, ovf) &
     !$omp reduction(+:interaction_count) reduction(.or.:any_ovf)
     do i = 1, num_boxes
        qbox = sorted_boxes(i)
        ovf = .false.
-       call RTreeQueryStart(tree_nodes, root_index, qbox, .true., Stack, sp)
+       call RTreeQueryStart(tree_nodes, root_index, qbox, .false., Stack, sp)
        do
-          call RTreeQueryNextLeaf(tree_nodes, qbox, .true., Stack, sp, lo, hi, got, ovf)
+          call RTreeQueryNextLeaf(tree_nodes, qbox, .false., Stack, sp, lo, hi, got, ovf)
           if (.not. got) exit
           do k = max(lo, i + 1), hi
              if (max(qbox%x1, sorted_boxes(k)%x1) < min(qbox%x2, sorted_boxes(k)%x2) .and. &

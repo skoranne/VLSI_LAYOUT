@@ -114,6 +114,9 @@ contains
     real(real64) :: bx(4), by(4), bw(4), u
     integer(int32) :: p, r, j
     p = b%degree
+    if (p <= 0) then
+       x = b%cx(1); y = b%cy(1); return
+    end if
     do j = 1, p + 1
        bx(j) = b%cx(j) * b%cw(j)
        by(j) = b%cy(j) * b%cw(j)
@@ -127,8 +130,12 @@ contains
           bw(j) = u * bw(j) + t * bw(j + 1)
        end do
     end do
-    x = bx(1) / bw(1)
-    y = by(1) / bw(1)
+    if (abs(bw(1)) > 1.0e-300_real64) then
+       x = bx(1) / bw(1)
+       y = by(1) / bw(1)
+    else
+       x = b%cx(1); y = b%cy(1)
+    end if
   end subroutine bez_eval
 
   !> Exact analytical C(t), C'(t), C''(t) for rational Bezier of degree <= 3.
@@ -305,12 +312,56 @@ contains
        end if
        return
     end if
-    ! Degree 3: exact analytical dy/dt scan + bisection to 1e-14
+    ! Non-rational degree 3: exact closed-form quadratic for dy/dt = 3[(1-t)^2 d0 + 2t(1-t) d1 + t^2 d2]
+    if (abs(b%cw(1) - b%cw(2)) <= 1.0e-15_real64 * max(1.0_real64, abs(b%cw(1))) .and. &
+        abs(b%cw(1) - b%cw(3)) <= 1.0e-15_real64 * max(1.0_real64, abs(b%cw(1))) .and. &
+        abs(b%cw(1) - b%cw(4)) <= 1.0e-15_real64 * max(1.0_real64, abs(b%cw(1)))) then
+       d01 = b%cy(2) - b%cy(1)
+       d02 = b%cy(3) - b%cy(2)
+       d12 = b%cy(4) - b%cy(3)
+       a  = d01 - 2.0_real64 * d02 + d12
+       bv = 2.0_real64 * (d02 - d01)
+       c  = d01
+       if (abs(a) <= 1.0e-18_real64 * (abs(bv) + abs(c) + 1.0_real64)) then
+          if (abs(bv) > 1.0e-18_real64 * (abs(c) + 1.0_real64)) then
+             t1 = -c / bv
+             if (t1 > 1.0e-12_real64 .and. t1 < 1.0_real64 - 1.0e-12_real64) then
+                nroots = 1; roots(1) = t1
+             end if
+          end if
+       else
+          disc = bv*bv - 4.0_real64*a*c
+          if (disc >= 0.0_real64) then
+             s = sqrt(disc)
+             call quadratic_roots(a, bv, c, s, t1, t2)
+             if (t1 > 1.0e-12_real64 .and. t1 < 1.0_real64 - 1.0e-12_real64) then
+                nroots = nroots + 1; roots(nroots) = t1
+             end if
+             if (t2 > 1.0e-12_real64 .and. t2 < 1.0_real64 - 1.0e-12_real64 .and. abs(t2 - t1) > 1.0e-11_real64) then
+                nroots = nroots + 1; roots(nroots) = t2
+             end if
+          end if
+       end if
+       if (nroots == 2 .and. roots(2) < roots(1)) then
+          r = roots(1); roots(1) = roots(2); roots(2) = r
+       end if
+       return
+    end if
+    ! Rational degree 3: analytical dy/dt 64-sample isolation + strict-bracket bisection
     call bez_eval_deriv(b, 0.0_real64, x, y, dx, prev)
-    do i = 1, 32
-       call bez_eval_deriv(b, real(i, real64) / 32.0_real64, x, y, dx, cur)
-       if (prev == 0.0_real64 .or. prev * cur <= 0.0_real64) then
-          lo = real(i - 1, real64) / 32.0_real64; hi = real(i, real64) / 32.0_real64
+    do i = 1, 64
+       call bez_eval_deriv(b, real(i, real64) / 64.0_real64, x, y, dx, cur)
+       if (cur == 0.0_real64 .and. i < 64) then
+          r = real(i, real64) / 64.0_real64
+          dup = .false.
+          do k = 1, nroots
+             if (abs(roots(k) - r) < 1.0e-9_real64) dup = .true.
+          end do
+          if (.not. dup .and. nroots < 4) then
+             nroots = nroots + 1; roots(nroots) = r
+          end if
+       else if (prev * cur < 0.0_real64) then
+          lo = real(i - 1, real64) / 64.0_real64; hi = real(i, real64) / 64.0_real64
           flo = prev
           do it = 1, 56
              mid = 0.5_real64 * (lo + hi)
@@ -372,22 +423,27 @@ contains
     real(real64),  intent(in)  :: y
     real(real64),  intent(out) :: t, x
     logical,       intent(out) :: ok
-    real(real64) :: ya, yb, c0, c1, c2, A, Bv, C, disc, s, r1, r2
+    real(real64) :: ya, yb, yscl, c0, c1, c2, A, Bv, C, disc, s, r1, r2, d1, d2
     real(real64) :: lo, hi, mid, ym, xm, dx, dy, ylo
     integer(int32) :: p, it
     p = b%degree
     ya = b%cy(1); yb = b%cy(p + 1)
-    if (y < min(ya, yb) - 1.0e-12_real64 .or. y > max(ya, yb) + 1.0e-12_real64) then
+    yscl = max(1.0_real64, abs(ya), abs(yb))
+    if (y < min(ya, yb) - 1.0e-12_real64 * yscl .or. y > max(ya, yb) + 1.0e-12_real64 * yscl) then
        t = 0.0_real64; x = 0.0_real64; ok = .false.; return
     end if
     ok = .true.
-    if (abs(yb - ya) <= 1.0e-15_real64) then
+    if (abs(yb - ya) <= 1.0e-15_real64 * yscl) then
        t = 0.5_real64; call bez_eval(b, t, x, ym); return
     end if
     if (p == 1) then
        ! Rational/linear: (1-t)*w0*(y0-y) + t*w1*(y1-y) = 0
        c0 = b%cw(1) * (ya - y); c1 = b%cw(2) * (yb - y)
-       t = max(0.0_real64, min(1.0_real64, c0 / (c0 - c1)))
+       if (abs(c0 - c1) > 1.0e-300_real64) then
+          t = max(0.0_real64, min(1.0_real64, c0 / (c0 - c1)))
+       else
+          t = 0.5_real64
+       end if
        call bez_eval(b, t, x, ym); return
     else if (p == 2) then
        ! Exact closed-form rational quadratic: (1-t)^2 c0 + 2t(1-t) c1 + t^2 c2 = 0
@@ -397,13 +453,19 @@ contains
        A  = c0 - 2.0_real64 * c1 + c2
        Bv = 2.0_real64 * (c1 - c0)
        C  = c0
-       if (abs(A) <= 1.0e-18_real64 * (abs(Bv) + abs(C) + 1.0_real64)) then
-          t = max(0.0_real64, min(1.0_real64, -C / Bv))
+       if (abs(A) <= 1.0e-18_real64 * (abs(Bv) + abs(C) + yscl)) then
+          if (abs(Bv) > 1.0e-18_real64 * yscl) then
+             t = max(0.0_real64, min(1.0_real64, -C / Bv))
+          else
+             t = max(0.0_real64, min(1.0_real64, (y - ya) / (yb - ya)))
+          end if
        else
           disc = max(0.0_real64, Bv*Bv - 4.0_real64*A*C)
           s = sqrt(disc)
           call quadratic_roots(A, Bv, C, s, r1, r2)
-          if (r1 >= -1.0e-9_real64 .and. r1 <= 1.0_real64 + 1.0e-9_real64) then
+          d1 = max(0.0_real64, -r1, r1 - 1.0_real64)
+          d2 = max(0.0_real64, -r2, r2 - 1.0_real64)
+          if (d1 <= d2) then
              t = max(0.0_real64, min(1.0_real64, r1))
           else
              t = max(0.0_real64, min(1.0_real64, r2))
@@ -469,15 +531,26 @@ contains
   end function bez_perim_gl
 
   !> Exact area of one CurvedTrap (left & right oriented upward y1 -> y2).
+  !> Origin-shifted to (xL1, y1) to prevent catastrophic cancellation at large coordinates.
   pure real(real64) function curved_trap_area(ct) result(area)
     type(CurvedTrap), intent(in) :: ct
-    real(real64) :: xL1, yL1, xL2, yL2, xR1, yR1, xR2, yR2, a2
-    call bez_eval(ct%left,  0.0_real64, xL1, yL1)
-    call bez_eval(ct%left,  1.0_real64, xL2, yL2)
-    call bez_eval(ct%right, 0.0_real64, xR1, yR1)
-    call bez_eval(ct%right, 1.0_real64, xR2, yR2)
-    ! CCW loop: bottom (xL1,y1)->(xR1,y1), right up, top (xR2,y2)->(xL2,y2), left down (-bez_area2_gl)
-    a2 = (xL1*ct%y1 - xR1*ct%y1) + bez_area2_gl(ct%right) + (xR2*ct%y2 - xL2*ct%y2) - bez_area2_gl(ct%left)
+    type(BezSpan) :: sl, sr
+    real(real64) :: xL1, yL1, xL2, yL2, xR1, yR1, xR2, yR2, a2, y2s
+    integer(int32) :: j
+    call bez_eval(ct%left, 0.0_real64, xL1, yL1)
+    sl = ct%left; sr = ct%right
+    do j = 1, sl%degree + 1
+       sl%cx(j) = sl%cx(j) - xL1; sl%cy(j) = sl%cy(j) - ct%y1
+    end do
+    do j = 1, sr%degree + 1
+       sr%cx(j) = sr%cx(j) - xL1; sr%cy(j) = sr%cy(j) - ct%y1
+    end do
+    call bez_eval(sl, 1.0_real64, xL2, yL2)
+    call bez_eval(sr, 0.0_real64, xR1, yR1)
+    call bez_eval(sr, 1.0_real64, xR2, yR2)
+    y2s = ct%y2 - ct%y1
+    ! Shifted CCW loop: bottom at y=0 gives 0, right up, top at y=y2s, left down (-bez_area2_gl)
+    a2 = bez_area2_gl(sr) + (xR2 - xL2) * y2s - bez_area2_gl(sl)
     area = 0.5_real64 * a2
   end function curved_trap_area
 
@@ -518,30 +591,35 @@ contains
     type(BezSpan), intent(in)  :: a, b
     integer(int32), intent(out) :: nint
     real(real64),  intent(out) :: ta(16), tb(16), ix(16), iy(16)
-    real(real64) :: ax0, ay0, ax1, ay1, bx0, by0, bx1, by1, det, s, u
+    real(real64) :: ax0, ay0, ax1, ay1, bx0, by0, bx1, by1, det, s, u, scl, den
     nint = 0; ta = 0.0_real64; tb = 0.0_real64; ix = 0.0_real64; iy = 0.0_real64
-    ! Fast path: line-line exact intersection
+    call bez_aabb(a, ax0, ay0, ax1, ay1)
+    call bez_aabb(b, bx0, by0, bx1, by1)
+    scl = max(1.0_real64, abs(ax0), abs(ax1), abs(ay0), abs(ay1), abs(bx0), abs(bx1), abs(by0), abs(by1))
+    ! Fast path: line-line exact intersection (converting linear parameter to rational Bezier parameter)
     if (a%degree == 1 .and. b%degree == 1) then
        ax0 = a%cx(2) - a%cx(1); ay0 = a%cy(2) - a%cy(1)
        bx0 = b%cx(2) - b%cx(1); by0 = b%cy(2) - b%cy(1)
        det = ax0*by0 - ay0*bx0
-       if (abs(det) > 1.0e-18_real64) then
+       if (abs(det) > 1.0e-18_real64 * scl * scl) then
           s = ((b%cx(1) - a%cx(1))*by0 - (b%cy(1) - a%cy(1))*bx0) / det
           u = ((b%cx(1) - a%cx(1))*ay0 - (b%cy(1) - a%cy(1))*ax0) / det
           if (s >= -1.0e-10_real64 .and. s <= 1.0_real64 + 1.0e-10_real64 .and. &
               u >= -1.0e-10_real64 .and. u <= 1.0_real64 + 1.0e-10_real64) then
+             s = max(0.0_real64, min(1.0_real64, s))
+             u = max(0.0_real64, min(1.0_real64, u))
              nint = 1
-             ta(1) = max(0.0_real64, min(1.0_real64, s))
-             tb(1) = max(0.0_real64, min(1.0_real64, u))
+             den = (1.0_real64 - s) * a%cw(2) + s * a%cw(1)
+             ta(1) = merge((s * a%cw(1)) / den, s, abs(den) > 1.0e-300_real64)
+             den = (1.0_real64 - u) * b%cw(2) + u * b%cw(1)
+             tb(1) = merge((u * b%cw(1)) / den, u, abs(den) > 1.0e-300_real64)
              call bez_eval(a, ta(1), ix(1), iy(1))
           end if
        end if
        return
     end if
-    call bez_aabb(a, ax0, ay0, ax1, ay1)
-    call bez_aabb(b, bx0, by0, bx1, by1)
-    if (ax1 + 1.0e-11_real64 < bx0 .or. bx1 + 1.0e-11_real64 < ax0) return
-    if (ay1 + 1.0e-11_real64 < by0 .or. by1 + 1.0e-11_real64 < ay0) return
+    if (ax1 + 1.0e-11_real64 * scl < bx0 .or. bx1 + 1.0e-11_real64 * scl < ax0) return
+    if (ay1 + 1.0e-11_real64 * scl < by0 .or. by1 + 1.0e-11_real64 * scl < ay0) return
     call rec_isect(a, 0.0_real64, 1.0_real64, b, 0.0_real64, 1.0_real64, 0, nint, ta, tb, ix, iy)
   contains
     recursive subroutine rec_isect(sa, a0, a1, sb, b0, b1, depth, ni, ota, otb, oix, oiy)
@@ -558,20 +636,21 @@ contains
       if (ni >= 16) return
       call bez_aabb(sa, x0a, y0a, x1a, y1a)
       call bez_aabb(sb, x0b, y0b, x1b, y1b)
-      if (x1a + 1.0e-11_real64 < x0b .or. x1b + 1.0e-11_real64 < x0a) return
-      if (y1a + 1.0e-11_real64 < y0b .or. y1b + 1.0e-11_real64 < y0a) return
+      if (x1a + 1.0e-11_real64 * scl < x0b .or. x1b + 1.0e-11_real64 * scl < x0a) return
+      if (y1a + 1.0e-11_real64 * scl < y0b .or. y1b + 1.0e-11_real64 * scl < y0a) return
       da = max(x1a - x0a, y1a - y0a)
       db = max(x1b - x0b, y1b - y0b)
-      if (max(da, db) < 1.0e-5_real64 .or. depth >= 22) then
+      if (max(da, db) < 1.0e-6_real64 * max(1.0_real64, min(ax1 - ax0 + ay1 - ay0, bx1 - bx0 + by1 - by0)) &
+          .or. depth >= 26) then
          ! 2D Newton-Raphson polish on original curves a, b
          u0 = 0.5_real64 * (a0 + a1); v0 = 0.5_real64 * (b0 + b1)
          do it = 1, 14
             call bez_eval_deriv(a, u0, xa, ya, dxa, dya)
             call bez_eval_deriv(b, v0, xb, yb, dxb, dyb)
             fx = xa - xb; fy = ya - yb
-            if (hypot(fx, fy) < 1.0e-12_real64) exit
+            if (hypot(fx, fy) < 1.0e-12_real64 * scl) exit
             det = -dxa*dyb + dya*dxb
-            if (abs(det) < 1.0e-22_real64) exit
+            if (abs(det) < 1.0e-22_real64 * scl * scl) exit
             du = (-dyb*fx + dxb*fy) / det
             dv = (-dya*fx + dxa*fy) / det
             u0 = u0 - du; v0 = v0 - dv
@@ -580,11 +659,11 @@ contains
          u0 = max(0.0_real64, min(1.0_real64, u0))
          v0 = max(0.0_real64, min(1.0_real64, v0))
          call bez_eval(a, u0, xa, ya); call bez_eval(b, v0, xb, yb)
-         if (hypot(xa - xb, ya - yb) > 1.0e-7_real64) return
+         if (hypot(xa - xb, ya - yb) > 1.0e-7_real64 * scl) return
          dup = .false.
          do k = 1, ni
             if (abs(ota(k) - u0) < 1.0e-6_real64 .and. abs(otb(k) - v0) < 1.0e-6_real64) dup = .true.
-            if (hypot(oix(k) - xa, oiy(k) - ya) < 1.0e-6_real64) dup = .true.
+            if (hypot(oix(k) - xa, oiy(k) - ya) < 1.0e-6_real64 * scl) dup = .true.
          end do
          if (.not. dup .and. ni < 16) then
             ni = ni + 1; ota(ni) = u0; otb(ni) = v0; oix(ni) = 0.5_real64*(xa+xb); oiy(ni) = 0.5_real64*(ya+yb)
@@ -637,7 +716,7 @@ contains
           mult = mult + 1
        end do
        k = i + mult - 1
-       ins = p - mult
+       ins = max(0_int32, p - mult)
        do r = 1, ins
           allocate(nU(nc + p + 2), nhx(nc + 1), nhy(nc + 1), nhw(nc + 1))
           nU(1:k) = U(1:k); nU(k + 1) = uval; nU(k + 2:nc + p + 2) = U(k + 1:nc + p + 1)
@@ -674,27 +753,32 @@ contains
        spans(s)%cx = 0.0_real64; spans(s)%cy = 0.0_real64; spans(s)%cw = 1.0_real64
        do j = 0, p
           k = (s - 1) * p + j + 1
+          if (k > nc) exit
           spans(s)%cw(j + 1) = hw(k)
-          spans(s)%cx(j + 1) = hx(k) / hw(k)
-          spans(s)%cy(j + 1) = hy(k) / hw(k)
+          if (abs(hw(k)) > 1.0e-300_real64) then
+             spans(s)%cx(j + 1) = hx(k) / hw(k)
+             spans(s)%cy(j + 1) = hy(k) / hw(k)
+          end if
        end do
     end do
   end subroutine nurbs_to_beziers
 
-  !> Exact degree-2 rational circular arc from angle a0 to a1 (|a1-a0| <= pi/2).
+  !> Exact degree-2 rational circular arc from angle a0 to a1 (|a1-a0| < pi).
   pure function nurbs_arc_bez(cx0, cy0, r, a0, a1, owner) result(b)
     real(real64), intent(in) :: cx0, cy0, r, a0, a1
     integer(int64), intent(in), optional :: owner
     type(BezSpan) :: b
-    real(real64) :: dm, am, rm
+    real(real64) :: dm, am, rm, cdm
     dm = 0.5_real64 * (a1 - a0)
     am = 0.5_real64 * (a0 + a1)
-    rm = r / cos(dm)
+    cdm = cos(dm)
+    if (abs(cdm) < 1.0e-12_real64) cdm = sign(1.0e-12_real64, cdm)
+    rm = r / cdm
     b%degree = 2; b%flags = 1; b%band = 0_int64
     b%owner = 0_int64; if (present(owner)) b%owner = owner
     b%cx = [cx0 + r*cos(a0), cx0 + rm*cos(am), cx0 + r*cos(a1), 0.0_real64]
     b%cy = [cy0 + r*sin(a0), cy0 + rm*sin(am), cy0 + r*sin(a1), 0.0_real64]
-    b%cw = [1.0_real64, cos(dm), 1.0_real64, 1.0_real64]
+    b%cw = [1.0_real64, cdm, 1.0_real64, 1.0_real64]
   end function nurbs_arc_bez
 
   !> Build 4 quarter-ellipse rational quadratic Bezier spans (CCW if rx,ry > 0).

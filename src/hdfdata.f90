@@ -196,7 +196,7 @@ contains
     !write(*,*) 'RANK = ', rank, ' DIMS = ', dims, ' MAXDIMS = ', maxdims    
     ! Allocate the 32-bit 2D buffer
     allocate(raw_data(dims(1), dims(2)), stat=alloc_err)
-    if (alloc_err /= 0) stop "ERROR: allocating raw HDF5 read buffer"
+    if (alloc_err /= 0) error stop "ERROR: allocating raw HDF5 read buffer"
 
     ptr = c_loc(raw_data(1, 1))
 
@@ -221,7 +221,7 @@ contains
           boxes(i)%y1 = raw_data(2, i) / scaling_factor
           boxes(i)%x2 = raw_data(3, i) / scaling_factor
           boxes(i)%y2 = raw_data(4, i) / scaling_factor
-          if( .not. boxes(i)%is_valid() ) then
+          if( .not. is_valid(boxes(i)) ) then
              error stop "INVALID BOX 1"
           end if
        end do
@@ -233,12 +233,12 @@ contains
           boxes(i)%y1 = raw_data(i, 2) / scaling_factor
           boxes(i)%x2 = raw_data(i, 3) / scaling_factor
           boxes(i)%y2 = raw_data(i, 4) / scaling_factor
-          if( .not. boxes(i)%is_valid() ) then
+          if( .not. is_valid(boxes(i)) ) then
              error stop "INVALID BOX 2"
           end if
        end do
     else
-       stop "ERROR: Neither HDF5 dimension equals 4. Cannot map coordinates."
+       error stop "ERROR: Neither HDF5 dimension equals 4. Cannot map coordinates."
     end if
 
     write(*,*) 'NUM BOXES LOADED FROM JULIA: ', num_boxes
@@ -286,7 +286,7 @@ contains
 
     ! Allocate 64-bit matching array layout exactly as described by HDF5
     allocate(raw_data(dims(1), dims(2)), stat=alloc_err)
-    if (alloc_err /= 0) stop "ERROR: allocating raw HDF5 read buffer"
+    if (alloc_err /= 0) error stop "ERROR: allocating raw HDF5 read buffer"
 
     ptr = c_loc(raw_data(1, 1))
 
@@ -306,7 +306,7 @@ contains
           boxes(i)%y1 = int(raw_data(2, i) / scaling_factor, kind=4)
           boxes(i)%x2 = int(raw_data(3, i) / scaling_factor, kind=4)
           boxes(i)%y2 = int(raw_data(4, i) / scaling_factor, kind=4)
-          if( .not. boxes(i)%is_valid() ) then
+          if( .not. is_valid(boxes(i)) ) then
              write(*,*) "CRITICAL: Invalid box found at index: ", i
              write(*,*) "Coords: ", raw_data(1,i), raw_data(2,i), raw_data(3,i), raw_data(4,i)
              error stop "INVALID BOX 1"
@@ -320,14 +320,14 @@ contains
           boxes(i)%y1 = int(raw_data(i, 2) / scaling_factor, kind=4)
           boxes(i)%x2 = int(raw_data(i, 3) / scaling_factor, kind=4)
           boxes(i)%y2 = int(raw_data(i, 4) / scaling_factor, kind=4)
-          if( .not. boxes(i)%is_valid() ) then
+          if( .not. is_valid(boxes(i)) ) then
              write(*,*) "CRITICAL: Invalid box found at index: ", i
-             write(*,*) "Coords: ", raw_data(1,i), raw_data(2,i), raw_data(3,i), raw_data(4,i)             
+             write(*,*) "Coords: ", raw_data(i,1), raw_data(i,2), raw_data(i,3), raw_data(i,4)
              error stop "INVALID BOX 2"
           end if
        end do
     else
-       stop "ERROR: Neither HDF5 dimension equals 4. Cannot map coordinates."
+       error stop "ERROR: Neither HDF5 dimension equals 4. Cannot map coordinates."
     end if
 
     write(*,*) 'NUM BOXES LOADED FROM JULIA: ', num_boxes

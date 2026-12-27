@@ -113,7 +113,7 @@ program trapcensus
        ' B=', D%leaf(2)%np, ' verts=', D%leaf(1)%nv + D%leaf(2)%nv, ' instances=', D%ninst, &
        ' rows=', ymin, '..', ymax, ' bands=', nb, ' G=', seam, ' load_s=', omp_get_wtime() - t0, ''
   write(*, '(a,f0.3,a)') 'TRAPCENSUS leaf memory ', &
-       real(sum([(8*D%leaf(k)%nv + 16*D%leaf(k)%np + 4*size(D%leaf(k)%bid, kind=int64), k = 1, 2)]), real64) / 1e9, ' GB'
+       real(sum([(8*D%leaf(k)%nv + 16*D%leaf(k)%np + 4*size(D%leaf(k)%bid, kind=int64), k = 1, 2)]), real64) / 1.0e9_real64, ' GB'
 
   ! checkpoint: bands already in the jsonl
   allocate(done(0:nb - 1)); done = .false.
@@ -206,8 +206,8 @@ contains
     end do
     t1 = omp_get_wtime() - t1; tenc = tenc + t1
     write(*, '(a,i0,a,i0,a,f0.3,a,f0.3,a,f0.3,a,f0.1,a,3(f0.2,a))') 'STORE band ', bb, ' traps=', &
-         sum(Rr%n, mask=sop), ' enc_s=', t1, ' enc_Mtps=', sum(Rr%n, mask=sop) / max(t1, 1e-9_real64) / 1e6, &
-         ' encoder_GB=', mem / 1e9, ' rss_GB=', rss_gb('VmRSS:'), ' cum_cluster/dict/place_s=', &
+         sum(Rr%n, mask=sop), ' enc_s=', t1, ' enc_Mtps=', real(sum(Rr%n, mask=sop), real64) / max(t1, 1.0e-9_real64) / 1.0e6_real64, &
+         ' encoder_GB=', real(mem, real64) / 1.0e9_real64, ' rss_GB=', rss_gb('VmRSS:'), ' cum_cluster/dict/place_s=', &
          sum(Zs(:)%t_cluster), '/', sum(Zs(:)%t_dict), '/', sum(Zs(:)%t_place), ''
   end subroutine store_band
 
@@ -225,7 +225,7 @@ contains
        if (ist /= 0) exit
        if (index(line, key) == 1) then
           read(line(len(key) + 1:), *, iostat=ist) kb
-          if (ist == 0) rss_gb = kb / 1e6
+          if (ist == 0) rss_gb = real(kb, real64) / 1.0e6_real64
           exit
        end if
     end do
@@ -294,9 +294,10 @@ contains
        end do
        by_ = TrapDedupBytes(S)
        write(*, '(a,a,a,i0,a,i0,a,f0.4,a,f0.1,a,f0.1,a,f0.1,a,f0.2,a,f0.2,a,f0.2)') 'STORE op=', trim(BAND_OPNAME(kk)), &
-            ' n=', S%n, ' bytes=', by_, ' B/trap=', real(by_, real64) / max(1_int64, S%n), &
-            ' enc_Mtps=', S%n / max(S%t_total, 1e-9_real64) / 1e6, &
-            ' dec_Mtps=', nver / max(tdec, 1e-9_real64) / 1e6, ' open_Mtps=', S%n / max(topen, 1e-9_real64) / 1e6, &
+            ' n=', S%n, ' bytes=', by_, ' B/trap=', real(by_, real64) / real(max(1_int64, S%n), real64), &
+            ' enc_Mtps=', real(S%n, real64) / max(S%t_total, 1.0e-9_real64) / 1.0e6_real64, &
+            ' dec_Mtps=', real(nver, real64) / max(tdec, 1.0e-9_real64) / 1.0e6_real64, &
+            ' open_Mtps=', real(S%n, real64) / max(topen, 1.0e-9_real64) / 1.0e6_real64, &
             ' finish_s=', tfin, ' open_s=', topen, ' check_s=', tchk
        write(*, '(a,a,a,a)') 'STORE stats op=', trim(BAND_OPNAME(kk)), ' ', trim(TrapDedupStatsLine(S))
        write(*, '(a,a,a,f0.2,a,f0.2,a,f0.2)') 'STORE times op=', trim(BAND_OPNAME(kk)), ' cluster_s=', S%t_cluster, &
@@ -309,7 +310,8 @@ contains
        call TrapDedupViewRelease(V); call TrapDedupRelease(S)
     end do
     write(*, '(a,i0,a,i0,a,i0,a,f0.4,a,f0.2,a,f0.2,a,f0.2)') 'STORE total ops=', nall, ' n=', ntot, ' bytes=', btot, &
-         ' B/trap=', real(btot, real64) / max(1_int64, ntot), ' enc_Mtps=', ntot / max(tenc, 1e-9_real64) / 1e6, &
+         ' B/trap=', real(btot, real64) / real(max(1_int64, ntot), real64), &
+         ' enc_Mtps=', real(ntot, real64) / max(tenc, 1.0e-9_real64) / 1.0e6_real64, &
          ' peak_rss_GB=', rss_gb('VmHWM:'), ' sweep_s=', tall - tenc
   end subroutine store_finish
 

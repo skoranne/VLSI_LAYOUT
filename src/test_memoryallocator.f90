@@ -78,7 +78,7 @@ program main
   ! --- Test Allocator 2 (GridTypeB) ---
   call init_allocator(allocator_B, chunk_size=500, max_chunks=10, sample_item=temp_B)
   do j=1,64
-     call temp_B%mbr(j)%reset_to_infinity()
+     call reset_to_infinity(temp_B%mbr(j))
   end do
   call allocate_element(allocator_B, temp_B)
 

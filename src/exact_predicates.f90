@@ -208,11 +208,25 @@ contains
   end function pixel_hits_segment
 
   !> Compare an/ad with bn/bd (ad, bd > 0), exactly.
+  !> Fast exact int64 path when all factors fit 31 bits (|an*bd| < 2**62), avoiding i128_mul64.
   elemental pure function frac_cmp(an, ad, bn, bd) result(c)
     !$omp declare target
     integer(int64), intent(in) :: an, ad, bn, bd
     integer(int32) :: c
-    c = i128_cmp(i128_mul64(an, bd), i128_mul64(bn, ad))
+    integer(int64), parameter :: K_F31 = 2147483648_int64
+    integer(int64) :: lhs, rhs
+    if (abs(an) < K_F31 .and. ad < K_F31 .and. abs(bn) < K_F31 .and. bd < K_F31) then
+       lhs = an * bd; rhs = bn * ad
+       if (lhs < rhs) then
+          c = -1_int32
+       else if (lhs > rhs) then
+          c = 1_int32
+       else
+          c = 0_int32
+       end if
+    else
+       c = i128_cmp(i128_mul64(an, bd), i128_mul64(bn, ad))
+    end if
   end function frac_cmp
 
   !> s + (tn/td)*d < bound, exactly (td > 0).

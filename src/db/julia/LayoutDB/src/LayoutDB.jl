@@ -466,17 +466,17 @@ function layers(s::Sidecar)
 end
 
 """
-    density(s, layer, level) -> (counts::Matrix{UInt32}, coverage::Matrix{Float32})
+    density(s, layer, level) -> (counts::Matrix{UInt64}, coverage::Matrix{Float32})
 
 Zero-copy views of one pyramid level (0 = finest) of a layer: boxes centred in each tile and
 covered area / tile area. Index `[i, j]` is tile column i, row j. Valid while `s` is open.
 """
 function density(s::Sidecar, layer::Integer, level::Integer = 0)
-    ax, ay = Ref{Cint}(0), Ref{Cint}(0); pc, pv = Ref{Ptr{UInt32}}(C_NULL), Ref{Ptr{Float32}}(C_NULL)
-    rc = ccall(sym(:ldb_mvi_density), Cint, (Ptr{Cvoid}, Cint, Cint, Ref{Cint}, Ref{Cint}, Ref{Ptr{UInt32}}, Ref{Ptr{Float32}}),
+    ax, ay = Ref{Cint}(0), Ref{Cint}(0); pc, pv = Ref{Ptr{UInt64}}(C_NULL), Ref{Ptr{Float32}}(C_NULL)
+    rc = ccall(sym(:ldb_mvi_density), Cint, (Ptr{Cvoid}, Cint, Cint, Ref{Cint}, Ref{Cint}, Ref{Ptr{UInt64}}, Ref{Ptr{Float32}}),
                s.h, layer - 1, level, ax, ay, pc, pv)
     rc == 0 || error("LayoutDB: no density for layer $layer level $level")
-    return unsafe_wrap(Matrix{UInt32}, pc[], (ax[], ay[])), unsafe_wrap(Matrix{Float32}, pv[], (ax[], ay[]))
+    return unsafe_wrap(Matrix{UInt64}, pc[], (ax[], ay[])), unsafe_wrap(Matrix{Float32}, pv[], (ax[], ay[]))
 end
 
 "World rectangle of tile `[i, j]` at `level`."

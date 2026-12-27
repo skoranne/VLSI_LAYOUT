@@ -900,6 +900,11 @@ extern "C"
 
     int32_t thrust_exclusive_scan_i64(const int64_t *in_arr, int64_t *out_arr, int64_t n, int64_t *total_out)
     {
+#if defined(MAGPARSER_NO_CUDA_SORT)
+        (void)in_arr; (void)out_arr; (void)n;
+        if (total_out) *total_out = 0;
+        return 1; // device pointers passed from OpenMP offload without CUDA/rocThrust: fall back to CPU
+#else
         int64_t acc = 0;
         for (int64_t i = 0; i < n; ++i)
         {
@@ -909,7 +914,34 @@ extern "C"
         if (total_out)
             *total_out = acc;
         return 0;
+#endif
     }
+
+    // CPU-stub fallbacks for GPU trap snap-rounding helpers (returns nonzero -> Fortran CPU path).
+    int32_t trap_gpu_sort_u64_i32(uint64_t *, int32_t *, int64_t, int32_t) { return 1; }
+    int32_t trap_gpu_sort_u64(uint64_t *, int64_t, int32_t) { return 1; }
+    int32_t trap_gpu_scan_i64(const int64_t *, int64_t *, int64_t, int64_t *h_total) { if (h_total) *h_total = 0; return 1; }
+    int32_t trap_gpu_runs(const uint64_t *, int64_t, uint64_t *, int64_t *, int64_t *h_nu, int64_t *h_maxrun) {
+        if (h_nu) *h_nu = 0; if (h_maxrun) *h_maxrun = 0; return 1;
+    }
+    int32_t trap_gpu_hot_unique(uint64_t *, int64_t, int32_t, int64_t, int64_t, int64_t *h_nhot) {
+        if (h_nhot) *h_nhot = 0; return 1;
+    }
+    int32_t trap_gpu_hot_cells(const uint64_t *, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t,
+                               int64_t *, int64_t *, uint64_t *, int32_t *, uint64_t *, int64_t *, int64_t *h_nhu) {
+        if (h_nhu) *h_nhu = 0; return 1;
+    }
+    int32_t trap_gpu_frag_count(int64_t, const int64_t *, const int64_t *, const uint64_t *,
+                                int64_t, int64_t, int64_t, int64_t *, int64_t *, int64_t *h_nf) {
+        if (h_nf) *h_nf = 0; return 1;
+    }
+    int32_t trap_gpu_frag_fill(int64_t, const int64_t *, const int64_t *, const int64_t *, const int64_t *,
+                               const int64_t *, const uint64_t *, const int64_t *, const int64_t *,
+                               int64_t, int64_t, const int64_t *, const int64_t *, int64_t,
+                               int64_t *, int64_t *, int64_t *, int64_t *, int64_t *, int64_t *, int64_t *, int64_t *h_m) {
+        if (h_m) *h_m = 0; return 1;
+    }
+    int32_t trap_gpu_compact_d2h(const int64_t *, const int64_t *, const int64_t *, int64_t, int64_t, int64_t *) { return 1; }
 
     // No GPU in this build: report "unavailable" so the Fortran residency layer stays off.
     int magparser_gpu_mem_info(size_t *free_b, size_t *total_b)

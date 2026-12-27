@@ -53,8 +53,14 @@
 !     flat DE-9IM/topological result:  Flat(EmitHier) == Flat(select(op,A,B)).
 !
 module HierTopoDE9IMModule
-  use iso_fortran_env, only: int32, int64, real64
-  use CommonModule, only: K_COORDINATE_KIND
+  use, intrinsic :: iso_fortran_env, only: int32, int64, real64
+  use CommonModule, only: K_COORDINATE_KIND, &
+       K_TOPO_INTERACT, K_TOPO_NOT_INTERACT, K_TOPO_CUT, K_TOPO_NOT_CUT, &
+       K_TOPO_TOUCH, K_TOPO_NOT_TOUCH, K_TOPO_INSIDE, K_TOPO_NOT_INSIDE, &
+       K_TOPO_OUTSIDE, K_TOPO_NOT_OUTSIDE, K_TOPO_EQUAL, K_TOPO_NOT_EQUAL, &
+       K_TOPO_DISJOINT, K_TOPO_NOT_DISJOINT, K_TOPO_MEET, K_TOPO_NOT_MEET, &
+       K_TOPO_OVERLAPS, K_TOPO_NOT_OVERLAPS, K_TOPO_COVERS, K_TOPO_NOT_COVERS, &
+       K_TOPO_COVEREDBY, K_TOPO_NOT_COVEREDBY, K_TOPO_CONTAINS, K_TOPO_NOT_CONTAINS
   use GeometryModule, only: Box
   use DataStructuresModule, only: UnionFind
   implicit none
@@ -279,39 +285,115 @@ contains
     end select
   end subroutine de9im_update
 
-  !> Intersection dimension for two axis-aligned boxes (exact, closed form).
+  !> Intersection dimension for two axis-aligned boxes (exact, closed form in int64).
   pure integer(int64) function box_intersection_dim(a, b) result(d)
     type(Box), intent(in) :: a, b
-    integer(kind=K_COORDINATE_KIND) :: dx, dy
-    dx = min(a%x2, b%x2) - max(a%x1, b%x1)
-    dy = min(a%y2, b%y2) - max(a%y1, b%y1)
-    if (dx > 0 .and. dy > 0) then
+    integer(int64) :: dx, dy
+    dx = int(min(a%x2, b%x2), int64) - int(max(a%x1, b%x1), int64)
+    dy = int(min(a%y2, b%y2), int64) - int(max(a%y1, b%y1), int64)
+    if (dx > 0_int64 .and. dy > 0_int64) then
        d = 2_int64
-    else if ((dx > 0 .and. dy == 0) .or. (dx == 0 .and. dy > 0)) then
+    else if ((dx > 0_int64 .and. dy == 0_int64) .or. (dx == 0_int64 .and. dy > 0_int64)) then
        d = 1_int64
-    else if (dx == 0 .and. dy == 0) then
+    else if (dx == 0_int64 .and. dy == 0_int64) then
        d = 0_int64
     else
        d = -1_int64
     end if
   end function box_intersection_dim
 
-  !> Build DE-9IM for one (A_box,PNumA) vs (B_box,PNumB) pair.
+  !> Build exact 3x3 DE-9IM matrix for one axis-aligned box pair (box_a, box_b).
   pure function de9im_from_boxes(pa, pb, box_a, box_b) result(mat)
     integer(int64), intent(in) :: pa, pb
     type(Box), intent(in) :: box_a, box_b
     type(DE9IMMatrix) :: mat
     integer(int64) :: d
+    logical :: a_in_b, b_in_a, a_strict_in_b, b_strict_in_a, share_edge
     mat = de9im_disjoint(pa, pb)
     d = box_intersection_dim(box_a, box_b)
-    call de9im_update(mat, d)
+    if (d < 2_int64) then
+       call de9im_update(mat, d)
+       return
+    end if
+    a_in_b = (box_a%x1 >= box_b%x1 .and. box_a%x2 <= box_b%x2 .and. &
+              box_a%y1 >= box_b%y1 .and. box_a%y2 <= box_b%y2)
+    b_in_a = (box_b%x1 >= box_a%x1 .and. box_b%x2 <= box_a%x2 .and. &
+              box_b%y1 >= box_a%y1 .and. box_b%y2 <= box_a%y2)
+    a_strict_in_b = (box_a%x1 > box_b%x1 .and. box_a%x2 < box_b%x2 .and. &
+                     box_a%y1 > box_b%y1 .and. box_a%y2 < box_b%y2)
+    b_strict_in_a = (box_b%x1 > box_a%x1 .and. box_b%x2 < box_a%x2 .and. &
+                     box_b%y1 > box_a%y1 .and. box_b%y2 < box_a%y2)
+    share_edge = (box_a%x1 == box_b%x1 .or. box_a%x2 == box_b%x2 .or. &
+                  box_a%y1 == box_b%y1 .or. box_a%y2 == box_b%y2)
+    mat%m(1, 1) = DIM_AREA
+    mat%m(1, 2) = merge(DIM_EMPTY, DIM_LINE, a_in_b)
+    mat%m(1, 3) = merge(DIM_EMPTY, DIM_AREA, a_in_b)
+    mat%m(2, 1) = merge(DIM_EMPTY, DIM_LINE, b_in_a)
+    if (a_strict_in_b .or. b_strict_in_a) then
+       mat%m(2, 2) = DIM_EMPTY
+    else if (share_edge) then
+       mat%m(2, 2) = DIM_LINE
+    else
+       mat%m(2, 2) = DIM_POINT
+    end if
+    mat%m(2, 3) = merge(DIM_EMPTY, DIM_LINE, a_in_b)
+    mat%m(3, 1) = merge(DIM_EMPTY, DIM_AREA, b_in_a)
+    mat%m(3, 2) = merge(DIM_EMPTY, DIM_LINE, b_in_a)
+    mat%m(3, 3) = DIM_AREA
   end function de9im_from_boxes
 
+  !> Normalize either CommonModule K_TOPO_* (101..132) or legacy local codes (1..24) to
+  !> CommonModule K_TOPO_* constants.
+  pure integer(int64) function canonical_topo_op(topo_op) result(op)
+    integer(int64), intent(in) :: topo_op
+    select case (topo_op)
+    case (1_int64);  op = K_TOPO_INTERACT
+    case (2_int64);  op = K_TOPO_NOT_INTERACT
+    case (3_int64);  op = K_TOPO_INSIDE
+    case (4_int64);  op = K_TOPO_NOT_INSIDE
+    case (5_int64);  op = K_TOPO_OUTSIDE
+    case (6_int64);  op = K_TOPO_NOT_OUTSIDE
+    case (7_int64);  op = K_TOPO_TOUCH
+    case (8_int64);  op = K_TOPO_NOT_TOUCH
+    case (9_int64);  op = K_TOPO_CUT
+    case (10_int64); op = K_TOPO_NOT_CUT
+    case (11_int64); op = K_TOPO_DISJOINT
+    case (12_int64); op = K_TOPO_NOT_DISJOINT
+    case (13_int64); op = K_TOPO_MEET
+    case (14_int64); op = K_TOPO_NOT_MEET
+    case (15_int64); op = K_TOPO_EQUAL
+    case (16_int64); op = K_TOPO_NOT_EQUAL
+    case (17_int64); op = K_TOPO_CONTAINS
+    case (18_int64); op = K_TOPO_NOT_CONTAINS
+    case (19_int64); op = K_TOPO_COVERS
+    case (20_int64); op = K_TOPO_NOT_COVERS
+    case (21_int64); op = K_TOPO_COVEREDBY
+    case (22_int64); op = K_TOPO_NOT_COVEREDBY
+    case (23_int64); op = K_TOPO_OVERLAPS
+    case (24_int64); op = K_TOPO_NOT_OVERLAPS
+    case default;    op = topo_op
+    end select
+  end function canonical_topo_op
+
+  !> True when topo_op requires universal quantification over B (holds only if true for all B).
+  pure logical function is_universal_topo_op(topo_op) result(univ)
+    integer(int64), intent(in) :: topo_op
+    select case (canonical_topo_op(topo_op))
+    case (K_TOPO_NOT_INTERACT, K_TOPO_NOT_INSIDE, K_TOPO_OUTSIDE, K_TOPO_NOT_TOUCH, &
+          K_TOPO_NOT_CUT, K_TOPO_DISJOINT, K_TOPO_NOT_MEET, K_TOPO_NOT_EQUAL, &
+          K_TOPO_NOT_CONTAINS, K_TOPO_NOT_COVERS, K_TOPO_NOT_COVEREDBY, K_TOPO_NOT_OVERLAPS)
+       univ = .true.
+    case default
+       univ = .false.
+    end select
+  end function is_universal_topo_op
+
   !> Map DE-9IM matrix to a named topological predicate (polygon topological).
-  !> Covers the KLayout/MAGPARSER family used by INTERACT/INSIDE/TOUCH/...
+  !> Accepts both CommonModule K_TOPO_* constants (101..132) and legacy codes (1..24).
   pure logical function de9im_matches_topo(mat, topo_op) result(sel)
     type(DE9IMMatrix), intent(in) :: mat
     integer(int64), intent(in) :: topo_op
+    integer(int64) :: op
     logical :: interior_meets, boundary_meets, a_inside_b, b_inside_a, proper_overlap
     logical :: area_overlap, pair_disjoint, pair_contact
     ! derive canonical flags from matrix (sufficient for Manhattan box-union components)
@@ -323,90 +405,66 @@ contains
     proper_overlap = (mat%m(1,1) == 2_int64 .and. mat%m(1,3) >= 0_int64 .and. mat%m(3,1) >= 0_int64)
     pair_disjoint  = (.not. interior_meets .and. .not. boundary_meets)
     pair_contact   = (interior_meets .or. boundary_meets)
+    op = canonical_topo_op(topo_op)
 
-    select case (int(topo_op, int32))
-    case (1_int32)  ! K_TOPO_INTERACT (positive-area overlap)
-       sel = area_overlap
-    case (2_int32)  ! K_TOPO_NOT_INTERACT
-       sel = .not. area_overlap
-    case (3_int32)  ! K_TOPO_INSIDE
-       sel = a_inside_b
-    case (4_int32)  ! K_TOPO_NOT_INSIDE
-       sel = .not. a_inside_b
-    case (5_int32)  ! K_TOPO_OUTSIDE (no contact with this B)
-       sel = pair_disjoint
-    case (6_int32)  ! K_TOPO_NOT_OUTSIDE
-       sel = pair_contact
-    case (7_int32)  ! K_TOPO_TOUCH (boundary meets, no area overlap)
-       sel = boundary_meets .and. .not. area_overlap
-    case (8_int32)  ! K_TOPO_NOT_TOUCH
-       sel = .not. (boundary_meets .and. .not. area_overlap)
-    case (9_int32)  ! K_TOPO_CUT (area overlap but not inside)
-       sel = area_overlap .and. .not. a_inside_b
-    case (10_int32) ! K_TOPO_NOT_CUT
-       sel = .not. (area_overlap .and. .not. a_inside_b)
-    case (11_int32) ! K_TOPO_DISJOINT
-       sel = pair_disjoint
-    case (12_int32) ! K_TOPO_NOT_DISJOINT
-       sel = pair_contact
-    case (13_int32) ! K_TOPO_MEET (touch/point contact, no area overlap)
-       sel = pair_contact .and. .not. area_overlap
-    case (14_int32) ! K_TOPO_NOT_MEET
-       sel = .not. (pair_contact .and. .not. area_overlap)
-    case (15_int32) ! K_TOPO_EQUAL
-       sel = (a_inside_b .and. b_inside_a)
-    case (16_int32) ! K_TOPO_NOT_EQUAL
-       sel = .not. (a_inside_b .and. b_inside_a)
-    case (17_int32) ! K_TOPO_CONTAINS
-       sel = b_inside_a
-    case (18_int32) ! K_TOPO_NOT_CONTAINS
-       sel = .not. b_inside_a
-    case (19_int32) ! K_TOPO_COVERS
-       sel = b_inside_a .and. boundary_meets
-    case (20_int32) ! K_TOPO_NOT_COVERS
-       sel = .not. (b_inside_a .and. boundary_meets)
-    case (21_int32) ! K_TOPO_COVEREDBY
-       sel = a_inside_b .and. boundary_meets
-    case (22_int32) ! K_TOPO_NOT_COVEREDBY
-       sel = .not. (a_inside_b .and. boundary_meets)
-    case (23_int32) ! K_TOPO_OVERLAPS
-       sel = proper_overlap
-    case (24_int32) ! K_TOPO_NOT_OVERLAPS
-       sel = .not. proper_overlap
-    case default
-       sel = area_overlap
+    select case (op)
+    case (K_TOPO_INTERACT);      sel = area_overlap
+    case (K_TOPO_NOT_INTERACT);  sel = .not. area_overlap
+    case (K_TOPO_INSIDE);        sel = a_inside_b
+    case (K_TOPO_NOT_INSIDE);    sel = .not. a_inside_b
+    case (K_TOPO_OUTSIDE);       sel = pair_disjoint
+    case (K_TOPO_NOT_OUTSIDE);   sel = pair_contact
+    case (K_TOPO_TOUCH);         sel = boundary_meets .and. .not. area_overlap
+    case (K_TOPO_NOT_TOUCH);     sel = .not. (boundary_meets .and. .not. area_overlap)
+    case (K_TOPO_CUT);           sel = area_overlap .and. .not. a_inside_b
+    case (K_TOPO_NOT_CUT);       sel = .not. (area_overlap .and. .not. a_inside_b)
+    case (K_TOPO_DISJOINT);      sel = pair_disjoint
+    case (K_TOPO_NOT_DISJOINT);  sel = pair_contact
+    case (K_TOPO_MEET);          sel = pair_contact .and. .not. area_overlap
+    case (K_TOPO_NOT_MEET);      sel = .not. (pair_contact .and. .not. area_overlap)
+    case (K_TOPO_EQUAL);         sel = (a_inside_b .and. b_inside_a)
+    case (K_TOPO_NOT_EQUAL);     sel = .not. (a_inside_b .and. b_inside_a)
+    case (K_TOPO_CONTAINS);      sel = b_inside_a
+    case (K_TOPO_NOT_CONTAINS);  sel = .not. b_inside_a
+    case (K_TOPO_COVERS);        sel = b_inside_a .and. boundary_meets
+    case (K_TOPO_NOT_COVERS);    sel = .not. (b_inside_a .and. boundary_meets)
+    case (K_TOPO_COVEREDBY);     sel = a_inside_b .and. boundary_meets
+    case (K_TOPO_NOT_COVEREDBY); sel = .not. (a_inside_b .and. boundary_meets)
+    case (K_TOPO_OVERLAPS);      sel = proper_overlap
+    case (K_TOPO_NOT_OVERLAPS);  sel = .not. proper_overlap
+    case default;                sel = area_overlap
     end select
   end function de9im_matches_topo
 
   pure function topo_name(topo_op) result(name)
     integer(int64), intent(in) :: topo_op
     character(len=24) :: name
-    select case (int(topo_op,int32))
-    case (1_int32);  name='INTERACT'
-    case (2_int32);  name='NOT_INTERACT'
-    case (3_int32);  name='INSIDE'
-    case (4_int32);  name='NOT_INSIDE'
-    case (5_int32);  name='OUTSIDE'
-    case (6_int32);  name='NOT_OUTSIDE'
-    case (7_int32);  name='TOUCH'
-    case (8_int32);  name='NOT_TOUCH'
-    case (9_int32);  name='CUT'
-    case (10_int32); name='NOT_CUT'
-    case (11_int32); name='DISJOINT'
-    case (12_int32); name='NOT_DISJOINT'
-    case (13_int32); name='MEET'
-    case (14_int32); name='NOT_MEET'
-    case (15_int32); name='EQUAL'
-    case (16_int32); name='NOT_EQUAL'
-    case (17_int32); name='CONTAINS'
-    case (18_int32); name='NOT_CONTAINS'
-    case (19_int32); name='COVERS'
-    case (20_int32); name='NOT_COVERS'
-    case (21_int32); name='COVEREDBY'
-    case (22_int32); name='NOT_COVEREDBY'
-    case (23_int32); name='OVERLAPS'
-    case (24_int32); name='NOT_OVERLAPS'
-    case default;    name='UNKNOWN'
+    select case (canonical_topo_op(topo_op))
+    case (K_TOPO_INTERACT);      name='INTERACT'
+    case (K_TOPO_NOT_INTERACT);  name='NOT_INTERACT'
+    case (K_TOPO_INSIDE);        name='INSIDE'
+    case (K_TOPO_NOT_INSIDE);    name='NOT_INSIDE'
+    case (K_TOPO_OUTSIDE);       name='OUTSIDE'
+    case (K_TOPO_NOT_OUTSIDE);   name='NOT_OUTSIDE'
+    case (K_TOPO_TOUCH);         name='TOUCH'
+    case (K_TOPO_NOT_TOUCH);     name='NOT_TOUCH'
+    case (K_TOPO_CUT);           name='CUT'
+    case (K_TOPO_NOT_CUT);       name='NOT_CUT'
+    case (K_TOPO_DISJOINT);      name='DISJOINT'
+    case (K_TOPO_NOT_DISJOINT);  name='NOT_DISJOINT'
+    case (K_TOPO_MEET);          name='MEET'
+    case (K_TOPO_NOT_MEET);      name='NOT_MEET'
+    case (K_TOPO_EQUAL);         name='EQUAL'
+    case (K_TOPO_NOT_EQUAL);     name='NOT_EQUAL'
+    case (K_TOPO_CONTAINS);      name='CONTAINS'
+    case (K_TOPO_NOT_CONTAINS);  name='NOT_CONTAINS'
+    case (K_TOPO_COVERS);        name='COVERS'
+    case (K_TOPO_NOT_COVERS);    name='NOT_COVERS'
+    case (K_TOPO_COVEREDBY);     name='COVEREDBY'
+    case (K_TOPO_NOT_COVEREDBY); name='NOT_COVEREDBY'
+    case (K_TOPO_OVERLAPS);      name='OVERLAPS'
+    case (K_TOPO_NOT_OVERLAPS);  name='NOT_OVERLAPS'
+    case default;                name='UNKNOWN'
     end select
   end function topo_name
 
@@ -452,12 +510,13 @@ contains
 
   pure logical function boxes_disjoint(a, b) result(ok)
     type(Box), intent(in) :: a, b
-    ok = (a%x2 <= b%x1 .or. b%x2 <= a%x1 .or. a%y2 <= b%y1 .or. b%y2 <= a%y1)
+    ok = (a%x2 < b%x1 .or. b%x2 < a%x1 .or. a%y2 < b%y1 .or. b%y2 < a%y1)
   end function boxes_disjoint
 
   pure logical function box_overlaps(a, b) result(ok)
     type(Box), intent(in) :: a, b
-    ok = .not. (a%x2 <= b%x1 .or. b%x2 <= a%x1 .or. a%y2 <= b%y1 .or. b%y2 <= a%y1)
+    ! Closed-box contact (includes abutting edges/corners for TOUCH/MEET/PNUM soundness)
+    ok = .not. (a%x2 < b%x1 .or. b%x2 < a%x1 .or. a%y2 < b%y1 .or. b%y2 < a%y1)
   end function box_overlaps
 
   pure function LayerBBox(boxes, n) result(bb)
@@ -574,24 +633,35 @@ contains
     logical, intent(out) :: keep_mask(:)
     integer(int64) :: i, j, pa, pb
     type(DE9IMMatrix) :: mat
-    logical :: any_match
+    logical :: univ, matched
 
+    univ = is_universal_topo_op(topo_op)
     do i = 1_int64, n_a
        pa = pnum_a(i)
-       any_match = .false.
-       ! Aggregate over all B boxes: for this A box/component, relation is satisfied
-       ! if any B component yields matching DE-9IM (existential over B components).
-       do j = 1_int64, n_b
-          pb = pnum_b(j)
-          mat = de9im_from_boxes(pa, pb, boxes_a(i), boxes_b(j))
-          ! NOTE: full component aggregation would group by (pa,pb); this box-level
-          ! aggregation is conservative-correct for selection and keeps base case cheap.
-          if (de9im_matches_topo(mat, topo_op)) then
-             any_match = .true.
-             exit
-          end if
-       end do
-       keep_mask(i) = any_match
+       if (univ) then
+          ! Universal predicate (DISJOINT / OUTSIDE / NOT_*): must hold for every B box
+          matched = .true.
+          do j = 1_int64, n_b
+             pb = pnum_b(j)
+             mat = de9im_from_boxes(pa, pb, boxes_a(i), boxes_b(j))
+             if (.not. de9im_matches_topo(mat, topo_op)) then
+                matched = .false.
+                exit
+             end if
+          end do
+       else
+          ! Existential predicate: satisfied if any B box yields a matching DE-9IM
+          matched = .false.
+          do j = 1_int64, n_b
+             pb = pnum_b(j)
+             mat = de9im_from_boxes(pa, pb, boxes_a(i), boxes_b(j))
+             if (de9im_matches_topo(mat, topo_op)) then
+                matched = .true.
+                exit
+             end if
+          end do
+       end if
+       keep_mask(i) = matched
     end do
   end subroutine hier_topo_select_local
 

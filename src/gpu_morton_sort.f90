@@ -5,17 +5,11 @@
 module MortonSortOMT
    use CommonModule
    use GeometryModule
-   use iso_c_binding
-   use iso_fortran_env, only: int32, int64, real64
+   use, intrinsic :: iso_c_binding
+   use, intrinsic :: iso_fortran_env, only: int32, int64, real64
    use omp_lib
    implicit none
 #include "omp_requires.inc"
-   ! Bit-mask constants for 64-bit Morton Code generation
-   integer(kind=int64), parameter :: MASK1 = int(Z'0000FFFF0000FFFF', kind=int64)
-   integer(kind=int64), parameter :: MASK2 = int(Z'00FF00FF00FF00FF', kind=int64)
-   integer(kind=int64), parameter :: MASK3 = int(Z'0F0F0F0F0F0F0F0F', kind=int64)
-   integer(kind=int64), parameter :: MASK4 = int(Z'3333333333333333', kind=int64)
-   integer(kind=int64), parameter :: MASK5 = int(Z'5555555555555555', kind=int64)
    private
    public:: SortBoxesDirect, SortBoxesIndirect, thrust_exclusive_scan_i64
    public:: GpuSortAllowed, TrySortBoxesDirectGPU, SortBoxesHost
@@ -24,19 +18,6 @@ module MortonSortOMT
    ! C/C++ Interface Bindings to Thrust Wrappers
    ! ---------------------------------------------------------------------------
    interface
-      subroutine thrust_sort_boxes_direct(d_boxes, n) bind(c, name="thrust_sort_boxes_direct")
-         import :: c_ptr, c_int64_t
-         type(c_ptr), value :: d_boxes
-         integer(c_int64_t), value :: n
-      end subroutine thrust_sort_boxes_direct
-
-      subroutine thrust_sort_boxes_indirect(d_boxes, d_indices, n) bind(c, name="thrust_sort_boxes_indirect")
-         import :: c_ptr, c_int64_t
-         type(c_ptr), value :: d_boxes
-         type(c_ptr), value :: d_indices
-         integer(c_int64_t), value :: n
-      end subroutine thrust_sort_boxes_indirect
-
       function thrust_sort_boxes_direct_host(h_boxes, n) result(rc) bind(c, name="thrust_sort_boxes_direct_host")
          import :: c_ptr, c_int64_t, c_int32_t
          type(c_ptr), value :: h_boxes
@@ -108,7 +89,7 @@ contains
    !> fails (e.g. scratch allocation out of memory on a shared GB10); every failure before the
    !> final D2H copy leaves Boxes untouched, so the caller can sort on the host instead.
    logical function TrySortBoxesDirectGPU(Boxes, N) result(ok)
-      type(Box), intent(inout), target :: Boxes(:)
+      type(Box), intent(inout), contiguous, target :: Boxes(:)
       integer(kind=int64), intent(in) :: N
       integer(c_int32_t) :: rc
       ok = .true.
@@ -122,7 +103,7 @@ contains
    !> Host Morton sort of Boxes(1:N) (multithreaded C++, gpu_morton.cu): same key and same
    !> order as the Thrust sort. Replaces the serial Fortran quicksort of MortonSortModule.
    subroutine SortBoxesHost(Boxes, N)
-      type(Box), intent(inout), target :: Boxes(:)
+      type(Box), intent(inout), contiguous, target :: Boxes(:)
       integer(kind=int64), intent(in) :: N
       integer(c_int32_t) :: rc
       if (N <= 1) return
@@ -134,7 +115,7 @@ contains
    !> the boxes are untouched then). Fall back to the in-place OMT packing: a valid R-tree order,
    !> though not the Morton order (box sets and op results are the same; only the order differs).
    subroutine host_sort_failed(Boxes, N, rc)
-      type(Box), intent(inout) :: Boxes(:)
+      type(Box), intent(inout), contiguous :: Boxes(:)
       integer(kind=int64), intent(in) :: N
       integer(c_int32_t), intent(in) :: rc
       write(*,'(A,I0,A,I0,A)') 'WARNING: host Morton box sort failed (rc=', rc, ', n=', N, &
@@ -146,7 +127,7 @@ contains
    !> device when GpuSortAllowed, otherwise (or if the device call fails) on the host with
    !> the same key and the same (stable) order.
    subroutine SortBoxesDirect(Boxes, N)
-      type(Box), intent(inout), target :: Boxes(:)
+      type(Box), intent(inout), contiguous, target :: Boxes(:)
       integer(kind=int64), intent(in) :: N
       integer(c_int32_t) :: rc
 
@@ -161,9 +142,9 @@ contains
    !> Indirect Sort: Leaves Boxes untouched, returns an array of sorted indices.
    !> Ideal for keeping massive layout structures in immutable memory.
    subroutine SortBoxesIndirect(Boxes, N, SortedIndices)
-      type(Box), intent(in), target :: Boxes(:)
+      type(Box), intent(in), contiguous, target :: Boxes(:)
       integer(kind=int64), intent(in) :: N
-      integer(kind=int64), intent(out), target :: SortedIndices(:)
+      integer(kind=int64), intent(out), contiguous, target :: SortedIndices(:)
       integer(c_int32_t) :: rc
 
       if (N <= 1) then
@@ -188,90 +169,5 @@ contains
          end block
       end if
    end subroutine SortBoxesIndirect
-
-
-
-   !> Indirect Sort: Leaves Boxes untouched, returns an array of sorted indices.
-   !> Ideal for keeping massive layout structures in immutable memory.
-   subroutine merge_sort_events_gpu(arr)
-      ! Note: Removed 'pure' prefix as OpenMP target directives perform
-      ! hardware level synchronization and memory allocations.
-
-      ! The 'contiguous' keyword is highly recommended for GPU offload to prevent
-      ! performance hits or mapping failures from strided array slices.
-      type(Event), intent(inout), contiguous :: arr(:)
-      type(Event), allocatable :: temp(:)
-
-      integer :: n, width, i
-      integer :: l, m, r, p1, p2, k
-
-      n = size(arr)
-      if (n <= 1) return
-
-      ! Allocate temporary workspace array needed for Merge Sort
-      allocate(temp(n))
-
-      ! Map the data to the device ONCE for the entire sorting process
-      ! arr is copied to the GPU at the start, and back to the CPU at the end.
-      ! temp is allocated purely in device memory.
-      !$omp target data map(tofrom: arr) map(alloc: temp)
-
-      width = 1
-      do while (width < n)
-
-         ! Farm out the independent merges across GPU teams and threads
-         ! Variables updated inside the loop MUST be marked as private
-         !$omp target teams distribute parallel do private(l, m, r, p1, p2, k)
-         do i = 1, n, 2 * width
-            l = i
-            m = min(i + width - 1, n)
-            r = min(i + 2 * width - 1, n)
-
-            p1 = l
-            p2 = m + 1
-            k  = l
-
-            ! Merge the two sorted halves into the temp array
-            do while (p1 <= m .and. p2 <= r)
-               ! <= maintains stable sorting, keeping relative order of equal x's
-               if (arr(p1)%x <= arr(p2)%x) then
-                  temp(k) = arr(p1)
-                  p1 = p1 + 1
-               else
-                  temp(k) = arr(p2)
-                  p2 = p2 + 1
-               end if
-               k = k + 1
-            end do
-
-            ! Exhaust left half (if any elements remain)
-            do while (p1 <= m)
-               temp(k) = arr(p1)
-               p1 = p1 + 1
-               k = k + 1
-            end do
-
-            ! Exhaust right half (if any elements remain)
-            do while (p2 <= r)
-               temp(k) = arr(p2)
-               p2 = p2 + 1
-               k = k + 1
-            end do
-         end do
-
-         ! Synchronize and copy the merged segments back to the main array
-         !$omp target teams distribute parallel do
-         do i = 1, n
-            arr(i) = temp(i)
-         end do
-
-         ! Double the merge width for the next pass
-         width = width * 2
-      end do
-
-      !$omp end target data
-
-      deallocate(temp)
-   end subroutine merge_sort_events_gpu
 
 end module MortonSortOMT

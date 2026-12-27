@@ -3,46 +3,43 @@
 ! Purpose : Implementation of MAGIC VLSI format parser
 
 module GeometryModule
-  use iso_fortran_env, only: int8, int32, int64, real64
+  use, intrinsic :: iso_fortran_env, only: int8, int32, int64, real64
   use omp_lib, only: omp_in_parallel
   use CommonModule
   implicit none
   private
-  !integer, parameter, public :: K = int32
 
   public :: Box, sat_coord32, CheckSortOrder, mbr_of_array, CheckBox, quicksort_boxes, box_scale, str_pack, omt_pack, MBRValid, &
        box_not_interact, box_interact, box_area, box_perimeter, calculate_union_area, get_sort_permutation, &
        calculate_polygon_union_area, PolygonBooleanAND, sort_int_array, box_grow, is_square, &
        calculate_union_area_fast, sort_events, Event, box_area_vectorized, box_grow_directional,&
-       ApplyTransform, box_overlap, box_not_overlap
+       ApplyTransform, box_overlap, box_not_overlap, &
+       reset_to_infinity, is_valid, print_box, &
+       operator(+), operator(*), operator(==), operator(/=)
   ! Enum-like constants for the sorting axis
   integer(kind=int64), parameter :: AXIS_X = 1
   integer(kind=int64), parameter :: AXIS_Y = 2
-  !>   type, bind(C) :: Box
-  type :: Box
+  !> Plain C-interoperable rectangle (16 bytes, zero descriptor/RTTI overhead in OpenMP/GPU loops)
+  type, bind(C) :: Box
      integer(kind=K_COORDINATE_KIND) :: x1, y1, x2, y2
-   contains
-     procedure, pass :: reset_to_infinity
-     procedure, pass :: is_valid
-     procedure, pass :: print_box
-     procedure, pass :: box_union
-     procedure, pass :: box_intersection
-     procedure, pass :: box_equal
-     procedure, pass :: box_not_equal     
-     generic :: operator(+) => box_union
-     generic :: operator(*) => box_intersection
-     generic :: operator(==) => box_equal
-     generic :: operator(/=) => box_not_equal     
   end type Box
-  type :: AugmentedBox
-     type(Box) :: mbr
-     integer(kind=K_COORDINATE_KIND) :: value
-  end type AugmentedBox
+
+  interface operator(+)
+     module procedure box_union
+  end interface operator(+)
+  interface operator(*)
+     module procedure box_intersection
+  end interface operator(*)
+  interface operator(==)
+     module procedure box_equal
+  end interface operator(==)
+  interface operator(/=)
+     module procedure box_not_equal
+  end interface operator(/=)
 
   ! The generic interface routes the call to the correct specific subroutine
   interface get_sort_permutation
      module procedure get_box_permutation
-     !module procedure get_augmentbox_permutation
   end interface get_sort_permutation
   type, public :: ShapeCollection
      integer(int32), allocatable :: X(:), Y(:)
@@ -56,16 +53,16 @@ module GeometryModule
   end type Event
 
 contains
-  ! Type procedure to reset box to [infinity,infinity,-infinity,-infinity]
-  pure subroutine reset_to_infinity(this)
-    class(Box), intent(inout) :: this
+  ! Reset box to [infinity,infinity,-infinity,-infinity]
+  pure elemental subroutine reset_to_infinity(this)
+    type(Box), intent(inout) :: this
     this%x1 = huge(this%x1)
     this%y1 = huge(this%y1)
     this%x2 = -huge(this%x1)
     this%y2 = -huge(this%y1)
   end subroutine reset_to_infinity
-  pure logical function is_valid(this)
-    class(Box), intent(in) :: this
+  pure elemental logical function is_valid(this)
+    type(Box), intent(in) :: this
     !box is valid if x1 < x2 and y1 < y2
     is_valid = (this%x1 < this%x2 .and. this%y1 < this%y2)
   end function is_valid
@@ -80,20 +77,20 @@ contains
     MBRValid = (this%x1 <= this%x2 .and. this%y1 <= this%y2)
   end function MBRValid
   subroutine print_box(this)
-    class(Box), intent(in) :: this    
+    type(Box), intent(in) :: this
     print *, 'Box: [', this%x1, ',', this%y1, '] to [', this%x2, ',', this%y2, ']'
   end subroutine print_box
   pure elemental function box_equal(this, other) result(is_eq)
-    class(Box), intent(in) :: this, other
+    type(Box), intent(in) :: this, other
     logical :: is_eq
     is_eq = ( ( this%x1 == other%x1) .and. ( this%y1 == other%y1) .and. &
          ( this%x2 == other%x2) .and. ( this%y2 == other%y2) )
   end function box_equal
   pure elemental function box_not_equal(this, other) result(is_eq)
-    class(Box), intent(in) :: this, other
+    type(Box), intent(in) :: this, other
     logical :: is_eq
     is_eq = .not. box_equal( this, other )
-  end function box_not_equal  
+  end function box_not_equal
   !> Topological functions (non-polymorphic type(Box) for zero descriptor overhead & vectorization)
   !> Touch semantics of the box predicates (pinned by test_box_predicates.f90):
   !>   box_overlap      : interiors overlap (positive-area intersection)      x1 < x2' (strict)
@@ -109,9 +106,9 @@ contains
     logical :: retval
     retval = .not. box_interact( this, other )
   end function box_not_interact
-  pure function box_interact(this, other) result(retval)
-    type(Box), intent(in),value :: this, other
-    logical                     :: retval
+  pure elemental function box_interact(this, other) result(retval)
+    type(Box), intent(in) :: this, other
+    logical               :: retval
     integer(kind=K_COORDINATE_KIND) :: ix1, iy1, ix2, iy2
     if( (this%x1 > other%x2) .or. (this%y1 > other%y2) .or. &
         (this%x2 < other%x1) .or. (this%y2 < other%y1) ) then
@@ -141,11 +138,10 @@ contains
                (this%y1 < other%y2) .and. (this%y2 > other%y1) )
   end function box_overlap
 
-  ! Type procedure for union of two boxes
-  pure function box_union(this, other) result(union_box)
-    class(Box), intent(in) :: this, other
+  ! Bounding union of two boxes
+  pure elemental function box_union(this, other) result(union_box)
+    type(Box), intent(in) :: this, other
     type(Box) :: union_box
-    ! Find the bounding box that contains both boxes
     union_box%x1 = min(this%x1, other%x1)
     union_box%y1 = min(this%y1, other%y1)
     union_box%x2 = max(this%x2, other%x2)
@@ -156,33 +152,42 @@ contains
     integer(kind=int64), intent(in) :: n
     type(Box)  :: mbr
     integer(kind=int64) :: i, lim
-    call mbr%reset_to_infinity()
+    call reset_to_infinity(mbr)
     lim = min(n, size(arr, kind=int64))
     if( lim <= 0_int64 ) return
     mbr = arr(1)
     do i = 2_int64, lim
-       if (arr(i)%x1 < mbr%x1) mbr%x1 = arr(i)%x1
-       if (arr(i)%y1 < mbr%y1) mbr%y1 = arr(i)%y1
-       if (arr(i)%x2 > mbr%x2) mbr%x2 = arr(i)%x2
-       if (arr(i)%y2 > mbr%y2) mbr%y2 = arr(i)%y2
+       mbr%x1 = min(mbr%x1, arr(i)%x1)
+       mbr%y1 = min(mbr%y1, arr(i)%y1)
+       mbr%x2 = max(mbr%x2, arr(i)%x2)
+       mbr%y2 = max(mbr%y2, arr(i)%y2)
     end do
   end function mbr_of_array
 
   !> Scale by ascale/bscale in int64 (x*ascale overflowed int32), saturated to the coordinate range.
-  pure subroutine box_scale(this, ascale, bscale)
-    class(Box), intent(inout) :: this
+  !> Negative scale factors re-normalize (x1 <= x2, y1 <= y2).
+  pure elemental subroutine box_scale(this, ascale, bscale)
+    type(Box), intent(inout) :: this
     integer, intent(in) :: ascale, bscale
+    integer(kind=K_COORDINATE_KIND) :: nx1, nx2, ny1, ny2
     if( bscale == 0 ) return
-    this%x1 = sat_coord32( (int(this%x1,int64)*ascale)/bscale )
-    this%x2 = sat_coord32( (int(this%x2,int64)*ascale)/bscale )
-    this%y1 = sat_coord32( (int(this%y1,int64)*ascale)/bscale )
-    this%y2 = sat_coord32( (int(this%y2,int64)*ascale)/bscale )
+    nx1 = sat_coord32( (int(this%x1,int64)*ascale)/bscale )
+    nx2 = sat_coord32( (int(this%x2,int64)*ascale)/bscale )
+    ny1 = sat_coord32( (int(this%y1,int64)*ascale)/bscale )
+    ny2 = sat_coord32( (int(this%y2,int64)*ascale)/bscale )
+    if( (ascale < 0 .and. bscale > 0) .or. (ascale > 0 .and. bscale < 0) ) then
+       this%x1 = min(nx1, nx2); this%x2 = max(nx1, nx2)
+       this%y1 = min(ny1, ny2); this%y2 = max(ny1, ny2)
+    else
+       this%x1 = nx1; this%x2 = nx2
+       this%y1 = ny1; this%y2 = ny2
+    end if
   end subroutine box_scale
   pure elemental subroutine box_grow(this, xgrow, ygrow)
-    class(Box), intent(inout) :: this
+    type(Box), intent(inout) :: this
     integer, intent(in) :: xgrow, ygrow
     integer(kind=int64) :: nx1,nx2,ny1,ny2
-    if( .not. this%is_valid() ) return
+    if( .not. is_valid(this) ) return
     ! int64 then saturate: int32 wrap-around would turn a grown box inside out
     nx1 = int(this%x1,int64)-xgrow; nx2 = int(this%x2,int64)+xgrow
     ny1 = int(this%y1,int64)-ygrow; ny2 = int(this%y2,int64)+ygrow
@@ -197,29 +202,28 @@ contains
   !> Translate by (x, y) in int64, saturated to the coordinate range. An invalid box is left
   !> unchanged (it used to `error stop` inside this pure elemental kernel).
   pure elemental subroutine ApplyTransform(this, x, y)
-    class(Box), intent(inout) :: this
+    type(Box), intent(inout) :: this
     integer, intent(in) :: x, y
-    if( .not. this%is_valid() ) return
+    if( .not. is_valid(this) ) return
     this%x1 = sat_coord32( int(this%x1,int64) + x )
     this%x2 = sat_coord32( int(this%x2,int64) + x )
     this%y1 = sat_coord32( int(this%y1,int64) + y )
     this%y2 = sat_coord32( int(this%y2,int64) + y )
   end subroutine ApplyTransform
   pure elemental subroutine box_grow_directional(this, gvar1, gvar2, gvar3, gvar4)
-    class(Box), intent(inout) :: this
+    type(Box), intent(inout) :: this
     integer(kind=K_COORDINATE_KIND),intent(in) :: gvar1, gvar2, gvar3, gvar4
     integer(kind=int64) :: nx1,nx2,ny1,ny2
-    if( .not. this%is_valid() ) return
+    if( .not. is_valid(this) ) return
     nx1 = int(this%x1,int64)-gvar3; nx2 = int(this%x2,int64)+gvar1
     ny1 = int(this%y1,int64)-gvar4; ny2 = int(this%y2,int64)+gvar2
     if( nx2 <= nx1 .or. ny2 <= ny1 ) return
     this%x1=sat_coord32(nx1); this%x2=sat_coord32(nx2); this%y1=sat_coord32(ny1); this%y2=sat_coord32(ny2)
   end subroutine box_grow_directional
 
-  ! Type procedure for intersection of two boxes
-  pure function box_intersection(this, other) result(intersection_box)
-    !> !DIR$ ATTRIBUTES FORCEINLINE :: box_intersection
-    class(Box), intent(in) :: this, other
+  ! Intersection of two boxes
+  pure elemental function box_intersection(this, other) result(intersection_box)
+    type(Box), intent(in) :: this, other
     type(Box) :: intersection_box
     ! Find the intersection box
     intersection_box%x1 = max(this%x1, other%x1)
@@ -242,34 +246,35 @@ contains
     logical :: res
     res = ( ( b1%x1 >= b1%x2) .or. ( b1%y1 >= b1%y2) )
     if( res ) then
-       write(*,'(A,4I8)') 'Box ', b1%x1, b1%y1, b1%x2, b1%y2
+       write(*,'(A,4I12)') 'Box ', b1%x1, b1%y1, b1%x2, b1%y2
     end if
   end function CheckBox
-  pure function box_area(b) result(retval)
+  pure elemental function box_area(b) result(retval)
     type(Box), intent(in) :: b
     real(kind=real64)     :: retval
     if( is_valid(b) ) then
-       retval = real(int(b%x2,int64) - b%x1,real64) * real(int(b%y2,int64) - b%y1,real64)
+       retval = real(int(b%x2,int64) - int(b%x1,int64),real64) * real(int(b%y2,int64) - int(b%y1,int64),real64)
     else
-       retval = 0.0
+       retval = 0.0_real64
     end if
   end function box_area
   pure elemental function box_area_vectorized(b) result(retval)
     type(Box), intent(in) :: b
     real(kind=real64)     :: retval
     if( is_valid(b) ) then
-       retval = real(int(b%x2,int64) - b%x1,real64) * real(int(b%y2,int64) - b%y1,real64)
+       retval = real(int(b%x2,int64) - int(b%x1,int64),real64) * real(int(b%y2,int64) - int(b%y1,int64),real64)
     else
-       retval = 0.0
+       retval = 0.0_real64
     end if
   end function box_area_vectorized
-  pure function box_perimeter(b) result(retval)
+  pure elemental function box_perimeter(b) result(retval)
     type(Box), intent(in) :: b
     real(kind=real64)     :: retval
     if( MBRValid(b) ) then !> because we can have interaction with line segment overlap
-       retval = 2.0_real64*real(int(b%x2,int64) - b%x1,real64) + 2.0_real64*real(int(b%y2,int64) - b%y1,real64)
+       retval = 2.0_real64*real(int(b%x2,int64) - int(b%x1,int64),real64) + &
+                2.0_real64*real(int(b%y2,int64) - int(b%y1,int64),real64)
     else
-       retval = 0.0
+       retval = 0.0_real64
     end if
   end function box_perimeter
   pure elemental function box_less_than(b1, b2) result(res)
@@ -292,44 +297,41 @@ contains
   end function box_less_than_or_equal
 
   function CheckSortOrder(arr, left, right) result(res)
-    type(Box), intent(inout), dimension(:) :: arr
-    integer(kind=8), intent(in) :: left, right  ! Use kind=8 for 100M arrays
-    integer(kind=8) :: i
-    logical         :: res
-    if( right <= left ) then
-       res = .TRUE.
-       return
-    else 
-       do i=left,right-1
-          res = box_less_than( arr(i), arr(i+1) )
-          if( .not. res ) then
-             write(*,*) 'Box ',i, ' failed '
-             write(*,'(A,I8,A,4I8)') 'Box ', i, ': ', arr(i)%x1, arr(i)%y1, arr(i)%x2, arr(i)%y2
-             write(*,'(A,I8,A,4I8)') 'Box ', i+1, ': ', arr(i+1)%x1, arr(i+1)%y1, arr(i+1)%x2, arr(i+1)%y2             
-             return
-          end if
-       end do
-    end if
+    type(Box), intent(in), dimension(:) :: arr
+    integer(kind=int64), intent(in) :: left, right
+    integer(kind=int64) :: i
+    logical             :: res
+    res = .true.
+    if( right <= left ) return
+    do i = left, right - 1_int64
+       res = box_less_than_or_equal( arr(i), arr(i+1) )
+       if( .not. res ) then
+          write(*,*) 'Box ', i, ' failed '
+          write(*,'(A,I12,A,4I12)') 'Box ', i, ': ', arr(i)%x1, arr(i)%y1, arr(i)%x2, arr(i)%y2
+          write(*,'(A,I12,A,4I12)') 'Box ', i+1, ': ', arr(i+1)%x1, arr(i+1)%y1, arr(i+1)%x2, arr(i+1)%y2
+          return
+       end if
+    end do
   end function CheckSortOrder
   recursive subroutine quicksort_boxes(arr, left, right)
     type(Box), intent(inout), dimension(:) :: arr
-    integer(kind=8), intent(in) :: left, right
-    integer(kind=8) :: i, j, k, m
+    integer(kind=int64), intent(in) :: left, right
+    integer(kind=int64) :: i, j, k, m
     type(Box) :: pivot, temp
 
     ! Register optimization threshold for L1 Cache
-    integer(kind=8), parameter :: K_SMALL_THRESHOLD = 32_8
+    integer(kind=int64), parameter :: K_SMALL_THRESHOLD = 32_int64
 
     if (left < right) then
        if (right - left <= K_SMALL_THRESHOLD) then
           ! Terminal branch: Insertion Sort for small contiguous partitions
-          do k = left + 1, right
+          do k = left + 1_int64, right
              temp = arr(k)
-             m = k - 1
+             m = k - 1_int64
              do while (m >= left)
                 if (temp%x1 < arr(m)%x1 .or. (temp%x1 == arr(m)%x1 .and. temp%y1 < arr(m)%y1)) then
                    arr(m + 1) = arr(m)
-                   m = m - 1
+                   m = m - 1_int64
                 else
                    exit
                 end if
@@ -338,27 +340,27 @@ contains
           end do
        else
           ! Primary branch: O(N log N) Quicksort partition
-          pivot = arr((left + right) / 2)
+          pivot = arr(left + (right - left) / 2_int64)
           i = left
           j = right
 
           do while (i <= j)
              ! INLINED COMPARATOR 1
              do while (arr(i)%x1 < pivot%x1 .or. (arr(i)%x1 == pivot%x1 .and. arr(i)%y1 < pivot%y1))
-                i = i + 1
+                i = i + 1_int64
              end do
 
              ! INLINED COMPARATOR 2
              do while (pivot%x1 < arr(j)%x1 .or. (pivot%x1 == arr(j)%x1 .and. pivot%y1 < arr(j)%y1))
-                j = j - 1
+                j = j - 1_int64
              end do
 
              if (i <= j) then
                 temp = arr(i)
                 arr(i) = arr(j)
                 arr(j) = temp
-                i = i + 1
-                j = j - 1
+                i = i + 1_int64
+                j = j - 1_int64
              end if
           end do
 
@@ -367,48 +369,6 @@ contains
        end if
     end if
   end subroutine quicksort_boxes
-  recursive subroutine quicksort_boxes_noinsertion_sort(arr, left, right)
-    type(Box), intent(inout), dimension(:) :: arr
-    integer(kind=8), intent(in) :: left, right  ! Use kind=8 for 100M arrays
-    integer(kind=8) :: i, j
-    type(Box) :: pivot, temp
-
-    if (left < right) then
-       pivot = arr((left + right) / 2)
-       i = left
-       j = right
-
-       do while (i <= j)
-          !> we can inline these for better performance <!
-          !do while (box_less_than(arr(i), pivot))
-          !   i = i + 1
-          !end do
-          !do while (box_less_than(pivot, arr(j)))
-          !   j = j - 1
-          !end do
-          ! INLINED COMPARATOR 1
-          do while (arr(i)%x1 < pivot%x1 .or. (arr(i)%x1 == pivot%x1 .and. arr(i)%y1 < pivot%y1))
-             i = i + 1
-          end do
-
-          ! INLINED COMPARATOR 2
-          do while (pivot%x1 < arr(j)%x1 .or. (pivot%x1 == arr(j)%x1 .and. pivot%y1 < arr(j)%y1))
-             j = j - 1
-          end do
-          if (i <= j) then
-             ! Swap elements
-             temp = arr(i)
-             arr(i) = arr(j)
-             arr(j) = temp
-             i = i + 1
-             j = j - 1
-          end if
-       end do
-
-       if (left < j)  call quicksort_boxes_noinsertion_sort(arr, left, j)
-       if (i < right) call quicksort_boxes_noinsertion_sort(arr, i, right)
-    end if
-  end subroutine quicksort_boxes_noinsertion_sort
 
   subroutine str_pack(arr, node_capacity)
     type(Box), intent(inout), dimension(:) :: arr
@@ -417,25 +377,20 @@ contains
     integer(kind=int64) :: slice_size, slice_start, slice_end
     integer(kind=int64) :: i
 
-    n = size(arr)
-    if (n <= node_capacity) return
+    n = size(arr, kind=int64)
+    if (node_capacity <= 0_int64 .or. n <= node_capacity) return
 
-    ! 1. Calculate STR dimensions
-    ! Total number of leaf nodes required
-    num_leaves = ceiling(real(n) / real(node_capacity))
-
-    ! Number of vertical slices (S = sqrt(L))
-    num_slices = ceiling(sqrt(real(num_leaves)))
-
-    ! Number of rectangles per vertical slice
-    slice_size = ceiling(real(n) / real(num_slices))
+    ! 1. Calculate STR dimensions (exact int64 ceiling, real64 sqrt)
+    num_leaves = (n + node_capacity - 1_int64) / node_capacity
+    num_slices = max(1_int64, ceiling(sqrt(real(num_leaves, real64)), kind=int64))
+    slice_size = (n + num_slices - 1_int64) / num_slices
 
     ! 2. Sort the entire array by the X-center coordinate
     call quicksort_boxes_STR(arr, 1_int64, n, AXIS_X)
 
     ! 3. Divide into S vertical slices and sort each by Y-center
-    do i = 1, num_slices
-       slice_start = (i - 1) * slice_size + 1
+    do i = 1_int64, num_slices
+       slice_start = (i - 1_int64) * slice_size + 1_int64
        slice_end   = min(i * slice_size, n)
 
        ! Only sort if the slice contains elements
@@ -507,7 +462,7 @@ contains
 
        do while (left < right)
           ! Choose the middle element as the pivot to avoid worst-case $O(N^2)$ on sorted data
-          pivot_sum = int(arr((left + right) / 2_int64)%x1,int64) + arr((left + right) / 2_int64)%x2
+          pivot_sum = int(arr(left + (right - left) / 2_int64)%x1,int64) + arr(left + (right - left) / 2_int64)%x2
           i = left
           j = right
 
@@ -550,7 +505,7 @@ contains
     else ! AXIS_Y
 
        do while (left < right)
-          pivot_sum = int(arr((left + right) / 2_int64)%y1,int64) + arr((left + right) / 2_int64)%y2
+          pivot_sum = int(arr(left + (right - left) / 2_int64)%y1,int64) + arr(left + (right - left) / 2_int64)%y2
           i = left
           j = right
 
@@ -606,46 +561,46 @@ contains
     ! =======================================================
     if (axis == AXIS_X) then
        ! Use integer addition instead of floating point centers
-       pivot_sum = int(arr((left + right) / 2)%x1,int64) + arr((left + right) / 2)%x2
+       pivot_sum = int(arr(left + (right - left) / 2_int64)%x1,int64) + arr(left + (right - left) / 2_int64)%x2
 
        do while (i <= j)
           ! No calculations needed, just inline integer checks
           do while (int(arr(i)%x1,int64) + arr(i)%x2 < pivot_sum)
-             i = i + 1
+             i = i + 1_int64
           end do
 
           do while (int(arr(j)%x1,int64) + arr(j)%x2 > pivot_sum)
-             j = j - 1
+             j = j - 1_int64
           end do
 
           if (i <= j) then
              temp = arr(i)
              arr(i) = arr(j)
              arr(j) = temp
-             i = i + 1
-             j = j - 1
+             i = i + 1_int64
+             j = j - 1_int64
           end if
        end do
 
     else ! AXIS_Y
        ! Exact same logic, but for Y
-       pivot_sum = int(arr((left + right) / 2)%y1,int64) + arr((left + right) / 2)%y2
+       pivot_sum = int(arr(left + (right - left) / 2_int64)%y1,int64) + arr(left + (right - left) / 2_int64)%y2
 
        do while (i <= j)
           do while (int(arr(i)%y1,int64) + arr(i)%y2 < pivot_sum)
-             i = i + 1
+             i = i + 1_int64
           end do
 
           do while (int(arr(j)%y1,int64) + arr(j)%y2 > pivot_sum)
-             j = j - 1
+             j = j - 1_int64
           end do
 
           if (i <= j) then
              temp = arr(i)
              arr(i) = arr(j)
              arr(j) = temp
-             i = i + 1
-             j = j - 1
+             i = i + 1_int64
+             j = j - 1_int64
           end if
        end do
     end if
@@ -656,95 +611,34 @@ contains
 
   end subroutine quicksort_boxes_STR
 
-  ! Wrapper subroutine to match your original interface
+  ! Wrapper subroutine for parallel OMT packing
   subroutine omt_pack(arr, node_capacity)
     type(Box), intent(inout), dimension(:) :: arr
     integer(kind=int64), intent(in) :: node_capacity
     type(Box), allocatable, dimension(:) :: workspace
+    integer(kind=int64) :: n
 
-    if (size(arr) <= node_capacity) return
+    n = size(arr, kind=int64)
+    if (node_capacity <= 0_int64 .or. n <= node_capacity) return
 
     ! Allocate a single workspace array to avoid repeated memory allocations
     ! during the recursive splitting steps.
-    allocate(workspace(size(arr)))
+    allocate(workspace(n))
     if (omp_in_parallel()) then
        !$omp taskgroup
-       call omt_pack_recursive(arr, 1_int64, int(size(arr),kind=int64), node_capacity, workspace, .false.)
+       call omt_pack_recursive(arr, 1_int64, n, node_capacity, workspace, .false.)
        !$omp end taskgroup
     else
-       !$omp parallel default(none) shared(arr,workspace) firstprivate(node_capacity)
+       !$omp parallel default(none) shared(arr,workspace) firstprivate(node_capacity,n)
        !$omp single
-       call omt_pack_recursive(arr, 1_int64, int(size(arr),kind=int64), node_capacity, workspace, .false.)
+       call omt_pack_recursive(arr, 1_int64, n, node_capacity, workspace, .false.)
        !$omp end single
        !$omp end parallel
     end if
 
     deallocate(workspace)
   end subroutine omt_pack
-  !#define OLD_WORKING_OMT
-#ifdef OLD_WORKING_OMT
-  ! Recursive Top-Down Partitioning
-  recursive subroutine omt_pack_recursive(arr, start_idx, end_idx, node_capacity, workspace)
-    type(Box), intent(inout), dimension(:) :: arr
-    integer(kind=int64), intent(in) :: start_idx, end_idx, node_capacity
-    type(Box), intent(inout), dimension(:) :: workspace
-    integer, parameter :: MIN_TASK_SIZE = 32768
-    !On MW
-    !Default do concurrent on outer loop took
-    !Sorting/OMT completed in     10248.56 CPU seconds.     2256.00 REAL seconds.
-    !OpenMP with 32768
-    !Sorting/OMT completed in     39305.40 CPU seconds.     1304.20 REAL seconds.                                                  
 
-    integer(kind=int64) :: n, num_leaves, left_leaves, split_idx
-    real :: overlap_x, area_x, overlap_y, area_y
-
-    n = end_idx - start_idx + 1
-    if (n <= node_capacity) return
-
-    ! To guarantee perfectly balanced trees, divide the required leaves in half
-    num_leaves = ceiling(real(n) / real(node_capacity))
-    left_leaves = num_leaves / 2
-
-    ! Calculate exact array index to split at
-    split_idx = start_idx + left_leaves * node_capacity - 1
-
-    ! 1. Evaluate X-axis split
-    call quicksort_boxes_STR(arr, start_idx, end_idx, AXIS_X)
-    call evaluate_split(arr, start_idx, split_idx, end_idx, overlap_x, area_x)
-
-    ! Save the X-sorted state into the workspace
-    workspace(start_idx:end_idx) = arr(start_idx:end_idx)
-
-    ! 2. Evaluate Y-axis split
-    call quicksort_boxes_STR(arr, start_idx, end_idx, AXIS_Y)
-    call evaluate_split(arr, start_idx, split_idx, end_idx, overlap_y, area_y)
-
-    ! 3. Choose the best axis 
-    ! (Minimize overlap first; use total area as a tie-breaker)
-    if ((overlap_x < overlap_y) .or. (overlap_x == overlap_y .and. area_x < area_y)) then
-       ! X was better: restore the X-sorted array from the workspace
-       arr(start_idx:end_idx) = workspace(start_idx:end_idx)
-    end if
-    ! If Y was better, arr is already Y-sorted, so we do nothing.
-
-    ! 4. Recursively process the left and right partitions
-    if ( split_idx - start_idx + 1 >= MIN_TASK_SIZE ) then
-       !$omp task shared(arr,workspace) firstprivate(start_idx, split_idx,node_capacity) default(none)
-       call omt_pack_recursive(arr, start_idx, split_idx, node_capacity, workspace)
-       !$omp end task
-    else
-       call omt_pack_recursive(arr, start_idx, split_idx, node_capacity, workspace)
-    end if
-    if ( end_idx - split_idx >= MIN_TASK_SIZE ) then
-       !$omp task shared(arr,workspace) firstprivate(split_idx, end_idx, node_capacity) default(none) &
-       !$omp& if ( end_idx - split_idx >= MIN_TASK_SIZE )
-       call omt_pack_recursive(arr, split_idx + 1, end_idx, node_capacity, workspace)
-       !$omp end task
-    else
-       call omt_pack_recursive(arr, split_idx + 1, end_idx, node_capacity, workspace)
-    end if
-  end subroutine omt_pack_recursive
-#else
   recursive subroutine omt_pack_recursive(arr, start_idx, end_idx, node_capacity, workspace, src_in_ws)
     type(Box), intent(inout), dimension(:) :: arr
     integer(kind=int64), intent(in) :: start_idx, end_idx, node_capacity
@@ -849,7 +743,6 @@ contains
     !$omp taskwait
 
   end subroutine omt_pack_recursive
-#endif
   ! Helper Subroutine: Computes the cost (Overlap and Area) of a proposed split
   subroutine evaluate_split(arr, start_idx, split_idx, end_idx, overlap, total_area)
     type(Box), intent(in), dimension(:) :: arr
@@ -990,7 +883,7 @@ contains
 
     integer :: p, s, e, k, num_polygons, num_events, num_y, i, j
     integer :: is_ccw, j1, j2
-    integer(kind=int64) :: signed_area
+    integer(kind=int64) :: signed_area, x0, y0, xa, ya, xb, yb
     ! int64 throughout: X*Y products and dx*covered_y overflow int32 beyond |c|>46340
     integer(kind=int64) :: dy, current_x, dx, covered_y
 
@@ -1000,11 +893,11 @@ contains
     integer, allocatable :: lap(:)
 
     num_polygons = size(poly_start)
-    area = 0
+    area = 0_int64
     if (num_polygons == 0) return
 
     allocate(events(size(X)))
-    allocate(y_vals(size(X)))
+    allocate(y_vals(2 * size(X)))
 
     num_events = 0
     num_y = 0
@@ -1015,17 +908,20 @@ contains
     do p = 1, num_polygons
        s = poly_start(p)
        e = poly_end(p)
+       if (e - s < 2) cycle
 
-       ! A. Calculate Signed Area to determine CW/CCW
-       signed_area = 0
-       do k = s, e - 1
-          signed_area = signed_area + int(X(k),int64) * int(Y(k+1),int64) &
-               - int(X(k+1),int64) * int(Y(k),int64)
+       ! A. Calculate Origin-Shifted Signed Area to determine CW/CCW (avoids int64 overflow)
+       signed_area = 0_int64
+       x0 = int(X(s), int64); y0 = int(Y(s), int64)
+       do k = s + 1, e - 1
+          xa = int(X(k), int64) - x0;   ya = int(Y(k), int64) - y0
+          xb = int(X(k+1), int64) - x0; yb = int(Y(k+1), int64) - y0
+          signed_area = signed_area + xa * yb - xb * ya
        end do
 
-       if (signed_area > 0) then
+       if (signed_area > 0_int64) then
           is_ccw = 1
-       else if (signed_area < 0) then
+       else if (signed_area < 0_int64) then
           is_ccw = -1
        else
           cycle ! Degenerate zero-area polygon, skip it
@@ -1046,14 +942,14 @@ contains
              num_y = num_y + 1
              y_vals(num_y) = max(Y(k), Y(k+1))
 
-             ! Assign Lap Count Parity based on direction and orientation
-             dy = Y(k+1) - Y(k)
-             if (dy > 0) then
+             ! Assign Lap Count Parity based on direction and orientation (int64 dy avoids int32 overflow)
+             dy = int(Y(k+1), int64) - int(Y(k), int64)
+             if (dy > 0_int64) then
                 ! Going UP
-                events(num_events)%lap_change = -1 * is_ccw
+                events(num_events)%lap_change = int(-1 * is_ccw, int8)
              else
                 ! Going DOWN
-                events(num_events)%lap_change =  1 * is_ccw
+                events(num_events)%lap_change = int( 1 * is_ccw, int8)
              end if
           end if
        end do
@@ -1084,14 +980,14 @@ contains
 
     allocate(lap(num_y - 1))
     lap = 0
-    area = 0
-    current_x = events(1)%x
+    area = 0_int64
+    current_x = int(events(1)%x, int64)
 
     do i = 1, num_events
-       dx = events(i)%x - current_x
+       dx = int(events(i)%x, int64) - current_x
 
-       if (dx > 0) then
-          covered_y = 0
+       if (dx > 0_int64) then
+          covered_y = 0_int64
           do j = 1, num_y - 1
              if (lap(j) > 0) then
                 covered_y = covered_y + (int(unique_y(j+1),int64) - int(unique_y(j),int64))
@@ -1099,7 +995,7 @@ contains
           end do
 
           area = area + (dx * covered_y)
-          current_x = events(i)%x
+          current_x = int(events(i)%x, int64)
        end if
 
        j1 = binary_search_y(unique_y, num_y, events(i)%y1)
@@ -1125,7 +1021,7 @@ contains
     high = n
     idx = -1
     do while (low <= high)
-       mid = (low + high) / 2
+       mid = low + (high - low) / 2
        if (arr(mid) == val) then
           idx = mid
           return
@@ -1146,7 +1042,7 @@ contains
     if (size(arr) <= 1) return
     left = 1
     right = size(arr)
-    pivot = arr((left + right) / 2)
+    pivot = arr(left + (right - left) / 2)
     i = left
     j = right
 
@@ -1188,7 +1084,7 @@ contains
 
     left = 1
     right = n
-    pivot = arr((left + right) / 2)%x
+    pivot = arr(left + (right - left) / 2)%x
     i = left
     j = right
 
@@ -1271,7 +1167,7 @@ contains
 
     if (left < right) then
        ! The pivot VALUE is looked up via the permutation array
-       pivot_val = arr(perm((left + right) / 2))
+       pivot_val = arr(perm(left + (right - left) / 2_int64))
        i = left
        j = right
 
@@ -1321,14 +1217,14 @@ contains
     integer(kind=K_COORDINATE_KIND) :: current_x
     logical :: new_inside
 
-    ! Dynamic output buffers (oversized for safety, trimmed at the end)
+    ! Dynamic output buffers (grown dynamically on demand, trimmed at the end)
     integer(int32), allocatable :: out_X(:), out_Y(:)
     integer(int32), allocatable :: out_start(:), out_end(:)
-    integer :: out_vert_count, out_poly_count
+    integer :: out_vert_count, out_poly_count, out_poly_cap
 
-    ! Allocate maximum possible bounds
+    ! Allocate maximum possible bounds (each vertical edge contributes 2 y-values)
     allocate(events(size(A%X) + size(B%X)))
-    allocate(y_vals(size(A%X) + size(B%X)))
+    allocate(y_vals(2 * (size(A%X) + size(B%X))))
     num_events = 0
     num_y = 0
 
@@ -1338,7 +1234,10 @@ contains
     call extract_shape_events(A, 1, events, num_events, y_vals, num_y)
     call extract_shape_events(B, 2, events, num_events, y_vals, num_y)
 
-    if (num_events == 0) return
+    if (num_events == 0) then
+       allocate(C%X(0), C%Y(0), C%poly_start(0), C%poly_end(0))
+       return
+    end if
 
     ! ==========================================
     ! 2. Coordinate Compression
@@ -1366,9 +1265,10 @@ contains
     lap_A = 0; lap_B = 0
     is_inside = .false.; start_x = 0
 
-    ! Allocate temporary output buffers
-    allocate(out_X(num_events * 5), out_Y(num_events * 5))
-    allocate(out_start(num_events), out_end(num_events))
+    ! Allocate temporary output buffers (grown dynamically if intersection produces > num_events strips)
+    out_poly_cap = max(16, num_events)
+    allocate(out_X(out_poly_cap * 5), out_Y(out_poly_cap * 5))
+    allocate(out_start(out_poly_cap), out_end(out_poly_cap))
     out_vert_count = 0
     out_poly_count = 0
 
@@ -1377,7 +1277,8 @@ contains
        current_x = events(i)%x
 
        ! A. Process ALL events that occur at this exact X coordinate simultaneously
-       do while (i <= num_events .and. events(i)%x == current_x)
+       do while (i <= num_events)
+          if (events(i)%x /= current_x) exit
           j1 = binary_search_y(unique_y, num_y, events(i)%y1)
           j2 = binary_search_y(unique_y, num_y, events(i)%y2)
 
@@ -1401,7 +1302,21 @@ contains
 
           else if (.not. new_inside .and. is_inside(j)) then
              ! Segment just exited the intersection. Emit a closed polygon strip.
-             ! The strip goes from start_x(j) to current_x, between unique_y(j) and unique_y(j+1)
+             if (out_poly_count >= out_poly_cap) then
+                block
+                  integer(int32), allocatable :: tx(:), ty(:), ts(:), te(:)
+                  integer :: new_cap
+                  new_cap = out_poly_cap * 2
+                  allocate(tx(new_cap * 5), ty(new_cap * 5), ts(new_cap), te(new_cap))
+                  tx(1:out_vert_count) = out_X(1:out_vert_count)
+                  ty(1:out_vert_count) = out_Y(1:out_vert_count)
+                  ts(1:out_poly_count) = out_start(1:out_poly_count)
+                  te(1:out_poly_count) = out_end(1:out_poly_count)
+                  call move_alloc(tx, out_X); call move_alloc(ty, out_Y)
+                  call move_alloc(ts, out_start); call move_alloc(te, out_end)
+                  out_poly_cap = new_cap
+                end block
+             end if
 
              out_poly_count = out_poly_count + 1
              out_start(out_poly_count) = out_vert_count + 1
@@ -1461,25 +1376,27 @@ contains
     integer, intent(inout) :: num_events, num_y
 
     integer :: p, s, e, kloop, is_ccw
-    integer(kind=K_COORDINATE_KIND) :: dy
-    integer(kind=int64)             :: signed_area
+    integer(kind=int64) :: dy, signed_area, x0, y0, xa, ya, xb, yb
 
     if (.not. allocated(shape%poly_start)) return
 
     do p = 1, size(shape%poly_start)
        s = shape%poly_start(p)
        e = shape%poly_end(p)
+       if (e - s < 2) cycle
 
-       ! 1. Calculate Signed Area to determine Orientation
-       signed_area = 0
-       do kloop = s, e - 1
-          signed_area = signed_area + &
-               (int(shape%X(kloop),int64) * int(shape%Y(kloop+1),int64) - int(shape%X(kloop+1),int64) * int(shape%Y(kloop),int64))
+       ! 1. Calculate Origin-Shifted Signed Area to determine Orientation
+       signed_area = 0_int64
+       x0 = int(shape%X(s), int64); y0 = int(shape%Y(s), int64)
+       do kloop = s + 1, e - 1
+          xa = int(shape%X(kloop), int64) - x0;   ya = int(shape%Y(kloop), int64) - y0
+          xb = int(shape%X(kloop+1), int64) - x0; yb = int(shape%Y(kloop+1), int64) - y0
+          signed_area = signed_area + xa * yb - xb * ya
        end do
 
-       if (signed_area > 0) then
+       if (signed_area > 0_int64) then
           is_ccw = 1
-       else if (signed_area < 0) then
+       else if (signed_area < 0_int64) then
           is_ccw = -1
        else
           cycle 
@@ -1500,10 +1417,10 @@ contains
              y_vals(num_y) = events(num_events)%y2
 
              dy = int(shape%Y(kloop+1),int64) - int(shape%Y(kloop),int64)
-             if (dy > 0) then
-                events(num_events)%lap_change = -1 * is_ccw
+             if (dy > 0_int64) then
+                events(num_events)%lap_change = int(-1 * is_ccw, int8)
              else
-                events(num_events)%lap_change =  1 * is_ccw
+                events(num_events)%lap_change = int( 1 * is_ccw, int8)
              end if
           end if
        end do
@@ -1632,10 +1549,10 @@ contains
        end if
     end if
 
-    ! Recalculate this node's total covered length
+    ! Recalculate this node's total covered length (int64 difference avoids int32 span overflow)
     if (count(node) > 0) then
        ! If this exact segment is fully covered by at least one box
-       length(node) = int(unique_y(end_idx + 1) - unique_y(start_idx), int64)
+       length(node) = int(unique_y(end_idx + 1), int64) - int(unique_y(start_idx), int64)
     else if (start_idx == end_idx) then
        ! If it's a leaf node with 0 count
        length(node) = 0_int64
@@ -1646,12 +1563,5 @@ contains
 
   end subroutine update_tree
 
-  !ksubroutine PolygonBooleanAND( A, B, C)
-  !where A B and C are of type ShapeCollection.
-  !Please generate modern Fortran code for this using the previously defined functions on sorting and event processing
-  !> Morton and other space filling curve sort
-  !> Given an array of type(Box), how can we create a Morton index (x|y)
-  !> then sort the array using that index and then use this sorted order
-  !> to create an RTree and evaluate performance.
 end module GeometryModule
 

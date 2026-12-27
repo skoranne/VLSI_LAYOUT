@@ -105,7 +105,7 @@ contains
     end if
     if (st == 0) then
        do i = 1, total_boxes
-          if (.not. boxes(i)%is_valid()) then
+          if (.not. is_valid(boxes(i))) then
              write(*,'(A,I0,A,A)') 'ERROR: invalid box #', i, ' in KLBIN file ', trim(filename)
              st = 5
              exit
@@ -137,7 +137,7 @@ contains
     logical :: ok
     st = 0
     do i=1,total_boxes
-       if( .not. boxes(i)%is_valid() ) then
+       if( .not. is_valid(boxes(i)) ) then
           write(*,*) 'Box: ', i, ' ', boxes(i), ' WRONG.'
           st = 1
           exit

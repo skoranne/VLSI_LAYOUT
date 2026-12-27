@@ -4,17 +4,18 @@
 module RTReeBuilder
    use CommonModule
    use GeometryModule
-   use iso_fortran_env, only: int32, int64, real64
+   use, intrinsic :: iso_fortran_env, only: int32, int64, real64
    implicit none
    private
    public:: RTReeNode, CalculateTotalNodes, BuildRTree, SelfTestTheTree
    public:: K_RTREE_DFS_STACK, RTreeMbrMeets, RTreeQueryStart, RTreeQueryNextLeaf, RTreeDfsOverflow
    ! Compact spatial index node (32 bytes): mbr(16)+ChildStart(8)+NumChildren(4)+IsLeaf(4)
+   ! Matches C++ struct FNode in box_not_gpu.cu (int32_t is_leaf); fixed 32-bit kind avoids -i8 ABI drift.
    type :: RTreeNode
       type(Box) :: mbr
       integer(kind=int64) :: ChildStart   ! Index of first child in the flat array
       integer(kind=int32) :: NumChildren  ! Number of contiguous children
-      logical             :: IsLeaf       ! Leaf flag
+      logical(kind=int32) :: IsLeaf       ! Leaf flag (4 bytes)
    end type RTreeNode
    !> Depth of the explicit DFS stack of every CPU R-tree query (see RTreeQueryNextLeaf).
    integer(kind=int64), parameter :: K_RTREE_DFS_STACK = 1024_int64
@@ -24,7 +25,7 @@ contains
       integer(kind=int64) :: TotalNodes, CurrentLevelNodes
 
       TotalNodes = 0
-      if (NumBoxes == 0) return
+      if (NumBoxes <= 0_int64 .or. Capacity <= 1_int64) return
 
       ! 1. Account for the Leaf Level first
       CurrentLevelNodes = (NumBoxes + Capacity - 1) / Capacity
@@ -39,9 +40,9 @@ contains
 
 
    subroutine BuildRTree(sorted_boxes, capacity, tree_nodes, root_index)
-      type(Box), intent(in) :: sorted_boxes(:)
+      type(Box), intent(in), contiguous :: sorted_boxes(:)
       integer(kind=int64), intent(in) :: capacity
-      type(RTreeNode), intent(inout) :: tree_nodes(:)
+      type(RTreeNode), intent(inout), contiguous :: tree_nodes(:)
       integer(kind=int64), intent(out) :: root_index
 
       integer(kind=int64) :: n_boxes, current_level_nodes, prev_level_nodes
@@ -50,10 +51,11 @@ contains
       type(Box) :: agg_mbr
 
       n_boxes = size(sorted_boxes, kind=int64)
-      if (n_boxes == 0) then
-         root_index = 0
+      if (n_boxes == 0_int64) then
+         root_index = 0_int64
          return
       end if
+      if (capacity <= 1_int64) error stop "BuildRTree: capacity must be >= 2"
       ! 1. Build Level 1 (Leaves pointing sequentially to sorted_boxes)
       current_level_nodes = (n_boxes + capacity - 1) / capacity
 
@@ -249,7 +251,7 @@ contains
       logical             :: got, overflow, any_overflow
 
       num_boxes = size( sorted_boxes, kind=int64 )
-      if( size(tree_nodes) == 0 .and. (num_boxes <= capacity) ) return
+      if( size(tree_nodes, kind=int64) == 0_int64 .and. (num_boxes <= capacity) ) return
 
       n_missing = 0; n_repeat = 0; any_overflow = .false.
       !> every box must be reached exactly once by a (closed) query with itself

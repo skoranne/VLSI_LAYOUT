@@ -22,14 +22,17 @@
 !
 ! No type-bound procedures, no class(): plain types (ifx RTTI hazard, AGENTS.md).
 module ReplTrapModule
-  use iso_fortran_env, only: int32, int64, real64
-  use iso_c_binding
+  use, intrinsic :: iso_fortran_env, only: int32, int64, real64
+  use, intrinsic :: iso_c_binding
   use omp_lib
   use, intrinsic :: ieee_arithmetic, only: ieee_is_finite
   use TrapezoidModule
   use TrapMergeModule
   use WideIntModule
   use TrapDedupModule, only: TrapDedupStream, TrapDedupStreamAppend
+#ifdef MAGPARSER_OFFLOAD
+  use DeviceRegistryModule, only: DevicePrepare
+#endif
   implicit none
 #include "omp_requires.inc"
   private
@@ -142,11 +145,16 @@ module ReplTrapModule
 
 contains
 
-  function cstr(s) result(c)
+  pure function cstr_arr(s) result(c)
     character(len=*), intent(in) :: s
-    character(kind=c_char, len=len_trim(s) + 1) :: c
-    c = trim(s)//c_null_char
-  end function cstr
+    character(kind=c_char) :: c(len_trim(s) + 1)
+    integer :: i, m
+    m = len_trim(s)
+    do i = 1, m
+       c(i) = s(i:i)
+    end do
+    c(m + 1) = c_null_char
+  end function cstr_arr
 
   !> Load the leaf cell `cell` of `lib` rotated by `angle` (and mirrored) about the origin on the
   !> given layers, and the cols x rows instance offsets. leaf_tmp: path of a scratch wrapper file.
@@ -176,7 +184,8 @@ contains
     err = c_null_char
     call ReplRelease(D)
     D%seam = seam; D%angle = angle; D%mirror = mirror
-    rc = ldb_array_write(cstr(lib), cstr(cell), cstr(leaf_tmp), cstr('REPL_LEAF'), 1_c_int64_t, 1_c_int64_t, &
+    rc = ldb_array_write(cstr_arr(lib), cstr_arr(cell), cstr_arr(leaf_tmp), cstr_arr('REPL_LEAF'), &
+                         1_c_int64_t, 1_c_int64_t, &
                          0_c_int64_t, 0_c_int64_t, 0_c_int64_t, real(angle, c_double), 0_c_int64_t, &
                          0_c_int64_t, int(mirror, c_int), ext, info, err, size(err, kind=c_size_t))
     if (rc /= 0) then
@@ -184,7 +193,7 @@ contains
     end if
     D%ninst = cols * rows
     allocate(offs(2 * D%ninst), D%ox(D%ninst), D%oy(D%ninst))
-    rc = ldb_array_offsets(cstr(lib), cstr(cell), cols, rows, sx, sy, gap, real(angle, c_double), &
+    rc = ldb_array_offsets(cstr_arr(lib), cstr_arr(cell), cols, rows, sx, sy, gap, real(angle, c_double), &
                            0_c_int64_t, 0_c_int64_t, offs, ext, info, err, size(err, kind=c_size_t))
     if (rc /= 0) then
        status = 1; msg = 'offsets: '//c2f(err); return
@@ -193,13 +202,13 @@ contains
        D%ox(i) = offs(2*i - 1); D%oy(i) = offs(2*i)
     end do
     D%cext = ext
-    libz = cstr(lib)
+    libz = trim(lib)//c_null_char
     libs(1) = c_loc(libz)
     pwin = c_null_ptr
     if (present(win)) then
        cwin = win; pwin = c_loc(cwin)
     end if
-    h = ldb_polys_load2(cstr(leaf_tmp), 1_c_int, libs, int(nlay, c_int), lays, dts, pwin, err, &
+    h = ldb_polys_load2(cstr_arr(leaf_tmp), 1_c_int, libs, int(nlay, c_int), lays, dts, pwin, err, &
                         size(err, kind=c_size_t))
     if (.not. c_associated(h)) then
        status = 1; msg = 'load: '//c2f(err); return
@@ -213,7 +222,18 @@ contains
        if (nvert > 0) then
           if (maxval(abs(xs(1:nvert))) > huge(1_int32) / 2 .or. maxval(abs(ys(1:nvert))) > huge(1_int32) / 2) then
              status = 2; msg = 'leaf coordinates exceed int32/2'
+             deallocate(poff, xs, ys)
+             call ldb_polys_free(h)
+             call ReplRelease(D)
+             return
           end if
+       end if
+       if (n >= int(huge(1_int32), int64)) then
+          status = 2; msg = 'leaf polygon count exceeds int32 limit'
+          deallocate(poff, xs, ys)
+          call ldb_polys_free(h)
+          call ReplRelease(D)
+          return
        end if
        call leaf_build(D%leaf(k), n, poff, xs, ys, seam)
        deallocate(poff, xs, ys)
@@ -236,7 +256,7 @@ contains
   subroutine leaf_build(L, n, poff, xs, ys, bh)
     type(ReplLeaf), intent(inout) :: L
     integer(int64), intent(in) :: n, poff(:), xs(:), ys(:), bh
-    integer(int64) :: p, j, b, b1, b2, tot
+    integer(int64) :: p, b, b1, b2, tot
     integer(int64), allocatable :: cnt(:), pos(:)
     L%np = n; L%nv = poff(n + 1) - 1; L%bh = bh
     allocate(L%poff(n + 1), L%x(max(L%nv, 1_int64)), L%y(max(L%nv, 1_int64)), &
@@ -246,7 +266,7 @@ contains
     if (n == 0) then
        L%nbk = 0; allocate(L%boff(1), L%bid(1)); L%boff = 0; return
     end if
-    !$omp parallel do private(j)
+    !$omp parallel do
     do p = 1, n
        L%pymin(p) = minval(L%y(poff(p):poff(p + 1) - 1)); L%pymax(p) = maxval(L%y(poff(p):poff(p + 1) - 1))
     end do
@@ -283,7 +303,10 @@ contains
     if (allocated(D%leaf)) deallocate(D%leaf)
     if (allocated(D%ox)) deallocate(D%ox)
     if (allocated(D%oy)) deallocate(D%oy)
+    if (allocated(D%mtx)) deallocate(D%mtx)
+    if (allocated(D%mty)) deallocate(D%mty)
     D%nlay = 0; D%ninst = 0
+    D%memo = .false.; D%nmemo = 0; D%patterns = .false.
   end subroutine ReplRelease
 
   !> Rows covered by the arrayed design (all layers, all instances).
@@ -531,18 +554,33 @@ contains
        end do
     end do
     !$omp end parallel do
+    if (nt > 0) then
+       if (maxval(abs(tx(1:nt))) > int(huge(1_int32), int64) .or. &
+           maxval(abs(ty(1:nt))) > int(huge(1_int32), int64)) then
+          error stop 'TrapCutDigestT: translation exceeds int32 range'
+       end if
+    end if
     allocate(dx(nt), dy(nt))
     dx = int(tx(1:nt), int32); dy = int(ty(1:nt), int32)
     ! 2. hash every translated copy (m * nt hashes: the GPU kernel of memo mode)
 #ifdef MAGPARSER_OFFLOAD
-    if (digest_gpu()) then
-       !$omp target teams distribute parallel do collapse(2) private(z, h) map(to: c(1:m), dx(1:nt), dy(1:nt)) &
+    if (digest_gpu() .and. m > 0 .and. nt > 0) then
+       block
+         use, intrinsic :: iso_c_binding, only: c_loc, c_size_t
+         call DevicePrepare(c_loc(c(1)), int(m, c_size_t) * int(storage_size(c(1)) / 8, c_size_t))
+         call DevicePrepare(c_loc(dx(1)), int(nt, c_size_t) * 4_c_size_t)
+         call DevicePrepare(c_loc(dy(1)), int(nt, c_size_t) * 4_c_size_t)
+       end block
+       !$omp target teams distribute parallel do collapse(2) private(z, h) &
+       !$omp& map(to: c(1:m), dx(1:nt), dy(1:nt)) map(tofrom: hsum, hxor) &
        !$omp& reduction(+:hsum) reduction(ieor:hxor)
        do i = 1, m
           do j = 1, nt
              z = c(i)
-             z%y1 = z%y1 + dy(j); z%y2 = z%y2 + dy(j)
-             z%l%ax = z%l%ax + dx(j); z%r%ax = z%r%ax + dx(j)
+             z%y1 = int(int(z%y1, int64) + int(dy(j), int64), int32)
+             z%y2 = int(int(z%y2, int64) + int(dy(j), int64), int32)
+             z%l%ax = int(int(z%l%ax, int64) + int(dx(j), int64), int32)
+             z%r%ax = int(int(z%r%ax, int64) + int(dx(j), int64), int32)
              h = trap_hash(z)
              hsum = hsum + h; hxor = ieor(hxor, h)
           end do
@@ -555,8 +593,10 @@ contains
     do i = 1, m
        do j = 1, nt
           z = c(i)
-          z%y1 = z%y1 + dy(j); z%y2 = z%y2 + dy(j)
-          z%l%ax = z%l%ax + dx(j); z%r%ax = z%r%ax + dx(j)
+          z%y1 = int(int(z%y1, int64) + int(dy(j), int64), int32)
+          z%y2 = int(int(z%y2, int64) + int(dy(j), int64), int32)
+          z%l%ax = int(int(z%l%ax, int64) + int(dx(j), int64), int32)
+          z%r%ax = int(int(z%r%ax, int64) + int(dx(j), int64), int32)
           h = trap_hash(z)
           hsum = hsum + h; hxor = ieor(hxor, h)
        end do
@@ -564,10 +604,17 @@ contains
     !$omp end parallel do
   end subroutine TrapCutDigestT
 
-  !> MAGPARSER_DIGEST_GPU=0 keeps the memo digest on the host (offload builds default to the GPU).
+  !> MAGPARSER_DIGEST_GPU=0 keeps the memo digest on the host (offload builds default to the GPU
+  !> only when a device exists and OMP_TARGET_OFFLOAD is not DISABLED).
   logical function digest_gpu()
-    character(len=8) :: v
+    character(len=32) :: v
     integer :: ln, ios
+    digest_gpu = .false.
+    if (omp_get_num_devices() <= 0) return
+    call get_environment_variable('OMP_TARGET_OFFLOAD', v, ln, ios)
+    if (ios == 0 .and. ln > 0) then
+       if (trim(v) == 'DISABLED' .or. trim(v) == 'disabled') return
+    end if
     digest_gpu = .true.
     call get_environment_variable('MAGPARSER_DIGEST_GPU', v, ln, ios)
     if (ios == 0 .and. ln > 0) digest_gpu = v(1:1) /= '0'
@@ -854,9 +901,12 @@ contains
     okk = .false.
     if (index(s, '"band":') == 0) return
     Rr%band = scal(s, '"band":', ist); if (ist /= 0) return
-    Rr%lo = scal(s, '"lo":', ist); Rr%hi = scal(s, '"hi":', ist)
-    Rr%edges = scal(s, '"edges":', ist); Rr%anomalies = scal(s, '"anom":', ist)
-    Rr%ninst = scal(s, '"ninst":', ist); Rr%status = int(scal(s, '"status":', ist))
+    Rr%lo = scal(s, '"lo":', ist); if (ist /= 0) return
+    Rr%hi = scal(s, '"hi":', ist); if (ist /= 0) return
+    Rr%edges = scal(s, '"edges":', ist); if (ist /= 0) return
+    Rr%anomalies = scal(s, '"anom":', ist); if (ist /= 0) return
+    Rr%ninst = scal(s, '"ninst":', ist); if (ist /= 0) return
+    Rr%status = int(scal(s, '"status":', ist)); if (ist /= 0) return
     call vec(s, '"n":[', v, ist); if (ist /= 0) return
     Rr%n = v
     call vec(s, '"a2hi":[', v, ist); if (ist /= 0) return

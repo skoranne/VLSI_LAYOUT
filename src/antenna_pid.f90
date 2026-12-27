@@ -898,16 +898,15 @@ contains
        do k = nr + 1, res%nrec
           do s = 1, ns
              jc = ph%ji * ph%imb(s) * ph%fe
-             associate( R1 => res%rec(k) )
-               v = solve_v( R1%area, jc, R1%ag_thin, R1%ag_thick, R1%ad, ph, p%voc, p%te_ev )
-               R1%v(s) = v
-               !> charge through the thinnest oxide on the node (thick only when no thin gate)
-               if( R1%ag_thin > 0 ) then
-                  R1%q(s) = abs( jfn( v, ph%tthin ) ) * p%t_oe * 1.0e-4_dp
-               else
-                  R1%q(s) = abs( jfn( v, ph%tthick ) ) * p%t_oe * 1.0e-4_dp
-               end if
-             end associate
+             v = solve_v( res%rec(k)%area, jc, res%rec(k)%ag_thin, res%rec(k)%ag_thick, &
+                  res%rec(k)%ad, ph, p%voc, p%te_ev )
+             res%rec(k)%v(s) = v
+             !> charge through the thinnest oxide on the node (thick only when no thin gate)
+             if( res%rec(k)%ag_thin > 0 ) then
+                res%rec(k)%q(s) = abs( jfn( v, ph%tthin ) ) * p%t_oe * 1.0e-4_dp
+             else
+                res%rec(k)%q(s) = abs( jfn( v, ph%tthick ) ) * p%t_oe * 1.0e-4_dp
+             end if
           end do
        end do
        !$omp end parallel do

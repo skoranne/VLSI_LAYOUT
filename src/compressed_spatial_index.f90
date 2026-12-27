@@ -8,8 +8,8 @@ module CompressedSpatialIndexModule
   use, intrinsic :: iso_fortran_env, only: int8, int16, int32, int64, real64
   use, intrinsic :: iso_c_binding,   only: c_int, c_int8_t, c_size_t, c_loc
   use CommonModule,            only: K_COORDINATE_KIND
-  use GeometryModule,          only: Box, mbr_of_array, omt_pack
-  use BoxCodecModule,          only: BoxCodec, CompressBoxesUsingCodec, DecompressBoxesUsingCodec
+  use GeometryModule,          only: Box, mbr_of_array, omt_pack, reset_to_infinity
+  use BoxCodecModule,          only: BoxCodec, codec_init_concrete, CompressBoxesUsingCodec, DecompressBoxesUsingCodec
   use SnappyCompressionModule, only: zstd_compress_bound, zstd_compress, zstd_decompress, zstd_is_error
   use CompactLayerModule,      only: CompactLayer, CompactDecodeBlocks, CompactMove, CompactPack, &
                                      CompactRelease, CompactBytes, CompactEncode, K_CL_BLOCK
@@ -158,9 +158,10 @@ contains
     integer(K_COORDINATE_KIND), intent(in) :: origin
     integer(int64), intent(in)             :: span
     integer(K_COORDINATE_KIND)             :: val
-    integer(int64)                         :: u
+    integer(int64)                         :: u, v64
     u = int(q, int64) + 32768_int64
-    val = int(int(origin, int64) + (u * span + 65534_int64) / 65535_int64, K_COORDINATE_KIND)
+    v64 = int(origin, int64) + (u * span + 65534_int64) / 65535_int64
+    val = int(min(int(huge(0_K_COORDINATE_KIND), int64), v64), K_COORDINATE_KIND)
   end function dequantize_hi
 
   pure function compute_total_nodes(n_boxes, cap) result(total)
@@ -205,6 +206,10 @@ contains
        deallocate(this%slots)
     end if
     if (allocated(this%scratch_codec)) deallocate(this%scratch_codec)
+    if (allocated(this%codec%unique_w)) deallocate(this%codec%unique_w)
+    if (allocated(this%codec%unique_h)) deallocate(this%codec%unique_h)
+    if (allocated(this%codec%w_hash)) deallocate(this%codec%w_hash)
+    if (allocated(this%codec%h_hash)) deallocate(this%codec%h_hash)
     this%capacity = 0
     this%clock    = 0_int64
     this%hits     = 0_int64
@@ -280,7 +285,7 @@ contains
        allocate(out_boxes(nb))
     end if
 
-    if (.not. allocated(codec%unique_w)) call codec%init()
+    if (.not. allocated(codec%unique_w)) call codec_init_concrete(codec)
     ! Decompression only appends to unique_w/unique_h by index; hashing is unused
     ! and leaving stale hash entries across chunks can fill w_hash/h_hash.
     codec%w_hash_valid = .false.
@@ -365,8 +370,8 @@ contains
   ! ------------------------------------------------------------------
   ! CompressedSpatialIndex lifecycle & metrics
   ! ------------------------------------------------------------------
-  subroutine csi_destroy(this)
-    class(CompressedSpatialIndex), intent(inout) :: this
+  subroutine csi_destroy_c(this)
+    type(CompressedSpatialIndex), intent(inout) :: this
     integer(int64) :: i
     if (allocated(this%qx1)) deallocate(this%qx1)
     if (allocated(this%qy1)) deallocate(this%qy1)
@@ -398,7 +403,15 @@ contains
     this%n_chunks   = 0_int64
     this%span_x     = 1_int64
     this%span_y     = 1_int64
-    call this%layer_mbr%reset_to_infinity()
+    call reset_to_infinity(this%layer_mbr)
+  end subroutine csi_destroy_c
+
+  subroutine csi_destroy(this)
+    class(CompressedSpatialIndex), intent(inout) :: this
+    select type (this)
+    type is (CompressedSpatialIndex)
+       call csi_destroy_c(this)
+    end select
   end subroutine csi_destroy
 
   pure logical function csi_is_empty(this)
@@ -467,7 +480,7 @@ contains
   ! ------------------------------------------------------------------
   !> Internal R-tree levels over the quantized leaf MBRs qx1..qy2(1:n_leaves).
   subroutine build_internal_levels(this)
-    class(CompressedSpatialIndex), intent(inout) :: this
+    type(CompressedSpatialIndex), intent(inout) :: this
     integer(int64) :: i, j, c_start, c_end, node_idx, prev_start, prev_count, cur_start, cur_count, int_idx
     integer(int16) :: aq_x1, aq_y1, aq_x2, aq_y2
     prev_start = 1_int64
@@ -504,15 +517,15 @@ contains
   !> Build the index over a CompactLayer, taking ownership of it (cl is left empty).
   !> Never materialises the layer as a Box array: leaf MBRs come from decoding one
   !> 16K-box chunk at a time per thread; the geometry stays bit-packed (cold form).
-  subroutine csi_build_from_compact(this, cl)
-    class(CompressedSpatialIndex), intent(inout) :: this
-    type(CompactLayer), intent(inout)            :: cl
+  subroutine csi_build_from_compact_c(this, cl)
+    type(CompressedSpatialIndex), intent(inout) :: this
+    type(CompactLayer), intent(inout)           :: cl
     integer(int64) :: ic, i, j, l0, nout, leaf, c_start, c_end, n_internal
     integer(K_COORDINATE_KIND) :: lx1, ly1
     type(Box) :: agg
     type(Box), allocatable :: buf(:)
 
-    call this%destroy()
+    call csi_destroy_c(this)
     if (cl%n <= 0_int64) return
     if (allocated(cl%keys)) call CompactPack(cl)          !> keep only the cold form
     call CompactMove(cl, this%cl)
@@ -566,11 +579,20 @@ contains
     !$omp end parallel
 
     call build_internal_levels(this)
+  end subroutine csi_build_from_compact_c
+
+  subroutine csi_build_from_compact(this, cl)
+    class(CompressedSpatialIndex), intent(inout) :: this
+    type(CompactLayer), intent(inout)            :: cl
+    select type (this)
+    type is (CompressedSpatialIndex)
+       call csi_build_from_compact_c(this, cl)
+    end select
   end subroutine csi_build_from_compact
 
   !> Decode chunk ic of a compact-backed index into buf(1:nout).
   subroutine decode_chunk(csi, ic, buf, nout)
-    class(CompressedSpatialIndex), intent(in) :: csi
+    type(CompressedSpatialIndex), intent(in) :: csi
     integer(int64), intent(in) :: ic
     type(Box), intent(inout) :: buf(:)
     integer(int64), intent(out) :: nout
@@ -589,9 +611,9 @@ contains
   !> Build the index over several compact parts of one layer (e.g. a layer compacted in pieces
   !> while it streamed), taking ownership of them. Same tree as build_from_compact; chunks
   !> never span parts, so a part's last chunk may be partial (its unused leaves are empty).
-  subroutine csi_build_from_compact_parts(this, parts)
-    class(CompressedSpatialIndex), intent(inout), target :: this
-    type(CompactLayer), intent(inout)            :: parts(:)
+  subroutine csi_build_from_compact_parts_c(this, parts)
+    type(CompressedSpatialIndex), intent(inout), target :: this
+    type(CompactLayer), intent(inout)                   :: parts(:)
     integer(int64) :: ic, i, j, l0, nout, leaf, c_start, c_end, n_internal, nch, kb
     integer :: p, np, q
     integer(K_COORDINATE_KIND) :: lx1, ly1
@@ -600,7 +622,7 @@ contains
     type(CompactLayer), pointer :: c          !> gfortran: no associate on part_ref (defined later)
     type(Box), allocatable :: buf(:)
 
-    call this%destroy()
+    call csi_destroy_c(this)
     np = 0
     do p = 1, size(parts)
        if (parts(p)%n > 0_int64) np = np + 1
@@ -694,6 +716,15 @@ contains
     !$omp end parallel
 
     call build_internal_levels(this)
+  end subroutine csi_build_from_compact_parts_c
+
+  subroutine csi_build_from_compact_parts(this, parts)
+    class(CompressedSpatialIndex), intent(inout), target :: this
+    type(CompactLayer), intent(inout)            :: parts(:)
+    select type (this)
+    type is (CompressedSpatialIndex)
+       call csi_build_from_compact_parts_c(this, parts)
+    end select
   end subroutine csi_build_from_compact_parts
 
   !> All boxes of a compact-backed index (every part), for tests / oracles.
@@ -706,16 +737,19 @@ contains
     n = 0_int64
     allocate(boxes(max(1_int64, this%n_boxes)))
     if (.not. this%compact_backed) return
-    allocate(buf(K_CSI_BOXES_PER_BLK))
-    do ic = 1_int64, this%n_chunks
-       call decode_chunk(this, ic, buf, nout)
-       boxes(n + 1:n + nout) = buf(1:nout)
-       n = n + nout
-    end do
+    select type (this)
+    type is (CompressedSpatialIndex)
+       allocate(buf(K_CSI_BOXES_PER_BLK))
+       do ic = 1_int64, this%n_chunks
+          call decode_chunk(this, ic, buf, nout)
+          boxes(n + 1:n + nout) = buf(1:nout)
+          n = n + nout
+       end do
+    end select
   end subroutine csi_decode_all
 
   function part_ref(this, p) result(c)
-    class(CompressedSpatialIndex), intent(in), target :: this
+    type(CompressedSpatialIndex), intent(in), target :: this
     integer, intent(in) :: p
     type(CompactLayer), pointer :: c
     if (p == 1) then
@@ -753,16 +787,16 @@ contains
     call this%build_from_boxes(boxes, n_used, already_sorted=.false.)
   end subroutine csi_build_auto
 
-  recursive subroutine compress_chunks_worker(this, boxes, n_used)
-    class(CompressedSpatialIndex), intent(inout) :: this
-    type(Box), intent(in)                        :: boxes(:)
-    integer(int64), intent(in)                   :: n_used
+  subroutine compress_chunks_worker(this, boxes, n_used)
+    type(CompressedSpatialIndex), intent(inout) :: this
+    type(Box), intent(in)                       :: boxes(:)
+    integer(int64), intent(in)                  :: n_used
     type(BoxCodec) :: local_codec
     integer(int8), allocatable, target :: codec_buf(:)
     integer(int8), allocatable, target :: zstd_buf(:)
     integer(int64) :: i, c_start, c_end, codec_bytes, nb
     integer(c_size_t) :: bound, zsz
-    call local_codec%init()
+    call codec_init_concrete(local_codec)
     allocate(codec_buf(K_CSI_BOXES_PER_BLK * 24_int64))
     allocate(zstd_buf(K_CSI_BOXES_PER_BLK * 24_int64))
 
@@ -772,17 +806,8 @@ contains
        c_end   = min(i * K_CSI_BOXES_PER_BLK, n_used)
        nb      = c_end - c_start + 1_int64
 
-       ! Reset codec state per chunk (no reallocation)
-       local_codec%num_w = 0_int64
-       local_codec%num_h = 0_int64
-       local_codec%current_w_index = 0_int64
-       local_codec%current_h_index = 0_int64
-       local_codec%current_x = 0_K_COORDINATE_KIND
-       local_codec%current_y = 0_K_COORDINATE_KIND
-       local_codec%w_hash_valid = .true.
-       local_codec%h_hash_valid = .true.
-       if (allocated(local_codec%w_hash)) local_codec%w_hash = 0_int32
-       if (allocated(local_codec%h_hash)) local_codec%h_hash = 0_int32
+       ! Reset codec state per chunk (no reallocation unless hash grew)
+       call codec_init_concrete(local_codec)
 
        call CompressBoxesUsingCodec(boxes(c_start:c_end), local_codec, codec_buf, codec_bytes)
 
@@ -812,13 +837,17 @@ contains
 
     if (allocated(codec_buf)) deallocate(codec_buf)
     if (allocated(zstd_buf))  deallocate(zstd_buf)
+    if (allocated(local_codec%unique_w)) deallocate(local_codec%unique_w)
+    if (allocated(local_codec%unique_h)) deallocate(local_codec%unique_h)
+    if (allocated(local_codec%w_hash)) deallocate(local_codec%w_hash)
+    if (allocated(local_codec%h_hash)) deallocate(local_codec%h_hash)
   end subroutine compress_chunks_worker
 
-  subroutine csi_build_from_boxes(this, boxes, n_used, already_sorted)
-    class(CompressedSpatialIndex), intent(inout) :: this
-    type(Box), intent(inout)                     :: boxes(:)
-    integer(int64), intent(in)                   :: n_used
-    logical, intent(in), optional                :: already_sorted
+  subroutine csi_build_from_boxes_c(this, boxes, n_used, already_sorted)
+    type(CompressedSpatialIndex), intent(inout) :: this
+    type(Box), intent(inout)                    :: boxes(:)
+    integer(int64), intent(in)                  :: n_used
+    logical, intent(in), optional               :: already_sorted
 
     logical        :: do_sort
     integer(int64) :: i, j, c_start, c_end
@@ -826,7 +855,7 @@ contains
     integer(K_COORDINATE_KIND) :: lx1, ly1
     type(Box)      :: agg
 
-    call this%destroy()
+    call csi_destroy_c(this)
     if (n_used <= 0_int64) return
 
     do_sort = .true.
@@ -889,6 +918,17 @@ contains
     !$omp parallel default(shared)
     call compress_chunks_worker(this, boxes, n_used)
     !$omp end parallel
+  end subroutine csi_build_from_boxes_c
+
+  subroutine csi_build_from_boxes(this, boxes, n_used, already_sorted)
+    class(CompressedSpatialIndex), intent(inout) :: this
+    type(Box), intent(inout)                     :: boxes(:)
+    integer(int64), intent(in)                   :: n_used
+    logical, intent(in), optional                :: already_sorted
+    select type (this)
+    type is (CompressedSpatialIndex)
+       call csi_build_from_boxes_c(this, boxes, n_used, already_sorted)
+    end select
   end subroutine csi_build_from_boxes
 
   ! ------------------------------------------------------------------
@@ -981,9 +1021,9 @@ contains
   ! ------------------------------------------------------------------
   ! Query exact boxes using quantized R-Tree + on-demand LRU chunk cache
   ! ------------------------------------------------------------------
-  subroutine csi_query_boxes_to_quads(this, current_view, min_span, cache, &
-                                      vertex_buffer, num_visible, max_capacity)
-    class(CompressedSpatialIndex), intent(in)   :: this
+  subroutine csi_query_boxes_to_quads_c(this, current_view, min_span, cache, &
+                                        vertex_buffer, num_visible, max_capacity)
+    type(CompressedSpatialIndex), intent(in)    :: this
     type(Box), intent(in)                       :: current_view
     integer(K_COORDINATE_KIND), intent(in)      :: min_span
     type(ChunkLRUCache), intent(inout)          :: cache
@@ -996,7 +1036,7 @@ contains
     integer(int64) :: curr_idx, child_idx, c_start, c_end, int_idx
     integer(int64) :: chunk_id, local_start, local_end, k, last_chunk_id
     integer(int16) :: vqx1, vqy1, vqx2, vqy2
-    integer(int64) :: q_min_x, q_min_y
+    integer(int64) :: q_min_x, q_min_y, min_span64
     type(Box)      :: b
 
     num_visible = 0
@@ -1011,15 +1051,16 @@ contains
     vqx2 = quantize_hi(current_view%x2, this%layer_mbr%x1, this%span_x)
     vqy2 = quantize_hi(current_view%y2, this%layer_mbr%y1, this%span_y)
 
+    min_span64 = int(min_span, int64)
     if (min_span > 0_K_COORDINATE_KIND) then
-       q_min_x = (int(min_span, int64) * 65535_int64) / this%span_x
-       q_min_y = (int(min_span, int64) * 65535_int64) / this%span_y
+       q_min_x = (min_span64 * 65535_int64) / this%span_x
+       q_min_y = (min_span64 * 65535_int64) / this%span_y
     else
        q_min_x = 0_int64
        q_min_y = 0_int64
     end if
 
-    if (.not. allocated(vertex_buffer)) allocate(vertex_buffer(min(int(this%n_boxes), 4096) * 8))
+    if (.not. allocated(vertex_buffer)) allocate(vertex_buffer(int(min(this%n_boxes, 4096_int64)) * 8))
 
     sp = 1
     stack(1) = this%root_index
@@ -1032,6 +1073,7 @@ contains
        sp = sp - 1
 
        if (curr_idx <= this%n_leaves) then
+          if (this%qx1(curr_idx) > this%qx2(curr_idx)) cycle
           ! Leaf node: locate compressed chunk & slice
           chunk_id = (curr_idx - 1_int64) / K_CSI_LEAVES_PER_BLK + 1_int64
           if (chunk_id /= last_chunk_id) then
@@ -1046,8 +1088,9 @@ contains
              b = cache%slots(slot_idx)%boxes(k)
              if (b%x2 < current_view%x1 .or. b%x1 > current_view%x2 .or. &
                  b%y2 < current_view%y1 .or. b%y1 > current_view%y2) cycle
-             if (min_span > 0_K_COORDINATE_KIND .and. &
-                 (b%x2 - b%x1) < min_span .and. (b%y2 - b%y1) < min_span) cycle
+             if (min_span64 > 0_int64 .and. &
+                 (int(b%x2, int64) - int(b%x1, int64)) < min_span64 .and. &
+                 (int(b%y2, int64) - int(b%y1, int64)) < min_span64) cycle
              if (vidx + 7 > size(vertex_buffer)) call ensure_quad_capacity(vertex_buffer, vidx + 7)
              vertex_buffer(vidx)   = b%x1; vertex_buffer(vidx+1) = b%y1
              vertex_buffer(vidx+2) = b%x2; vertex_buffer(vidx+3) = b%y1
@@ -1075,6 +1118,23 @@ contains
           end do
        end if
     end do
+  end subroutine csi_query_boxes_to_quads_c
+
+  subroutine csi_query_boxes_to_quads(this, current_view, min_span, cache, &
+                                      vertex_buffer, num_visible, max_capacity)
+    class(CompressedSpatialIndex), intent(in)   :: this
+    type(Box), intent(in)                       :: current_view
+    integer(K_COORDINATE_KIND), intent(in)      :: min_span
+    type(ChunkLRUCache), intent(inout)          :: cache
+    integer(c_int), allocatable, intent(inout)  :: vertex_buffer(:)
+    integer, intent(out)                        :: num_visible
+    integer, intent(in)                         :: max_capacity
+    num_visible = 0
+    select type (this)
+    type is (CompressedSpatialIndex)
+       call csi_query_boxes_to_quads_c(this, current_view, min_span, cache, &
+                                       vertex_buffer, num_visible, max_capacity)
+    end select
   end subroutine csi_query_boxes_to_quads
 
 end module CompressedSpatialIndexModule

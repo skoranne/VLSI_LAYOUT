@@ -76,6 +76,7 @@ contains
   end subroutine PrintGPUInfo
 #if defined(_CUDA) || defined(__NVCOMPILER_LLVM__)
   subroutine PrintDetailedInformationCUDA()
+    use, intrinsic :: iso_fortran_env, only: real64
     use cudafor
     implicit none
 
@@ -113,7 +114,7 @@ contains
           print "('  Supports Cooperative Kernels: Yes',/)"
        end if
        print "('  Global Memory (GB): ',f9.3,/)", &
-            prop%totalGlobalMem/1024.0**3
+            real(prop%totalGlobalMem, real64) / (1024.0_real64**3)
        ! Execution Configuration
        print "('  Execution Configuration Limits')"
        print "('    Max Grid Dims: ',2(i0,' x '),i0)", &

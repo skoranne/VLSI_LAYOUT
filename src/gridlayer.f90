@@ -56,7 +56,7 @@ contains
   !> run OR and then error stop unconditionally). No caller uses it today.
   module subroutine PerformOperation( gA, gB, gO, opcode )
     type(Layer), intent(inout) :: gA, gB, gO
-    integer                        :: opcode
+    integer, intent(in)        :: opcode
 
     select case(opcode)
     case(int(K_BOOST_CONTROL_OR))

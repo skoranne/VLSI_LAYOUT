@@ -127,23 +127,26 @@ contains
       type(Box), intent(in), target, contiguous :: boxes(:)
       type(CompressedChunks), intent(inout) :: cchunk
       integer(kind=int64) :: current_start, current_end, i
-      cchunk%total_boxes = size(boxes, kind=8)
+      character(kind=c_char), allocatable :: tmp_bytes(:)
+      cchunk%total_boxes = size(boxes, kind=int64)
       ! Integer math trick to calculate the exact number of chunks needed
       ! (Equivalent to ceiling(total_boxes / BOXES_PER_CHUNK))
       cchunk%num_chunks = (cchunk%total_boxes + BOXES_PER_CHUNK - 1_int64) / BOXES_PER_CHUNK
+      if (allocated(cchunk%chunks)) deallocate(cchunk%chunks)
       allocate(cchunk%chunks(cchunk%num_chunks))
       current_start = 1_int64
       !$omp parallel do default(none) &
       !$omp shared(cchunk, boxes) &
-      !$omp private(i, current_start, current_end)
+      !$omp private(i, current_start, current_end, tmp_bytes)
       do i = 1_int64, cchunk%num_chunks
          ! Ensure the last chunk doesn't overrun the array bounds
          current_start = (i - 1_int64) * BOXES_PER_CHUNK + 1_int64
          current_end = min(current_start + BOXES_PER_CHUNK - 1_int64, cchunk%total_boxes)
          cchunk%chunks(i)%num_boxes = current_end - current_start + 1_int64
          ! Pass just the slice into your snappy_mod
-         cchunk%chunks(i)%data = compress_box_array(boxes(current_start:current_end))
-         cchunk%chunks(i)%compressed_size = size(cchunk%chunks(i)%data, kind=int64)
+         tmp_bytes = compress_box_array(boxes(current_start:current_end))
+         cchunk%chunks(i)%compressed_size = size(tmp_bytes, kind=int64)
+         call move_alloc(tmp_bytes, cchunk%chunks(i)%data)
       end do
       !$omp end parallel do
    end subroutine compress_to_chunks
@@ -200,12 +203,12 @@ module BoxCodecModule
   use CommonModule
   use GeometryModule
   use SnappyCompressionModule
-  use, intrinsic :: iso_c_binding, only: c_int
-  use iso_fortran_env, only: int8, int16, int32, int64
+  use, intrinsic :: iso_c_binding, only: c_int, c_long, c_size_t
+  use, intrinsic :: iso_fortran_env, only: int8, int16, int32, int64
   implicit none
   integer(int64), parameter :: K_MAX_REF_INDEX = int(huge(0_int16), int64)   !> largest dictionary reference
   private
-  public ::  BoxCodec, CompressBoxesUsingCodec, DecompressBoxesUsingCodec
+  public ::  BoxCodec, codec_init_concrete, CompressBoxesUsingCodec, DecompressBoxesUsingCodec
   public :: CompressedChunk, CompressedStream
   public :: CompressBoxesToStream, DecompressStreamToBoxes, ValidateCompressedStream
   public :: BOXES_PER_CHUNK, K_MAX_RAW_CHUNK_BYTES
@@ -215,14 +218,18 @@ module BoxCodecModule
   integer(int32), parameter :: K_CODEC_HASH_MASK = 4095_int32
 
   type :: BoxCodec
-     integer(K_COORDINATE_KIND), allocatable :: unique_w(:)
-     integer(K_COORDINATE_KIND), allocatable :: unique_h(:)
+     integer(int64), allocatable :: unique_w(:)
+     integer(int64), allocatable :: unique_h(:)
      integer(int32), allocatable :: w_hash(:)
      integer(int32), allocatable :: h_hash(:)
      integer(int64) :: num_w = 0
      integer(int64) :: num_h = 0
      integer(int64) :: current_w_index = 0
      integer(int64) :: current_h_index = 0
+     integer(int64) :: current_w = 0
+     integer(int64) :: current_h = 0
+     logical        :: has_current_w = .false.
+     logical        :: has_current_h = .false.
      integer(K_COORDINATE_KIND) :: current_x = 0
      integer(K_COORDINATE_KIND) :: current_y = 0
      logical :: w_hash_valid = .true.
@@ -301,6 +308,10 @@ contains
     this%num_h = 0
     this%current_w_index = 0
     this%current_h_index = 0
+    this%current_w = 0
+    this%current_h = 0
+    this%has_current_w = .false.
+    this%has_current_h = .false.
 
     ! Reset the anchor states for the delta optimization
     this%current_x = 0
@@ -317,11 +328,11 @@ contains
   end subroutine codec_init
 
   pure function codec_hash_slot(val, mask) result(slot)
-    integer(K_COORDINATE_KIND), intent(in) :: val
+    integer(int64), intent(in) :: val
     integer(int32), intent(in) :: mask
     integer(int32) :: slot
     integer(int64) :: h
-    h = int(val, int64) * 2654435761_int64
+    h = val * 2654435761_int64
     h = ieor(h, shiftr(h, 16))
     slot = int(iand(h, int(mask, int64)), int32)
   end function codec_hash_slot
@@ -332,7 +343,7 @@ contains
   !> dictionary scan per box when the old fixed 4096-slot table was simply disabled.
   subroutine codec_rehash(table, keys, nkeys)
     integer(int32), allocatable, intent(inout) :: table(:)
-    integer(K_COORDINATE_KIND), intent(in) :: keys(:)
+    integer(int64), intent(in) :: keys(:)
     integer(int64), intent(in) :: nkeys
     integer(int32) :: newsize, mask, slot
     integer(int64) :: i
@@ -357,7 +368,7 @@ contains
   ! O(1) open-addressed L1 hash lookup (falls back to linear scan only if >2048 unique values)
   function codec_get_w_index_c(this, w) result(idx)
     type(BoxCodec), intent(in) :: this
-    integer(K_COORDINATE_KIND), intent(in) :: w
+    integer(int64), intent(in) :: w
     integer(int64) :: idx, i
     integer(int32) :: slot, entry_idx, mask
     idx = -1_int64
@@ -390,13 +401,13 @@ contains
     idx = -1_int64
     select type (this)
     type is (BoxCodec)
-       idx = codec_get_w_index_c(this, w)
+       idx = codec_get_w_index_c(this, int(w, int64))
     end select
   end function codec_get_w_index
 
   function codec_get_h_index_c(this, h) result(idx)
     type(BoxCodec), intent(in) :: this
-    integer(K_COORDINATE_KIND), intent(in) :: h
+    integer(int64), intent(in) :: h
     integer(int64) :: idx, i
     integer(int32) :: slot, entry_idx, mask
     idx = -1_int64
@@ -429,15 +440,15 @@ contains
     idx = -1_int64
     select type (this)
     type is (BoxCodec)
-       idx = codec_get_h_index_c(this, h)
+       idx = codec_get_h_index_c(this, int(h, int64))
     end select
   end function codec_get_h_index
 
   subroutine codec_add_w_c(this, w, idx)
     type(BoxCodec), intent(inout) :: this
-    integer(K_COORDINATE_KIND), intent(in) :: w
+    integer(int64), intent(in) :: w
     integer(int64), intent(out) :: idx
-    integer(K_COORDINATE_KIND), allocatable :: temp(:)
+    integer(int64), allocatable :: temp(:)
     integer(int32) :: slot, mask
 
     if (this%num_w >= size(this%unique_w, kind=int64)) then
@@ -471,15 +482,15 @@ contains
     idx = -1_int64
     select type (this)
     type is (BoxCodec)
-       call codec_add_w_c(this, w, idx)
+       call codec_add_w_c(this, int(w, int64), idx)
     end select
   end subroutine codec_add_w
 
   subroutine codec_add_h_c(this, h, idx)
     type(BoxCodec), intent(inout) :: this
-    integer(K_COORDINATE_KIND), intent(in) :: h
+    integer(int64), intent(in) :: h
     integer(int64), intent(out) :: idx
-    integer(K_COORDINATE_KIND), allocatable :: temp(:)
+    integer(int64), allocatable :: temp(:)
     integer(int32) :: slot, mask
 
     if (this%num_h >= size(this%unique_h, kind=int64)) then
@@ -512,34 +523,23 @@ contains
     idx = -1_int64
     select type (this)
     type is (BoxCodec)
-       call codec_add_h_c(this, h, idx)
+       call codec_add_h_c(this, int(h, int64), idx)
     end select
   end subroutine codec_add_h
 
-  pure function zigzag_encode(val) result(res)
-    integer(K_COORDINATE_KIND), intent(in) :: val
-    integer(int64) :: res, temp
-
-    temp = int(val, int64)
-    ! If temp is negative, it maps to (temp * -2) - 1
-    ! If temp is positive, it maps to (temp * 2)
-    if (temp < 0_int64) then
-       res = (abs(temp) * 2_int64) - 1_int64
-    else
-       res = temp * 2_int64
-    end if
-    ! shiftl: Logical left shift
-    ! shifta: Arithmetic right shift (copies the sign bit across all 64 bits)
-    !res = ieor(shiftl(temp, 1), shifta(temp, 63))
-  end function zigzag_encode
-
-  pure function zigzag_decode(val) result(res)
+  pure function zigzag_encode64(val) result(res)
     integer(int64), intent(in) :: val
-    integer(K_COORDINATE_KIND) :: res
+    integer(int64) :: res
+    ! If val is negative, maps to (-val * 2) - 1; non-negative maps to val * 2
+    res = ieor(shiftl(val, 1), merge(-1_int64, 0_int64, val < 0_int64))
+  end function zigzag_encode64
 
+  pure function zigzag_decode64(val) result(res)
+    integer(int64), intent(in) :: val
+    integer(int64) :: res
     ! shiftr: Logical right shift (fills upper bits with 0)
-    res = int(ieor(shiftr(val, 1), -iand(val, 1_int64)), K_COORDINATE_KIND)
-  end function zigzag_decode
+    res = ieor(shiftr(val, 1), -iand(val, 1_int64))
+  end function zigzag_decode64
 
   subroutine write_varint(stream, pos, val)
     integer(int8), intent(inout) :: stream(:)
@@ -635,26 +635,35 @@ contains
 
     integer(int64) :: i, pos, dummy_idx, val64, slen
     integer(int8) :: infobyte
-    integer(K_COORDINATE_KIND) :: dx, dy, w, h
+    integer(int64) :: dx, dy, w, h, cur_x, cur_y, nx2, ny2
     integer(int16) :: wire_idx
     integer :: err
     logical :: box_is_square
-    integer(int64), parameter :: K_MAX_ZZ = 2_int64 * int(huge(0_K_COORDINATE_KIND), int64) + 1_int64
-    !> w/h are written as int64 varints of the coordinate difference (negative for an
-    !> inverted box, which round-trips unchanged); anything outside the coordinate kind is corrupt.
-    integer(int64), parameter :: K_MAX_WH = int(huge(0_K_COORDINATE_KIND), int64)
+    integer(int64), parameter :: K_MAX_COORD = int(huge(0_K_COORDINATE_KIND), int64)
+    integer(int64), parameter :: K_MIN_COORD = -K_MAX_COORD - 1_int64
+    integer(int64), parameter :: K_MAX_SPAN  = K_MAX_COORD - K_MIN_COORD
+    integer(int64), parameter :: K_MAX_ZZ    = 2_int64 * K_MAX_SPAN
 
+    if (.not. allocated(local_codec%unique_w) .or. .not. allocated(local_codec%unique_h)) then
+       call codec_init_concrete(local_codec)
+    end if
     ! FORCE RESET STATE FOR THIS CHUNK (No reallocation)
     local_codec%num_w = 0
     local_codec%num_h = 0
     local_codec%current_w_index = 0
     local_codec%current_h_index = 0
+    local_codec%current_w = 0
+    local_codec%current_h = 0
+    local_codec%has_current_w = .false.
+    local_codec%has_current_h = .false.
     local_codec%current_x = 0
     local_codec%current_y = 0
     local_codec%w_hash_valid = .false.
     local_codec%h_hash_valid = .false.
     pos = 1_int64
     err = 0
+    cur_x = 0_int64
+    cur_y = 0_int64
     slen = min(stream_len, size(in_stream, kind=int64))
     if (num_boxes > size(boxes, kind=int64) .or. num_boxes < 0) err = 1
 
@@ -667,15 +676,19 @@ contains
        call read_int8(in_stream, pos, infobyte)
        box_is_square = btest(infobyte, 4)
 
-       ! 1. Reconstruct Anchors (ZigZag Decode)
+       ! 1. Reconstruct Anchors (ZigZag Decode in int64, bounds-checked to int32)
        if (btest(infobyte, 5)) then
           call read_varint_checked(in_stream, slen, pos, val64, err)
           if (err /= 0) exit
           if (val64 < 0 .or. val64 > K_MAX_ZZ) then
              err = 3; exit
           end if
-          dx = zigzag_decode(val64)
-          local_codec%current_x = local_codec%current_x + dx
+          dx = zigzag_decode64(val64)
+          cur_x = cur_x + dx
+          if (cur_x < K_MIN_COORD .or. cur_x > K_MAX_COORD) then
+             err = 3; exit
+          end if
+          local_codec%current_x = int(cur_x, K_COORDINATE_KIND)
        end if
 
        if (btest(infobyte, 6)) then
@@ -684,8 +697,12 @@ contains
           if (val64 < 0 .or. val64 > K_MAX_ZZ) then
              err = 3; exit
           end if
-          dy = zigzag_decode(val64)
-          local_codec%current_y = local_codec%current_y + dy
+          dy = zigzag_decode64(val64)
+          cur_y = cur_y + dy
+          if (cur_y < K_MIN_COORD .or. cur_y > K_MAX_COORD) then
+             err = 3; exit
+          end if
+          local_codec%current_y = int(cur_y, K_COORDINATE_KIND)
        end if
 
        ! 2. Reconstruct Width
@@ -693,12 +710,18 @@ contains
           if (btest(infobyte, 1)) then
              call read_varint_checked(in_stream, slen, pos, val64, err)
              if (err /= 0) exit
-             if (val64 < -K_MAX_WH - 1_int64 .or. val64 > K_MAX_WH) then
+             if (val64 < -K_MAX_SPAN .or. val64 > K_MAX_SPAN) then
                 err = 3; exit
              end if
-             w = int(val64, K_COORDINATE_KIND)
-             call codec_add_w_c(local_codec, w, dummy_idx)
-             local_codec%current_w_index = dummy_idx
+             w = val64
+             if (local_codec%num_w < K_MAX_REF_INDEX) then
+                call codec_add_w_c(local_codec, w, dummy_idx)
+                local_codec%current_w_index = dummy_idx
+             else
+                local_codec%current_w_index = -1_int64
+             end if
+             local_codec%current_w = w
+             local_codec%has_current_w = .true.
           else
              if (pos + 1 > slen) then
                 err = 1; exit
@@ -709,12 +732,14 @@ contains
              end if
              w = local_codec%unique_w(wire_idx)
              local_codec%current_w_index = int(wire_idx, kind=int64)
+             local_codec%current_w = w
+             local_codec%has_current_w = .true.
           end if
        else
-          if (local_codec%current_w_index < 1 .or. local_codec%current_w_index > local_codec%num_w) then
+          if (.not. local_codec%has_current_w) then
              err = 2; exit
           end if
-          w = local_codec%unique_w(local_codec%current_w_index)
+          w = local_codec%current_w
        end if
 
        ! 3. Reconstruct Height
@@ -725,12 +750,18 @@ contains
              if (btest(infobyte, 3)) then
                 call read_varint_checked(in_stream, slen, pos, val64, err)
                 if (err /= 0) exit
-                if (val64 < -K_MAX_WH - 1_int64 .or. val64 > K_MAX_WH) then
+                if (val64 < -K_MAX_SPAN .or. val64 > K_MAX_SPAN) then
                    err = 3; exit
                 end if
-                h = int(val64, K_COORDINATE_KIND)
-                call codec_add_h_c(local_codec, h, dummy_idx)
-                local_codec%current_h_index = dummy_idx
+                h = val64
+                if (local_codec%num_h < K_MAX_REF_INDEX) then
+                   call codec_add_h_c(local_codec, h, dummy_idx)
+                   local_codec%current_h_index = dummy_idx
+                else
+                   local_codec%current_h_index = -1_int64
+                end if
+                local_codec%current_h = h
+                local_codec%has_current_h = .true.
              else
                 if (pos + 1 > slen) then
                    err = 1; exit
@@ -741,20 +772,28 @@ contains
                 end if
                 h = local_codec%unique_h(wire_idx)
                 local_codec%current_h_index = int(wire_idx, kind=int64)
+                local_codec%current_h = h
+                local_codec%has_current_h = .true.
              end if
           else
-             if (local_codec%current_h_index < 1 .or. local_codec%current_h_index > local_codec%num_h) then
+             if (.not. local_codec%has_current_h) then
                 err = 2; exit
              end if
-             h = local_codec%unique_h(local_codec%current_h_index)
+             h = local_codec%current_h
           end if
        end if
 
-       ! 4. Finalize Box
-       boxes(i)%x1 = local_codec%current_x
-       boxes(i)%y1 = local_codec%current_y
-       boxes(i)%x2 = local_codec%current_x + w
-       boxes(i)%y2 = local_codec%current_y + h
+       ! 4. Finalize Box (checked against 32-bit coordinate bounds)
+       nx2 = cur_x + w
+       ny2 = cur_y + h
+       if (nx2 < K_MIN_COORD .or. nx2 > K_MAX_COORD .or. &
+           ny2 < K_MIN_COORD .or. ny2 > K_MAX_COORD) then
+          err = 3; exit
+       end if
+       boxes(i)%x1 = int(cur_x, K_COORDINATE_KIND)
+       boxes(i)%y1 = int(cur_y, K_COORDINATE_KIND)
+       boxes(i)%x2 = int(nx2, K_COORDINATE_KIND)
+       boxes(i)%y2 = int(ny2, K_COORDINATE_KIND)
     end do
     if (present(ierr)) then
        ierr = err
@@ -822,7 +861,7 @@ contains
 
     integer(int64) :: i, stream_cap
     integer(int8) :: infobyte
-    integer(K_COORDINATE_KIND) :: w, h, dx, dy
+    integer(int64) :: w, h, dx, dy
     integer(int64) :: w_idx, h_idx
     integer(int16) :: wire_idx
     logical :: box_is_square
@@ -831,73 +870,86 @@ contains
     stream_cap = size(out_stream, kind=int64)
     bytes_written = 1_int64
 
-    ! This init handles the first-time allocation check securely
-    if (codec_state%num_w == 0) call codec_init_concrete(codec_state)
+    ! Initialize only if buffers are not allocated (avoids double-zeroing per chunk)
+    if (.not. allocated(codec_state%unique_w) .or. .not. allocated(codec_state%w_hash)) then
+       call codec_init_concrete(codec_state)
+    end if
 
     do i = 1, size(boxes, kind=int64)
-       w = boxes(i)%x2 - boxes(i)%x1
-       h = boxes(i)%y2 - boxes(i)%y1
+       w = int(boxes(i)%x2, int64) - int(boxes(i)%x1, int64)
+       h = int(boxes(i)%y2, int64) - int(boxes(i)%y1, int64)
        infobyte = 0_int8
 
        ! 1. Evaluate Shape (Square Optimization)
        box_is_square = (w == h)
-       if (box_is_square) infobyte = ibset(infobyte, 4) 
+       if (box_is_square) infobyte = ibset(infobyte, 4)
 
-       ! 2. Evaluate Anchors (Delta / ZigZag Optimization)
-       dx = boxes(i)%x1 - codec_state%current_x
-       if (dx /= 0) then
-          infobyte = ibset(infobyte, 5) 
+       ! 2. Evaluate Anchors (Delta / ZigZag Optimization in int64)
+       dx = int(boxes(i)%x1, int64) - int(codec_state%current_x, int64)
+       if (dx /= 0_int64) then
+          infobyte = ibset(infobyte, 5)
           codec_state%current_x = boxes(i)%x1
        end if
 
-       dy = boxes(i)%y1 - codec_state%current_y
-       if (dy /= 0) then
-          infobyte = ibset(infobyte, 6) 
+       dy = int(boxes(i)%y1, int64) - int(codec_state%current_y, int64)
+       if (dy /= 0_int64) then
+          infobyte = ibset(infobyte, 6)
           codec_state%current_y = boxes(i)%y1
        end if
 
-       ! 3. Evaluate Width
-       w_idx = codec_get_w_index_c(codec_state, w)
-       if (w_idx /= codec_state%current_w_index .or. codec_state%num_w == 0) then
+       ! 3. Evaluate Width (bounded dictionary: at most K_MAX_REF_INDEX entries)
+       if (.not. codec_state%has_current_w .or. w /= codec_state%current_w) then
+          w_idx = codec_get_w_index_c(codec_state, w)
           infobyte = ibset(infobyte, 0)
-          if (w_idx <= 0 .or. w_idx > K_MAX_REF_INDEX) then      !> not addressable by an int16 reference
+          if (w_idx <= 0 .or. w_idx > K_MAX_REF_INDEX) then
              infobyte = ibset(infobyte, 1)
-             call codec_add_w_c(codec_state, w, w_idx)
+             if (codec_state%num_w < K_MAX_REF_INDEX) then
+                call codec_add_w_c(codec_state, w, w_idx)
+             else
+                w_idx = -1_int64
+             end if
           end if
           codec_state%current_w_index = w_idx
+          codec_state%current_w = w
+          codec_state%has_current_w = .true.
        end if
 
        ! 4. Evaluate Height (Skipped entirely if Square)
        if (.not. box_is_square) then
-          h_idx = codec_get_h_index_c(codec_state, h)
-          if (h_idx /= codec_state%current_h_index .or. codec_state%num_h == 0) then
+          if (.not. codec_state%has_current_h .or. h /= codec_state%current_h) then
+             h_idx = codec_get_h_index_c(codec_state, h)
              infobyte = ibset(infobyte, 2)
              if (h_idx <= 0 .or. h_idx > K_MAX_REF_INDEX) then
                 infobyte = ibset(infobyte, 3)
-                call codec_add_h_c(codec_state, h, h_idx)
+                if (codec_state%num_h < K_MAX_REF_INDEX) then
+                   call codec_add_h_c(codec_state, h, h_idx)
+                else
+                   h_idx = -1_int64
+                end if
              end if
              codec_state%current_h_index = h_idx
+             codec_state%current_h = h
+             codec_state%has_current_h = .true.
           end if
        end if
 
-       ! Ensure enough capacity for worst-case box (Infobyte + VarInts + Int16s)
-       call ensure_capacity(out_stream, bytes_written, 40_int64, stream_cap)
+       ! Ensure enough capacity for worst-case box (Infobyte + 4 VarInts of <=10 B each = 41 B)
+       call ensure_capacity(out_stream, bytes_written, 48_int64, stream_cap)
 
        ! Write INFOBYTE
        call append_int8(out_stream, bytes_written, infobyte)
 
        ! Write Anchor Deltas (ZigZag VarInt)
-       if (btest(infobyte, 5)) call write_varint(out_stream, bytes_written, zigzag_encode(dx))
-       if (btest(infobyte, 6)) call write_varint(out_stream, bytes_written, zigzag_encode(dy))
+       if (btest(infobyte, 5)) call write_varint(out_stream, bytes_written, zigzag_encode64(dx))
+       if (btest(infobyte, 6)) call write_varint(out_stream, bytes_written, zigzag_encode64(dy))
 
        ! Write W Payload
        if (btest(infobyte, 0)) then
           if (btest(infobyte, 1)) then
-             ! Dimensions are usually positive, standard VarInt is fine
-             call write_varint(out_stream, bytes_written, int(w, int64)) 
+             call write_varint(out_stream, bytes_written, w)
           else
              wire_idx = int(w_idx, kind=int16)
-             call append_int16(out_stream, bytes_written, wire_idx) 
+             call append_int16(out_stream, bytes_written, wire_idx)
           end if
        end if
 
@@ -905,7 +957,7 @@ contains
        if (.not. box_is_square) then
           if (btest(infobyte, 2)) then
              if (btest(infobyte, 3)) then
-                call write_varint(out_stream, bytes_written, int(h, int64))
+                call write_varint(out_stream, bytes_written, h)
              else
                 wire_idx = int(h_idx, kind=int16)
                 call append_int16(out_stream, bytes_written, wire_idx)
@@ -942,13 +994,17 @@ contains
     comp_failed = .false.
     stream%total_boxes = size(boxes, kind=int64)
     stream%num_chunks = (stream%total_boxes + BOXES_PER_CHUNK - 1_int64) / BOXES_PER_CHUNK
+    if (allocated(stream%chunks)) deallocate(stream%chunks)
     allocate(stream%chunks(stream%num_chunks))
 
-    ! Calculate maximum possible buffer sizes for a single chunk
+    ! Calculate maximum possible buffer sizes for a single chunk across all backends
     ! 4 integers per box * max 10 bytes per LEB128 VarInt
     max_raw_bytes = BOXES_PER_CHUNK * 40_int64
     c_max_raw = int(max_raw_bytes, c_size_t)
-    max_comp_bytes = int(c_max_compressed_length(c_max_raw), int64)
+    max_comp_bytes = max( &
+         int(c_max_compressed_length(c_max_raw), int64), &
+         int(zlib_compress_bound(int(max_raw_bytes, c_long)), int64), &
+         int(zstd_compress_bound(c_max_raw), int64))
     stream%compression_method = method_to_use
     !write(*,*) 'COMPRESSION METHOD TO USE: ', method_to_use
     !$omp parallel default(none) &
@@ -964,18 +1020,10 @@ contains
     do i = 1_int64, stream%num_chunks
        current_start = (i - 1_int64) * BOXES_PER_CHUNK + 1_int64
        current_end = min(current_start + BOXES_PER_CHUNK - 1_int64, stream%total_boxes)
-       call codec_init_concrete(local_codec) !> for large N we might want 1024
+       call codec_init_concrete(local_codec)
        stream%chunks(i)%num_boxes = current_end - current_start + 1_int64
 
-       ! Reset codec spatial cursor and dictionary sizes without reallocating
-       local_codec%num_w = 0
-       local_codec%num_h = 0
-       local_codec%current_x = 0
-       local_codec%current_y = 0
-
        ! 2. Compress geometry directly into the pre-allocated raw buffer
-       ! (You will need to update CompressBoxesUsingCodec to accept the buffer and max size)
-       !subroutine CompressBoxesUsingCodec(boxes, codec_state, out_stream, bytes_written)
        call CompressBoxesUsingCodec(boxes(current_start:current_end), local_codec, &
             thread_raw_buf, actual_raw_len)
 
@@ -1090,7 +1138,7 @@ contains
 
     ! Thread-local variables (zero-copy directly into boxes slice; no temp_boxes needed)
     integer(int8), allocatable :: uncompressed_bytes(:)
-    integer :: st, err, cerr
+    integer :: st, err, err_seen, cerr
     integer :: compression_method
     type(BoxCodec) :: local_codec
     character(len=160) :: why
@@ -1118,14 +1166,16 @@ contains
 
     !$omp parallel default(none) &
     !$omp shared(stream, boxes, max_raw_size, compression_method, err, bad_chunk) &
-    !$omp private(i, current_start, current_end, uncompressed_bytes, st, cerr, local_codec)
+    !$omp private(i, current_start, current_end, uncompressed_bytes, st, cerr, err_seen, local_codec)
 
     allocate(uncompressed_bytes(max_raw_size))
     call codec_init_concrete(local_codec)
 
     !$omp do
     do i = 1_int64, stream%num_chunks
-       if (err /= 0) cycle
+       !$omp atomic read
+       err_seen = err
+       if (err_seen /= 0) cycle
        current_start = ((i - 1_int64) * BOXES_PER_CHUNK) + 1_int64
        current_end = current_start + stream%chunks(i)%num_boxes - 1_int64
 
@@ -1162,7 +1212,9 @@ contains
        if (st /= 0) then
           !$omp critical (bc_decomp_err)
           if (err == 0) then
-             err = 2; bad_chunk = i
+             bad_chunk = i
+             !$omp atomic write
+             err = 2
           end if
           !$omp end critical (bc_decomp_err)
           cycle
@@ -1179,7 +1231,9 @@ contains
        if (cerr /= 0) then
           !$omp critical (bc_decomp_err)
           if (err == 0) then
-             err = 3; bad_chunk = i
+             bad_chunk = i
+             !$omp atomic write
+             err = 3
           end if
           !$omp end critical (bc_decomp_err)
        end if

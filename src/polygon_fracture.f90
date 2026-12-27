@@ -121,7 +121,7 @@ contains
     list%FreeHead%ptr => node
   end subroutine SL_RELEASE
 
-  ! Pure, hash-based deterministic level generator
+  ! Pure, hash-based deterministic level generator (F2008 trailz intrinsic)
   pure function get_skip_level(y_val) result(lvl)
     integer(kind=K_COORDINATE_KIND), intent(in) :: y_val
     integer :: lvl
@@ -133,11 +133,7 @@ contains
     hash = ieor(hash, ishft(hash, -15))
     hash = hash * 401662913_int32
 
-    lvl = 1
-    do while (iand(hash, 1_int32) == 0_int32 .and. lvl < MAX_SKIP_LEVEL)
-       lvl = lvl + 1
-       hash = ishft(hash, -1)
-    end do
+    lvl = min(MAX_SKIP_LEVEL, trailz(hash) + 1)
   end function get_skip_level
 
   ! ============================================================================
@@ -264,8 +260,8 @@ contains
     last_y = current%y_val
 
     do while (associated(current))
-       if (running_lap > 0) then
-          covered = covered + int(current%y_val - last_y, int64)
+       if (running_lap > 0_int64) then
+          covered = covered + (int(current%y_val, int64) - int(last_y, int64))
        end if
 
        running_lap = running_lap + current%lap_change
@@ -293,7 +289,7 @@ contains
 
     i = left
     j = right
-    pivot = arr((left + right) / 2)
+    pivot = arr(left + (right - left) / 2_int64)
 
     do while (i <= j)
        do while (is_less_than(arr(i), pivot))
@@ -339,8 +335,8 @@ contains
   pure recursive subroutine sort_trackers(arr)
     type(XYTracker), intent(inout) :: arr(:)
     integer(kind=int64) :: n
-    if (size(arr) <= 1_int64) return
-    n = size(arr)
+    n = size(arr, kind=int64)
+    if (n <= 1_int64) return
     call quicksort_trackers(arr, 1_int64, n)
   end subroutine sort_trackers
 
@@ -389,7 +385,7 @@ contains
     integer(kind=int64)                :: max_sweep_capacity
     type(ActiveRegion), target, allocatable :: region_bank_A(:), region_bank_B(:), temp_regions(:)
     type(ActiveRegion), pointer        :: prev_regions(:), curr_regions(:), swap_ptr(:)
-    integer                            :: n_prev, n_curr, p, c
+    integer(kind=int64)                :: n_prev, n_curr, p, c
     type(Box),          allocatable    :: temp_boxes(:), resized_boxes(:)
     integer(kind=int64)                :: output_count, max_boxes
     logical                            :: process_x_slice
@@ -397,33 +393,35 @@ contains
     !-----------------------------------------------------------------
     !  Initialisation
     !-----------------------------------------------------------------
-    n = size(trackers)
-    if (n == 0) then
+    n = size(trackers, kind=int64)
+    if (n == 0_int64) then
        allocate(fractured_boxes(0))
        return
     end if
 
     call sort_trackers(trackers)
-    !call PerformCancellation(trackers)
     call CancelTrackers( trackers, n )
-    !n = size(trackers)
-    call init_skiplist(active_edges, min(int(n, int64), 5000000_int64))
+    if (n == 0_int64) then
+       allocate(fractured_boxes(0))
+       return
+    end if
+    call init_skiplist(active_edges, max(16_int64, min(n, 5000000_int64)))
 
-    max_boxes = max(100000_int64, int(n, int64) * 2_int64)
+    max_boxes = max(64_int64, n * 2_int64)
     allocate(temp_boxes(max_boxes))
     output_count = 0_int64
 
-    max_sweep_capacity = min(int(n, int64)/2_int64, 2000000_int64)
+    max_sweep_capacity = max(16_int64, min(n / 2_int64, 2000000_int64))
     allocate(region_bank_A(max_sweep_capacity), region_bank_B(max_sweep_capacity))
 
     prev_regions => region_bank_A
     curr_regions => region_bank_B
-    n_prev = 0
+    n_prev = 0_int64
 
     !-----------------------------------------------------------------
-    !  Main scan‑line loop
+    !  Main scan-line loop
     !-----------------------------------------------------------------
-    do i = 1, n
+    do i = 1_int64, n
        winding_sign = sign(1_int8, trackers(i)%polygonNumber)
        call update_active_edges(active_edges, trackers(i)%Y, winding_sign)
 
@@ -436,12 +434,12 @@ contains
 
        if (process_x_slice) then
           current_x = trackers(i)%X
-          n_curr    = 0
+          n_curr    = 0_int64
           current_node => active_edges%header%Forward(1)%ptr
-          current_lap  = 0
+          current_lap  = 0_int64
 
           !-------------------------------------------------------------
-          !  Walk the active‑edge list and build the raw Y‑intervals
+          !  Walk the active-edge list and build the raw Y-intervals
           !-------------------------------------------------------------
           do while (associated(current_node))
              if (current_lap <= 0_int64 .and. &
@@ -450,20 +448,32 @@ contains
              else if (current_lap > 0_int64 .and. &
                   current_lap + current_node%lap_change <= 0_int64) then
                 y_end = current_node%y_val
-                n_curr = n_curr + 1
+                n_curr = n_curr + 1_int64
 
-                !--- grow region banks if needed ---------------------------------
-                if (n_curr > size(region_bank_B)) then
-                   max_sweep_capacity = size(region_bank_B) * 2_int64
-                   allocate(temp_regions(max_sweep_capacity))
-                   temp_regions(1:n_curr-1) = curr_regions(1:n_curr-1)
-                   call move_alloc(from=temp_regions, to=region_bank_B)
-                   curr_regions => region_bank_B
+                !--- grow region banks safely respecting pointer swap state -------
+                if (n_curr > max_sweep_capacity) then
+                   max_sweep_capacity = max_sweep_capacity * 2_int64
+                   if (associated(curr_regions, region_bank_A)) then
+                      allocate(temp_regions(max_sweep_capacity))
+                      temp_regions(1:n_curr-1) = curr_regions(1:n_curr-1)
+                      call move_alloc(from=temp_regions, to=region_bank_A)
+                      curr_regions => region_bank_A
 
-                   allocate(temp_regions(max_sweep_capacity))
-                   if (n_prev > 0) temp_regions(1:n_prev) = prev_regions(1:n_prev)
-                   call move_alloc(from=temp_regions, to=region_bank_A)
-                   prev_regions => region_bank_A
+                      allocate(temp_regions(max_sweep_capacity))
+                      if (n_prev > 0_int64) temp_regions(1:n_prev) = prev_regions(1:n_prev)
+                      call move_alloc(from=temp_regions, to=region_bank_B)
+                      prev_regions => region_bank_B
+                   else
+                      allocate(temp_regions(max_sweep_capacity))
+                      temp_regions(1:n_curr-1) = curr_regions(1:n_curr-1)
+                      call move_alloc(from=temp_regions, to=region_bank_B)
+                      curr_regions => region_bank_B
+
+                      allocate(temp_regions(max_sweep_capacity))
+                      if (n_prev > 0_int64) temp_regions(1:n_prev) = prev_regions(1:n_prev)
+                      call move_alloc(from=temp_regions, to=region_bank_A)
+                      prev_regions => region_bank_A
+                   end if
                 end if
                 !-----------------------------------------------------------------
                 curr_regions(n_curr)%y1       = y_start
@@ -476,46 +486,46 @@ contains
           end do
 
           !=================================================================
-          !  1) Sort the newly created Y‑intervals
+          !  1) Sort the newly created Y-intervals
           !  2) Merge any that overlap or touch
           !=================================================================
-          if (n_curr > 1) call sort_and_merge_regions(curr_regions, n_curr)
+          if (n_curr > 1_int64) call sort_and_merge_regions(curr_regions, n_curr)
 
           !-------------------------------------------------------------
           !  Compare with the previous sweep line and emit finished boxes
           !-------------------------------------------------------------
-          p = 1
-          c = 1
+          p = 1_int64
+          c = 1_int64
           do while (p <= n_prev .and. c <= n_curr)
              if (prev_regions(p)%y1 == curr_regions(c)%y1 .and. &
                   prev_regions(p)%y2 == curr_regions(c)%y2) then
-                ! same vertical span – continue the region
+                ! same vertical span - continue the region
                 curr_regions(c)%x_start = prev_regions(p)%x_start
-                p = p + 1
-                c = c + 1
+                p = p + 1_int64
+                c = c + 1_int64
              else if (prev_regions(p)%y1 < curr_regions(c)%y1) then
                 if (current_x > prev_regions(p)%x_start) &
                      call emit_region(prev_regions(p), current_x)
-                p = p + 1
+                p = p + 1_int64
              else if (prev_regions(p)%y1 > curr_regions(c)%y1) then
-                c = c + 1
+                c = c + 1_int64
              else
                 if (current_x > prev_regions(p)%x_start) &
                      call emit_region(prev_regions(p), current_x)
-                p = p + 1
+                p = p + 1_int64
              end if
           end do
 
           do while (p <= n_prev)
              if (current_x > prev_regions(p)%x_start) &
                   call emit_region(prev_regions(p), current_x)
-             p = p + 1
+             p = p + 1_int64
           end do
 
           !-------------------------------------------------------------
-          !  Prepare for the next X‑slice
+          !  Prepare for the next X-slice
           !-------------------------------------------------------------
-          if (n_curr > 0) then
+          if (n_curr > 0_int64) then
              swap_ptr    => prev_regions
              prev_regions=> curr_regions
              curr_regions=> swap_ptr
@@ -529,7 +539,6 @@ contains
     !-----------------------------------------------------------------
     !  Final output handling
     !-----------------------------------------------------------------
-    !write(*,*) 'In PF (Fractured Count): ', output_count
     allocate(fractured_boxes(output_count))
     if (output_count > 0_int64) fractured_boxes = temp_boxes(1:output_count)
 
@@ -559,27 +568,20 @@ contains
     !=====================================================================
     !  Sort an array of ActiveRegion by y1 (ascending) and then merge
     !  any overlapping or touching intervals.
-    !
-    !  Arguments
-    !    regs   – on‑entry: unsorted intervals, on‑exit: merged intervals
-    !    nregs  – on‑entry: number of intervals, on‑exit: number after merge
     !=====================================================================
     subroutine sort_and_merge_regions(regs, nregs)
       type(ActiveRegion), intent(inout) :: regs(:)
-      integer,            intent(inout) :: nregs
-      integer                           :: i, j, n_merged
-      type(ActiveRegion)   :: tmp
+      integer(kind=int64), intent(inout) :: nregs
+      integer(kind=int64)                :: i, j, n_merged
+      type(ActiveRegion)                 :: tmp
 
-      !-------------------------------------------------------------
-      !  Simple insertion sort – sufficient because nregs is usually
-      !  small (order of a few hundred at most)
-      !-------------------------------------------------------------
-      do i = 2, nregs
+      do i = 2_int64, nregs
          tmp = regs(i)
-         j = i - 1
-         do while (j >= 1 .and. (regs(j)%y1 > tmp%y1) )
+         j = i - 1_int64
+         do while (j >= 1_int64)
+            if (regs(j)%y1 <= tmp%y1) exit
             regs(j+1) = regs(j)
-            j = j - 1
+            j = j - 1_int64
          end do
          regs(j+1) = tmp
       end do
@@ -587,18 +589,16 @@ contains
       !-------------------------------------------------------------
       !  Merge overlapping / adjacent intervals.
       !-------------------------------------------------------------
-      n_merged = 0
-      do i = 1, nregs
-         if (n_merged == 0) then
-            n_merged = n_merged + 1
+      n_merged = 0_int64
+      do i = 1_int64, nregs
+         if (n_merged == 0_int64) then
+            n_merged = n_merged + 1_int64
             regs(n_merged) = regs(i)
          else
             if (regs(i)%y1 <= regs(n_merged)%y2) then
-               ! Overlap – extend the current interval
                regs(n_merged)%y2 = max(regs(n_merged)%y2, regs(i)%y2)
-               ! Preserve the earliest x_start (already stored)
             else
-               n_merged = n_merged + 1
+               n_merged = n_merged + 1_int64
                regs(n_merged) = regs(i)
             end if
          end if
@@ -609,196 +609,36 @@ contains
 
   end subroutine scanline_fracture
 
-  subroutine good_scanline_fracture(trackers, fractured_boxes)
-    type(XYTracker), allocatable, intent(inout) :: trackers(:)
-    type(Box), allocatable, intent(out) :: fractured_boxes(:)
-
-    type(SkipList) :: active_edges
-    type(SkipListNode), pointer :: current_node
-
-    integer :: i, n
-    integer(kind=K_COORDINATE_KIND) :: current_x, y_start, y_end
-    integer(kind=int8)                 :: winding_sign
-    integer(kind=int64) :: current_lap, max_sweep_capacity
-
-    type(ActiveRegion), target, allocatable :: region_bank_A(:), region_bank_B(:), temp_regions(:)
-    type(ActiveRegion), pointer :: prev_regions(:), curr_regions(:), swap_ptr(:)
-    integer :: n_prev, n_curr, p, c
-
-    type(Box), allocatable :: temp_boxes(:), resized_boxes(:)
-    integer(kind=int64) :: output_count, max_boxes
-    logical :: process_x_slice
-    n = size(trackers)
-    if (n == 0) then
-       allocate(fractured_boxes(0))
-       return
-    end if
-
-    call sort_trackers(trackers)
-    call PerformCancellation( trackers )
-    call init_skiplist(active_edges, min(int(n, int64), 5000000_int64))
-
-    max_boxes = max(100000_int64, int(n, int64) * 2_int64)
-    allocate(temp_boxes(max_boxes))
-    output_count = 0
-
-    max_sweep_capacity = min(int(n, int64)/2_int64, 2000000_int64)
-    allocate(region_bank_A(max_sweep_capacity), region_bank_B(max_sweep_capacity))
-    prev_regions => region_bank_A
-    curr_regions => region_bank_B
-    n_prev = 0
-
-    do i = 1, n
-       winding_sign = sign(1_int8, trackers(i)%polygonNumber)
-       call update_active_edges(active_edges, trackers(i)%Y, winding_sign)
-
-       process_x_slice = .false.
-       if (i == n) then
-          process_x_slice = .true.
-       else if (trackers(i)%X < trackers(i+1)%X) then
-          process_x_slice = .true.
-       end if
-
-       if (process_x_slice) then
-          current_x = trackers(i)%X
-          n_curr = 0
-          current_node => active_edges%header%Forward(1)%ptr
-          current_lap = 0
-
-          do while (associated(current_node))
-             if (current_lap <= 0 .and. current_lap + current_node%lap_change > 0) then
-                y_start = current_node%y_val
-             else if (current_lap > 0 .and. current_lap + current_node%lap_change <= 0) then
-                y_end = current_node%y_val
-
-                n_curr = n_curr + 1
-                if (n_curr > size(region_bank_B)) then
-                   max_sweep_capacity = size(region_bank_B) * 2_int64
-
-                   allocate(temp_regions(max_sweep_capacity))
-                   temp_regions(1:n_curr-1) = curr_regions(1:n_curr-1)
-                   call move_alloc(from=temp_regions, to=region_bank_B)
-                   curr_regions => region_bank_B
-
-                   allocate(temp_regions(max_sweep_capacity))
-                   if (n_prev > 0) temp_regions(1:n_prev) = prev_regions(1:n_prev)
-                   call move_alloc(from=temp_regions, to=region_bank_A)
-                   prev_regions => region_bank_A
-                end if
-
-                curr_regions(n_curr)%y1 = y_start
-                curr_regions(n_curr)%y2 = y_end
-                curr_regions(n_curr)%x_start = current_x
-             end if
-
-             current_lap = current_lap + current_node%lap_change
-             current_node => current_node%Forward(1)%ptr
-          end do
-
-          p = 1
-          c = 1
-          do while (p <= n_prev .and. c <= n_curr)
-             if (prev_regions(p)%y1 == curr_regions(c)%y1 .and. prev_regions(p)%y2 == curr_regions(c)%y2) then
-                curr_regions(c)%x_start = prev_regions(p)%x_start
-                p = p + 1
-                c = c + 1
-             else if (prev_regions(p)%y1 < curr_regions(c)%y1) then
-                if (current_x > prev_regions(p)%x_start) then
-                   call emit_region(prev_regions(p), current_x)
-                end if
-                p = p + 1
-             else if (prev_regions(p)%y1 > curr_regions(c)%y1) then
-                c = c + 1
-             else
-                if (current_x > prev_regions(p)%x_start) then
-                   call emit_region(prev_regions(p), current_x)
-                end if
-                p = p + 1
-             end if
-          end do
-
-          do while (p <= n_prev)
-             if (current_x > prev_regions(p)%x_start) then
-                call emit_region(prev_regions(p), current_x)
-             end if
-             p = p + 1
-          end do
-
-          if (n_curr > 0) then
-             swap_ptr => prev_regions
-             prev_regions => curr_regions
-             curr_regions => swap_ptr
-          end if
-          n_prev = n_curr
-       end if
-    end do
-
-    call destroy_skiplist(active_edges)
-    write(*,*) 'In PF (Fractured Count): ', output_count
-
-    allocate(fractured_boxes(output_count))
-    if (output_count > 0) then
-       fractured_boxes(1:output_count) = temp_boxes(1:output_count)
-    end if
-
-  contains
-
-    subroutine emit_region(region, x_end)
-      type(ActiveRegion), intent(in) :: region
-      integer(kind=K_COORDINATE_KIND), intent(in) :: x_end
-      if( x_end == region%x_start ) return
-      output_count = output_count + 1
-
-      if (output_count > max_boxes) then
-         max_boxes = max_boxes * 2_int64
-         allocate(resized_boxes(max_boxes))
-         resized_boxes(1:output_count-1) = temp_boxes(1:output_count-1)
-         call move_alloc(from=resized_boxes, to=temp_boxes)
-      end if
-
-      temp_boxes(output_count)%x1 = region%x_start
-      temp_boxes(output_count)%x2 = x_end
-      temp_boxes(output_count)%y1 = region%y1
-      temp_boxes(output_count)%y2 = region%y2
-      if( .not. temp_boxes(output_count)%is_valid() ) error stop "PUTTING INVALID BOX IN REGION"
-    end subroutine emit_region
-  end subroutine good_scanline_fracture
-
   subroutine generate_trackers(boxes, bbox, trackers)
     type(Box), intent(in) :: boxes(:)
     type(Box), intent(in) :: bbox
     type(XYTracker), allocatable, intent(out) :: trackers(:)
 
-    integer :: i, n, idx
+    integer(kind=int64) :: i, n, idx
     integer(kind=K_COORDINATE_KIND) :: min_x, max_x, min_y, max_y
 
-    n = size(boxes)
-    if( n == 0 ) error stop "GENERATE TRACKERS for EMPTY LAYER"
+    n = size(boxes, kind=int64)
+    if( n == 0_int64 ) error stop "GENERATE TRACKERS for EMPTY LAYER"
     min_x = bbox%x1
     max_x = bbox%x2
     min_y = bbox%y1
     max_y = bbox%y2
 
-    allocate(trackers(4 * (n+1)))
-    trackers(1) = XYTracker(X = min_x, Y = min_y, polygonNumber =  1)
-    trackers(2) = XYTracker(X = min_x, Y = max_y, polygonNumber = -1)
-    trackers(3) = XYTracker(X = max_x, Y = min_y, polygonNumber = -1)
-    trackers(4) = XYTracker(X = max_x, Y = max_y, polygonNumber =  1)
-    do i = 1, n
-       idx = i * 4
-       !min_x = min(boxes(i)%x1, boxes(i)%x2)
-       !max_x = max(boxes(i)%x1, boxes(i)%x2)
-       !min_y = min(boxes(i)%y1, boxes(i)%y2)
-       !max_y = max(boxes(i)%y1, boxes(i)%y2)
+    allocate(trackers(4_int64 * (n + 1_int64)))
+    trackers(1) = XYTracker(X = min_x, Y = min_y, polygonNumber =  1_int8)
+    trackers(2) = XYTracker(X = min_x, Y = max_y, polygonNumber = -1_int8)
+    trackers(3) = XYTracker(X = max_x, Y = min_y, polygonNumber = -1_int8)
+    trackers(4) = XYTracker(X = max_x, Y = max_y, polygonNumber =  1_int8)
+    do i = 1_int64, n
+       idx = i * 4_int64
        min_x = boxes(i)%x1
        min_y = boxes(i)%y1
        max_x = boxes(i)%x2
        max_y = boxes(i)%y2
-       trackers(idx + 1) = XYTracker(X = min_x, Y = min_y, polygonNumber = -1) !> this can be used as i as well
-       trackers(idx + 2) = XYTracker(X = min_x, Y = max_y, polygonNumber =  1)
-       trackers(idx + 3) = XYTracker(X = max_x, Y = min_y, polygonNumber =  1)
-       trackers(idx + 4) = XYTracker(X = max_x, Y = max_y, polygonNumber = -1)
-       !write(*,*) 'At idx ', idx+1, ' added ', trackers(idx+1:idx+4)
+       trackers(idx + 1) = XYTracker(X = min_x, Y = min_y, polygonNumber = -1_int8)
+       trackers(idx + 2) = XYTracker(X = min_x, Y = max_y, polygonNumber =  1_int8)
+       trackers(idx + 3) = XYTracker(X = max_x, Y = min_y, polygonNumber =  1_int8)
+       trackers(idx + 4) = XYTracker(X = max_x, Y = max_y, polygonNumber = -1_int8)
     end do
   end subroutine generate_trackers
 
@@ -811,62 +651,68 @@ contains
     type(SkipListNode), pointer :: current_node
 
     type(XYTracker), allocatable :: events(:)
-    integer :: i
-    integer(kind=int64) :: n
+    integer(kind=int64) :: i, n
     integer(kind=K_COORDINATE_KIND) :: current_x, y_start, y_end, min_y, max_y, min_x, max_x
     integer(kind=int64) :: current_lap
-    integer(kind=int8)                 :: winding_sign
+    integer(kind=int8)  :: winding_sign
     type(ActiveRegion), target, allocatable :: region_bank_A(:), region_bank_B(:), temp_regions(:)
     type(ActiveRegion), pointer :: prev_regions(:), curr_regions(:), swap_ptr(:)
-    integer :: n_prev, n_curr, p, c
+    integer(kind=int64) :: n_prev, n_curr, p, c
 
     type(Box), allocatable :: temp_boxes(:), resized_boxes(:)
     integer(kind=int64) :: max_boxes, max_sweep_capacity
     logical :: process_x_slice
     n = input_box_count
-    if (n == 0) then
-       output_box_count = 0
+    if (n <= 0_int64) then
+       output_box_count = 0_int64
        return
     end if
-    if (n == 1) then
-       output_box_count = 1
+    if (n == 1_int64) then
+       min_x = min(boxes(1)%x1, boxes(1)%x2); max_x = max(boxes(1)%x1, boxes(1)%x2)
+       min_y = min(boxes(1)%y1, boxes(1)%y2); max_y = max(boxes(1)%y1, boxes(1)%y2)
+       if (min_x < max_x .and. min_y < max_y) then
+          boxes(1) = Box(min_x, min_y, max_x, max_y)
+          output_box_count = 1_int64
+       else
+          allocate(resized_boxes(0))
+          call move_alloc(from=resized_boxes, to=boxes)
+          output_box_count = 0_int64
+       end if
        return
     end if
 
-    allocate(events(4 * n))
-    do i = 1, n
+    allocate(events(4_int64 * n))
+    do i = 1_int64, n
        min_x = min(boxes(i)%x1, boxes(i)%x2)
        max_x = max(boxes(i)%x1, boxes(i)%x2)
        min_y = min(boxes(i)%y1, boxes(i)%y2)
        max_y = max(boxes(i)%y1, boxes(i)%y2)
 
-       events(4*i - 3) = XYTracker(X = min_x, Y = min_y, polygonNumber =  1_int64)
-       events(4*i - 2) = XYTracker(X = min_x, Y = max_y, polygonNumber = -1_int64)
-       events(4*i - 1) = XYTracker(X = max_x, Y = min_y, polygonNumber = -1_int64)
-       events(4*i)     = XYTracker(X = max_x, Y = max_y, polygonNumber =  1_int64)
+       events(4_int64*i - 3_int64) = XYTracker(X = min_x, Y = min_y, polygonNumber =  1_int8)
+       events(4_int64*i - 2_int64) = XYTracker(X = min_x, Y = max_y, polygonNumber = -1_int8)
+       events(4_int64*i - 1_int64) = XYTracker(X = max_x, Y = min_y, polygonNumber = -1_int8)
+       events(4_int64*i)           = XYTracker(X = max_x, Y = max_y, polygonNumber =  1_int8)
     end do
 
     call sort_trackers(events)
-    !call PerformCancellation(events)
-    !call CancelTrackers( events, output_tracker_count )
-    call init_skiplist(active_edges, min(n * 4_int64, 5000000_int64))
+    call init_skiplist(active_edges, max(16_int64, min(n * 4_int64, 5000000_int64)))
 
-    max_boxes = max(100000_int64, n)
+    max_boxes = max(16_int64, n)
     allocate(temp_boxes(max_boxes))
-    output_box_count = 0
+    output_box_count = 0_int64
 
-    max_sweep_capacity = min(n/2_int64 + 1_int64, 2000000_int64)
+    max_sweep_capacity = max(4_int64, min(n / 2_int64 + 1_int64, 2000000_int64))
     allocate(region_bank_A(max_sweep_capacity), region_bank_B(max_sweep_capacity))
     prev_regions => region_bank_A
     curr_regions => region_bank_B
-    n_prev = 0
+    n_prev = 0_int64
 
-    do i = 1, 4*n
+    do i = 1_int64, 4_int64 * n
        winding_sign = sign(1_int8, events(i)%polygonNumber)
        call update_active_edges(active_edges, events(i)%Y, winding_sign)
 
        process_x_slice = .false.
-       if (i == 4*n) then
+       if (i == 4_int64 * n) then
           process_x_slice = .true.
        else if (events(i)%X < events(i+1)%X) then
           process_x_slice = .true.
@@ -874,59 +720,42 @@ contains
 
        if (process_x_slice) then
           current_x = events(i)%X
-          n_curr = 0
+          n_curr = 0_int64
           current_node => active_edges%header%Forward(1)%ptr
-          current_lap = 0
+          current_lap = 0_int64
 
           do while (associated(current_node))
-             if (current_lap <= 0 .and. current_lap + current_node%lap_change > 0) then
+             if (current_lap <= 0_int64 .and. current_lap + current_node%lap_change > 0_int64) then
                 y_start = current_node%y_val
-             else if (current_lap > 0 .and. current_lap + current_node%lap_change <= 0) then
+             else if (current_lap > 0_int64 .and. current_lap + current_node%lap_change <= 0_int64) then
                 y_end = current_node%y_val
-                n_curr = n_curr + 1
+                n_curr = n_curr + 1_int64
 
                 if (n_curr > max_sweep_capacity) then
                    max_sweep_capacity = max_sweep_capacity * 2_int64
 
                    if (associated(curr_regions, region_bank_A)) then
-                      ! curr_regions is looking at A, prev_regions is looking at B
                       allocate(temp_regions(max_sweep_capacity))
                       temp_regions(1:n_curr-1) = curr_regions(1:n_curr-1)
                       call move_alloc(from=temp_regions, to=region_bank_A)
                       curr_regions => region_bank_A
 
                       allocate(temp_regions(max_sweep_capacity))
-                      if (n_prev > 0) temp_regions(1:n_prev) = prev_regions(1:n_prev)
+                      if (n_prev > 0_int64) temp_regions(1:n_prev) = prev_regions(1:n_prev)
                       call move_alloc(from=temp_regions, to=region_bank_B)
                       prev_regions => region_bank_B
                    else
-                      ! curr_regions is looking at B, prev_regions is looking at A
                       allocate(temp_regions(max_sweep_capacity))
                       temp_regions(1:n_curr-1) = curr_regions(1:n_curr-1)
                       call move_alloc(from=temp_regions, to=region_bank_B)
                       curr_regions => region_bank_B
 
                       allocate(temp_regions(max_sweep_capacity))
-                      if (n_prev > 0) temp_regions(1:n_prev) = prev_regions(1:n_prev)
+                      if (n_prev > 0_int64) temp_regions(1:n_prev) = prev_regions(1:n_prev)
                       call move_alloc(from=temp_regions, to=region_bank_A)
                       prev_regions => region_bank_A
                    end if
                 end if
-#ifdef OLD_CODE
-                if (n_curr > size(region_bank_B)) then
-                   max_sweep_capacity = size(region_bank_B) * 2_int64
-
-                   allocate(temp_regions(max_sweep_capacity))
-                   temp_regions(1:n_curr-1) = curr_regions(1:n_curr-1)
-                   call move_alloc(from=temp_regions, to=region_bank_B)
-                   curr_regions => region_bank_B
-
-                   allocate(temp_regions(max_sweep_capacity))
-                   if (n_prev > 0) temp_regions(1:n_prev) = prev_regions(1:n_prev)
-                   call move_alloc(from=temp_regions, to=region_bank_A)
-                   prev_regions => region_bank_A
-                end if
-#endif
                 curr_regions(n_curr)%y1 = y_start
                 curr_regions(n_curr)%y2 = y_end
                 curr_regions(n_curr)%x_start = current_x
@@ -936,27 +765,27 @@ contains
              current_node => current_node%Forward(1)%ptr
           end do
 
-          p = 1
-          c = 1
+          p = 1_int64
+          c = 1_int64
           do while (p <= n_prev .and. c <= n_curr)
              if (prev_regions(p)%y1 == curr_regions(c)%y1 .and. prev_regions(p)%y2 == curr_regions(c)%y2) then
                 curr_regions(c)%x_start = prev_regions(p)%x_start
-                p = p + 1
-                c = c + 1
+                p = p + 1_int64
+                c = c + 1_int64
              else if (prev_regions(p)%y1 < curr_regions(c)%y1) then
                 if (current_x > prev_regions(p)%x_start) call emit_region(prev_regions(p), current_x)
-                p = p + 1
+                p = p + 1_int64
              else if (prev_regions(p)%y1 > curr_regions(c)%y1) then
-                c = c + 1
+                c = c + 1_int64
              else
                 if (current_x > prev_regions(p)%x_start) call emit_region(prev_regions(p), current_x)
-                p = p + 1
+                p = p + 1_int64
              end if
           end do
 
           do while (p <= n_prev)
              if (current_x > prev_regions(p)%x_start) call emit_region(prev_regions(p), current_x)
-             p = p + 1
+             p = p + 1_int64
           end do
 
           swap_ptr => prev_regions
@@ -969,7 +798,7 @@ contains
     call destroy_skiplist(active_edges)
 
     allocate(resized_boxes(output_box_count))
-    if (output_box_count > 0) resized_boxes(1:output_box_count) = temp_boxes(1:output_box_count)
+    if (output_box_count > 0_int64) resized_boxes(1:output_box_count) = temp_boxes(1:output_box_count)
     call move_alloc(from=resized_boxes, to=boxes)
 
   contains
@@ -978,7 +807,7 @@ contains
       type(ActiveRegion), intent(in) :: region
       integer(kind=K_COORDINATE_KIND), intent(in) :: x_end
 
-      output_box_count = output_box_count + 1
+      output_box_count = output_box_count + 1_int64
 
       if (output_box_count > max_boxes) then
          max_boxes = max_boxes + (max_boxes / 2_int64) + 1_int64
@@ -1001,51 +830,50 @@ contains
     type(Box), intent(in) :: boxes(:)
     integer(kind=int64)  :: area
 
-    integer :: n, i, ev_idx
+    integer(kind=int64) :: n, i, ev_idx
     type(Event), allocatable :: events(:)
     type(SkipList), target :: sl
-    integer(kind=int64) :: current_covered
-    integer(kind=K_COORDINATE_KIND) :: current_x, dx
+    integer(kind=int64) :: current_covered, current_x, dx
 
-    n = size(boxes)
-    area = 0.0_real64
-    if (n == 0) return
+    n = size(boxes, kind=int64)
+    area = 0_int64
+    if (n == 0_int64) return
 
-    allocate(events(2*n))
-    do i = 1, n
-       events(2*i - 1)%x          = min(boxes(i)%x1, boxes(i)%x2)
-       events(2*i - 1)%y1         = min(boxes(i)%y1, boxes(i)%y2)
-       events(2*i - 1)%y2         = max(boxes(i)%y1, boxes(i)%y2)
-       events(2*i - 1)%lap_change = 1_int64
+    allocate(events(2_int64 * n))
+    do i = 1_int64, n
+       events(2_int64*i - 1_int64)%x          = min(boxes(i)%x1, boxes(i)%x2)
+       events(2_int64*i - 1_int64)%y1         = min(boxes(i)%y1, boxes(i)%y2)
+       events(2_int64*i - 1_int64)%y2         = max(boxes(i)%y1, boxes(i)%y2)
+       events(2_int64*i - 1_int64)%lap_change = 1_int8
 
-       events(2*i)%x          = max(boxes(i)%x1, boxes(i)%x2)
-       events(2*i)%y1         = min(boxes(i)%y1, boxes(i)%y2)
-       events(2*i)%y2         = max(boxes(i)%y1, boxes(i)%y2)
-       events(2*i)%lap_change = -1_int64
+       events(2_int64*i)%x          = max(boxes(i)%x1, boxes(i)%x2)
+       events(2_int64*i)%y1         = min(boxes(i)%y1, boxes(i)%y2)
+       events(2_int64*i)%y2         = max(boxes(i)%y1, boxes(i)%y2)
+       events(2_int64*i)%lap_change = -1_int8
     end do
 
     call sort_events(events)
-    call init_skiplist(sl, int(2*n, int64))
+    call init_skiplist(sl, 2_int64 * n)
 
-    current_x = events(1)%x
-    ev_idx = 1
+    current_x = int(events(1)%x, int64)
+    ev_idx = 1_int64
 
-    do while (ev_idx <= 2*n)
-       dx = events(ev_idx)%x - current_x
+    do while (ev_idx <= 2_int64 * n)
+       dx = int(events(ev_idx)%x, int64) - current_x
 
-       if (dx > 0) then
+       if (dx > 0_int64) then
           call get_covered_y(sl, current_covered)
-          area = area + real(dx, real64) * real(current_covered, real64)
-          current_x = events(ev_idx)%x
+          area = area + dx * current_covered
+          current_x = int(events(ev_idx)%x, int64)
        end if
 
-       do while (ev_idx <= 2*n)
-          if (events(ev_idx)%x /= current_x) exit
+       do while (ev_idx <= 2_int64 * n)
+          if (int(events(ev_idx)%x, int64) /= current_x) exit
 
           call update_active_edges(sl, events(ev_idx)%y1,  events(ev_idx)%lap_change)
           call update_active_edges(sl, events(ev_idx)%y2, -events(ev_idx)%lap_change)
 
-          ev_idx = ev_idx + 1
+          ev_idx = ev_idx + 1_int64
        end do
     end do
 
@@ -1118,16 +946,17 @@ contains
     type(XYTracker), dimension(:), intent(inout) :: trackers
     integer(kind=int64), intent(out)                         :: output_count
 
-    integer :: i
+    integer(kind=int64) :: i, n
     logical :: is_coincident
     logical :: opposite_winding
 
-    output_count = 0
+    output_count = 0_int64
 
     ! Handle empty array edge-case safely
-    if (size(trackers) == 0) return
+    n = size(trackers, kind=int64)
+    if (n == 0_int64) return
 
-    do i = 1, size(trackers)
+    do i = 1_int64, n
        if (output_count > 0) then
           ! 1. Check if coordinates perfectly match the top of our stack
           is_coincident = (trackers(i)%X == trackers(output_count)%X) .and. &

@@ -61,7 +61,7 @@ int main(int argc, char** argv) {
         std::printf("UNITS %lld  DEPENDENT %lld  BOXES %lld  BUILD %.2f s\n", (long long)nu, (long long)ndep, (long long)tot, bs);
         for (int i = 0; i < nl; ++i) {
             int64_t l, d, c, lb[4]; ldb_mvi_layer(m, i, &l, &d, &c, lb);
-            int ax, ay; const uint32_t* cnt; const float* cov;
+            int ax, ay; const uint64_t* cnt; const float* cov;
             double occ = 0; int64_t nz = 0;
             if (ldb_mvi_density(m, i, 0, &ax, &ay, &cnt, &cov) == 0)
                 for (int64_t k = 0; k < (int64_t)ax * ay; ++k) { if (cnt[k]) ++nz; occ += cov[k]; }

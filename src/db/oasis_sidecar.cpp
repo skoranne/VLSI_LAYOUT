@@ -39,7 +39,7 @@ using namespace oasis_parse;
 
 namespace {
 
-constexpr char kMagic[8] = { 'M', 'V', 'I', 'D', 'X', '0', '1', '\0' };
+constexpr char kMagic[8] = { 'M', 'V', 'I', 'D', 'X', '0', '2', '\0' };
 constexpr uint32_t UNIT_CBLOCK = 1, UNIT_INLINE = 2;
 constexpr uint32_t UF_AFTER_CELL = 1, UF_SNAPSHOT = 2;
 constexpr uint64_t FF_STRICT_BBOX = 1, FF_ALL_INDEPENDENT = 2;
@@ -77,9 +77,14 @@ void level_dims(int nx, int ny, int l, int& ax, int& ay) {
     ax = std::max(1, (nx + (1 << l) - 1) >> l);
     ay = std::max(1, (ny + (1 << l) - 1) >> l);
 }
+static inline uint64_t align8_sz(uint64_t v) { return (v + 7ull) & ~7ull; }
+// Per level: ax*ay uint64_t counts (8 B each) + ax*ay float coverage (4 B each), padded to 8 B.
+uint64_t level_density_bytes(int ax, int ay) {
+    return align8_sz((uint64_t)ax * (uint64_t)ay * 12ull);
+}
 uint64_t layer_density_bytes(int nx, int ny, int nlevels) {
     uint64_t b = 0;
-    for (int l = 0; l < nlevels; ++l) { int ax, ay; level_dims(nx, ny, l, ax, ay); b += (uint64_t)ax * ay * 8; }
+    for (int l = 0; l < nlevels; ++l) { int ax, ay; level_dims(nx, ny, l, ax, ay); b += level_density_bytes(ax, ay); }
     return b;
 }
 
@@ -143,7 +148,9 @@ std::vector<uint8_t> save_modal(const Modal& m) {
     while (b.size() % 8) b.push_back(0);
     return b;
 }
-void load_modal(const uint8_t* p, Modal& m) {
+bool load_modal(const uint8_t* p, const uint8_t* end, Modal& m) {
+    auto need = [&](size_t nb) { return (size_t)(end - p) >= nb; };
+    if (!need(27u * 8u)) return false;
     Repetition& rep = m.rep.set();
     m.relative = get64(p) != 0; m.place_x = get64(p); m.place_y = get64(p); m.geom_x = get64(p); m.geom_y = get64(p);
     m.text_x = get64(p); m.text_y = get64(p); m.layer = (uint64_t)get64(p); m.datatype = (uint64_t)get64(p);
@@ -152,8 +159,20 @@ void load_modal(const uint8_t* p, Modal& m) {
     m.radius = get64(p); rep.regular = get64(p) != 0; rep.cols = get64(p); rep.rows = get64(p);
     rep.dx = get64(p); rep.dy = get64(p); rep.rdx = get64(p); rep.rdy = get64(p);
     m.place_cell.by_number = get64(p) != 0; m.place_cell.number = (uint64_t)get64(p);
-    get_pts(p, rep.offs); get_pts(p, m.polygon_pts.set()); get_pts(p, m.path_pts.set());
-    const size_t nl = (size_t)get64(p); m.place_cell.name = CellName(std::string((const char*)p, nl));
+    auto get_pts_s = [&](std::vector<Pt>& v) -> bool {
+        if (!need(8)) return false;
+        const int64_t n = get64(p);
+        if (n < 0 || !need((size_t)n * 16u)) return false;
+        v.resize((size_t)n);
+        for (auto& q : v) { q.x = get64(p); q.y = get64(p); }
+        return true;
+    };
+    if (!get_pts_s(rep.offs) || !get_pts_s(m.polygon_pts.set()) || !get_pts_s(m.path_pts.set())) return false;
+    if (!need(8)) return false;
+    const int64_t nl = get64(p);
+    if (nl < 0 || !need((size_t)nl)) return false;
+    m.place_cell.name = CellName(std::string((const char*)p, (size_t)nl));
+    return true;
 }
 
 // ---------------------------------------------------------------- unit decoding
@@ -176,9 +195,11 @@ struct UnitDecoder {
 };
 
 // ---------------------------------------------------------------- build
-struct Grid {                       // base level of one layer's density
-    std::vector<uint32_t> count;
-    std::vector<uint64_t> area;
+// Base level of one layer's density: 64-bit box counts (no 4B wrap on TB masks) and
+// fixed-point coverage in nano-tiles (1e-9 of tile area, immune to int64/uint64 area overflow).
+struct Grid {
+    std::vector<uint64_t> count;
+    std::vector<uint64_t> area_nt;   // units of 1e-9 * tile^2
 };
 
 struct Builder {
@@ -201,7 +222,7 @@ struct Builder {
         if (id >= kMaxLayers) throw ParseError{ "too many layers for the sidecar" };
         layer_ids[{ l, d }] = id; layer_keys.push_back({ l, d });
         if (density) { grids[(size_t)id].reset(new Grid); grids[(size_t)id]->count.assign((size_t)nx * ny, 0);
-                       grids[(size_t)id]->area.assign((size_t)nx * ny, 0); }
+                       grids[(size_t)id]->area_nt.assign((size_t)nx * ny, 0); }
         return id;
     }
     void add_density(int li, int64_t x1, int64_t y1, int64_t x2, int64_t y2) {
@@ -209,10 +230,12 @@ struct Builder {
         auto ix = [&](int64_t x) { return (int)std::min<int64_t>(nx - 1, std::max<int64_t>(0, (x - gx) / tile)); };
         auto iy = [&](int64_t y) { return (int)std::min<int64_t>(ny - 1, std::max<int64_t>(0, (y - gy) / tile)); };
         const int i1 = ix(x1), i2 = ix(x2 > x1 ? x2 - 1 : x1), j1 = iy(y1), j2 = iy(y2 > y1 ? y2 - 1 : y1);
-        const size_t c = (size_t)iy((y1 + y2) / 2) * nx + ix((x1 + x2) / 2);
-        __atomic_fetch_add(&g.count[c], 1u, __ATOMIC_RELAXED);
+        const size_t c = (size_t)iy(y1 + (y2 - y1) / 2) * nx + ix(x1 + (x2 - x1) / 2);
+        __atomic_fetch_add(&g.count[c], 1ull, __ATOMIC_RELAXED);
+        const double inv_ta = 1.0e9 / ((double)tile * (double)tile);
         if (i1 == i2 && j1 == j2) {
-            __atomic_fetch_add(&g.area[(size_t)j1 * nx + i1], (uint64_t)((x2 - x1) * (y2 - y1)), __ATOMIC_RELAXED);
+            const uint64_t nt = (uint64_t)std::llround((double)(x2 - x1) * (double)(y2 - y1) * inv_ta);
+            __atomic_fetch_add(&g.area_nt[(size_t)j1 * nx + i1], nt, __ATOMIC_RELAXED);
             return;
         }
         for (int j = j1; j <= j2; ++j) {
@@ -220,7 +243,10 @@ struct Builder {
             if (h <= 0) continue;
             for (int i = i1; i <= i2; ++i) {
                 const int64_t tx1 = gx + (int64_t)i * tile, w = std::min(x2, tx1 + tile) - std::max(x1, tx1);
-                if (w > 0) __atomic_fetch_add(&g.area[(size_t)j * nx + i], (uint64_t)(w * h), __ATOMIC_RELAXED);
+                if (w > 0) {
+                    const uint64_t nt = (uint64_t)std::llround((double)w * (double)h * inv_ta);
+                    __atomic_fetch_add(&g.area_nt[(size_t)j * nx + i], nt, __ATOMIC_RELAXED);
+                }
             }
         }
     }
@@ -279,6 +305,10 @@ struct TopScan {
 } // namespace
 
 // ============================================================================ C API
+// Per-layer spatial index over sidecar units: sorted by x1 with prefix max_x2 for O(log N + K)
+// window queries instead of O(N_units) linear scans on TB-scale files.
+struct UnitSpan { int64_t x1, y1, x2, y2, max_x2, unit; };
+
 struct ldb_mvi {
     Mapped side, oas;
     const Hdr* h = nullptr;
@@ -287,7 +317,39 @@ struct ldb_mvi {
     const EntryRec* entries = nullptr;
     const uint8_t* snaps = nullptr;
     const uint8_t* dens = nullptr;
+    std::vector<std::vector<UnitSpan>> by_layer;   // per-layer sorted unit spans
+    std::vector<UnitSpan> all_units;               // per-unit union bbox (for layer i < 0)
     std::string path;
+    void build_spatial_index() {
+        const int nl = h->nlayers;
+        by_layer.assign((size_t)nl, {});
+        all_units.clear();
+        all_units.reserve((size_t)h->nunits);
+        for (int64_t u = 0; u < h->nunits; ++u) {
+            const UnitRec& U = units[u];
+            int64_t ux1 = INT64_MAX, uy1 = INT64_MAX, ux2 = INT64_MIN, uy2 = INT64_MIN;
+            bool any = false;
+            for (uint32_t k = 0; k < U.entry_count; ++k) {
+                const EntryRec& e = entries[U.entry_first + k];
+                if (e.layer >= 0 && e.layer < nl) {
+                    by_layer[(size_t)e.layer].push_back(UnitSpan{ e.bbox[0], e.bbox[1], e.bbox[2], e.bbox[3], e.bbox[2], u });
+                }
+                ux1 = std::min(ux1, e.bbox[0]); uy1 = std::min(uy1, e.bbox[1]);
+                ux2 = std::max(ux2, e.bbox[2]); uy2 = std::max(uy2, e.bbox[3]);
+                any = true;
+            }
+            if (any) all_units.push_back(UnitSpan{ ux1, uy1, ux2, uy2, ux2, u });
+        }
+        auto finalize = [](std::vector<UnitSpan>& v) {
+            std::sort(v.begin(), v.end(), [](const UnitSpan& a, const UnitSpan& b) {
+                return a.x1 != b.x1 ? a.x1 < b.x1 : a.unit < b.unit;
+            });
+            int64_t mx = INT64_MIN;
+            for (auto& s : v) { mx = std::max(mx, s.x2); s.max_x2 = mx; }
+        };
+        for (auto& v : by_layer) finalize(v);
+        finalize(all_units);
+    }
 };
 
 static void set_err(char* e, size_t n, const std::string& m) { if (e && n) snprintf(e, n, "%s", m.c_str()); }
@@ -420,7 +482,7 @@ extern "C" int ldb_mvi_build(const char* oas_path, const char* mvi_path, int gri
         setup_grid(gbb);
         for (int l = 0; l < nl; ++l) {
             b.grids[(size_t)l].reset(new Grid);
-            b.grids[(size_t)l]->count.assign((size_t)b.nx * b.ny, 0); b.grids[(size_t)l]->area.assign((size_t)b.nx * b.ny, 0);
+            b.grids[(size_t)l]->count.assign((size_t)b.nx * b.ny, 0); b.grids[(size_t)l]->area_nt.assign((size_t)b.nx * b.ny, 0);
         }
         std::atomic<int> bad{ 0 };
         parallel_for(nu, [&](size_t i) {
@@ -431,7 +493,11 @@ extern "C" int ldb_mvi_build(const char* oas_path, const char* mvi_path, int gri
                 Unit u = b.units[i];
                 if (!work[i].snap.empty()) {
                     u.flags &= ~UF_AFTER_CELL;
-                    dec.run(u, ps, [&](Parser& p) { load_modal(work[i].snap.data(), p.m); p.stream_cb = &BuildSink::cb; p.stream_ud = &sink; });
+                    dec.run(u, ps, [&](Parser& p) {
+                        if (!load_modal(work[i].snap.data(), work[i].snap.data() + work[i].snap.size(), p.m))
+                            throw ParseError{ "corrupt modal snapshot" };
+                        p.stream_cb = &BuildSink::cb; p.stream_ud = &sink;
+                    });
                 } else {
                     dec.run(u, ps, [&](Parser& p) { p.stream_cb = &BuildSink::cb; p.stream_ud = &sink; });
                 }
@@ -478,27 +544,31 @@ extern "C" int ldb_mvi_build(const char* oas_path, const char* mvi_path, int gri
     for (size_t i = 0; i < nu; ++i) if (!work[i].snap.empty()) std::fwrite(work[i].snap.data(), 1, work[i].snap.size(), o);
     pad_to(H.off_density);
     if (b.density) {
-        const double tarea = (double)b.tile * (double)b.tile;
+        static const char zpad[8] = { 0 };
         for (int l = 0; l < nl; ++l) {
             Grid& g = *b.grids[(size_t)l];
-            std::vector<uint32_t> cnt(g.count);
-            std::vector<double> ar(g.area.begin(), g.area.end());
+            std::vector<uint64_t> cnt(g.count);
+            std::vector<double> cov_d(g.area_nt.size());
+            for (size_t k = 0; k < cov_d.size(); ++k) cov_d[k] = (double)g.area_nt[k] * 1.0e-9;
             int ax = b.nx, ay = b.ny;
             for (int lev = 0; lev < nlev; ++lev) {
-                const double ta = tarea * (double)(1ull << (2 * lev));
+                const double scale_lev = 1.0 / (double)(1ull << (2 * lev));
                 std::vector<float> cov(cnt.size());
-                for (size_t k = 0; k < cnt.size(); ++k) cov[k] = (float)(ar[k] / ta);
-                std::fwrite(cnt.data(), 4, cnt.size(), o);
+                for (size_t k = 0; k < cnt.size(); ++k) cov[k] = (float)(cov_d[k] * scale_lev);
+                std::fwrite(cnt.data(), 8, cnt.size(), o);
                 std::fwrite(cov.data(), 4, cov.size(), o);
+                const uint64_t raw_b = (uint64_t)cnt.size() * 12ull;
+                const uint64_t pad_b = align8_sz(raw_b) - raw_b;
+                if (pad_b) std::fwrite(zpad, 1, (size_t)pad_b, o);
                 if (lev + 1 < nlev) {                      // 2x2 reduction
                     const int bx = (ax + 1) / 2, by = (ay + 1) / 2;
-                    std::vector<uint32_t> c2((size_t)bx * by, 0); std::vector<double> a2((size_t)bx * by, 0.0);
+                    std::vector<uint64_t> c2((size_t)bx * by, 0); std::vector<double> a2((size_t)bx * by, 0.0);
                     for (int j = 0; j < ay; ++j)
                         for (int i = 0; i < ax; ++i) {
                             const size_t s = (size_t)j * ax + i, d = (size_t)(j / 2) * bx + (size_t)(i / 2);
-                            c2[d] += cnt[s]; a2[d] += ar[s];
+                            c2[d] += cnt[s]; a2[d] += cov_d[s];
                         }
-                    cnt.swap(c2); ar.swap(a2); ax = bx; ay = by;
+                    cnt.swap(c2); cov_d.swap(a2); ax = bx; ay = by;
                 }
             }
         }
@@ -530,6 +600,7 @@ extern "C" ldb_mvi_t* ldb_mvi_open(const char* oas_path, const char* mvi_path, c
     m->snaps = m->side.p + H.off_snap;
     m->dens = m->side.p + H.off_density;
     m->path = mvi_path;
+    m->build_spatial_index();
     return m.release();
  LDB_API_CATCH_EB(nullptr, err, errn) }
 
@@ -541,8 +612,12 @@ static std::string default_mvi_path(const char* oas) {
         if (access(dir.empty() ? "." : dir.c_str(), W_OK) == 0) return p;
         cd = std::getenv("TMPDIR"); if (!cd || !*cd) cd = "/tmp";
     }
-    std::string base = p.substr(p.find_last_of('/') == std::string::npos ? 0 : p.find_last_of('/') + 1);
-    return std::string(cd) + "/" + base;
+    // Content-addressed by canonical path hash to avoid basename collisions in shared cache dirs
+    uint64_t h = 14695981039346656037ull;
+    for (const unsigned char* s = (const unsigned char*)oas; *s; ++s) { h ^= *s; h *= 1099511628211ull; }
+    char hbuf[20]; snprintf(hbuf, sizeof hbuf, "%016llx", (unsigned long long)h);
+    std::string base = std::string(oas).substr(std::string(oas).find_last_of('/') == std::string::npos ? 0 : std::string(oas).find_last_of('/') + 1);
+    return std::string(cd) + "/" + base + "." + hbuf + ".mvi";
 }
 
 extern "C" ldb_mvi_t* ldb_mvi_open_or_build(const char* oas_path, const char* mvi_path, int grid, int* built,
@@ -594,16 +669,16 @@ extern "C" int ldb_mvi_layer(const ldb_mvi_t* m, int i, int64_t* layer, int64_t*
  LDB_API_CATCH(-1) }
 
 extern "C" int ldb_mvi_density(const ldb_mvi_t* m, int i, int level, int* ax, int* ay,
-                               const uint32_t** counts, const float** coverage) { LDB_API_TRY
+                               const uint64_t** counts, const float** coverage) { LDB_API_TRY
     if (!m || i < 0 || i >= m->h->nlayers || level < 0 || level >= m->h->nlevels || m->h->density_bytes == 0) return -1;
     const Hdr& H = *m->h;
     uint64_t off = m->layers[i].density_off;
-    for (int l = 0; l < level; ++l) { int bx, by; level_dims(H.nx, H.ny, l, bx, by); off += (uint64_t)bx * by * 8; }
+    for (int l = 0; l < level; ++l) { int bx, by; level_dims(H.nx, H.ny, l, bx, by); off += level_density_bytes(bx, by); }
     int bx, by; level_dims(H.nx, H.ny, level, bx, by);
     if (ax) *ax = bx;
     if (ay) *ay = by;
-    if (counts) *counts = (const uint32_t*)(m->dens + off);
-    if (coverage) *coverage = (const float*)(m->dens + off + (uint64_t)bx * by * 4);
+    if (counts) *counts = (const uint64_t*)(m->dens + off);
+    if (coverage) *coverage = (const float*)(m->dens + off + (uint64_t)bx * (uint64_t)by * 8ull);
     return 0;
  LDB_API_CATCH(-1) }
 
@@ -611,24 +686,29 @@ static bool meets(const int64_t* b, int64_t x1, int64_t y1, int64_t x2, int64_t 
     return b[0] <= x2 && b[2] >= x1 && b[1] <= y2 && b[3] >= y1;
 }
 
-// Units holding boxes of layer i (i < 0: any layer) that meet the window. Returns the number
-// found; ids are written up to cap (0-based unit indices, file order).
+// Units holding boxes of layer i (i < 0: any layer) that meet the window. Uses the per-layer
+// x1-sorted + prefix-max_x2 index for O(log N + K) pruning; output ids sorted in file order.
 extern "C" int64_t ldb_mvi_units_in(const ldb_mvi_t* m, int i, int64_t x1, int64_t y1, int64_t x2, int64_t y2,
                                     int64_t* ids, int64_t cap) { LDB_API_TRY
     if (!m) return -1;
-    int64_t n = 0;
-    for (int64_t u = 0; u < m->h->nunits; ++u) {
-        const UnitRec& U = m->units[u];
-        for (uint32_t k = 0; k < U.entry_count; ++k) {
-            const EntryRec& e = m->entries[U.entry_first + k];
-            if ((i < 0 || e.layer == i) && meets(e.bbox, x1, y1, x2, y2)) {
-                if (n < cap && ids) ids[n] = u;
-                ++n;
-                break;
-            }
-        }
+    if (i >= m->h->nlayers) return 0;
+    const std::vector<UnitSpan>& v = (i < 0) ? m->all_units : m->by_layer[(size_t)i];
+    if (v.empty()) return 0;
+    // All spans with x1 > x2 cannot meet [x1, x2]; binary search upper bound on x1 <= x2.
+    size_t hi = (size_t)(std::upper_bound(v.begin(), v.end(), x2,
+        [](int64_t val, const UnitSpan& s) { return val < s.x1; }) - v.begin());
+    std::vector<int64_t> hits;
+    for (size_t k = hi; k-- > 0;) {
+        const UnitSpan& s = v[k];
+        if (s.max_x2 < x1) break;          // no earlier span can reach x1
+        if (s.x2 >= x1 && s.y1 <= y2 && s.y2 >= y1) hits.push_back(s.unit);
     }
-    return n;
+    if (hits.size() > 1) std::sort(hits.begin(), hits.end());
+    if (ids && cap > 0) {
+        const int64_t nw = std::min<int64_t>((int64_t)hits.size(), cap);
+        for (int64_t k = 0; k < nw; ++k) ids[k] = hits[(size_t)k];
+    }
+    return (int64_t)hits.size();
  LDB_API_CATCH(-1) }
 
 extern "C" int64_t ldb_mvi_unit_boxes(const ldb_mvi_t* m, int64_t u, int i, int64_t* bbox) { LDB_API_TRY
@@ -695,7 +775,12 @@ extern "C" int64_t ldb_mvi_decode(const ldb_mvi_t* m, const int64_t* units, int6
         try {
             if (U.flags & UF_SNAPSHOT) {
                 u.flags &= ~UF_AFTER_CELL;
-                dec.run(u, ps, [&](Parser& p) { load_modal(m->snaps + U.snap_off, p.m); p.stream_cb = &DecodeSink::cb; p.stream_ud = &sink; });
+                dec.run(u, ps, [&](Parser& p) {
+                    if (U.snap_off + U.snap_len > m->h->snap_bytes ||
+                        !load_modal(m->snaps + U.snap_off, m->snaps + U.snap_off + U.snap_len, p.m))
+                        throw ParseError{ "corrupt modal snapshot" };
+                    p.stream_cb = &DecodeSink::cb; p.stream_ud = &sink;
+                });
             } else {
                 dec.run(u, ps, [&](Parser& p) { p.stream_cb = &DecodeSink::cb; p.stream_ud = &sink; });
             }

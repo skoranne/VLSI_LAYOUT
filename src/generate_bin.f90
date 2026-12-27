@@ -9,7 +9,8 @@ module SimpleTest
    use MortonSortModule
    use KLDataModule
    use RTreeBuilderGPU
-   use iso_fortran_env, only : int32, int64, real64
+   use, intrinsic :: iso_fortran_env, only : int32, int64, real64
+   implicit none
 contains
    subroutine Test1()
       !use HDFDataModule
@@ -19,6 +20,7 @@ contains
       integer(kind=int64) :: num_boxes, pos,i
       logical :: ok
       pos = 1
+      allocate(arr(3))
       arr(1) = Box(0,0,2,2)
       arr(2) = Box(2,0,4,2)
       arr(3) = Box(4,0,6,2)
@@ -33,7 +35,7 @@ contains
       do i=1,num_boxes
          call decompress_box_stream( stream, pos, arr(i), ok )
          write(*,*) i, ' ', arr(i)
-         if( .not. ok .or. .not. arr(i)%is_valid()) then
+         if( .not. ok .or. .not. is_valid(arr(i))) then
             error stop "BOX reading failed."
          end if
       end do
@@ -84,7 +86,7 @@ contains
       allocate(readback(num_boxes))
       do i=1,num_boxes
          call decompress_box_stream( stream, pos, readback(i), ok )
-         if( .not. ok .or. .not. readback(i)%is_valid()) then
+         if( .not. ok .or. .not. is_valid(readback(i))) then
             error stop "BOX reading failed."
          end if
       end do
@@ -135,8 +137,8 @@ contains
       type(Box), allocatable :: restored_boxes(:), decompressed_boxes(:)
       character(kind=c_char), allocatable :: compressed_stream(:)
       logical :: match
-      real(kind=8), parameter :: BYTES_PER_GB  = 1000000000.0_8
-      real(kind=8), parameter :: BYTES_PER_GIB = 1073741824.0_8
+      real(real64), parameter :: BYTES_PER_GB  = 1000000000.0_real64
+      real(real64), parameter :: BYTES_PER_GIB = 1073741824.0_real64
       real(kind=real64) :: size_in_gb, total_bytes
       type(BoxCodec) :: codec_state
       integer(int8), allocatable :: out_stream(:)
@@ -145,7 +147,7 @@ contains
       pos = 1_int64
       call LoadKLBin(fileName, original_boxes)
       num_boxes = size( original_boxes, kind=int64 )
-      total_bytes = num_boxes * 16_8
+      total_bytes = real(num_boxes, real64) * 16.0_real64
       size_in_gb = total_bytes/BYTES_PER_GIB
       bbox = mbr_of_array( original_boxes, num_boxes )
       write(*,*) 'Loaded : ', num_boxes, ' BBOX = ', bbox, ' ', size_in_gb, ' Gb of data'
@@ -247,8 +249,8 @@ contains
       type(Box), allocatable :: restored_boxes(:), decompressed_boxes(:)
       character(kind=c_char), allocatable :: compressed_stream(:)
       logical :: match
-      real(kind=8), parameter :: BYTES_PER_GB  = 1000000000.0_8
-      real(kind=8), parameter :: BYTES_PER_GIB = 1073741824.0_8
+      real(real64), parameter :: BYTES_PER_GB  = 1000000000.0_real64
+      real(real64), parameter :: BYTES_PER_GIB = 1073741824.0_real64
       real(kind=real64) :: size_in_gb, total_bytes
       type(BoxCodec) :: codec_state
       integer(int8), allocatable :: out_stream(:)

@@ -116,7 +116,7 @@ contains
   !> trapezoid geometry), and are named L<layer>_D<datatype>.  On any failure lhs is untouched and
   !> applied = .false., so the caller runs the flat operation.
   subroutine HierHookTry( design_dbs, d1, l1, d2, l2, op_str, lhs_layer, dirty, applied, &
-                          lo, hi, line )
+                          lo, hi, line, lhs_db, lhs_l, do_compact, keep_lhs )
     use iso_c_binding, only: c_char, c_int, c_int32_t, c_int64_t, c_size_t, c_null_char, c_ptr, c_null_ptr, c_loc
     type(Design), intent(inout), target :: design_dbs(:)
     integer, intent(in) :: d1, l1, d2, l2
@@ -128,6 +128,9 @@ contains
     integer(kind=int64), intent(in), optional :: lo, hi
     !> next CTR line: operands no line from here on reads need not be kept
     integer, intent(in), optional :: line
+    !> destination (db, layer) for keeping compact hierarchical OASIS form, and compaction control
+    integer, intent(in), optional :: lhs_db, lhs_l
+    logical, intent(in), optional :: do_compact, keep_lhs
     interface
        function ldb_hierop_mem_c(in_path, op, a_layer, a_dt, b_layer, b_dt, lo, hi, res, errbuf, errbuf_sz) &
             bind(C, name="ldb_hierop_mem")
@@ -185,6 +188,16 @@ contains
          import :: c_ptr
          type(c_ptr), value :: res
        end subroutine ldb_hier_result_free_c
+       function ldb_hier_keep_result_c(db_id, layer_id, res) bind(C, name="ldb_hier_keep_result")
+         import :: c_int, c_ptr
+         integer(c_int) :: ldb_hier_keep_result_c
+         integer(c_int), value :: db_id, layer_id
+         type(c_ptr), value :: res
+       end function ldb_hier_keep_result_c
+       subroutine ldb_hier_drop_result_c(db_id, layer_id) bind(C, name="ldb_hier_drop_result")
+         import :: c_int
+         integer(c_int), value :: db_id, layer_id
+       end subroutine ldb_hier_drop_result_c
     end interface
     character(len=:), allocatable :: fn1, fn2
     character(kind=c_char, len=1024) :: c_err
@@ -236,6 +249,12 @@ contains
     if( n >= K_FRAME_THRESHOLD ) then
        if( ldb_hier_result_disjoint_c( res ) == 1 ) lhs_layer%layerState = LAYER_STATE_HEAL
     end if
+    if( rc == 0 .and. present(lhs_db) .and. present(lhs_l) ) then
+       if( lhs_db > 0 .and. lhs_l > 0 ) then
+          rc = ldb_hier_keep_result_c( int(lhs_db, c_int), int(lhs_l, c_int), res )
+          rc = 0
+       end if
+    end if
     call ldb_hier_result_free_c( res )
     if( rc /= 0 ) then
        write(*,*) 'INFO: hier_bool_run=1 hierarchical result could not be read, flat path: ', trim(op_str)
@@ -244,11 +263,14 @@ contains
     end if
     lhs_layer%n_used = n
     lhs_layer%is_compact = .false.
+    if( present(do_compact) .and. present(keep_lhs) ) then
+       if( do_compact .and. keep_lhs .and. n >= 2000000_int64 ) call LayerCompact( lhs_layer )
+    end if
     applied = .true.
     if( f1 .and. .not. keep1 ) call ldb_flat_forget_c( int(aL,c_int), int(aD,c_int) )
     if( f2 .and. .not. keep2 ) call ldb_flat_forget_c( int(bL,c_int), int(bD,c_int) )
     write(*,'(A,A,A,I0,A,A)') ' INFO: hier_bool_run=1 hierarchical boolean applied: op=', trim(op_str), &
-         ' boxes=', lhs_layer%n_used, ' src=', trim(fn1)
+         ' boxes=', LayerBoxCount(lhs_layer), ' src=', trim(fn1)
 
   contains
 
@@ -523,6 +545,9 @@ contains
     end do
     if(lower_ext == 'gds' .or. lower_ext == 'gdsii' .or. lower_ext == 'oas' .or. lower_ext == 'oasis') then
        write(*,*) 'INFO: CTR loading GDSII/OASIS design: ', trim(fn)
+       !> let hierarchical operations adopt the loader's parsed OASIS model instead of re-reading from disk
+       if( lower_ext == 'oas' .or. lower_ext == 'oasis' ) &
+            call ldb_hier_adopt_want_c( merge( 1, 0, hier_bool_run == 1 ) )
        if( present(filter_ht) .and. present(filter_prefix) ) then
           call LoadLayoutDBFile(load_design, MAX_LAYERS, filter_ht=filter_ht, filter_prefix=filter_prefix)
        else
@@ -815,6 +840,7 @@ contains
     integer :: evlen, evstat
     integer(kind=int64) :: i, h, hsum, hxor, area, n
     integer(kind=int64), parameter :: M32 = int(z'FFFFFFFF', int64)
+    type(Box) :: b
     if( .not. initialized ) then
        call get_environment_variable( 'MAGPARSER_LAYER_DIGEST', ev, evlen, evstat )
        enabled = ( evstat == 0 .and. evlen > 0 .and. ev(1:1) /= '0' )
@@ -833,17 +859,16 @@ contains
        !> digest describes the geometry whatever its representation (it used to print n=0)
        call compact_digest( lyr, n, area, hsum, hxor )
     else if( n > 0 .and. allocated( lyr%layer_boxes ) ) then
-       !$omp parallel do private(h) reduction(+:area,hsum) reduction(ieor:hxor) schedule(static) if( n > 65536_int64 )
+       !$omp parallel do private(h, b) reduction(+:area,hsum) reduction(ieor:hxor) schedule(static) if( n > 65536_int64 )
        do i = 1, n
-          associate( b => lyr%layer_boxes(i) )
-            area = area + (int(b%x2,int64) - int(b%x1,int64)) * (int(b%y2,int64) - int(b%y1,int64))
-            h = iand( int(b%x1, int64) * 73856093_int64, M32 )
-            h = iand( ieor( h, int(b%y1, int64) * 19349663_int64 ) * 83492791_int64, M32 )
-            h = iand( ieor( h, int(b%x2, int64) * 2654435761_int64 ) * 40503_int64, M32 )
-            h = iand( ieor( h, int(b%y2, int64) * 2246822519_int64 ), M32 )
-            h = iand( ieor( h, ishft( h, -15 ) ) * 668265263_int64, M32 )
-            h = ieor( h, ishft( h, -13 ) )
-          end associate
+          b = lyr%layer_boxes(i)
+          area = area + (int(b%x2,int64) - int(b%x1,int64)) * (int(b%y2,int64) - int(b%y1,int64))
+          h = iand( int(b%x1, int64) * 73856093_int64, M32 )
+          h = iand( ieor( h, int(b%y1, int64) * 19349663_int64 ) * 83492791_int64, M32 )
+          h = iand( ieor( h, int(b%x2, int64) * 2654435761_int64 ) * 40503_int64, M32 )
+          h = iand( ieor( h, int(b%y2, int64) * 2246822519_int64 ), M32 )
+          h = iand( ieor( h, ishft( h, -15 ) ) * 668265263_int64, M32 )
+          h = ieor( h, ishft( h, -13 ) )
           hsum = iand( hsum + h, int(z'FFFFFFFFFFFF', int64) )
           hxor = ieor( hxor, h )
        end do
@@ -862,7 +887,7 @@ contains
     integer :: ip, np
     integer(kind=int64) :: k, i, nout, h, bs, ba, bx
     type(CompactLayer), pointer :: cp
-    type(Box) :: buf(K_CL_BLOCK)
+    type(Box) :: buf(K_CL_BLOCK), b
     n = 0; area = 0; hsum = 0; hxor = 0
     np = 1
     if( allocated( lyr%cextra ) ) np = 1 + size( lyr%cextra )
@@ -874,20 +899,19 @@ contains
        end if
        n = n + cp%n
        bs = 0; ba = 0; bx = 0
-       !$omp parallel do private(k, i, nout, h, buf) reduction(+:ba) reduction(+:bs) reduction(ieor:bx) &
+       !$omp parallel do private(k, i, nout, h, buf, b) reduction(+:ba) reduction(+:bs) reduction(ieor:bx) &
        !$omp   schedule(dynamic, 256)
        do k = 1, cp%nblk
           call CompactDecodeBlocks( cp, k, k, buf, nout )
           do i = 1, nout
-             associate( b => buf(i) )
-               ba = ba + (int(b%x2,int64) - int(b%x1,int64)) * (int(b%y2,int64) - int(b%y1,int64))
-               h = iand( int(b%x1, int64) * 73856093_int64, M32 )
-               h = iand( ieor( h, int(b%y1, int64) * 19349663_int64 ) * 83492791_int64, M32 )
-               h = iand( ieor( h, int(b%x2, int64) * 2654435761_int64 ) * 40503_int64, M32 )
-               h = iand( ieor( h, int(b%y2, int64) * 2246822519_int64 ), M32 )
-               h = iand( ieor( h, ishft( h, -15 ) ) * 668265263_int64, M32 )
-               h = ieor( h, ishft( h, -13 ) )
-             end associate
+             b = buf(i)
+             ba = ba + (int(b%x2,int64) - int(b%x1,int64)) * (int(b%y2,int64) - int(b%y1,int64))
+             h = iand( int(b%x1, int64) * 73856093_int64, M32 )
+             h = iand( ieor( h, int(b%y1, int64) * 19349663_int64 ) * 83492791_int64, M32 )
+             h = iand( ieor( h, int(b%x2, int64) * 2654435761_int64 ) * 40503_int64, M32 )
+             h = iand( ieor( h, int(b%y2, int64) * 2246822519_int64 ), M32 )
+             h = iand( ieor( h, ishft( h, -15 ) ) * 668265263_int64, M32 )
+             h = ieor( h, ishft( h, -13 ) )
              bs = bs + h            !> < 2**32 per box: no int64 overflow below 2**31 boxes
              bx = ieor( bx, h )
           end do
@@ -1978,6 +2002,7 @@ contains
           call run_delete_statement()
        case ('end')
           print *, "--- End of file"
+          call drop_hier_out( 0, 0 )
           call StopMarkTime("END ")
           exit read_loop
 
@@ -2566,16 +2591,31 @@ contains
               if (nb > 0) call pnum_build_components(lb%layer_boxes, nb, ufb)
               ! topo code (minimal mapping; default INTERACT)
               select case (trim(op_name_s))
-              case ('INTERACT'); topo_code = 1
-              case ('INSIDE'); topo_code = 3
-              case ('OUTSIDE','DISJOINT'); topo_code = 11
-              case ('TOUCH'); topo_code = 7
-              case ('COVERS'); topo_code = 19
-              case ('COVEREDBY'); topo_code = 21
-              case ('CONTAINS'); topo_code = 17
-              case ('EQUAL'); topo_code = 15
-              case ('OVERLAPS'); topo_code = 23
-              case default; topo_code = 1
+              case ('INTERACT');           topo_code = K_TOPO_INTERACT
+              case ('NOT_INTERACT');       topo_code = K_TOPO_NOT_INTERACT
+              case ('INSIDE');             topo_code = K_TOPO_INSIDE
+              case ('NOT_INSIDE');         topo_code = K_TOPO_NOT_INSIDE
+              case ('OUTSIDE');            topo_code = K_TOPO_OUTSIDE
+              case ('NOT_OUTSIDE');        topo_code = K_TOPO_NOT_OUTSIDE
+              case ('DISJOINT');           topo_code = K_TOPO_DISJOINT
+              case ('NOT_DISJOINT');       topo_code = K_TOPO_NOT_DISJOINT
+              case ('TOUCH');              topo_code = K_TOPO_TOUCH
+              case ('NOT_TOUCH');          topo_code = K_TOPO_NOT_TOUCH
+              case ('MEET');               topo_code = K_TOPO_MEET
+              case ('NOT_MEET');           topo_code = K_TOPO_NOT_MEET
+              case ('CUT');                topo_code = K_TOPO_CUT
+              case ('NOT_CUT');            topo_code = K_TOPO_NOT_CUT
+              case ('COVERS');             topo_code = K_TOPO_COVERS
+              case ('NOT_COVERS');         topo_code = K_TOPO_NOT_COVERS
+              case ('COVEREDBY');          topo_code = K_TOPO_COVEREDBY
+              case ('NOT_COVEREDBY');      topo_code = K_TOPO_NOT_COVEREDBY
+              case ('CONTAINS');           topo_code = K_TOPO_CONTAINS
+              case ('NOT_CONTAINS');       topo_code = K_TOPO_NOT_CONTAINS
+              case ('EQUAL');              topo_code = K_TOPO_EQUAL
+              case ('NOT_EQUAL');          topo_code = K_TOPO_NOT_EQUAL
+              case ('OVERLAPS');           topo_code = K_TOPO_OVERLAPS
+              case ('NOT_OVERLAPS');       topo_code = K_TOPO_NOT_OVERLAPS
+              case default;                topo_code = K_TOPO_INTERACT
               end select
               n_interact = 0; n_disjoint = 0
               do ia = 1, min(na, 2000_int64)
@@ -3022,6 +3062,7 @@ contains
          lhs_aliased = .true.
       end if
       call ResetResultLayer( lhs_layer )
+      call drop_hier_out( lhs_db_index, lhs_layer_index )
       banded_done = .false.
       aa_any = LayerIsAnyAngle( rhs1_layer ) .or. LayerIsAnyAngle( rhs2_layer )
       if( aa_any .or. AnyAngleForce() ) then
@@ -3046,9 +3087,15 @@ contains
       end if
       if( .not. banded_done .and. hier_bool_run == 1 .and. index('+*@~!^', operator_char) > 0 ) then
          !> HPLAN hierarchical boolean hook (safe fallback to the flat path)
+         call drop_hier_out( lhs_db_index, lhs_layer_index )
          call HierHookTry( design_dbs, rhs1_db_index, rhs1_layer_index, rhs2_db_index, rhs2_layer_index, &
-              operator_char, lhs_layer, hier_dirty, hier_applied, line=line_number )
-         if( hier_applied ) banded_done = .true.
+              operator_char, lhs_layer, hier_dirty, hier_applied, line=line_number, &
+              lhs_db=lhs_db_index, lhs_l=lhs_layer_index, do_compact=compact_on, &
+              keep_lhs=(.not. dag_gc_on .or. dag_next_use( design_dbs(lhs_db_index), lhs_layer_index, line_number ) < huge(1)) )
+         if( hier_applied ) then
+            call touch_layers( lhs_layer, rhs1_layer, rhs2_layer )
+            banded_done = .true.
+         end if
       end if
       if( .not. banded_done .and. index('+*@~!^', operator_char) > 0 ) then
          if( BandedEligible( rhs1_layer, rhs2_layer ) ) then
@@ -3346,9 +3393,15 @@ contains
                  vr_lo = nint( used_precision*rvar(1), kind=int64 ) * merge( -1_int64, 1_int64, primary_operator == 'GROW' )
          end if
          if( vr_lo /= 0_int64 ) then
+            call drop_hier_out( lhs_db_index, lhs_layer_index )
             call HierHookTry( design_dbs, rhs1_db_index, rhs1_layer_index, rhs1_db_index, rhs1_layer_index, &
-                 'SIZE', lhs_layer, hier_dirty, hier_applied, vr_lo, vr_lo, line=line_number )
-            if( hier_applied ) banded_done = .true.
+                 'SIZE', lhs_layer, hier_dirty, hier_applied, vr_lo, vr_lo, line=line_number, &
+                 lhs_db=lhs_db_index, lhs_l=lhs_layer_index, do_compact=compact_on, &
+                 keep_lhs=(.not. dag_gc_on .or. dag_next_use( design_dbs(lhs_db_index), lhs_layer_index, line_number ) < huge(1)) )
+            if( hier_applied ) then
+               call touch_layers( lhs_layer, rhs1_layer, rhs2_layer )
+               banded_done = .true.
+            end if
          end if
       end if
       if( .not. banded_done .and. associated( rhs1_layer ) .and. associated( lhs_layer ) .and. &
@@ -3382,36 +3435,53 @@ contains
 
     !> Region Booleans, POLY_* and DIM_* on the cell hierarchy when the hook accepts them.
     subroutine text_operator_hierarchical()
-      !> HPLAN hierarchical hook (text ops): region Booleans only (the topological selectors
-      !> are box-level in MAGPARSER, so the hierarchical engine's results would differ)
+      logical :: keep_out
+      !> HPLAN hierarchical hook (text ops): region Booleans, POLY_* and DIM_*
       if( .not. banded_done .and. hier_bool_run == 1 .and. associated(rhs1_layer) .and. &
           ( associated(rhs2_layer) .or. is_value_op( primary_operator ) ) ) then
+         keep_out = .not. dag_gc_on .or. dag_next_use( design_dbs(lhs_db_index), lhs_layer_index, line_number ) < huge(1)
          select case (trim(primary_operator))
-         case('OR2','OR','JOIN','PLUS','|','AND2','NOT','MINUS','SUBTRACT','XOR')
+         case('OR2','OR','JOIN','PLUS','|','AND2','NOT','MINUS','SUBTRACT','ANDNOT','FRAMENOT','XOR')
+            call drop_hier_out( lhs_db_index, lhs_layer_index )
             call HierHookTry( design_dbs, rhs1_db_index, rhs1_layer_index, rhs2_db_index, rhs2_layer_index, &
-                 trim(primary_operator), lhs_layer, hier_dirty, hier_applied, line=line_number )
-            if( hier_applied ) banded_done = .true.
+                 trim(primary_operator), lhs_layer, hier_dirty, hier_applied, line=line_number, &
+                 lhs_db=lhs_db_index, lhs_l=lhs_layer_index, do_compact=compact_on, keep_lhs=keep_out )
+            if( hier_applied ) then
+               call touch_layers( lhs_layer, rhs1_layer, rhs2_layer )
+               banded_done = .true.
+            end if
          case default
             !> exact POLY_* selectors: the hierarchical engine (hier_topo) is proven equal
             !> to the flat selection (lean/HierBoolean/PolyEngine.lean)
             if( is_value_op( primary_operator ) ) then
                !> DIM_* checks / POLY_ predicates (DimCheck.lean, PolyPred.lean); a unary
                !> check (second operand nothing) passes A as B
+               call drop_hier_out( lhs_db_index, lhs_layer_index )
                call value_range( primary_operator, rvar, run_nargs, real(used_precision,real64), vr_lo, vr_hi )
                if( is_nothing_ref( rhs2_source_name ) .or. trim(primary_operator) /= 'DIM_ENCLOSURE' ) then
                   call HierHookTry( design_dbs, rhs1_db_index, rhs1_layer_index, rhs1_db_index, rhs1_layer_index, &
                        trim(primary_operator), lhs_layer, hier_dirty, &
-                       hier_applied, vr_lo, vr_hi, line=line_number )
+                       hier_applied, vr_lo, vr_hi, line=line_number, &
+                       lhs_db=lhs_db_index, lhs_l=lhs_layer_index, do_compact=compact_on, keep_lhs=keep_out )
                else
                   call HierHookTry( design_dbs, rhs1_db_index, rhs1_layer_index, rhs2_db_index, rhs2_layer_index, &
                        trim(primary_operator), lhs_layer, hier_dirty, &
-                       hier_applied, vr_lo, vr_hi, line=line_number )
+                       hier_applied, vr_lo, vr_hi, line=line_number, &
+                       lhs_db=lhs_db_index, lhs_l=lhs_layer_index, do_compact=compact_on, keep_lhs=keep_out )
                end if
-               if( hier_applied ) banded_done = .true.
+               if( hier_applied ) then
+                  call touch_layers( lhs_layer, rhs1_layer, rhs2_layer )
+                  banded_done = .true.
+               end if
             else if( index( primary_operator, 'POLY_' ) == 1 ) then
+               call drop_hier_out( lhs_db_index, lhs_layer_index )
                call HierHookTry( design_dbs, rhs1_db_index, rhs1_layer_index, rhs2_db_index, rhs2_layer_index, &
-                    trim(primary_operator), lhs_layer, hier_dirty, hier_applied, line=line_number )
-               if( hier_applied ) banded_done = .true.
+                    trim(primary_operator), lhs_layer, hier_dirty, hier_applied, line=line_number, &
+                    lhs_db=lhs_db_index, lhs_l=lhs_layer_index, do_compact=compact_on, keep_lhs=keep_out )
+               if( hier_applied ) then
+                  call touch_layers( lhs_layer, rhs1_layer, rhs2_layer )
+                  banded_done = .true.
+               end if
             end if
          end select
       end if
@@ -3646,15 +3716,20 @@ contains
          alias_scratch%fileName = alias_real%fileName
          lhs_layer => alias_scratch
       end if
-      if( .not. op_keeps_lhs( primary_operator ) ) call ResetResultLayer( lhs_layer )
+      if( .not. op_keeps_lhs( primary_operator ) ) then
+         call ResetResultLayer( lhs_layer )
+         call drop_hier_out( lhs_db_index, lhs_layer_index )
+      end if
       call StartMarkTime(primary_operator)
       banded_done = .false.
       aa_any = .false.
       if( associated( rhs1_layer ) ) aa_any = LayerIsAnyAngle( rhs1_layer )
       if( associated( rhs2_layer ) ) aa_any = aa_any .or. LayerIsAnyAngle( rhs2_layer )
       call text_operator_anyangle()
+      call text_operator_hierarchical()
       call text_operator_banded()
       if( .not. banded_done ) then
+         call drop_hier_out( lhs_db_index, lhs_layer_index )
          if( associated( rhs1_layer ) ) then
             ! ASSERT_ZERO only counts boxes and GROW only reads them: building the
             ! R-tree of a 100M-box input there was pure overhead (later ops that need
@@ -3672,8 +3747,7 @@ contains
 
          !> a box (rectilinear) layer has no snap-rounding slivers: ASSERT_THIN is exact there
          if( primary_operator == 'ASSERT_THIN' ) primary_operator = 'ASSERT_ZERO'
-         if( .not. banded_done ) call text_operator_hierarchical()
-         if( .not. banded_done ) call text_operator_flat()
+         call text_operator_flat()
       end if
       call StopMarkTime( primary_operator )
     end subroutine run_text_operator
@@ -4535,13 +4609,30 @@ contains
                 lno = 1; dt = 0
                 write(*,'(A,A,A)') 'WARNING: no layer/datatype for ', lname, ', using 1/0'
              end if
-             call OasisPropOpen( w, trim(tok(2)), cell_name( tok(1)(1:index(tok(1),':')-1) ) )
-             call OasisPropAddLayer( w, L, lname, lno, dt, status, msg )
-             if( status == 0 ) then
-                call OasisPropClose( w, status, msg )
-             else
-                call OasisPropClose( w, st2, m2 )
-             end if
+             block
+               integer :: idb_h, il_h
+               logical :: fdb, fl, wrote_hier, has_p
+               wrote_hier = .false.
+               has_p = .false.
+               if( allocated( L%props ) ) has_p = ( L%props%n_cols > 0 )
+               if( .not. has_p .and. .not. LayerIsAnyAngle( L ) ) then
+                  call hash_get( ht, trim(tok(1)(1:index(tok(1),':')-1)), idb_h, fdb )
+                  if( fdb ) then
+                     call hash_get( dbs(idb_h)%ht, lname, il_h, fl )
+                     if( .not. fl ) call hash_get( dbs(idb_h)%ht, 'MTL_'//lname, il_h, fl )
+                     if( fl ) call try_write_hier_oasout( idb_h, il_h, trim(tok(2)), lno, dt, lname, wrote_hier, status, msg )
+                  end if
+               end if
+               if( .not. wrote_hier ) then
+                  call OasisPropOpen( w, trim(tok(2)), cell_name( tok(1)(1:index(tok(1),':')-1) ) )
+                  call OasisPropAddLayer( w, L, lname, lno, dt, status, msg )
+                  if( status == 0 ) then
+                     call OasisPropClose( w, status, msg )
+                  else
+                     call OasisPropClose( w, st2, m2 )
+                  end if
+               end if
+             end block
           end if
        else
           call hash_get( ht, trim(tok(1)), idb, found )
@@ -5413,6 +5504,7 @@ contains
       else
          !> DESIGN_DIRECTION_MEMORY or DESIGN_DIRECTION_INPUT: dead after cur_line
          call ClearLayer( L )
+         call drop_hier_out( db_idx, layer_idx )
       end if
     end associate
   end subroutine dag_gc_layer
@@ -5838,6 +5930,70 @@ contains
     end if
     call hash_put( hier_dirty, trim(key), 1, ins )
   end subroutine MarkHierDirty
+
+  subroutine drop_hier_out( idb, il )
+    use iso_c_binding, only: c_int
+    integer, intent(in) :: idb, il
+    interface
+       subroutine ldb_hier_drop_result_c(db_id, layer_id) bind(C, name="ldb_hier_drop_result")
+         import :: c_int
+         integer(c_int), value :: db_id, layer_id
+       end subroutine ldb_hier_drop_result_c
+    end interface
+    call ldb_hier_drop_result_c( int(idb, c_int), int(il, c_int) )
+  end subroutine drop_hier_out
+
+  subroutine try_write_hier_oasout( idb, il, outpath, lno, dt, lname, wrote, status, msg )
+    use iso_c_binding, only: c_int, c_int64_t, c_size_t, c_char, c_null_char
+    integer, intent(in) :: idb, il
+    character(len=*), intent(in) :: outpath, lname
+    integer(int64), intent(in) :: lno, dt
+    logical, intent(out) :: wrote
+    integer, intent(out) :: status
+    character(len=:), allocatable, intent(out) :: msg
+    interface
+       function ldb_hier_has_result_c(db_id, layer_id) bind(C, name="ldb_hier_has_result")
+         import :: c_int
+         integer(c_int) :: ldb_hier_has_result_c
+         integer(c_int), value :: db_id, layer_id
+       end function ldb_hier_has_result_c
+       function ldb_hier_write_oasis_c(db_id, layer_id, path, lno, dt, grid, lname, errbuf, errsz) &
+            bind(C, name="ldb_hier_write_oasis")
+         import :: c_int, c_int64_t, c_size_t, c_char
+         integer(c_int) :: ldb_hier_write_oasis_c
+         integer(c_int), value :: db_id, layer_id
+         character(kind=c_char), intent(in) :: path(*), lname(*)
+         integer(c_int64_t), value :: lno, dt, grid
+         character(kind=c_char), intent(out) :: errbuf(*)
+         integer(c_size_t), value :: errsz
+       end function ldb_hier_write_oasis_c
+    end interface
+    character(len=16) :: ev
+    integer :: evlen, rc, k
+    character(kind=c_char, len=512) :: errbuf
+    wrote = .false.; status = 0; msg = ''
+    call get_environment_variable( 'MAGPARSER_OASIS_HIER', ev, evlen )
+    if( evlen > 0 ) then
+       if( ev(1:1) == '0' ) return
+    end if
+    if( ldb_hier_has_result_c( int(idb, c_int), int(il, c_int) ) == 0_c_int ) return
+    errbuf = c_null_char
+    rc = ldb_hier_write_oasis_c( int(idb, c_int), int(il, c_int), trim(outpath)//c_null_char, &
+         int(lno, c_int64_t), int(dt, c_int64_t), int(GetPrecision(), c_int64_t), &
+         trim(lname)//c_null_char, errbuf, int(len(errbuf), c_size_t) )
+    wrote = .true.
+    if( rc /= 0_c_int ) then
+       status = 1
+       k = index( errbuf, c_null_char )
+       if( k <= 1 ) then
+          msg = 'hierarchical OASIS write failed'
+       else
+          msg = 'hierarchical OASIS writer: '//errbuf(1:k-1)
+       end if
+    else
+       write(*,'(A,A)') 'INFO: wrote OASIS ', trim(outpath)
+    end if
+  end subroutine try_write_hier_oasout
 
   !> dst = map(src), box by box. Boxes that collapse are dropped; leaving the coordinate range
   !> is an error, never a wrapped or clamped result.

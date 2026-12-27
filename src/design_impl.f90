@@ -110,10 +110,12 @@ contains
    module subroutine AssignFromBox( output_layer, input_box )
       type(Layer),intent(inout) :: output_layer
       type(Box), intent(in) :: input_box
-      if(.not. allocated( output_layer%layer_boxes ) ) allocate( output_layer%layer_boxes(1) )
-      if(.not. input_box%is_valid() ) error stop "ERROR: input box not valid"
+      if(.not. is_valid(input_box) ) error stop "ERROR: input box not valid"
+      call ClearLayer( output_layer )
+      allocate( output_layer%layer_boxes(1) )
       output_layer%layer_boxes(1) = input_box
       output_layer%n_used = 1
+      output_layer%n_alloc = 1
       !> as a rule we dont want these layers to be written to disk
       output_layer%layerState = ior( LAYER_STATE_SORT, LAYER_STATE_HEAL)
       call PreprocessLayer( output_layer )
@@ -129,28 +131,39 @@ contains
       type(Layer), intent(inout) :: output_layer
       type(Box),   intent(in)    :: input_box
       logical, intent(in), optional :: boxes_only      !> no order, tree or polygon numbers needed
+      type(Layer) :: scratch
+      if( LayersAliased( output_layer, input_layer ) ) then
+         call filter_layer_body( input_layer, input_box, scratch, boxes_only )
+         call swap_layer( output_layer, scratch, .false. )
+         call ClearLayer( scratch )
+      else
+         call filter_layer_body( input_layer, input_box, output_layer, boxes_only )
+      end if
+   end subroutine FilterLayer
+
+   subroutine filter_layer_body( input_layer, input_box, output_layer, boxes_only )
+      type(Layer), intent(in)    :: input_layer
+      type(Layer), intent(inout) :: output_layer
+      type(Box),   intent(in)    :: input_box
+      logical, intent(in), optional :: boxes_only      !> no order, tree or polygon numbers needed
       type(Box)                  :: tempBox, boxK
       integer(kind=int64), parameter :: K_INIT_BOX_COUNT = 1024
       integer(kind=int64) :: dfs_stack(K_RTREE_DFS_STACK)
       integer(kind=int64) :: sp, lo, c_end, root_idx, num_boxes, k
       logical :: got, ovf
       num_boxes = input_layer%n_used
-      if( num_boxes == 0 ) then
-         call ClearLayer( output_layer )
-         return
-      end if
+      call ClearLayer( output_layer )
+      if( num_boxes == 0 ) return
       if( NeedsRTree( input_layer ) ) error stop "ERROR: Construct RTRee before this step"
-      if( allocated( output_layer%layer_boxes ) ) deallocate( output_layer%layer_boxes )
       allocate( output_layer%layer_boxes( K_INIT_BOX_COUNT ) )
       output_layer%n_alloc = K_INIT_BOX_COUNT
       output_layer%n_used  = 0
+      output_layer%layerState = LAYER_STATE_NONE
 
       if( size(input_layer%tree%tree_nodes) == 0 ) then
          do k = 1, num_boxes
             boxK = input_layer%layer_boxes(k)
             if( box_interact( input_box, boxK ) ) then
-               ! inline intersection: the class(Box) operator(*) / is_valid type-bound calls in
-               ! this per-tile task loop are the ifx RTTI-prologue hazard noted in AGENTS.md
                tempBox%x1 = max( input_box%x1, boxK%x1 ); tempBox%y1 = max( input_box%y1, boxK%y1 )
                tempBox%x2 = min( input_box%x2, boxK%x2 ); tempBox%y2 = min( input_box%y2, boxK%y2 )
                if( tempBox%x1 < tempBox%x2 .and. tempBox%y1 < tempBox%y2 ) call push_box( tempBox, output_layer )
@@ -167,8 +180,6 @@ contains
             do k = lo, min( c_end, num_boxes )
                boxK = input_layer%layer_boxes(k)
                if( box_interact( input_box, boxK ) ) then
-                  ! inline intersection: the class(Box) operator(*) / is_valid type-bound calls in
-                  ! this per-tile task loop are the ifx RTTI-prologue hazard noted in AGENTS.md
                   tempBox%x1 = max( input_box%x1, boxK%x1 ); tempBox%y1 = max( input_box%y1, boxK%y1 )
                   tempBox%x2 = min( input_box%x2, boxK%x2 ); tempBox%y2 = min( input_box%y2, boxK%y2 )
                   if( tempBox%x1 < tempBox%x2 .and. tempBox%y1 < tempBox%y2 ) call push_box( tempBox, output_layer )
@@ -189,9 +200,9 @@ contains
       end if
       !> we can choose not to perform some operations later
       call FinalizeLayer( output_layer )
-      call LayerMark( output_layer, LAYER_STATE_HEAL ) !> otherwise this might merge
+      output_layer%layerState = LAYER_STATE_HEAL !> fresh boxes: SORT/RTREE/PNUM must be built cleanly
       call PreprocessLayer( output_layer )
-   end subroutine FilterLayer
+   end subroutine filter_layer_body
 
    !!=================================================================
    !    Creates GRIDS which are not continuous, for example, one&
@@ -219,15 +230,9 @@ contains
       integer(kind=int64), allocatable :: xs(:), ys(:)
 
       if (profiling_enabled) t_start = get_cpu_time()
-      input_box = mbr_of_array( input_layer%layer_boxes, input_layer%n_used )
-      if( allocated( output_layer%layer_boxes ) ) then
-         deallocate( output_layer%layer_boxes )
-         output_layer%n_used = 0
-         output_layer%n_alloc = 0
-      end if
 
       !-----------------------------------------------------------------
-      !  1. Sanity checks
+      !  1. Sanity checks (must precede touching output_layer in case of aliasing)
       !-----------------------------------------------------------------
       if (rows < 1 .or. cols < 1) then
          write(*,*) 'ERROR: rows = ', rows, ' cols = ', cols
@@ -240,7 +245,8 @@ contains
          return
       end if
 
-      if (.not. input_box%is_valid()) then
+      input_box = mbr_of_array( input_layer%layer_boxes, input_layer%n_used )
+      if (.not. is_valid(input_box)) then
          error stop "CreateGrid: input_box is not a valid rectangle"
       end if
 
@@ -290,7 +296,7 @@ contains
       end if
       !> Compute the MBR before touching the output (output may alias the input).
       mbr = mbr_of_array( input_layer%layer_boxes, input_layer%n_used )
-      if( .not. mbr%is_valid() ) error stop "CreateEXTENT: invalid MBR"
+      if( .not. is_valid(mbr) ) error stop "CreateEXTENT: invalid MBR"
       !> The output is overwritten. Layers of an output/file db arrive pre-allocated
       !> (parseMagicLayoutFile reserves INIT_ALLOC boxes with n_used=0), so do not
       !> require an unallocated output: clear it like CopyLayer does.
@@ -556,7 +562,8 @@ contains
       !> fragment budget in ComputeNOTGPU and L2 cache on CPU), capped at 4M tiles (64 MB).
       target_tiles = min(4000000_int64, max(64_int64, nA / 16_int64))
       aspect = sqrt( real(bw, real64) / real(bh, real64) )
-      nx = max(1_int64, min(bw, nint(sqrt(real(target_tiles, real64)) * aspect, int64)))
+      nx = max(1_int64, min(bw, min(target_tiles, nint(min(real(target_tiles, real64), &
+           sqrt(real(target_tiles, real64)) * aspect), int64))))
       ny = max(1_int64, min(bh, (target_tiles + nx - 1_int64) / nx))
       ntiles = nx * ny
 
@@ -636,15 +643,8 @@ contains
       type(Layer), intent(inout) :: input_layer
       type(Layer), intent(inout) :: output_layer
       integer(kind=int64), intent(in) :: control_parameter
-      call ClearLayer( output_layer )
-      allocate( output_layer%layer_boxes( input_layer%n_used ) )
-      if( control_parameter == 1 ) then
-         !> Convert each polygon separately to its MBR
-      elseif( control_parameter == 1 ) then
-         !> Convert each polygon's center to a SQUARE marker
-      else
-         !>
-      end if
+      associate(u1 => input_layer, u2 => output_layer, u3 => control_parameter); end associate
+      error stop "ConvertLayerToBox: not implemented"
    end subroutine ConvertLayerToBox
 
 
@@ -732,7 +732,8 @@ contains
       if( control_parameter == K_BOOST_CONTROL_SIZE ) then
          if (nA == 0) then
             allocate(result_boxes(0))
-         else if (nA >= 500000_int64 .and. control_value > 0) then
+         else if (nA >= 500000_int64 .and. control_value > 0_int64 .and. &
+                  control_value <= int(huge(0_K_COORDINATE_KIND), int64)) then
             !> Large positive SIZE: parallel/GPU GROW instead of single-threaded Boost merge
             block
               integer(kind=K_COORDINATE_KIND) :: d4(4)
@@ -740,7 +741,8 @@ contains
               call CalculateGROWLayer( input_layer_A, output_layer, d4 )
             end block
             return
-         else if (nA >= 500000_int64 .and. control_value < 0) then
+         else if (nA >= 500000_int64 .and. control_value < 0_int64 .and. &
+                  control_value >= -int(huge(0_K_COORDINATE_KIND), int64)) then
             !> Large negative SIZE: parallel/GPU tiled SHRINK instead of single-threaded Boost
             call CalculateSHRINKLayer( input_layer_A, int(-control_value, kind=K_COORDINATE_KIND), output_layer )
             return
@@ -968,6 +970,7 @@ contains
 
       deallocate( AinGrid )
       deallocate( BinGrid )
+      call ClearLayer( gridA )
       deallocate( start_time )
       deallocate( end_time )
       deallocate( elapsed_time )
@@ -1028,10 +1031,8 @@ contains
      end if
      !> CalculateNOT falls back to the scanline formulation on this platform
      !> (see design_boolean_impl.f90), which fractures far more; keep Boost here.
+     !> CalculateFrameFunction2 already finishes with PreprocessLayer(output_layer).
      call CalculateFrameFunction2( input_layer_A, input_layer_B, output_layer, BoostKernelBinary, K_BOOST_CONTROL_NOT, 0_int64 )
-     if( allocated( output_layer%tree%tree_nodes ) ) deallocate( output_layer%tree%tree_nodes )
-     output_layer%layerState = LAYER_STATE_HEAL
-     call PreprocessLayer( output_layer )
 #else
      !> Fast path: direct parallel R-Tree subtraction (same geometric semantics as @/!).
      call CalculateNOT( input_layer_A, input_layer_B, output_layer )
@@ -1057,8 +1058,6 @@ contains
          return
       end if
       call CalculateFrameFunction2( input_layer_A, input_layer_B, output_layer, BoostKernelBinary, K_BOOST_CONTROL_AND, 0_int64 )
-      output_layer%layerState = LAYER_STATE_HEAL
-      call PreprocessLayer( output_layer )
     end subroutine CalculateFrameAND
    
    !> Single layer FRAME function wrapper
@@ -1198,6 +1197,7 @@ contains
                output_layer%layer_boxes( total_count + i ) =  outputGrid(rows,cols)%layer_boxes(i)
             end do
             total_count = total_count + outputGrid(rows,cols)%n_used
+            call ClearLayer( outputGrid(rows,cols) )
          end do
       end do
       deallocate( outputGrid )

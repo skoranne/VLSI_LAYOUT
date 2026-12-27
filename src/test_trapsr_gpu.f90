@@ -188,20 +188,86 @@ contains
     type(FragSet), intent(in) :: A, B
     type(TrapMergeStats), intent(in) :: sa, sb
     integer, intent(in) :: k
-    integer(int64) :: m
+    integer(int64) :: m, i
+    integer(int64), allocatable :: oa(:), ob(:)
     character(len=48) :: what
     write(what, '(a,i0)') 'TrapSnapRound gpu/cpu variant ', k
     if (A%n /= B%n) then
        call fail(trim(what) // ' fragment count', abs(A%n - B%n)); return
     end if
     m = A%n
+    if (sa%anomalies /= 0 .or. sb%anomalies /= 0) call fail(trim(what) // ' anomalies', sa%anomalies + sb%anomalies)
+    ! In check mode (k > 10, TRAP_GPU_CHECK=1), snap_core disables cut_crowded so GPU and CPU
+    ! compare on identical un-cut input inside snap_gpu_check; F0 (cpu_only) may have run
+    ! cut_crowded on crowded collinear edges, which yields the exact same fragment multiset
+    ! in a different edge order and fewer internal crossing tests.
+    if (k > 10 .and. sa%crossings /= sb%crossings) then
+       allocate(oa(m), ob(m))
+       call sort_frags(A, m, oa)
+       call sort_frags(B, m, ob)
+       nmis = 0
+       do i = 1, m
+          if (A%x1(oa(i)) /= B%x1(ob(i)) .or. A%y1(oa(i)) /= B%y1(ob(i)) .or. &
+              A%x2(oa(i)) /= B%x2(ob(i)) .or. A%y2(oa(i)) /= B%y2(ob(i)) .or. &
+              A%w(oa(i))  /= B%w(ob(i))) nmis = nmis + 1
+       end do
+       deallocate(oa, ob)
+       if (nmis /= 0) call fail(trim(what) // ' fragments(sorted)', nmis)
+       return
+    end if
     nmis = count(A%x1(1:m) /= B%x1(1:m) .or. A%y1(1:m) /= B%y1(1:m) .or. A%x2(1:m) /= B%x2(1:m) &
                  .or. A%y2(1:m) /= B%y2(1:m) .or. A%w(1:m) /= B%w(1:m), kind=int64)
     if (nmis /= 0) call fail(trim(what) // ' fragments', nmis)
     if (sa%crossings /= sb%crossings .or. sa%hot_pixels /= sb%hot_pixels .or. sa%hits /= sb%hits) &
          call fail(trim(what) // ' counters', 1_int64)
-    if (sa%anomalies /= 0 .or. sb%anomalies /= 0) call fail(trim(what) // ' anomalies', sa%anomalies + sb%anomalies)
   end subroutine compare_sets
+
+  pure logical function frag_lt(S, i, j) result(lt)
+    type(FragSet), intent(in) :: S
+    integer(int64), intent(in) :: i, j
+    if (S%y1(i) /= S%y1(j)) then; lt = S%y1(i) < S%y1(j); return; end if
+    if (S%x1(i) /= S%x1(j)) then; lt = S%x1(i) < S%x1(j); return; end if
+    if (S%y2(i) /= S%y2(j)) then; lt = S%y2(i) < S%y2(j); return; end if
+    if (S%x2(i) /= S%x2(j)) then; lt = S%x2(i) < S%x2(j); return; end if
+    lt = S%w(i) < S%w(j)
+  end function frag_lt
+
+  subroutine sort_frags(S, n, ord)
+    type(FragSet), intent(in) :: S
+    integer(int64), intent(in) :: n
+    integer(int64), intent(out) :: ord(n)
+    integer(int64) :: i, hi, root, ch, tmp
+    do i = 1, n
+       ord(i) = i
+    end do
+    do i = n / 2, 1, -1
+       root = i
+       do
+          ch = 2 * root
+          if (ch > n) exit
+          if (ch < n) then
+             if (frag_lt(S, ord(ch), ord(ch + 1))) ch = ch + 1
+          end if
+          if (.not. frag_lt(S, ord(root), ord(ch))) exit
+          tmp = ord(root); ord(root) = ord(ch); ord(ch) = tmp
+          root = ch
+       end do
+    end do
+    do hi = n, 2, -1
+       tmp = ord(1); ord(1) = ord(hi); ord(hi) = tmp
+       root = 1
+       do
+          ch = 2 * root
+          if (ch > hi - 1) exit
+          if (ch < hi - 1) then
+             if (frag_lt(S, ord(ch), ord(ch + 1))) ch = ch + 1
+          end if
+          if (.not. frag_lt(S, ord(root), ord(ch))) exit
+          tmp = ord(root); ord(root) = ord(ch); ord(ch) = tmp
+          root = ch
+       end do
+    end do
+  end subroutine sort_frags
 
   !> n random edges in [0, G]^2: ~70% fresh segments (some sharing an endpoint with the previous
   !> one, ~10% horizontal), ~30% exact copies of earlier edges (groups up to 9, winding of

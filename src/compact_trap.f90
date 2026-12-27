@@ -33,7 +33,7 @@
 ! Limits: n < 2**30 pieces per CompactTrap, and the anchor ranges max(l%ax) - min(l%ax) and
 ! max(y1) - min(y1) < 2**31 (status 2 otherwise; the caller keeps another form).
 module CompactTrapModule
-  use, intrinsic :: iso_fortran_env, only: int8, int32, int64, real64
+  use, intrinsic :: iso_fortran_env, only: int8, int16, int32, int64, real64
   use TrapezoidModule, only: Trapezoid, TrapSide, trap_mbr, trap_less
   use CompactLayerModule, only: CompactSortPairs
   use omp_lib
@@ -58,8 +58,9 @@ module CompactTrapModule
      !> blocks
      integer(int64), allocatable :: blk_base(:), blk_bitoff(:)
      integer(int32), allocatable :: blk_sbase(:)
-     integer(int8),  allocatable :: blk_kw(:), blk_sw(:)
-     integer(int32), allocatable :: blk_box(:,:)            !< (4, nblk): x1, y1, x2, y2
+     integer(int8),  allocatable :: blk_kw(:)
+     integer(int16), allocatable :: blk_sw(:)               !< inline sums 6 cols (up to 372 bits > 127)
+     integer(int64), allocatable :: blk_box(:,:)            !< (4, nblk): exact x1, y1, x2, y2 (never clipped)
      !> inline mode (few repeated shapes): no shape table; each block stores the six shape
      !> columns (h, w, l%k, r%k, left slope id, right slope id) frame-of-reference packed
      logical :: inline = .false.
@@ -111,33 +112,34 @@ contains
     z = ieor(z, shiftr(z, 31))
   end function mix64
 
-  !> canon_sort key of TrapMergeModule (row, then a hash of the left side)
-  pure integer(int64) function canon_key(t) result(key)
+  !> left-side hash of TrapMergeModule's canon_sort
+  pure integer(int64) function canon_lhash(t) result(h)
     type(Trapezoid), intent(in) :: t
-    key = (int(t%y1, int64) + KB)*4294967296_int64 + iand(mix64(mix64(mix64(mix64( &
-          int(t%l%ax, int64)) + t%l%k) + t%l%dx) + t%l%dy), 4294967295_int64)
-  end function canon_key
+    h = iand(mix64(mix64(mix64(mix64(int(t%l%ax, int64)) + t%l%k) + t%l%dx) + t%l%dy), 4294967295_int64)
+  end function canon_lhash
 
-  !> v (0 <= v < 2**w, w <= 63) at bit position pos (0-based) of p, LSB first. Blocks share
-  !> boundary words, so the OR is atomic.
-  subroutine put_bits(p, pos, v, w)
-    integer(int64), intent(inout) :: p(:)
-    integer(int64), intent(in) :: pos, v
+  !> canon_sort key of TrapMergeModule (row, then a hash of the left side), shifted by ybias
+  pure integer(int64) function canon_key_biased(t, ybias) result(key)
+    type(Trapezoid), intent(in) :: t
+    integer(int64), intent(in) :: ybias
+    key = (int(t%y1, int64) - ybias)*4294967296_int64 + canon_lhash(t)
+  end function canon_key_biased
+
+  !> Pack v (0 <= v < 2**w, w <= 63) into a block-local word buffer at relative bit pos.
+  pure subroutine put_bits_local(lbuf, rel_pos, v, w)
+    integer(int64), intent(inout) :: lbuf(:)
+    integer(int64), intent(in) :: rel_pos, v
     integer(int32), intent(in) :: w
-    integer(int64) :: iw, lo, hi
+    integer(int64) :: lw
     integer :: off
     if (w <= 0) return
-    iw = pos / 64 + 1
-    off = int(mod(pos, 64_int64))
-    lo = shiftl(v, off)
-    !$omp atomic update
-    p(iw) = ior(p(iw), lo)
+    lw = rel_pos / 64_int64 + 1_int64
+    off = int(iand(rel_pos, 63_int64))
+    lbuf(lw) = ior(lbuf(lw), shiftl(v, off))
     if (off + w > 64) then
-       hi = shiftr(v, 64 - off)
-       !$omp atomic update
-       p(iw + 1) = ior(p(iw + 1), hi)
+       lbuf(lw + 1_int64) = ior(lbuf(lw + 1_int64), shiftr(v, 64 - off))
     end if
-  end subroutine put_bits
+  end subroutine put_bits_local
 
   pure integer(int64) function get_bits(p, pos, w) result(r)
     integer(int64), intent(in) :: p(:)
@@ -151,7 +153,7 @@ contains
     off = int(mod(pos, 64_int64))
     r = shiftr(p(iw), off)
     if (off + w > 64) r = ior(r, shiftl(p(iw + 1), 64 - off))
-    if (w < 64) r = iand(r, shiftl(1_int64, w) - 1_int64)
+    if (w < 64) r = iand(r, shiftr(-1_int64, 64 - w))
   end function get_bits
 
   integer(int64) function CompactTrapBytes(C) result(nb)
@@ -161,8 +163,9 @@ contains
     if (allocated(C%blk_base)) nb = nb + 8_int64 * size(C%blk_base, kind=int64)
     if (allocated(C%blk_bitoff)) nb = nb + 8_int64 * size(C%blk_bitoff, kind=int64)
     if (allocated(C%blk_sbase)) nb = nb + 4_int64 * size(C%blk_sbase, kind=int64)
-    if (allocated(C%blk_kw)) nb = nb + 2_int64 * size(C%blk_kw, kind=int64)
-    if (allocated(C%blk_box)) nb = nb + 4_int64 * size(C%blk_box, kind=int64)
+    if (allocated(C%blk_kw)) nb = nb + size(C%blk_kw, kind=int64)
+    if (allocated(C%blk_sw)) nb = nb + 2_int64 * size(C%blk_sw, kind=int64)
+    if (allocated(C%blk_box)) nb = nb + 8_int64 * size(C%blk_box, kind=int64)
     if (allocated(C%sh_h)) nb = nb + 32_int64 * size(C%sh_h, kind=int64)
     if (allocated(C%sl_dx)) nb = nb + 8_int64 * size(C%sl_dx, kind=int64)
     if (allocated(C%blk_cb)) nb = nb + 9_int64 * size(C%blk_cb, kind=int64)
@@ -223,15 +226,19 @@ contains
   logical function CompactTrapIsCanonical(t, n) result(ok)
     type(Trapezoid), intent(in) :: t(:)
     integer(int64), intent(in) :: n
-    integer(int64) :: i, bad, ka, kb2
+    integer(int64) :: i, bad, ha, hb
     bad = 0
-    !$omp parallel do private(ka, kb2) reduction(+:bad)
+    !$omp parallel do private(ha, hb) reduction(+:bad)
     do i = 1, n - 1
-       ka = canon_key(t(i)); kb2 = canon_key(t(i + 1))
-       if (ka > kb2) then
+       if (t(i)%y1 > t(i + 1)%y1) then
           bad = bad + 1
-       else if (ka == kb2) then
-          if (trap_less(t(i + 1), t(i))) bad = bad + 1
+       else if (t(i)%y1 == t(i + 1)%y1) then
+          ha = canon_lhash(t(i)); hb = canon_lhash(t(i + 1))
+          if (ha > hb) then
+             bad = bad + 1
+          else if (ha == hb) then
+             if (trap_less(t(i + 1), t(i))) bad = bad + 1
+          end if
        end if
     end do
     !$omp end parallel do
@@ -247,12 +254,15 @@ contains
     integer(int32), allocatable :: idx(:)
     type(Trapezoid), allocatable :: tmp(:)
     type(Trapezoid) :: tv
-    integer(int64) :: i, p, q, r, iv
+    integer(int64) :: i, p, q, r, iv, ybias
     if (n < 2) return
+    ! Bias by -2**31 so (int(y1, int64) - ybias) lies in [0, 2**32 - 1] for every int32 y1;
+    ! CompactSortPairs sorts as unsigned uint64, preserving exact ascending (y1, lhash) order.
+    ybias = -K31
     allocate(key(n), idx(n))
     !$omp parallel do
     do i = 1, n
-       key(i) = canon_key(t(i))
+       key(i) = canon_key_biased(t(i), ybias)
        idx(i) = int(i, int32)
     end do
     !$omp end parallel do
@@ -301,7 +311,7 @@ contains
     integer(int64) :: cmin(6), cmax(6), cv(6)
     integer(int32) :: cwid(6)
     integer :: md, jc
-    integer(int64), allocatable :: key(:), skey(:), shp(:), mk(:)
+    integer(int64), allocatable :: skey(:), shp(:), mk(:)
     integer(int32), allocatable :: idx(:), slope_of(:), sid(:), ord(:), rep(:), first(:)
     integer(int64) :: i, j, p, r, q, ns, nsh, xmax, ymax, nb, b, i0, m, kmax, smin, smax, pos
     integer(int64) :: x1, y1, x2, y2, bx1, by1, bx2, by2, nwords, xmin, ymin
@@ -365,67 +375,75 @@ contains
     end do
     deallocate(skey, idx)
 
-    ! ---- shape table: (h, ls, lk, rs, rk, w), hashed, equal-hash runs split exactly
-    allocate(shp(n), idx(n), sid(n))
-    !$omp parallel do
-    do i = 1, n
-       shp(i) = shiftr(mix64(mix64(mix64(mix64(mix64(mix64( &
-            int(t(i)%y2, int64) - t(i)%y1) + slope_of(2*i - 1)) + t(i)%l%k) + slope_of(2*i)) &
-            + t(i)%r%k) + (int(t(i)%r%ax, int64) - t(i)%l%ax)), 1)
-       idx(i) = int(i, int32)
-    end do
-    !$omp end parallel do
-    call CompactSortPairs(shp, idx, n)
-    nsh = 0
-    allocate(rep(64), first(1024))
-    p = 1
-    do while (p <= n)
-       r = p
-       do while (r < n)
-          if (shp(r + 1) /= shp(p)) exit
-          r = r + 1
+    ! ---- shape table: skip completely when inline mode is forced (md == 2)
+    allocate(idx(n))
+    if (md == 2) then
+       C%inline = .true.
+       C%nshape = 0
+       allocate(C%sh_h(0), C%sh_w(0), C%sh_ls(0), C%sh_lk(0), C%sh_rs(0), C%sh_rk(0))
+    else
+       allocate(shp(n), sid(n))
+       !$omp parallel do
+       do i = 1, n
+          shp(i) = shiftr(mix64(mix64(mix64(mix64(mix64(mix64( &
+               int(t(i)%y2, int64) - t(i)%y1) + slope_of(2*i - 1)) + t(i)%l%k) + slope_of(2*i)) &
+               + t(i)%r%k) + (int(t(i)%r%ax, int64) - t(i)%l%ax)), 1)
+          idx(i) = int(i, int32)
        end do
-       nrep = 0
-       do q = p, r
-          iv = idx(q)
-          found = .false.
-          do j = 1, nrep
-             if (same_shape(int(iv, int64), int(rep(j), int64))) then
-                sid(iv) = sid(rep(j)); found = .true.; exit
+       !$omp end parallel do
+       call CompactSortPairs(shp, idx, n)
+       nsh = 0
+       allocate(rep(64), first(1024))
+       p = 1
+       do while (p <= n)
+          r = p
+          do while (r < n)
+             if (shp(r + 1) /= shp(p)) exit
+             r = r + 1
+          end do
+          nrep = 0
+          do q = p, r
+             iv = idx(q)
+             found = .false.
+             do j = 1, nrep
+                if (same_shape(int(iv, int64), int(rep(j), int64))) then
+                   sid(iv) = sid(rep(j)); found = .true.; exit
+                end if
+             end do
+             if (.not. found) then
+                nsh = nsh + 1
+                sid(iv) = int(nsh, int32)
+                if (nsh > size(first)) call grow_i32(first)
+                first(nsh) = iv
+                if (nrep == size(rep)) call grow_i32(rep)
+                nrep = nrep + 1; rep(nrep) = iv
              end if
           end do
-          if (.not. found) then
-             nsh = nsh + 1
-             sid(iv) = int(nsh, int32)
-             if (nsh > size(first)) call grow_i32(first)
-             first(nsh) = iv
-             if (nrep == size(rep)) call grow_i32(rep)
-             nrep = nrep + 1; rep(nrep) = iv
-          end if
+          p = r + 1
        end do
-       p = r + 1
-    end do
-    deallocate(shp, rep)
-    C%nshape = nsh
-    allocate(C%sh_h(nsh), C%sh_w(nsh), C%sh_ls(nsh), C%sh_lk(nsh), C%sh_rs(nsh), C%sh_rk(nsh))
-    !$omp parallel do private(i)
-    do j = 1, nsh
-       i = first(j)
-       C%sh_h(j) = int(t(i)%y2, int64) - t(i)%y1
-       C%sh_w(j) = int(t(i)%r%ax, int64) - t(i)%l%ax
-       C%sh_ls(j) = slope_of(2*i - 1); C%sh_lk(j) = t(i)%l%k
-       C%sh_rs(j) = slope_of(2*i);     C%sh_rk(j) = t(i)%r%k
-    end do
-    !$omp end parallel do
-    deallocate(first)
-    C%inline = md == 2 .or. (md == 0 .and. nsh * 4 > n)
-    if (C%inline) then
-       deallocate(C%sh_h, C%sh_w, C%sh_ls, C%sh_lk, C%sh_rs, C%sh_rk)
-       allocate(C%sh_h(0), C%sh_w(0), C%sh_ls(0), C%sh_lk(0), C%sh_rs(0), C%sh_rk(0))
-       C%nshape = 0
+       deallocate(shp, rep)
+       C%inline = (md == 0 .and. nsh * 4 > n)
+       if (C%inline) then
+          deallocate(first, sid)
+          allocate(C%sh_h(0), C%sh_w(0), C%sh_ls(0), C%sh_lk(0), C%sh_rs(0), C%sh_rk(0))
+          C%nshape = 0
+       else
+          C%nshape = nsh
+          allocate(C%sh_h(nsh), C%sh_w(nsh), C%sh_ls(nsh), C%sh_lk(nsh), C%sh_rs(nsh), C%sh_rk(nsh))
+          !$omp parallel do private(i)
+          do j = 1, nsh
+             i = first(j)
+             C%sh_h(j) = int(t(i)%y2, int64) - t(i)%y1
+             C%sh_w(j) = int(t(i)%r%ax, int64) - t(i)%l%ax
+             C%sh_ls(j) = slope_of(2*i - 1); C%sh_lk(j) = t(i)%l%k
+             C%sh_rs(j) = slope_of(2*i);     C%sh_rk(j) = t(i)%r%k
+          end do
+          !$omp end parallel do
+          deallocate(first)
+       end if
     end if
 
-    ! ---- Morton keys, sorted by (key, sid)
+    ! ---- Morton keys, sorted by (key, sid) in shape mode or key in inline mode
     allocate(mk(n))
     !$omp parallel do
     do i = 1, n
@@ -434,30 +452,32 @@ contains
     end do
     !$omp end parallel do
     call CompactSortPairs(mk, idx, n)
-    p = 1
-    do while (p <= n)
-       r = p
-       do while (r < n)
-          if (mk(r + 1) /= mk(p)) exit
-          r = r + 1
-       end do
-       do q = p + 1, r                                ! insertion sort of the run by sid
-          iv = idx(q); i = q - 1
-          do while (i >= p)
-             if (sid(idx(i)) <= sid(iv)) exit
-             idx(i + 1) = idx(i); i = i - 1
+    if (.not. C%inline) then
+       p = 1
+       do while (p <= n)
+          r = p
+          do while (r < n)
+             if (mk(r + 1) /= mk(p)) exit
+             r = r + 1
           end do
-          idx(i + 1) = iv
+          do q = p + 1, r                                ! insertion sort of the run by sid
+             iv = idx(q); i = q - 1
+             do while (i >= p)
+                if (sid(idx(i)) <= sid(iv)) exit
+                idx(i + 1) = idx(i); i = i - 1
+             end do
+             idx(i + 1) = iv
+          end do
+          p = r + 1
        end do
-       p = r + 1
-    end do
-    allocate(ord(n))
-    !$omp parallel do
-    do i = 1, n
-       ord(i) = sid(idx(i))
-    end do
-    !$omp end parallel do
-    deallocate(sid)
+       allocate(ord(n))
+       !$omp parallel do
+       do i = 1, n
+          ord(i) = sid(idx(i))
+       end do
+       !$omp end parallel do
+       deallocate(sid)
+    end if
 
     ! ---- blocks
     nb = (n + K_CT_BLOCK - 1) / K_CT_BLOCK
@@ -476,11 +496,13 @@ contains
        bx1 = huge(bx1); by1 = huge(by1); bx2 = -huge(bx2); by2 = -huge(by2)
        do i = i0 + 1, i0 + m
           if (i > i0 + 1) kmax = max(kmax, mk(i) - mk(i - 1))
-          smin = min(smin, int(ord(i), int64)); smax = max(smax, int(ord(i), int64))
+          if (.not. C%inline) then
+             smin = min(smin, int(ord(i), int64)); smax = max(smax, int(ord(i), int64))
+          end if
           call trap_mbr(t(idx(i)), x1, y1, x2, y2)
           bx1 = min(bx1, x1); by1 = min(by1, y1); bx2 = max(bx2, x2); by2 = max(by2, y2)
        end do
-       kw = bit_length(kmax); sw = bit_length(smax - smin)
+       kw = bit_length(kmax)
        if (C%inline) then
           cmin = huge(cmin); cmax = -huge(cmax)
           do i = i0 + 1, i0 + m
@@ -494,13 +516,15 @@ contains
              C%blk_cb(jc, b) = cmin(jc); C%blk_cw(jc, b) = int(cwid(jc), int8)
           end do
           smin = 0
+       else
+          sw = bit_length(smax - smin)
        end if
        C%blk_base(b) = mk(i0 + 1)
        C%blk_sbase(b) = int(smin, int32)
-       C%blk_kw(b) = int(kw, int8); C%blk_sw(b) = int(sw, int8)
-       C%blk_box(1, b) = int(max(bx1, -K31), int32); C%blk_box(2, b) = int(max(by1, -K31), int32)
-       C%blk_box(3, b) = int(min(bx2, K31 - 1), int32); C%blk_box(4, b) = int(min(by2, K31 - 1), int32)
-       bits(b) = (m - 1) * kw + m * sw
+       C%blk_kw(b) = int(kw, int8); C%blk_sw(b) = int(sw, int16)
+       C%blk_box(1, b) = bx1; C%blk_box(2, b) = by1
+       C%blk_box(3, b) = bx2; C%blk_box(4, b) = by2
+       bits(b) = (m - 1) * int(kw, int64) + m * int(sw, int64)
     end do
     !$omp end parallel do
     C%blk_bitoff(1) = 0
@@ -510,33 +534,59 @@ contains
     nwords = C%blk_bitoff(nb + 1) / 64 + 2
     allocate(C%packed(nwords))
     C%packed = 0
-    !$omp parallel do private(i0, m, pos, i, kw, sw, cv, jc)
-    do b = 1, nb
-       i0 = (b - 1) * K_CT_BLOCK
-       m = min(K_CT_BLOCK, n - i0)
-       kw = C%blk_kw(b); sw = C%blk_sw(b)
-       pos = C%blk_bitoff(b)
-       do i = i0 + 2, i0 + m
-          call put_bits(C%packed, pos, mk(i) - mk(i - 1), kw)
-          pos = pos + kw
-       end do
-       if (C%inline) then
-          do i = i0 + 1, i0 + m
-             call shape_cols(idx(i), cv)
-             do jc = 1, 6
-                call put_bits(C%packed, pos, cv(jc) - C%blk_cb(jc, b), int(C%blk_cw(jc, b), int32))
-                pos = pos + C%blk_cw(jc, b)
-             end do
-          end do
-       else
-          do i = i0 + 1, i0 + m
-             call put_bits(C%packed, pos, int(ord(i), int64) - C%blk_sbase(b), sw)
-             pos = pos + sw
-          end do
-       end if
-    end do
-    !$omp end parallel do
-    deallocate(mk, idx, ord, bits, slope_of)
+    block
+      integer(int64) :: max_bw, w0, w1, bbits, kword
+      integer(int32) :: nw
+      integer(int64), allocatable :: lbuf(:)
+      max_bw = maxval(bits) / 64_int64 + 3_int64
+      !$omp parallel private(b, i0, m, pos, i, kw, sw, cv, jc, bbits, w0, w1, nw, kword, lbuf)
+      allocate(lbuf(max_bw))
+      !$omp do
+      do b = 1, nb
+         bbits = bits(b)
+         if (bbits <= 0_int64) cycle
+         i0 = (b - 1) * K_CT_BLOCK
+         m = min(K_CT_BLOCK, n - i0)
+         kw = int(C%blk_kw(b), int32); sw = int(C%blk_sw(b), int32)
+         w0 = C%blk_bitoff(b) / 64_int64 + 1_int64
+         w1 = (C%blk_bitoff(b) + bbits - 1_int64) / 64_int64 + 1_int64
+         nw = int(w1 - w0 + 1_int64, int32)
+         lbuf(1:nw) = 0_int64
+         pos = C%blk_bitoff(b) - (w0 - 1_int64) * 64_int64
+         do i = i0 + 2, i0 + m
+            call put_bits_local(lbuf, pos, mk(i) - mk(i - 1), kw)
+            pos = pos + int(kw, int64)
+         end do
+         if (C%inline) then
+            do i = i0 + 1, i0 + m
+               call shape_cols(idx(i), cv)
+               do jc = 1, 6
+                  call put_bits_local(lbuf, pos, cv(jc) - C%blk_cb(jc, b), int(C%blk_cw(jc, b), int32))
+                  pos = pos + int(C%blk_cw(jc, b), int64)
+               end do
+            end do
+         else
+            do i = i0 + 1, i0 + m
+               call put_bits_local(lbuf, pos, int(ord(i), int64) - C%blk_sbase(b), sw)
+               pos = pos + int(sw, int64)
+            end do
+         end if
+         !$omp atomic update
+         C%packed(w0) = ior(C%packed(w0), lbuf(1))
+         if (nw > 1) then
+            do kword = 2, nw - 1
+               C%packed(w0 + kword - 1_int64) = lbuf(kword)
+            end do
+            !$omp atomic update
+            C%packed(w1) = ior(C%packed(w1), lbuf(nw))
+         end if
+      end do
+      !$omp end do
+      deallocate(lbuf)
+      !$omp end parallel
+    end block
+    deallocate(mk, idx, bits, slope_of)
+    if (allocated(ord)) deallocate(ord)
   contains
     subroutine shape_cols(j0, v)
       integer(int32), intent(in) :: j0
@@ -576,7 +626,7 @@ contains
     integer(int32) :: kw, sw
     integer :: jc
     m = min(K_CT_BLOCK, C%n - (b - 1) * K_CT_BLOCK)
-    kw = C%blk_kw(b); sw = C%blk_sw(b)
+    kw = int(C%blk_kw(b), int32); sw = int(C%blk_sw(b), int32)
     pos = C%blk_bitoff(b)
     kd(1) = C%blk_base(b)
     do i = 2, m

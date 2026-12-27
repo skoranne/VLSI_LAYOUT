@@ -70,7 +70,7 @@ contains
        more = iand(v, int(z'7F',int64))
        v   = ishft(v, -7)
        if (v /= 0_int64) then
-          byte = ior(int(more, int8), int(z'80', int8)) ! set continuation bit
+          byte = ior(int(more, int8), -128_int8) ! set continuation bit (0x80)
        else
           byte = int(more, int8)                       ! final byte
        end if

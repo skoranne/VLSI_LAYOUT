@@ -42,29 +42,38 @@ module PNumCCModule
 
 contains
 
-  !> Implementation selected by MAGPARSER_KERNEL_IMPL (read once).
+  !> Implementation selected by MAGPARSER_KERNEL_IMPL (read once, thread-safe).
   integer function pnum_cc_impl() result(impl)
     character(len=16) :: v
-    integer :: l, st
-    if (cached_impl < 0) then
-       cached_impl = K_CC_OMP
+    integer :: l, st, val
+    !$omp atomic read
+    impl = cached_impl
+    if (impl >= 0) return
+    !$omp critical (pnum_cc_impl_init)
+    !$omp atomic read
+    val = cached_impl
+    if (val < 0) then
+       val = K_CC_OMP
        call get_environment_variable('MAGPARSER_KERNEL_IMPL', v, length=l, status=st)
        if (st == 0 .and. l > 0) then
           select case (trim(v))
-          case ('native', 'cuda', 'hip'); cached_impl = K_CC_NATIVE
-          case ('serial');                cached_impl = K_CC_SERIAL
+          case ('native', 'cuda', 'hip'); val = K_CC_NATIVE
+          case ('serial');                val = K_CC_SERIAL
           end select
        end if
+       !$omp atomic write
+       cached_impl = val
     end if
-    impl = cached_impl
+    !$omp end critical (pnum_cc_impl_init)
+    impl = val
   end function pnum_cc_impl
 
   !> Label the components of the graph (1..n, edges(2,ne), 1-based) into arr(1:n).
   !> Returns .false. only when the requested native path is unavailable (caller falls back).
   logical function pnum_cc_label(n, ne, edges, arr, use_gpu, impl, iters) result(ok)
     integer(int64), intent(in) :: n, ne
-    integer(int64), intent(in) :: edges(:,:)
-    integer(int64), intent(out) :: arr(:)
+    integer(int64), intent(in), contiguous :: edges(:,:)
+    integer(int64), intent(out), contiguous :: arr(:)
     logical, intent(in) :: use_gpu
     integer, intent(in) :: impl
     integer(int64), intent(out) :: iters
@@ -72,6 +81,10 @@ contains
     ok = .true.
     iters = 0
     if (n <= 0) return
+    if (ne <= 0) then
+       arr(1:n) = 0_int64
+       return
+    end if
     if (impl == K_CC_NATIVE) then
        rc = pnum_cc_native(int(n, c_int64_t), int(ne, c_int64_t), edges, arr, iters)
        ok = (rc == 0)
@@ -87,8 +100,8 @@ contains
   !------------------------------------------------------------------ OpenMP target (GPU)
   subroutine cc_omp_target(n, ne, edges, arr, iters)
     integer(int64), intent(in) :: n, ne
-    integer(int64), intent(in), target :: edges(:,:)
-    integer(int64), intent(out), target :: arr(:)
+    integer(int64), intent(in), contiguous, target :: edges(:,:)
+    integer(int64), intent(out), contiguous, target :: arr(:)
     integer(int64), intent(out) :: iters
     integer(int64), allocatable, target :: parent(:)
     integer(int8), allocatable, target :: touched(:)
@@ -105,10 +118,10 @@ contains
     ! Drop any registry range that overlaps freshly malloc'd (reused) host memory before
     ! mapping it, otherwise the map finds a stale, differently sized device buffer
     ! ("partially present: touched(:)", sdt_oasis GPU).
-    call DevicePrepare(c_loc(parent), int(size(parent, kind=int64)*8_int64, c_size_t))
-    call DevicePrepare(c_loc(touched), int(size(touched, kind=int64), c_size_t))
-    call DevicePrepare(c_loc(edges), int(size(edges, kind=int64)*8_int64, c_size_t))
-    call DevicePrepare(c_loc(arr), int(size(arr, kind=int64)*8_int64, c_size_t))
+    call DevicePrepare(c_loc(parent(1)), int(size(parent, kind=int64)*8_int64, c_size_t))
+    call DevicePrepare(c_loc(touched(1)), int(size(touched, kind=int64), c_size_t))
+    call DevicePrepare(c_loc(edges(1,1)), int(2_int64*ne*8_int64, c_size_t))
+    call DevicePrepare(c_loc(arr(1)), int(n*8_int64, c_size_t))
     !$omp target data map(to: edges(:, 1:ne)) map(alloc: parent, touched) map(from: arr(1:n))
     !$omp target teams distribute parallel do
     do i = 1, n
@@ -117,7 +130,9 @@ contains
     end do
     !$omp target teams distribute parallel do
     do e = 1, ne
+       !$omp atomic write
        touched(edges(1, e)) = 1_int8
+       !$omp atomic write
        touched(edges(2, e)) = 1_int8
     end do
     nchg = 1
@@ -126,24 +141,32 @@ contains
        !$omp target teams distribute parallel do private(ru, rv, hi, lo, p, gp) reduction(+:nchg) map(tofrom: nchg)
        do e = 1, ne
           ru = edges(1, e)
+          !$omp atomic read
           p = parent(ru)
           do while (p /= ru)                ! find with path halving
+             !$omp atomic read
              gp = parent(p)
              if (gp /= p) then
                 !$omp atomic update
                 parent(ru) = min(parent(ru), gp)
              end if
-             ru = gp; p = parent(ru)
+             ru = gp
+             !$omp atomic read
+             p = parent(ru)
           end do
           rv = edges(2, e)
+          !$omp atomic read
           p = parent(rv)
           do while (p /= rv)
+             !$omp atomic read
              gp = parent(p)
              if (gp /= p) then
                 !$omp atomic update
                 parent(rv) = min(parent(rv), gp)
              end if
-             rv = gp; p = parent(rv)
+             rv = gp
+             !$omp atomic read
+             p = parent(rv)
           end do
           if (ru /= rv) then
              hi = max(ru, rv); lo = min(ru, rv)
@@ -155,10 +178,14 @@ contains
        !$omp target teams distribute parallel do private(ru, p)
        do i = 1, n
           ru = i
+          !$omp atomic read
           p = parent(ru)
           do while (p /= ru)
-             ru = p; p = parent(ru)
+             ru = p
+             !$omp atomic read
+             p = parent(ru)
           end do
+          !$omp atomic write
           parent(i) = ru
        end do
        iters = iters + 1
@@ -223,7 +250,9 @@ contains
     end do
     !$omp parallel do schedule(static)
     do e = 1, ne
+       !$omp atomic write
        touched(edges(1, e)) = 1_int8
+       !$omp atomic write
        touched(edges(2, e)) = 1_int8
     end do
     nchg = 1

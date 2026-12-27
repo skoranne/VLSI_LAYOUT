@@ -305,9 +305,12 @@ struct OasisPropWriter {
 
     std::map<std::string, uint64_t> propnames, propstrings;
     std::vector<std::pair<std::string, std::pair<int64_t, int64_t>>> layernames;
-    Encoder body;                                // cell contents (uncompressed record stream)
+    Encoder body;                                // current uncompressed cell buffer (streamed to fp in batches)
     std::vector<size_t> rec_starts;              // offset of every record in body (CBLOCK split points)
     size_t cblock_bytes = 4u << 20;              // uncompressed bytes per CBLOCK (FPO_CBLOCK_BYTES)
+    FILE* fp = nullptr;
+    uint64_t file_pos = 0;
+    bool stream_started = false;
 
     // modal state
     bool m_layer = false, m_dt = false, m_w = false, m_h = false, m_pts = false, m_rep = false;
@@ -555,14 +558,11 @@ struct OasisPropWriter {
                     for (auto& q : s.pts) { if (q.x != pv.x && q.y != pv.y) { manh = false; break; } pv = q; }
                     if (manh && !s.pts.empty() && s.pts.back().x != 0 && s.pts.back().y != 0) manh = false;
                 }
-                if (!manh) {                                     // any-angle: g-delta list (type 4)
+                if (!manh) {                                     // any-angle: g-delta list (type 4, compact 1/2-delta)
                     e.uint_(4); e.uint_(s.pts.size());
                     P pv{ 0, 0 };
                     for (auto& q : s.pts) {
-                        int64_t dx = q.x - pv.x, dy = q.y - pv.y;
-                        uint64_t ax = (uint64_t)(dx < 0 ? -dx : dx);
-                        e.uint_((ax << 2) | (dx < 0 ? 2u : 0u) | 1u);
-                        e.sint(dy);
+                        e.gdelta(q.x - pv.x, q.y - pv.y);
                         pv = q;
                     }
                     mpts = s.pts; m_pts = true;
@@ -613,12 +613,37 @@ struct OasisPropWriter {
         layer = lno; datatype = dt;
         for (int64_t i = 0; i < np; ++i) {
             int64_t a = poff[i] - 1, b = poff[i + 1] - 1;      // [a, b)
-            if (b - a < 3) continue;
-            Shape s; s.rect = false; s.x = xs[a]; s.y = ys[a];
+            int64_t nv = b - a;
+            if (nv < 3) continue;
+            // Detect axis-aligned rectangle -> emit compact RECTANGLE record
+            Shape s;
+            if (nv == 4) {
+                int64_t xmn = xs[a], xmx = xs[a], ymn = ys[a], ymx = ys[a];
+                for (int64_t k = a + 1; k < b; ++k) {
+                    xmn = std::min(xmn, xs[k]); xmx = std::max(xmx, xs[k]);
+                    ymn = std::min(ymn, ys[k]); ymx = std::max(ymx, ys[k]);
+                }
+                bool is_rect = (xmx > xmn && ymx > ymn);
+                for (int64_t k = a; k < b && is_rect; ++k) {
+                    int64_t kn = (k + 1 < b) ? k + 1 : a;
+                    bool on_box = (xs[k] == xmn || xs[k] == xmx) && (ys[k] == ymn || ys[k] == ymx);
+                    bool hv = (xs[k] == xs[kn]) || (ys[k] == ys[kn]);
+                    if (!on_box || !hv) is_rect = false;
+                }
+                if (is_rect) {
+                    s.rect = true; s.x = xmn; s.y = ymn; s.w = xmx - xmn; s.h = ymx - ymn;
+                    write_element(s, s.x, s.y, nullptr);
+                    if ((i & 16383) == 16383 && !maybe_flush_body(false)) return false;
+                    continue;
+                }
+            }
+            s.rect = false; s.x = xs[a]; s.y = ys[a];
+            s.pts.reserve((size_t)(nv - 1));
             for (int64_t k = a + 1; k < b; ++k) s.pts.push_back({ xs[k] - s.x, ys[k] - s.y });
             write_element(s, s.x, s.y, nullptr);
+            if ((i & 16383) == 16383 && !maybe_flush_body(false)) return false;
         }
-        return true;
+        return maybe_flush_body(false);
     }
 
     bool write_rect_chunk(int64_t lno, int64_t dt, int64_t nb, const int64_t* bx) {
@@ -633,7 +658,7 @@ struct OasisPropWriter {
                 if (s.w <= 0 || s.h <= 0) { err = "degenerate box in rect chunk"; return false; }
                 write_element(s, s.x, s.y, nullptr);
             }
-            return true;
+            return maybe_flush_body(false);
         }
         std::unordered_map<RectKey, size_t, RectKeyHash> gid;
         std::vector<RectKey> keys;
@@ -660,7 +685,7 @@ struct OasisPropWriter {
                 write_element(s, pr.first.x, pr.first.y, &pr.second);
             }
         }
-        return true;
+        return maybe_flush_body(false);
     }
 
     bool end_layer() {
@@ -737,6 +762,7 @@ struct OasisPropWriter {
                     }
                 }
             }
+            if (!maybe_flush_body(false)) return false;
         }
         layernames.push_back({ "", { layer, datatype } });
         cols.clear(); poly_start_ptr = nullptr; boxes_ptr = nullptr; nbox = 0; npoly = 0;
@@ -857,8 +883,32 @@ struct OasisPropWriter {
 #endif
     }
 
-    // A CBLOCK must hold whole records: split the stream only at record starts.
-    void cblock_flush(Encoder& f, const std::vector<uint8_t>& raw, const std::vector<size_t>& starts) {
+    bool stream_write(const void* data, size_t n) {
+        if (n == 0) return true;
+        if (fwrite(data, 1, n, fp) != n) { err = "write failed: " + path; return false; }
+        file_pos += n;
+        return true;
+    }
+
+    bool ensure_stream_open() {
+        if (stream_started) return true;
+        fp = fopen(path.c_str(), "wb");
+        if (!fp) { err = "cannot open " + path; return false; }
+        Encoder hdr;
+        hdr.bytes("%SEMI-OASIS\r\n", 13);
+        hdr.u8(1); hdr.str("1.0"); hdr.real_whole(grid);
+        hdr.uint_(strict ? 1 : 0);                           // offset-flag: tables in END
+        if (!strict) for (int i = 0; i < 12; ++i) hdr.uint_(0);
+        hdr.u8(13); hdr.uint_(0);                            // CELL refnum 0
+        if (!stream_write(hdr.b.data(), hdr.b.size())) return false;
+        stream_started = true;
+        return true;
+    }
+
+    // A CBLOCK must hold whole records: split the stream only at record starts and compress
+    // batches in parallel across threads (or nvcomp GPU), streaming straight to disk.
+    bool cblock_flush_stream(const std::vector<uint8_t>& raw, const std::vector<size_t>& starts) {
+        if (raw.empty()) return true;
         std::vector<std::pair<const uint8_t*, size_t>> chunks;
         std::vector<size_t> chunk_raw;
         size_t chunk = cblock_bytes;
@@ -888,72 +938,105 @@ struct OasisPropWriter {
 #endif
         }
         if (!used_nvcomp) {
-            for (size_t i = 0; i < chunks.size(); ++i) {
-                size_t zn = 0;
-                zlib_compress_one(chunks[i].first, chunks[i].second, compressed[i], zn);
+            unsigned nthr = (unsigned)default_threads();
+            unsigned nw = (chunks.size() > 1 && nthr > 1) ? std::min<unsigned>((unsigned)chunks.size(), nthr) : 1;
+            if (nw == 1) {
+                for (size_t i = 0; i < chunks.size(); ++i) {
+                    size_t zn = 0;
+                    zlib_compress_one(chunks[i].first, chunks[i].second, compressed[i], zn);
+                }
+            } else {
+                std::atomic<size_t> next(0);
+                std::vector<std::thread> th;
+                th.reserve(nw);
+                for (unsigned t = 0; t < nw; ++t) {
+                    th.emplace_back([&]() {
+                        for (;;) {
+                            size_t i = next.fetch_add(1, std::memory_order_relaxed);
+                            if (i >= chunks.size()) break;
+                            size_t zn = 0;
+                            zlib_compress_one(chunks[i].first, chunks[i].second, compressed[i], zn);
+                        }
+                    });
+                }
+                for (auto& t : th) t.join();
             }
         }
 
+        Encoder hdr;
         for (size_t i = 0; i < chunks.size(); ++i) {
-            f.u8(34); f.uint_(0); f.uint_(chunk_raw[i]); f.uint_(compressed[i].size());
-            f.bytes(compressed[i].data(), compressed[i].size());
+            hdr.b.clear();
+            hdr.u8(34); hdr.uint_(0); hdr.uint_(chunk_raw[i]); hdr.uint_(compressed[i].size());
+            if (!stream_write(hdr.b.data(), hdr.b.size())) return false;
+            if (!stream_write(compressed[i].data(), compressed[i].size())) return false;
         }
+        return true;
+    }
+
+    // Stream completed body buffer to disk whenever it reaches a parallel CBLOCK batch threshold
+    // (or unconditionally when force == true at close). Keeps RAM bounded to ~32-64 MiB.
+    bool maybe_flush_body(bool force) {
+        if (body.b.empty()) return true;
+        const size_t nthr = (size_t)std::max(1, std::min(default_threads(), 16));
+        const size_t thresh = use_cblock ? std::max<size_t>(cblock_bytes * nthr, 8u << 20) : (16u << 20);
+        if (!force && body.b.size() < thresh) return true;
+        if (!ensure_stream_open()) return false;
+        bool ok = true;
+        if (use_cblock) ok = cblock_flush_stream(body.b, rec_starts);
+        else ok = stream_write(body.b.data(), body.b.size());
+        body.b.clear();
+        rec_starts.clear();
+        if (force) { body.b.shrink_to_fit(); rec_starts.shrink_to_fit(); }
+        return ok;
     }
 
     bool close() {
-        Encoder f;
-        f.bytes("%SEMI-OASIS\r\n", 13);
-        f.u8(1); f.str("1.0"); f.real_whole(grid);
-        f.uint_(strict ? 1 : 0);                             // offset-flag: tables in END
-        if (!strict) for (int i = 0; i < 12; ++i) f.uint_(0);
-        f.u8(13); f.uint_(0);                                // CELL refnum 0
-        if (use_cblock) cblock_flush(f, body.b, rec_starts); else f.bytes(body.b.data(), body.b.size());
-        body.b.clear(); body.b.shrink_to_fit();
-        rec_starts.clear(); rec_starts.shrink_to_fit();
-        uint64_t off_cell = f.b.size();
-        f.u8(4); f.str(cell); f.uint_(0);
+        if (!ensure_stream_open()) return false;
+        if (!maybe_flush_body(true)) { fclose(fp); fp = nullptr; return false; }
+        Encoder tail;
+        uint64_t off_cell = file_pos + tail.b.size();
+        tail.u8(4); tail.str(cell); tail.uint_(0);
         uint64_t off_pn = 0, off_ps = 0, off_ln = 0;
         if (!propnames.empty()) {
-            off_pn = f.b.size();
+            off_pn = file_pos + tail.b.size();
             std::vector<std::pair<uint64_t, std::string>> v;
             for (auto& kv : propnames) v.push_back({ kv.second, kv.first });
             std::sort(v.begin(), v.end());
-            for (auto& r : v) { f.u8(8); f.str(r.second); f.uint_(r.first); }
+            for (auto& r : v) { tail.u8(8); tail.str(r.second); tail.uint_(r.first); }
         }
         if (!propstrings.empty()) {
-            off_ps = f.b.size();
+            off_ps = file_pos + tail.b.size();
             std::vector<std::pair<uint64_t, std::string>> v;
             for (auto& kv : propstrings) v.push_back({ kv.second, kv.first });
             std::sort(v.begin(), v.end());
-            for (auto& r : v) { f.u8(10); f.str(r.second); f.uint_(r.first); }
+            for (auto& r : v) { tail.u8(10); tail.str(r.second); tail.uint_(r.first); }
         }
         if (!layernames.empty()) {
-            off_ln = f.b.size();
+            off_ln = file_pos + tail.b.size();
             for (auto& ln : layernames) {
-                f.u8(11); f.str(ln.first); f.uint_(3); f.uint_((uint64_t)ln.second.first); f.uint_(3); f.uint_((uint64_t)ln.second.second);
+                tail.u8(11); tail.str(ln.first); tail.uint_(3); tail.uint_((uint64_t)ln.second.first); tail.uint_(3); tail.uint_((uint64_t)ln.second.second);
             }
         }
-        size_t end_at = f.b.size();
-        f.u8(2);
+        size_t end_at = tail.b.size();
+        tail.u8(2);
         if (strict) {
-            f.uint_(1); f.uint_(off_cell);                   // CELLNAME
-            f.uint_(1); f.uint_(0);                          // TEXTSTRING (none)
-            f.uint_(1); f.uint_(off_pn);                     // PROPNAME
-            f.uint_(1); f.uint_(off_ps);                     // PROPSTRING
-            f.uint_(1); f.uint_(off_ln);                     // LAYERNAME
-            f.uint_(1); f.uint_(0);                          // XNAME (none)
+            tail.uint_(1); tail.uint_(off_cell);             // CELLNAME
+            tail.uint_(1); tail.uint_(0);                    // TEXTSTRING (none)
+            tail.uint_(1); tail.uint_(off_pn);               // PROPNAME
+            tail.uint_(1); tail.uint_(off_ps);               // PROPSTRING
+            tail.uint_(1); tail.uint_(off_ln);               // LAYERNAME
+            tail.uint_(1); tail.uint_(0);                    // XNAME (none)
         }
-        size_t used = f.b.size() - end_at;                   // record id + table info
+        size_t used = tail.b.size() - end_at;                // record id + table info
         size_t pad = 256 - used - 1 - 1;                     // 1 byte length, 1 byte validation
         if (pad > 127) pad = 256 - used - 2 - 1;
-        f.str(std::string(pad, '\0'));
-        f.uint_(0);                                          // no validation
-        if (f.b.size() - end_at != 256) { err = "internal: END record is not 256 bytes"; return false; }
-        FILE* fp = fopen(path.c_str(), "wb");
-        if (!fp) { err = "cannot open " + path; return false; }
-        bool ok = fwrite(f.b.data(), 1, f.b.size(), fp) == f.b.size();
+        tail.str(std::string(pad, '\0'));
+        tail.uint_(0);                                       // no validation
+        if (tail.b.size() - end_at != 256) { err = "internal: END record is not 256 bytes"; fclose(fp); fp = nullptr; return false; }
+        bool ok = stream_write(tail.b.data(), tail.b.size());
         ok = (fclose(fp) == 0) && ok;
-        if (!ok) err = "write failed: " + path;
+        fp = nullptr;
+        if (!ok && err.empty()) err = "write failed: " + path;
         return ok;
     }
 };

@@ -126,49 +126,64 @@ contains
 
   subroutine registry_init()
     character(len=32) :: v
-    integer :: l, st
+    integer :: l, st, new_state
     integer(c_size_t) :: free_b, total_b
     real(real64) :: gb
-    reg_state = 0
-    if (omp_get_num_devices() <= 0) return
-    call get_environment_variable('OMP_TARGET_OFFLOAD', v, l, st)
-    if (st == 0 .and. l > 0) then
-       if (v(1:l) == 'DISABLED' .or. v(1:l) == 'disabled') return
+    new_state = 0
+    if (omp_get_num_devices() > 0) then
+       call get_environment_variable('OMP_TARGET_OFFLOAD', v, l, st)
+       if (.not. (st == 0 .and. l > 0 .and. (v(1:l) == 'DISABLED' .or. v(1:l) == 'disabled'))) then
+          if (env_true('MAGPARSER_GPU_RESIDENCY', .true.)) then
+             check_mode = env_true('MAGPARSER_GPU_RESIDENCY_CHECK', .false.)
+             stats_mode = env_true('MAGPARSER_GPU_RESIDENCY_STATS', .false.)
+             dev_id  = omp_get_default_device()
+             host_id = omp_get_initial_device()
+             budget = 8_c_size_t * 1024_c_size_t**3
+             if (magparser_gpu_mem_info(free_b, total_b) == 0 .and. free_b > 0) then
+                ! Capped at 8 GB: on unified-memory parts (GB10/Grace) device copies come out of the same
+                ! LPDDR as the host arrays they duplicate, and 40% of "free" there is ~30 GB of copies.
+                budget = min( int(0.40_real64 * real(free_b, real64), c_size_t), 8_c_size_t * 1024_c_size_t**3 )
+             end if
+             call get_environment_variable('MAGPARSER_GPU_MEM_BUDGET', v, l, st)
+             if (st == 0 .and. l > 0) then
+                read(v(1:l), *, iostat=st) gb
+                if (st == 0 .and. gb >= 0.0_real64) budget = int(gb * 1024.0_real64**3, c_size_t)
+             end if
+             allocate(reg(64))
+             new_state = 1
+          end if
+       end if
     end if
-    if (.not. env_true('MAGPARSER_GPU_RESIDENCY', .true.)) return
-    check_mode = env_true('MAGPARSER_GPU_RESIDENCY_CHECK', .false.)
-    stats_mode = env_true('MAGPARSER_GPU_RESIDENCY_STATS', .false.)
-    dev_id  = omp_get_default_device()
-    host_id = omp_get_initial_device()
-    budget = 8_c_size_t * 1024_c_size_t**3
-    if (magparser_gpu_mem_info(free_b, total_b) == 0 .and. free_b > 0) then
-       ! Capped at 8 GB: on unified-memory parts (GB10/Grace) device copies come out of the same
-       ! LPDDR as the host arrays they duplicate, and 40% of "free" there is ~30 GB of copies.
-       budget = min( int(0.40_real64 * real(free_b, real64), c_size_t), 8_c_size_t * 1024_c_size_t**3 )
-    end if
-    call get_environment_variable('MAGPARSER_GPU_MEM_BUDGET', v, l, st)
-    if (st == 0 .and. l > 0) then
-       read(v(1:l), *, iostat=st) gb
-       if (st == 0 .and. gb >= 0.0_real64) budget = int(gb * 1024.0_real64**3, c_size_t)
-    end if
-    allocate(reg(64))
-    reg_state = 1
+    !$omp flush
+    !$omp atomic write
+    reg_state = new_state
   end subroutine registry_init
+
+  integer function get_reg_state() result(s)
+    !$omp atomic read
+    s = reg_state
+  end function get_reg_state
 
   !> True if persistent residency is active (device present, offload and residency enabled).
   logical function DeviceRegistryEnabled() result(on)
+    integer :: s
 #if defined(MAGPARSER_APU)
     ! Unified shared memory: device kernels read host arrays in place, explicit residency
     ! copies would only duplicate layers in the same HBM.
     on = .false.
     return
 #endif
-    if (reg_state < 0) then
+    s = get_reg_state()
+    if (s < 0) then
        !$omp critical (magparser_device_registry)
-       if (reg_state < 0) call registry_init()
+       s = get_reg_state()
+       if (s < 0) then
+          call registry_init()
+          s = get_reg_state()
+       end if
        !$omp end critical (magparser_device_registry)
     end if
-    on = (reg_state == 1)
+    on = (s == 1)
   end function DeviceRegistryEnabled
 
   !> Globally unique, monotonically increasing owner generation tag.
@@ -267,7 +282,7 @@ contains
   !> outside parallel regions so that a missed LayerDeviceDone can never pin a range forever.
   subroutine DeviceResetPins()
     integer :: i
-    if (reg_state /= 1) return
+    if (get_reg_state() /= 1) return
     if (omp_in_parallel()) return
     !$omp critical (magparser_device_registry)
     do i = 1, size(reg)
@@ -285,9 +300,9 @@ contains
     integer(c_size_t), intent(in) :: nbytes
     integer(int64), intent(in) :: tag, fp
     integer, intent(inout) :: id
-    integer :: i, rc
+    integer :: i, rc, d_dev, d_host
     integer(c_intptr_t) :: a0, a1
-    logical :: busy, done
+    logical :: busy, done, need_upload, free_d
     type(c_ptr) :: d
     ok = .false.
     if (.not. DeviceRegistryEnabled()) then
@@ -297,6 +312,8 @@ contains
        id = 0; return
     end if
     a0 = addr(host); a1 = a0 + int(nbytes, c_intptr_t)
+    need_upload = .false.
+    d = c_null_ptr
     !$omp critical (magparser_device_registry)
     done = .false.
     use_clock = use_clock + 1_int64
@@ -339,39 +356,77 @@ contains
        if (.not. make_room(nbytes)) then
           n_fail = n_fail + 1_int64
           id = 0; done = .true.
-       end if
-    end if
-    if (.not. done) then
-       d = omp_target_alloc(nbytes, dev_id)
-       if (.not. c_associated(d)) then
-          n_fail = n_fail + 1_int64
-          id = 0; done = .true.
-       end if
-    end if
-    if (.not. done) then
-       rc = omp_target_memcpy(d, host, nbytes, 0_c_size_t, 0_c_size_t, dev_id, host_id)
-       if (rc == 0) rc = omp_target_associate_ptr(host, d, nbytes, 0_c_size_t, dev_id)
-       if (rc /= 0) then
-          call omp_target_free(d, dev_id)
-          n_fail = n_fail + 1_int64
-          id = 0
        else
-          i = free_slot()
-          reg(i) = DevEntry(host=host, dev=d, nbytes=nbytes, tag=tag, fp=fp, pins=1, last_use=use_clock, used=.true.)
+          ! Reserve budget under the lock so H2D allocation/copy can run outside the lock.
           in_use = in_use + nbytes
           peak_in_use = max(peak_in_use, in_use)
-          n_upload = n_upload + 1_int64
-          bytes_upload = bytes_upload + int(nbytes, int64)
-          id = i; ok = .true.
+          d_dev = dev_id; d_host = host_id
+          need_upload = .true.
        end if
     end if
     !$omp end critical (magparser_device_registry)
+
+    if (.not. need_upload) return
+
+    ! Perform the blocking device allocation + H2D DMA outside the global registry lock.
+    d = omp_target_alloc(nbytes, d_dev)
+    if (c_associated(d)) then
+       rc = omp_target_memcpy(d, host, nbytes, 0_c_size_t, 0_c_size_t, d_dev, d_host)
+    else
+       rc = 1
+    end if
+
+    free_d = .false.
+    !$omp critical (magparser_device_registry)
+    if (rc /= 0) then
+       in_use = in_use - nbytes
+       n_fail = n_fail + 1_int64
+       id = 0
+       free_d = c_associated(d)
+    else
+       ! Re-check for any concurrent overlapping registration or mapping that raced with the DMA.
+       busy = .false.
+       do i = 1, size(reg)
+          if (.not. reg(i)%used) cycle
+          if (.not. overlaps(i, a0, a1)) cycle
+          if (reg(i)%pins > 0) then
+             busy = .true.
+          else
+             call drop_entry(i)
+             if (reg(i)%used) busy = .true.
+             n_stale = n_stale + 1_int64
+          end if
+       end do
+       if (busy .or. omp_target_is_present(host, dev_id) /= 0) then
+          in_use = in_use - nbytes
+          n_busy = n_busy + 1_int64
+          id = 0
+          free_d = .true.
+       else
+          rc = omp_target_associate_ptr(host, d, nbytes, 0_c_size_t, dev_id)
+          if (rc /= 0) then
+             in_use = in_use - nbytes
+             n_fail = n_fail + 1_int64
+             id = 0
+             free_d = .true.
+          else
+             use_clock = use_clock + 1_int64
+             i = free_slot()
+             reg(i) = DevEntry(host=host, dev=d, nbytes=nbytes, tag=tag, fp=fp, pins=1, last_use=use_clock, used=.true.)
+             n_upload = n_upload + 1_int64
+             bytes_upload = bytes_upload + int(nbytes, int64)
+             id = i; ok = .true.
+          end if
+       end if
+    end if
+    !$omp end critical (magparser_device_registry)
+    if (free_d) call omp_target_free(d, d_dev)
   end function DeviceAcquire
 
   !> Unpin slot `id` after the GPU call that LayerDeviceEnsure prepared (keeps the copy resident).
   subroutine DeviceUnpin(id)
     integer, intent(in) :: id
-    if (reg_state /= 1 .or. id <= 0) return
+    if (get_reg_state() /= 1 .or. id <= 0) return
     !$omp critical (magparser_device_registry)
     if (id <= size(reg)) then
        if (reg(id)%used .and. reg(id)%pins > 0) reg(id)%pins = reg(id)%pins - 1
@@ -386,7 +441,7 @@ contains
   subroutine DeviceReleaseId(id, host)
     integer, intent(inout) :: id
     type(c_ptr), intent(in) :: host
-    if (reg_state == 1 .and. id > 0) then
+    if (get_reg_state() == 1 .and. id > 0) then
        !$omp critical (magparser_device_registry)
        if (id <= size(reg)) then
           if (reg(id)%used .and. reg(id)%pins == 0) then
@@ -405,7 +460,7 @@ contains
     integer(c_size_t), intent(in) :: nbytes
     integer :: i
     integer(c_intptr_t) :: a0, a1
-    if (reg_state /= 1) return
+    if (get_reg_state() /= 1) return
     if (nbytes == 0 .or. .not. c_associated(host)) return
     a0 = addr(host); a1 = a0 + int(nbytes, c_intptr_t)
     !$omp critical (magparser_device_registry)
@@ -426,7 +481,7 @@ contains
 
   subroutine DeviceDropAll()
     integer :: i
-    if (reg_state /= 1) return
+    if (get_reg_state() /= 1) return
     !$omp critical (magparser_device_registry)
     do i = 1, size(reg)
        call drop_entry(i)
@@ -435,7 +490,7 @@ contains
   end subroutine DeviceDropAll
 
   subroutine DevicePrintStats()
-    if (reg_state /= 1 .or. .not. stats_mode) return
+    if (get_reg_state() /= 1 .or. .not. stats_mode) return
     write(*,'(A,I0,A,F0.3,A,I0,A,F0.3,A,I0,A,I0,A,I0,A,I0,A,F0.3,A,F0.3)') &
          'GPU_RESIDENCY uploads=', n_upload, ' upload_GB=', real(bytes_upload, real64)/1024.0_real64**3, &
          ' reuses=', n_reuse, ' reused_GB=', real(bytes_reuse, real64)/1024.0_real64**3, &

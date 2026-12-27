@@ -215,12 +215,12 @@ function main(args)
     rb = ler_ff(sensors[2], 2)
     say(@sprintf("  BSE column detector in the same loop (footprint %.1f um): LER 3s %.3f nm vs %.3f nm without sensor", rbse / 1000, rb.ler3s, sens["ff_passes2"]["base_ler3s"]))
     sens["bse_loop_ler3s"] = rb.ler3s
-    # charging: unknown gain error of the sensor per pass
+    # charging: unknown gain error of the sensor per pass (note: random-sign error inflates cd3s!)
     sc = EW.Sensor(name = "SE1 g=1, 5 % charging gain error", kind = :se1, collection = 1.0, yield = 1.0, footprint_nm = 3.0, bandwidth_Hz = 1e5, latency_s = 1e-3, gain_drift = 0.05)
     rc_ = ler_ff(sc, 2)
-    say(@sprintf("  charging: a 5 %% unknown sensor gain error per pass (g = 1) gives LER 3s %.3f nm, CD mean %+.3f nm (perfect gain: LER 3s %.3f nm)",
-                 rc_.ler3s, rc_.cd_mean, sens["ff_passes2"]["rows"][4]["ler3s"]))
-    sens["charging_g1_5pct"] = Dict("ler3s" => rc_.ler3s, "cd_mean" => rc_.cd_mean)
+    say(@sprintf("  charging: a 5 %% unknown sensor gain error per pass (g = 1) gives LER 3s %.3f nm, CD 3s %.3f nm, CD mean %+.3f nm (perfect gain: LER 3s %.3f nm, CD 3s %.3f nm)",
+                 rc_.ler3s, rc_.cd3s, rc_.cd_mean, sens["ff_passes2"]["rows"][4]["ler3s"], sens["ff_passes2"]["rows"][4]["cd3s"]))
+    sens["charging_g1_5pct"] = Dict("ler3s" => rc_.ler3s, "cd3s" => rc_.cd3s, "cd_mean" => rc_.cd_mean)
     # column current drift: random walk, 1 % / sqrt(hour); measured by the aggregate BSE current of the
     # column (all beams; precision from counting), corrected on the next pass after latency
     dcd = 2 * 0.475

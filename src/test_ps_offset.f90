@@ -207,10 +207,30 @@ contains
     integer(int64) :: nt
     type(NurbsBoolStats) :: st
     integer(int32) :: status
-    real(real64) :: got
+    real(real64) :: got, bx0, by0, bx1, by1, sx0, sy0, sx1, sy1, ux0, uy0, ux1, uy1
+    integer(int64) :: ti
     call nurbs_offset(sp, n, d, tr, nt, st, .false.)
     got = abs(nurbs_curved_area(tr, nt))
-    call check_r(name // ': offset area', got, want, 0.02_real64 * abs(want), nfail)
+    call check_r(name // ': offset area', got, want, 0.005_real64 * abs(want), nfail)
+    if (d < 0.0_real64 .and. nt > 0) then
+       sx0 = huge(0.0_real64); sy0 = huge(0.0_real64); sx1 = -huge(0.0_real64); sy1 = -huge(0.0_real64)
+       do ti = 1, n
+          call bez_aabb(sp(ti), ux0, uy0, ux1, uy1)
+          sx0 = min(sx0, ux0); sy0 = min(sy0, uy0); sx1 = max(sx1, ux1); sy1 = max(sy1, uy1)
+       end do
+       bx0 = huge(0.0_real64); by0 = huge(0.0_real64); bx1 = -huge(0.0_real64); by1 = -huge(0.0_real64)
+       do ti = 1, nt
+          call bez_aabb(tr(ti)%left,  ux0, uy0, ux1, uy1)
+          bx0 = min(bx0, ux0); by0 = min(by0, uy0); bx1 = max(bx1, ux1); by1 = max(by1, uy1)
+          call bez_aabb(tr(ti)%right, ux0, uy0, ux1, uy1)
+          bx0 = min(bx0, ux0); by0 = min(by0, uy0); bx1 = max(bx1, ux1); by1 = max(by1, uy1)
+       end do
+       if (bx0 < sx0 + abs(d) - 0.1_real64 .or. bx1 > sx1 - abs(d) + 0.1_real64 .or. &
+           by0 < sy0 + abs(d) - 0.1_real64 .or. by1 > sy1 - abs(d) + 0.1_real64) then
+          write(output_unit,'(A,A,4(1X,F10.4))') '  FAIL ', name // ': shrink bbox slivers: ', bx0, by0, bx1, by1
+          nfail = nfail + 1
+       end if
+    end if
     write(output_unit,'(4X,A,I0,A,F12.4,A,F12.4)') 'traps=', nt, '  area=', got, '  want=', want
     call ps_write_curved_traps(epsfile, tr, nt, name, [0.9_real64, 0.4_real64, 0.1_real64], status)
     call check_i(name // ': eps written', status, 0, nfail)

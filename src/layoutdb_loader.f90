@@ -5,7 +5,7 @@ module LayoutDBLoaderModule
   use CommonModule
   use hash_mod
   use DesignModule
-  use GeometryModule, only: Box
+  use GeometryModule, only: Box, reset_to_infinity, operator(+)
   use layoutdb_f_api
   use CompressedSpatialIndexModule, only: CompressedSpatialIndex
   use CompactLayerModule, only: CompactLayer, CompactMove
@@ -608,7 +608,7 @@ contains
     allocate(load_design%layerNames(MAX_LAYERS))
     load_design%layerNames = ''
     call hash_create(load_design%ht, MAX_LAYERS * 4)
-    call load_design%DESIGN_EXTENT%reset_to_infinity()
+    call reset_to_infinity(load_design%DESIGN_EXTENT)
     do i = 1, MAX_LAYERS
        load_design%layers(i)%n_used  = 0_int64
        load_design%layers(i)%n_alloc = 0_int64
@@ -994,6 +994,12 @@ contains
        if (.not. c_associated(fh)) return
        if (present(compact)) ctx%compact = compact
        if (present(part_boxes)) ctx%part_boxes = part_boxes
+       if (present(filter_ht) .and. present(filter_prefix)) then
+          ctx%use_filter    = .true.
+          ctx%filter_ht     => filter_ht
+          ctx%filter_prefix = trim(filter_prefix)
+          ctx%fh            = fh
+       end if
        if (present(info)) info%hierarchical = .false.
        if (present(info)) then
           if (ldb_is_hierarchical_c(fh) /= 0_c_int) then
@@ -1226,7 +1232,7 @@ contains
     integer(int64)       :: t0, t1, t2, rate
 
     num_layers = 0
-    call global_mbr%reset_to_infinity()
+    call reset_to_infinity(global_mbr)
 
     allocate(character(len=len_trim(filename)) :: tmp_design%fileName)
     tmp_design%fileName = trim(filename)
@@ -1287,8 +1293,8 @@ contains
     call system_clock(t2)
     viewer_last_read_s  = real(t1 - t0, real64) / real(rate, real64)
     viewer_last_index_s = real(t2 - t1, real64) / real(rate, real64)
-    write(*,'(A,F8.2,A,F8.2,A,L1,A)') 'INFO: MAGVIEWER read ', real(t1 - t0) / real(rate), &
-         ' s, index build ', real(t2 - t1) / real(rate), ' s (compact=', use_compact, ')'
+    write(*,'(A,F8.2,A,F8.2,A,L1,A)') 'INFO: MAGVIEWER read ', viewer_last_read_s, &
+         ' s, index build ', viewer_last_index_s, ' s (compact=', use_compact, ')'
 
     call DeleteDesign(tmp_design)
   end subroutine LoadLayoutDBToCompressedIndex
