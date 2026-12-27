@@ -1287,8 +1287,8 @@ contains
     call system_clock(t2)
     viewer_last_read_s  = real(t1 - t0, real64) / real(rate, real64)
     viewer_last_index_s = real(t2 - t1, real64) / real(rate, real64)
-    write(*,'(A,F8.2,A,F8.2,A,L1,A)') 'INFO: MAGVIEWER read ', real(t1 - t0) / real(rate), &
-         ' s, index build ', real(t2 - t1) / real(rate), ' s (compact=', use_compact, ')'
+    write(*,'(A,F8.2,A,F8.2,A,L1,A)') 'INFO: MAGVIEWER read ', viewer_last_read_s, &
+         ' s, index build ', viewer_last_index_s, ' s (compact=', use_compact, ')'
 
     call DeleteDesign(tmp_design)
   end subroutine LoadLayoutDBToCompressedIndex

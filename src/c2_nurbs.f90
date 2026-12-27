@@ -178,20 +178,34 @@ contains
     real(real32),   intent(in), optional :: w(:)
     integer(int64) :: n
     n = size(h, kind=int64)
+    if (n <= 0_int64) then
+       c%unit = unit_for(0.0_real64)
+       allocate(c%xy(2, 0), c%h(0))
+       c%first = first
+       if (present(w)) allocate(c%w(0))
+       return
+    end if
     c%unit = unit_for(maxval(abs(d)))
     allocate(c%xy(2, n))
-    c%xy = nint(d / c%unit, int32)
+    c%xy = sat_i32(d / c%unit)
     c%h = h; c%first = first
     if (present(w)) c%w = w
   end subroutine c2_make
+
+  !> Round a double coordinate to int32 with saturation so extreme values never wrap.
+  pure elemental integer(int32) function sat_i32(v) result(r)
+    real(real64), intent(in) :: v
+    real(real64), parameter :: LO = -2147483648.0_real64, HI = 2147483647.0_real64
+    r = int(nint(max(LO, min(HI, v)), int64), int32)
+  end function sat_i32
 
   !> The finest power of two, 2^-16 at best, at which coordinates up to m fit into 31 bits.
   pure real(real64) function unit_for(m) result(u)
     real(real64), intent(in) :: m
     integer(int32) :: q
     q = 16
-    if (m > 1.0_real64) q = min(16, floor(log(2.0_real64**30 / m) / log(2.0_real64)))
-    u = 2.0_real64**(-q)
+    if (m > 1.0_real64) q = min(16, 30 - exponent(m))
+    u = scale(1.0_real64, -q)
   end function unit_for
 
   !> C2 curves within tol (dbu) of closed loops.  Loop l is pieces lfirst(l) .. lfirst(l+1)-1.
@@ -246,7 +260,7 @@ contains
     type(FitResult), intent(out) :: r
     integer(int32), parameter  :: MAX_ITER = 60
     type(ArcTable) :: a
-    real(real64), allocatable :: u(:), q(:,:), nq(:,:), off(:), e(:), eq(:), s(:), hs(:), want(:)
+    real(real64), allocatable :: u(:), q(:,:), nq(:,:), off(:), e(:), eq(:), s(:), hs(:)
     integer(int32) :: i, j, n, it
     call c2_round_corners(src, rounding, a%p, r%st%corners, r%st%status)
     if (r%st%status /= C2_OK) return
@@ -256,8 +270,9 @@ contains
        call place_knots(s, hs, u)
        n = size(u) - 1
        r%h = real(u(1:n) - u(0:n - 1), real32)
-       if (allocated(q)) deallocate(q, nq, off, e, eq, want, r%d)
-       allocate(q(2, n), nq(2, n), off(n), e(n), eq(n), want(0:n), r%d(2, n))
+       if (n < MIN_SPANS .or. minval(r%h) <= 0.0_real32) exit
+       if (allocated(q)) deallocate(q, nq, off, e, eq, r%d)
+       allocate(q(2, n), nq(2, n), off(n), e(n), eq(n), r%d(2, n))
        do i = 1, n
           call source_at(a, u(i - 1), q(:, i), nq(:, i))
        end do
@@ -320,29 +335,37 @@ contains
     hs(0) = min(hs(0), hs(M * n)); hs(M * n) = hs(0)
   end subroutine wanted_steps
 
-  !> Steps of at most h between u0 and u1.
+  !> Steps of at most h between u0 and u1 (preserving exact loop endpoints s(0) and s(n)).
   subroutine shorten(s, hs, u0, u1, h)
     real(real64), allocatable, intent(inout) :: s(:), hs(:)
     real(real64), intent(in)  :: u0, u1, h
     real(real64), allocatable :: t(:), g(:)
-    integer(int32) :: a, b, n
-    n = ubound(s, 1)
-    a = count(s < u0 - 1.0e-9_real64)                  ! s(0:a-1) lie before, s(b:) behind
-    b = n + 1 - count(s > u1 + 1.0e-9_real64)
-    allocate(t(0:a + n - b + 4), g(0:a + n - b + 4))
-    n = n - b + 1
+    real(real64) :: s0_orig, sN_orig, u0c, u1c
+    integer(int32) :: a, b, n0, ntail, nnew
+    n0 = ubound(s, 1)
+    s0_orig = s(0); sN_orig = s(n0)
+    u0c = max(s0_orig, min(sN_orig, u0))
+    u1c = max(u0c, min(sN_orig, u1))
+    if (u1c - u0c <= 1.0e-12_real64) return
+    a = count(s < u0c - 1.0e-9_real64)                 ! s(0:a-1) lie strictly before u0c
+    b = n0 + 1 - count(s > u1c + 1.0e-9_real64)        ! s(b:n0) lie strictly behind u1c
+    if (a == 0) u0c = s0_orig
+    if (b > n0) u1c = sN_orig
+    ntail = n0 - b + 1
+    allocate(t(0:a + ntail + 4), g(0:a + ntail + 4))
     t(0:a - 1) = s(0:a - 1); g(0:a - 1) = hs(0:a - 1)
-    t(a:a + 2) = [u0, 0.5_real64 * (u0 + u1), u1]
+    t(a:a + 2) = [u0c, 0.5_real64 * (u0c + u1c), u1c]
     if (b - a > 0) then
        g(a:a + 2) = min(h, minval(hs(a:b - 1)))
     else
        g(a:a + 2) = h
     end if
-    t(a + 3:a + 2 + n) = s(b:b + n - 1); g(a + 3:a + 2 + n) = hs(b:b + n - 1)
-    n = a + 2 + n
-    deallocate(s, hs); allocate(s(0:n), hs(0:n))
-    s = t(0:n); hs = g(0:n)
-    hs(0) = min(hs(0), hs(n)); hs(n) = hs(0)
+    t(a + 3:a + 2 + ntail) = s(b:b + ntail - 1); g(a + 3:a + 2 + ntail) = hs(b:b + ntail - 1)
+    nnew = a + 2 + ntail
+    t(0) = s0_orig; t(nnew) = sN_orig
+    deallocate(s, hs); allocate(s(0:nnew), hs(0:nnew))
+    s = t(0:nnew); hs = g(0:nnew)
+    hs(0) = min(hs(0), hs(nnew)); hs(nnew) = hs(0)
   end subroutine shorten
 
   !> Knots that divide the integral of 1/h evenly, h being the largest function below the wanted steps
@@ -551,7 +574,11 @@ contains
        end if
     end do
     ds = a%ts(hi, j) - a%ts(lo, j)
-    x = min(1.0_real64, max(0.0_real64, (r - a%ts(lo, j)) / ds))
+    if (ds > 0.0_real64) then
+       x = min(1.0_real64, max(0.0_real64, (r - a%ts(lo, j)) / ds))
+    else
+       x = 0.0_real64
+    end if
     t = (lo + x * x * (3.0_real64 - 2.0_real64 * x)) / NTAB &
          + ds * x * (1.0_real64 - x) * ((1.0_real64 - x) * a%tds(lo, j) - x * a%tds(hi, j))
     call bez_eval_deriv(a%p(j), min(1.0_real64, max(0.0_real64, t)), p(1), p(2), dx, dy)
@@ -805,8 +832,8 @@ contains
     !$omp simd private(i, ts)
     do v = 1, nv
        i = at(v); ts = t(v)
-       xy(1, v) = nint((((x(i, 3) * ts + x(i, 2)) * ts + x(i, 1)) * ts + x(i, 0)) * scale, int32)
-       xy(2, v) = nint((((y(i, 3) * ts + y(i, 2)) * ts + y(i, 1)) * ts + y(i, 0)) * scale, int32)
+       xy(1, v) = sat_i32((((x(i, 3) * ts + x(i, 2)) * ts + x(i, 1)) * ts + x(i, 0)) * scale)
+       xy(2, v) = sat_i32((((y(i, 3) * ts + y(i, 2)) * ts + y(i, 1)) * ts + y(i, 0)) * scale)
     end do
     if (nv < size(xy, 2)) xy = xy(:, 1:nv)
   end subroutine flatten_one
@@ -840,7 +867,7 @@ contains
           call add(pa)
        end if
     end do
-    xy = nint(p(:, 1:m) * scale, int32)
+    xy = sat_i32(p(:, 1:m) * scale)
   contains
     function point(q) result(r)
       real(real64), intent(in) :: q
@@ -962,7 +989,7 @@ contains
 
   !> Signed area (dbu^2), counterclockwise positive: exact for non-rational curves, whose integrand
   !> x y' - y x' has degree 4 on a span.
-  real(real64) function c2_area(c, k) result(area)
+  pure real(real64) function c2_area(c, k) result(area)
     type(C2Set),    intent(in) :: c
     integer(int64), intent(in) :: k
     real(real64), parameter :: X(8) = [0.019855071751231884_real64, 0.10166676129318664_real64, 0.23723379504183550_real64, &
@@ -973,27 +1000,31 @@ contains
          0.050614268145188130_real64]
     real(real64), parameter :: X3(3) = [0.11270166537925831_real64, 0.5_real64, 0.88729833462074169_real64]
     real(real64), parameter :: W3(3) = [5.0_real64, 8.0_real64, 5.0_real64] / 18.0_real64
-    real(real64)   :: p(2), d1(2), d2(2), o(2), h
-    integer(int64) :: i, n
+    real(real64)   :: q(3, 0:3), v(3, 0:2), p(2), d1(2), d2(2), o(2), h
+    integer(int64) :: i, n, f
     integer(int32) :: g, m
     integer(int32), parameter :: PARTS = 16            ! of a rational span
     area = 0.0_real64
+    f = c%first(k) - 1
     n = c%first(k + 1) - c%first(k)
     if (n == 0) return
     o = c%xy(:, c%first(k)) * c%unit                   ! near the curve: no cancellation
     do i = 1, n
-       h = c%h(c%first(k) - 1 + i)
+       h = real(c%h(f + i), real64)
+       call load_span(c, f, n, i, q)                   ! hoisted once per span (128x fewer calls for rational)
        if (allocated(c%w)) then
           do m = 0, PARTS - 1
              do g = 1, 8
-                call c2_eval(c, k, i, (m + X(g)) / PARTS, p, d1, d2)
+                call bezier_at(q, (m + X(g)) / PARTS, h, v)
+                call project(v, p, d1, d2)
                 p = p - o
                 area = area + 0.5_real64 * h / PARTS * W(g) * cross(p, d1)
              end do
           end do
        else
           do g = 1, 3
-             call c2_eval(c, k, i, X3(g), p, d1, d2)
+             call bezier_at(q, X3(g), h, v)
+             call project(v, p, d1, d2)
              p = p - o
              area = area + 0.5_real64 * h * W3(g) * cross(p, d1)
           end do

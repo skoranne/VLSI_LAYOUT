@@ -2566,16 +2566,31 @@ contains
               if (nb > 0) call pnum_build_components(lb%layer_boxes, nb, ufb)
               ! topo code (minimal mapping; default INTERACT)
               select case (trim(op_name_s))
-              case ('INTERACT'); topo_code = 1
-              case ('INSIDE'); topo_code = 3
-              case ('OUTSIDE','DISJOINT'); topo_code = 11
-              case ('TOUCH'); topo_code = 7
-              case ('COVERS'); topo_code = 19
-              case ('COVEREDBY'); topo_code = 21
-              case ('CONTAINS'); topo_code = 17
-              case ('EQUAL'); topo_code = 15
-              case ('OVERLAPS'); topo_code = 23
-              case default; topo_code = 1
+              case ('INTERACT');           topo_code = K_TOPO_INTERACT
+              case ('NOT_INTERACT');       topo_code = K_TOPO_NOT_INTERACT
+              case ('INSIDE');             topo_code = K_TOPO_INSIDE
+              case ('NOT_INSIDE');         topo_code = K_TOPO_NOT_INSIDE
+              case ('OUTSIDE');            topo_code = K_TOPO_OUTSIDE
+              case ('NOT_OUTSIDE');        topo_code = K_TOPO_NOT_OUTSIDE
+              case ('DISJOINT');           topo_code = K_TOPO_DISJOINT
+              case ('NOT_DISJOINT');       topo_code = K_TOPO_NOT_DISJOINT
+              case ('TOUCH');              topo_code = K_TOPO_TOUCH
+              case ('NOT_TOUCH');          topo_code = K_TOPO_NOT_TOUCH
+              case ('MEET');               topo_code = K_TOPO_MEET
+              case ('NOT_MEET');           topo_code = K_TOPO_NOT_MEET
+              case ('CUT');                topo_code = K_TOPO_CUT
+              case ('NOT_CUT');            topo_code = K_TOPO_NOT_CUT
+              case ('COVERS');             topo_code = K_TOPO_COVERS
+              case ('NOT_COVERS');         topo_code = K_TOPO_NOT_COVERS
+              case ('COVEREDBY');          topo_code = K_TOPO_COVEREDBY
+              case ('NOT_COVEREDBY');      topo_code = K_TOPO_NOT_COVEREDBY
+              case ('CONTAINS');           topo_code = K_TOPO_CONTAINS
+              case ('NOT_CONTAINS');       topo_code = K_TOPO_NOT_CONTAINS
+              case ('EQUAL');              topo_code = K_TOPO_EQUAL
+              case ('NOT_EQUAL');          topo_code = K_TOPO_NOT_EQUAL
+              case ('OVERLAPS');           topo_code = K_TOPO_OVERLAPS
+              case ('NOT_OVERLAPS');       topo_code = K_TOPO_NOT_OVERLAPS
+              case default;                topo_code = K_TOPO_INTERACT
               end select
               n_interact = 0; n_disjoint = 0
               do ia = 1, min(na, 2000_int64)

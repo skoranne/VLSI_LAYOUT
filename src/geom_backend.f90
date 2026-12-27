@@ -27,7 +27,7 @@
 !  K_GB_LANES and width to the scheme's slot width. Dispatch is on an integer tag (select
 !  case), not on class(...): OpenMP hot paths stay free of polymorphism (AGENTS.md).
 module GeomBackendModule
-  use iso_fortran_env, only: int8, int32, int64
+  use, intrinsic :: iso_fortran_env, only: int8, int32, int64
   implicit none
   private
 
@@ -146,17 +146,41 @@ contains
   end subroutine gb_put_bits
 
   !> Write the count-1 deltas (lanes 2..count) of blk, width bits each, at bit offset bitoff.
+  !> Packs into a small stack-local word buffer so only the (at most two) boundary words
+  !> shared with neighbouring blocks need atomic OR updates.
   subroutine gb_pack_payload(blk, buf, bitoff)
     type(GeomBlock), intent(in) :: blk
     integer(int64), intent(inout) :: buf(:)
     integer(int64), intent(in) :: bitoff
-    integer(int64) :: i, pos
-    if (blk%width == 0) return
-    pos = bitoff
+    integer(int64) :: lbuf(K_GB_LANES + 2)
+    integer(int64) :: i, pos, total_bits, w0, w1, rel, lw, k
+    integer(int32) :: w, nw, off
+    w = blk%width
+    if (w <= 0 .or. blk%count <= 1) return
+    total_bits = int(blk%count - 1, int64) * int(w, int64)
+    w0 = bitoff / 64_int64 + 1_int64
+    w1 = (bitoff + total_bits - 1_int64) / 64_int64 + 1_int64
+    nw = int(w1 - w0 + 1_int64, int32)
+    lbuf(1:nw) = 0_int64
+    pos = bitoff - (w0 - 1_int64) * 64_int64
     do i = 2, blk%count
-       call gb_put_bits(buf, pos / 64 + 1, mod(pos, 64_int64), blk%lanes(i), blk%width)
-       pos = pos + blk%width
+       lw = pos / 64_int64 + 1_int64
+       off = int(iand(pos, 63_int64), int32)
+       lbuf(lw) = ior(lbuf(lw), shiftl(blk%lanes(i), off))
+       if (off + w > 64) then
+          lbuf(lw + 1_int64) = ior(lbuf(lw + 1_int64), shiftr(blk%lanes(i), 64 - off))
+       end if
+       pos = pos + int(w, int64)
     end do
+    !$omp atomic update
+    buf(w0) = ior(buf(w0), lbuf(1))
+    if (nw > 1) then
+       do k = 2, nw - 1
+          buf(w0 + k - 1_int64) = lbuf(k)
+       end do
+       !$omp atomic update
+       buf(w1) = ior(buf(w1), lbuf(nw))
+    end if
   end subroutine gb_pack_payload
 
   !> FOR payload -> absolute keys(1:cnt). Branch-free per lane: the high part is taken with a
@@ -169,7 +193,7 @@ contains
     integer(int32), intent(in) :: width
     integer(int64), intent(out) :: keys(:)
     integer(int64) :: i, pos, word, off, v, mask, key
-    mask = shiftl(1_int64, width) - 1_int64
+    mask = maskr(width, int64)
     pos = bitoff
     key = base
     keys(1) = key
@@ -202,10 +226,7 @@ contains
   pure subroutine gb_lt_mask(a, b, m)
     type(GeomBlock), intent(in) :: a, b
     type(GeomBlock), intent(inout) :: m
-    integer(int64) :: i
-    do i = 1, K_GB_LANES                    ! sign bit of the difference -> 0 / -1, no branch
-       m%lanes(i) = -iand(shiftr(a%lanes(i) - b%lanes(i), 63), 1_int64)
-    end do
+    m%lanes = -iand(shiftr(a%lanes - b%lanes, 63), 1_int64)
     m%count = max(a%count, b%count); m%scheme = a%scheme
   end subroutine gb_lt_mask
 
@@ -249,8 +270,8 @@ contains
     mx = shiftl(int(z'1555555555555555', int64), sbits)
     my = shiftl(int(z'2AAAAAAAAAAAAAAA', int64), sbits)
     negx = dqx < 0; negy = dqy < 0
-    dx = shiftl(spread(abs(dqx)), sbits)
-    dy = shiftl(shiftl(spread(abs(dqy)), 1), sbits)
+    dx = shiftl(dilate_bits(abs(dqx)), sbits)
+    dy = shiftl(shiftl(dilate_bits(abs(dqy)), 1), sbits)
     do i = 1, n
        kx = iand(keys(i), mx); ky = iand(keys(i), my)
        kr = iand(keys(i), not(ior(mx, my)))
@@ -260,7 +281,7 @@ contains
        keys(i) = ior(ior(kx, ky), kr)
     end do
   contains
-    pure integer(int64) function spread(v) result(r)
+    pure integer(int64) function dilate_bits(v) result(r)
       integer(int64), intent(in) :: v
       r = iand(v, int(z'00000000FFFFFFFF', int64))
       r = iand(ior(r, shiftl(r, 16)), int(z'0000FFFF0000FFFF', int64))
@@ -268,7 +289,7 @@ contains
       r = iand(ior(r, shiftl(r, 4)),  int(z'0F0F0F0F0F0F0F0F', int64))
       r = iand(ior(r, shiftl(r, 2)),  int(z'3333333333333333', int64))
       r = iand(ior(r, shiftl(r, 1)),  int(z'5555555555555555', int64))
-    end function spread
+    end function dilate_bits
   end subroutine gb_translate_keys
 
   !------------------------------------------------------------------ band merge network
@@ -282,9 +303,7 @@ contains
     integer(int64) :: n, half, i, j, lo, hi
     n = 2 * K_GB_LANES
     out(1:K_GB_LANES) = a
-    do i = 1, K_GB_LANES
-       out(K_GB_LANES + i) = b(K_GB_LANES + 1 - i)     ! a ascending + b descending = bitonic
-    end do
+    out(K_GB_LANES + 1:n) = b(K_GB_LANES:1:-1)         ! a ascending + b descending = bitonic
     half = n / 2
     do while (half >= 1)
        do i = 0, n - 1

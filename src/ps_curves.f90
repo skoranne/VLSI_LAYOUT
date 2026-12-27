@@ -162,6 +162,7 @@ contains
     ctm = PsCtm()
     cx = 0.0_real64; cy = 0.0_real64; sx = 0.0_real64; sy = 0.0_real64
     have_cur = .false.; have_start = .false.
+    in_string = .false.; depth = 0
     owner = 0_int64
     allocate(spans(256))
 
@@ -179,7 +180,7 @@ contains
        if (n == 0) cycle
 
        ! Comments: only %%BoundingBox carries information we want.
-       if (n >= 2) then
+       if (n >= 2 .and. .not. in_string) then
           if (line(1:2) == '%%') then
              if (index(line, '%%BoundingBox:') == 1) then
                 if (index(line, '(atend)') == 0) then
@@ -190,14 +191,36 @@ contains
              cycle
           end if
        end if
-       p = index(line, '%')
-       if (p > 0) n = p - 1                      ! strip a trailing comment
+       if (.not. in_string) then
+          p = index(line, '%')
+          if (p > 0) n = p - 1                   ! strip a trailing comment
+       end if
        if (n <= 0) cycle
 
        i = 1
-       in_string = .false.
-       depth = 0
        do while (i <= n)
+          ! Continue multi-line strings or procedure bodies across lines
+          if (in_string) then
+             if (line(i:i) == '\') then
+                i = i + 2
+             else if (line(i:i) == ')') then
+                in_string = .false.; i = i + 1
+             else
+                i = i + 1
+             end if
+             cycle
+          end if
+          if (depth > 0) then
+             if (line(i:i) == '{') then
+                depth = depth + 1
+             else if (line(i:i) == '}') then
+                depth = depth - 1
+             else if (line(i:i) == '(') then
+                in_string = .true.
+             end if
+             i = i + 1
+             cycle
+          end if
           ! skip separators
           do while (i <= n)
              if (line(i:i) == ' ' .or. line(i:i) == char(9)) then
@@ -212,21 +235,10 @@ contains
           select case (line(i:i))
           case ('(')
              in_string = .true.
-             do while (i <= n .and. in_string)
-                i = i + 1
-                if (i <= n) then
-                   if (line(i:i) == ')') in_string = .false.
-                end if
-             end do
              i = i + 1
              cycle
           case ('{')
              depth = 1
-             do while (i < n .and. depth > 0)
-                i = i + 1
-                if (line(i:i) == '{') depth = depth + 1
-                if (line(i:i) == '}') depth = depth - 1
-             end do
              i = i + 1
              cycle
           case ('[', ']', '}')
@@ -397,7 +409,7 @@ contains
     real(real64),  intent(out) :: xy(:, :)
     integer(int32), intent(out) :: npts
     integer(int32), intent(in) :: maxpts
-    real(real64) :: dev, d1, d2, x, y, t
+    real(real64) :: dev, d1, d2, x, y, t, ax, ay, bx, by
     integer(int32) :: nseg, i
     if (s%degree <= 1) then
        npts = min(2, maxpts)
@@ -409,10 +421,18 @@ contains
        end if
        return
     end if
-    ! deviation of the control points from the chord, a bound on the curve's own deviation
-    d1 = point_line_dist(s%cx(2), s%cy(2), s%cx(1), s%cy(1), s%cx(s%degree + 1), s%cy(s%degree + 1))
-    d2 = point_line_dist(s%cx(3), s%cy(3), s%cx(1), s%cy(1), s%cx(s%degree + 1), s%cy(s%degree + 1))
+    ax = s%cx(1); ay = s%cy(1)
+    bx = s%cx(s%degree + 1); by = s%cy(s%degree + 1)
+    ! Control-point distance to chord segment + sampled curve deviations (handles collinear
+    ! fold-backs, S-curves, and rational weights safely).
+    d1 = point_seg_dist(s%cx(2), s%cy(2), ax, ay, bx, by)
+    d2 = 0.0_real64
+    if (s%degree >= 3) d2 = point_seg_dist(s%cx(3), s%cy(3), ax, ay, bx, by)
     dev = max(d1, d2)
+    do i = 1, 3
+       call bez_eval(s, 0.25_real64 * real(i, real64), x, y)
+       dev = max(dev, 2.0_real64 * point_seg_dist(x, y, ax, ay, bx, by))
+    end do
     if (dev <= tol) then
        nseg = 1
     else
@@ -426,18 +446,19 @@ contains
     end do
   end subroutine ps_flatten_span
 
-  !> Distance of (px,py) from the line through (ax,ay) and (bx,by).
-  pure real(real64) function point_line_dist(px, py, ax, ay, bx, by) result(d)
+  !> Distance of (px,py) from the closed chord segment [(ax,ay), (bx,by)].
+  pure real(real64) function point_seg_dist(px, py, ax, ay, bx, by) result(d)
     real(real64), intent(in) :: px, py, ax, ay, bx, by
-    real(real64) :: ux, uy, len
+    real(real64) :: ux, uy, l2, proj
     ux = bx - ax; uy = by - ay
-    len = hypot(ux, uy)
-    if (len <= 1.0e-15_real64) then
+    l2 = ux * ux + uy * uy
+    if (l2 <= 1.0e-30_real64) then
        d = hypot(px - ax, py - ay)
     else
-       d = abs(ux * (py - ay) - uy * (px - ax)) / len
+       proj = max(0.0_real64, min(1.0_real64, ((px - ax) * ux + (py - ay) * uy) / l2))
+       d = hypot(px - (ax + proj * ux), py - (ay + proj * uy))
     end if
-  end function point_line_dist
+  end function point_seg_dist
 
   !> EPS prologue with the usual one-letter path operators.
   subroutine ps_prologue(u, bbox, title)
@@ -531,9 +552,8 @@ contains
           status = 1
           return
        end if
-       call spans_bbox(spans, nspans, 0.05_real64 * max(1.0_real64, &
-            maxval([1.0_real64])), bbox)
-       call spans_bbox(spans, nspans, 0.02_real64 * max(bbox(3) - bbox(1), bbox(4) - bbox(2)), bbox)
+       call spans_bbox(spans, nspans, 0.0_real64, bbox)
+       call spans_bbox(spans, nspans, 0.02_real64 * max(1.0_real64, bbox(3) - bbox(1), bbox(4) - bbox(2)), bbox)
        call ps_prologue(u, bbox, title)
     else
        u = append_unit
@@ -574,16 +594,21 @@ contains
       write(uu,'(A)') 'newpath'
       if (rational) then
          ! rational spans: PostScript cannot express them, so write the flattened curve
-         do q = a, b
-            call ps_flatten_span(sp(q), 1.0e-3_real64 * max(1.0_real64, abs(sp(q)%cx(1))), xy, npts, 256)
-            do k = 1, npts
-               if (q == a .and. k == 1) then
-                  write(uu,'(2(F0.4,1X),A)') xy(1, k), xy(2, k), 'm'
-               else
-                  write(uu,'(2(F0.4,1X),A)') xy(1, k), xy(2, k), 'l'
-               end if
-            end do
-         end do
+         block
+           real(real64) :: sx0, sy0, sx1, sy1, span_sz
+           do q = a, b
+              call bez_aabb(sp(q), sx0, sy0, sx1, sy1)
+              span_sz = max(1.0_real64, sx1 - sx0, sy1 - sy0)
+              call ps_flatten_span(sp(q), 1.0e-3_real64 * span_sz, xy, npts, 256)
+              do k = 1, npts
+                 if (q == a .and. k == 1) then
+                    write(uu,'(2(F0.4,1X),A)') xy(1, k), xy(2, k), 'm'
+                 else
+                    write(uu,'(2(F0.4,1X),A)') xy(1, k), xy(2, k), 'l'
+                 end if
+              end do
+           end do
+         end block
       else
          call write_path(uu, sp, a, b)
       end if
@@ -615,6 +640,16 @@ contains
     logical :: own_unit
 
     status = 0
+    bbox = [huge(0.0_real64), huge(0.0_real64), -huge(0.0_real64), -huge(0.0_real64)]
+    do i = 1, ntraps
+       call bez_aabb(traps(i)%left, x0, y0, x1, y1)
+       bbox(1) = min(bbox(1), x0); bbox(2) = min(bbox(2), y0)
+       bbox(3) = max(bbox(3), x1); bbox(4) = max(bbox(4), y1)
+       call bez_aabb(traps(i)%right, x0, y0, x1, y1)
+       bbox(1) = min(bbox(1), x0); bbox(2) = min(bbox(2), y0)
+       bbox(3) = max(bbox(3), x1); bbox(4) = max(bbox(4), y1)
+    end do
+    if (ntraps <= 0) bbox = [0.0_real64, 0.0_real64, 1.0_real64, 1.0_real64]
     own_unit = .not. present(append_unit)
     if (own_unit) then
        open(newunit=u, file=trim(path), status='replace', action='write', iostat=ios)
@@ -623,16 +658,6 @@ contains
           status = 1
           return
        end if
-       bbox = [huge(0.0_real64), huge(0.0_real64), -huge(0.0_real64), -huge(0.0_real64)]
-       do i = 1, ntraps
-          call bez_aabb(traps(i)%left, x0, y0, x1, y1)
-          bbox(1) = min(bbox(1), x0); bbox(2) = min(bbox(2), y0)
-          bbox(3) = max(bbox(3), x1); bbox(4) = max(bbox(4), y1)
-          call bez_aabb(traps(i)%right, x0, y0, x1, y1)
-          bbox(1) = min(bbox(1), x0); bbox(2) = min(bbox(2), y0)
-          bbox(3) = max(bbox(3), x1); bbox(4) = max(bbox(4), y1)
-       end do
-       if (ntraps <= 0) bbox = [0.0_real64, 0.0_real64, 1.0_real64, 1.0_real64]
        call ps_prologue(u, bbox, title)
     else
        u = append_unit
@@ -702,18 +727,5 @@ contains
        o = bez_reverse(s)
     end if
   end function up_span
-
-  !> The segment of one span, without its `moveto` (the current point is already its start).
-  subroutine write_path_tail(u, s)
-    integer(int32), intent(in) :: u
-    type(BezSpan),  intent(in) :: s
-    type(BezSpan) :: run(1)
-    run(1) = s
-    if (s%degree <= 1) then
-       write(u,'(2(F0.4,1X),A)') s%cx(2), s%cy(2), 'l'
-    else
-       write(u,'(6(F0.4,1X),A)') s%cx(2), s%cy(2), s%cx(3), s%cy(3), s%cx(4), s%cy(4), 'c'
-    end if
-  end subroutine write_path_tail
 
 end module PsCurvesModule

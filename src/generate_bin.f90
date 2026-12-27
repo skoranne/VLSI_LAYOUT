@@ -137,8 +137,8 @@ contains
       type(Box), allocatable :: restored_boxes(:), decompressed_boxes(:)
       character(kind=c_char), allocatable :: compressed_stream(:)
       logical :: match
-      real(kind=8), parameter :: BYTES_PER_GB  = 1000000000.0_8
-      real(kind=8), parameter :: BYTES_PER_GIB = 1073741824.0_8
+      real(real64), parameter :: BYTES_PER_GB  = 1000000000.0_real64
+      real(real64), parameter :: BYTES_PER_GIB = 1073741824.0_real64
       real(kind=real64) :: size_in_gb, total_bytes
       type(BoxCodec) :: codec_state
       integer(int8), allocatable :: out_stream(:)
@@ -147,7 +147,7 @@ contains
       pos = 1_int64
       call LoadKLBin(fileName, original_boxes)
       num_boxes = size( original_boxes, kind=int64 )
-      total_bytes = num_boxes * 16_8
+      total_bytes = real(num_boxes, real64) * 16.0_real64
       size_in_gb = total_bytes/BYTES_PER_GIB
       bbox = mbr_of_array( original_boxes, num_boxes )
       write(*,*) 'Loaded : ', num_boxes, ' BBOX = ', bbox, ' ', size_in_gb, ' Gb of data'
@@ -249,8 +249,8 @@ contains
       type(Box), allocatable :: restored_boxes(:), decompressed_boxes(:)
       character(kind=c_char), allocatable :: compressed_stream(:)
       logical :: match
-      real(kind=8), parameter :: BYTES_PER_GB  = 1000000000.0_8
-      real(kind=8), parameter :: BYTES_PER_GIB = 1073741824.0_8
+      real(real64), parameter :: BYTES_PER_GB  = 1000000000.0_real64
+      real(real64), parameter :: BYTES_PER_GIB = 1073741824.0_real64
       real(kind=real64) :: size_in_gb, total_bytes
       type(BoxCodec) :: codec_state
       integer(int8), allocatable :: out_stream(:)

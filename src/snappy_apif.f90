@@ -2,8 +2,8 @@
 ! Author  : Sandeep Koranne (C) 2026.
 ! Purpose : Use lossless compression API
 module SnappyCompressionModule
-  use iso_c_binding, only: c_int32_t, c_size_t, c_char, c_bool, c_ptr, c_loc, c_int, c_long, c_long_long
-  use iso_fortran_env, only: int8, int32, int64
+  use, intrinsic :: iso_c_binding, only: c_int32_t, c_size_t, c_char, c_bool, c_ptr, c_loc, c_int, c_long, c_long_long
+  use, intrinsic :: iso_fortran_env, only: int8, int32, int64
   use CommonModule
   use GeometryModule
   implicit none
@@ -168,8 +168,8 @@ contains
   ! ---------------------------------------------------------
   subroutine decompress_box_array(compressed_bytes, output_buffer)
     character(kind=c_char), intent(in) :: compressed_bytes(:)
-    ! TARGET allows c_loc() to safely grab the memory address
-    type(Box), intent(inout), target :: output_buffer(:) 
+    ! TARGET and CONTIGUOUS allow c_loc() to safely grab the memory address
+    type(Box), intent(inout), target, contiguous :: output_buffer(:) 
     integer(c_size_t) :: comp_length, uncomp_bytes, num_boxes, box_storage_bytes
     logical(c_bool) :: success
     type(Box) :: dummy_box
@@ -196,11 +196,11 @@ contains
     use iso_c_binding, only: c_size_t, c_loc, c_char, c_ptr, c_f_pointer
     implicit none
 
-    integer(int8), intent(in), target    :: input(:)
-    integer(int64), intent(in)           :: in_len
-    integer(int8), intent(inout), target :: output(:)  ! Pre-allocated thread buffer
-    integer(int64), intent(in)           :: out_len    ! Total capacity of output
-    integer(int64), intent(out)          :: actual_len ! Bytes actually written
+    integer(int8), intent(in), target, contiguous    :: input(:)
+    integer(int64), intent(in)                       :: in_len
+    integer(int8), intent(inout), target, contiguous :: output(:)  ! Pre-allocated thread buffer
+    integer(int64), intent(in)                       :: out_len    ! Total capacity of output
+    integer(int64), intent(out)                      :: actual_len ! Bytes actually written
 
     integer(c_size_t) :: c_in_len, c_out_len
     character(kind=c_char), pointer :: char_output(:)
@@ -222,10 +222,10 @@ contains
     use iso_c_binding, only: c_size_t, c_loc, c_char, c_ptr, c_f_pointer, c_bool
     implicit none
 
-    integer(int8), intent(in), target    :: input(:)
-    integer(int64), intent(in)           :: in_len
-    integer(int8), intent(inout), target :: output(:)  ! Pre-allocated thread buffer
-    integer(int64), intent(in)           :: out_len    ! Expected uncompressed size
+    integer(int8), intent(in), target, contiguous    :: input(:)
+    integer(int64), intent(in)                       :: in_len
+    integer(int8), intent(inout), target, contiguous :: output(:)  ! Pre-allocated thread buffer
+    integer(int64), intent(in)                       :: out_len    ! Expected uncompressed size
     integer :: status
 
     integer(c_size_t) :: c_in_len
@@ -258,11 +258,11 @@ contains
     use iso_c_binding, only: c_long, c_loc, c_int
     implicit none
 
-    integer(int8), intent(in), target    :: input(:)
-    integer(int64), intent(in)           :: in_len
-    integer(int8), intent(inout), target :: output(:)  ! Pre-allocated thread buffer
-    integer(int64), intent(in)           :: out_len    ! Total capacity of output
-    integer(int64), intent(out)          :: actual_len ! Bytes actually written
+    integer(int8), intent(in), target, contiguous    :: input(:)
+    integer(int64), intent(in)                       :: in_len
+    integer(int8), intent(inout), target, contiguous :: output(:)  ! Pre-allocated thread buffer
+    integer(int64), intent(in)                       :: out_len    ! Total capacity of output
+    integer(int64), intent(out)                      :: actual_len ! Bytes actually written
 
     integer(c_long) :: c_in_len, c_out_len
     integer(c_int)  :: z_status
@@ -288,11 +288,11 @@ contains
     use iso_c_binding, only: c_long, c_loc, c_int
     implicit none
 
-    integer(int8), intent(in), target    :: input(:)
-    integer(int64), intent(in)           :: in_len
-    integer(int8), intent(inout), target :: output(:)  ! Pre-allocated thread buffer
-    integer(int64), intent(in)           :: out_len    ! Expected uncompressed size
-    integer, intent(out)                 :: status
+    integer(int8), intent(in), target, contiguous    :: input(:)
+    integer(int64), intent(in)                       :: in_len
+    integer(int8), intent(inout), target, contiguous :: output(:)  ! Pre-allocated thread buffer
+    integer(int64), intent(in)                       :: out_len    ! Expected uncompressed size
+    integer, intent(out)                             :: status
 
     integer(c_long) :: c_in_len
     integer(c_size_t) :: c_out_len
@@ -317,11 +317,11 @@ contains
     use iso_c_binding, only: c_size_t, c_loc, c_int
     implicit none
 
-    integer(int8), intent(in), target    :: input(:)
-    integer(int64), intent(in)           :: in_len
-    integer(int8), intent(inout), target :: output(:)  ! Pre-allocated thread buffer
-    integer(int64), intent(in)           :: out_len    ! Total capacity of output
-    integer(int64), intent(out)          :: actual_len ! Bytes actually written
+    integer(int8), intent(in), target, contiguous    :: input(:)
+    integer(int64), intent(in)                       :: in_len
+    integer(int8), intent(inout), target, contiguous :: output(:)  ! Pre-allocated thread buffer
+    integer(int64), intent(in)                       :: out_len    ! Total capacity of output
+    integer(int64), intent(out)                      :: actual_len ! Bytes actually written
 
     integer(c_size_t) :: c_in_len, c_out_len, z_result
     integer(c_int), parameter :: comp_level = 20 ! Standard default compression level
@@ -344,11 +344,11 @@ contains
     use iso_c_binding, only: c_size_t, c_loc
     implicit none
 
-    integer(int8), intent(in), target    :: input(:)
-    integer(int64), intent(in)           :: in_len
-    integer(int8), intent(inout), target :: output(:)  ! Pre-allocated thread buffer
-    integer(int64), intent(in)           :: out_len    ! Expected uncompressed size
-    integer, intent(out)                 :: status
+    integer(int8), intent(in), target, contiguous    :: input(:)
+    integer(int64), intent(in)                       :: in_len
+    integer(int8), intent(inout), target, contiguous :: output(:)  ! Pre-allocated thread buffer
+    integer(int64), intent(in)                       :: out_len    ! Expected uncompressed size
+    integer, intent(out)                             :: status
 
     integer(c_size_t) :: c_in_len, c_out_len, z_result
 

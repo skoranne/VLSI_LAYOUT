@@ -139,13 +139,44 @@ HD inline int y_extrema_hd(const BezSpan& b, double roots[4]) {
         if (n == 2 && roots[1] < roots[0]) { double tmp = roots[0]; roots[0] = roots[1]; roots[1] = tmp; }
         return n;
     }
-    // Degree 3: exact analytical dy/dt scan + bisection (exact to 1e-14).
-    const int S = 32;
+    // Non-rational degree 3: exact closed-form quadratic for dy/dt
+    const double wscl = 1e-15 * (fabs(b.cw[0]) > 1.0 ? fabs(b.cw[0]) : 1.0);
+    if (fabs(b.cw[0] - b.cw[1]) <= wscl && fabs(b.cw[0] - b.cw[2]) <= wscl && fabs(b.cw[0] - b.cw[3]) <= wscl) {
+        const double d0 = b.cy[1] - b.cy[0];
+        const double d1 = b.cy[2] - b.cy[1];
+        const double d2 = b.cy[3] - b.cy[2];
+        const double A = d0 - 2.0 * d1 + d2;
+        const double B = 2.0 * (d1 - d0);
+        const double C = d0;
+        if (fabs(A) <= 1e-18 * (fabs(B) + fabs(C) + 1.0)) {
+            if (fabs(B) > 1e-18 * (fabs(C) + 1.0)) {
+                const double t = -C / B;
+                if (t > 1e-12 && t < 1.0 - 1e-12) roots[n++] = t;
+            }
+        } else {
+            const double disc = B * B - 4.0 * A * C;
+            if (disc >= 0.0) {
+                const double s = sqrt(disc);
+                double t1, t2;
+                quadratic_roots(A, B, C, s, &t1, &t2);
+                if (t1 > 1e-12 && t1 < 1.0 - 1e-12) roots[n++] = t1;
+                if (t2 > 1e-12 && t2 < 1.0 - 1e-12 && fabs(t2 - t1) > 1e-11) roots[n++] = t2;
+            }
+        }
+        if (n == 2 && roots[1] < roots[0]) { double tmp = roots[0]; roots[0] = roots[1]; roots[1] = tmp; }
+        return n;
+    }
+    // Rational degree 3: exact analytical dy/dt 64-sample isolation + strict-bracket bisection
+    const int S = 64;
     double prev = bez_dydt_hd(b, 0.0);
     for (int i = 1; i <= S; ++i) {
         const double t = (double)i / (double)S;
         const double cur = bez_dydt_hd(b, t);
-        if (prev == 0.0 || prev * cur <= 0.0) {
+        if (cur == 0.0 && i < S) {
+            bool dup = false;
+            for (int k = 0; k < n; ++k) if (fabs(roots[k] - t) < 1e-9) dup = true;
+            if (!dup && n < 4) roots[n++] = t;
+        } else if (prev * cur < 0.0) {
             double lo = (double)(i - 1) / (double)S, hi = t;
             double flo = prev;
             for (int it = 0; it < 56; ++it) {

@@ -31,8 +31,8 @@
 !  non-negative int32, so w < 2**31 and h < 2**31. All coordinate differences are formed in
 !  int64 (int(x2,int64) - int(x1,int64)), never in the 32-bit coordinate kind.
 module CompactLayerModule
-  use iso_fortran_env, only: int8, int32, int64, real64
-  use iso_c_binding, only: c_loc, c_int32_t, c_int64_t, c_ptr, c_null_ptr
+  use, intrinsic :: iso_fortran_env, only: int8, int32, int64, real64
+  use, intrinsic :: iso_c_binding, only: c_loc, c_int32_t, c_int64_t, c_ptr, c_null_ptr
   use CommonModule, only: K_COORDINATE_KIND
   use GeometryModule, only: Box
   use ProfilerModule, only: PhaseBegin, PhaseEnd
@@ -43,7 +43,7 @@ module CompactLayerModule
   private
 
   public :: CompactLayer, CompactEncode, CompactDecode, CompactPack, CompactUnpack, &
-       CompactRelease, CompactBytes, CompactPrintStats, CompactKeyOf, K_CL_BLOCK, &
+       CompactRelease, CompactBytes, CompactPrintStats, CompactKeyOf, CompactKeySidOf, K_CL_BLOCK, &
        CompactDecodeBlocks, CompactMove, CompactDecodeCold, BoxSetHash, CompactMergeParts, CompactSortU64, CompactDecodeColdInto, &
        CompactSortPairs, CompactValidate, CompactEncodeLevels
 
@@ -227,7 +227,7 @@ contains
     off = mod(pos, 64_int64)
     v = shiftr(buf(word), int(off))
     if (off + w > 64) v = ior(v, shiftl(buf(word + 1), int(64 - off)))
-    v = iand(v, shiftl(1_int64, w) - 1_int64)
+    v = iand(v, maskr(w, int64))
   end function get_field
 
   !> Shape-id stream (wide layers) of box i: hot array or cold bit stream.
@@ -260,11 +260,13 @@ contains
     k = ior(shiftl(int(b%x2, int64) - int(b%x1, int64), 32), int(b%y2, int64) - int(b%y1, int64))
   end function wh_key
 
-  !> Key of one box under cl's parameters (shape must exist in cl's table).
-  integer(kind=int64) function CompactKeyOf(cl, b) result(key)
+  !> Key (and 0-based shape id for wide layers) of one box under cl's parameters.
+  pure subroutine CompactKeySidOf(cl, b, key, sid)
     type(CompactLayer), intent(in) :: cl
     type(Box), intent(in) :: b
-    integer(kind=int64) :: qx, qy, wh
+    integer(kind=int64), intent(out) :: key
+    integer(kind=int32), intent(out) :: sid
+    integer(kind=int64) :: qx, qy, wh, m
     integer :: lo, hi, mid
     qx = (int(b%x1, int64) + int(b%x2, int64) - cl%ox) / cl%grid
     qy = (int(b%y1, int64) + int(b%y2, int64) - cl%oy) / cl%grid
@@ -278,7 +280,23 @@ contains
           hi = mid
        end if
     end do
-    key = ior(shiftl(ior(spread_bits(qx), shiftl(spread_bits(qy), 1)), cl%sbits), int(lo - 1, int64))
+    m = ior(spread_bits(qx), shiftl(spread_bits(qy), 1))
+    if (cl%wide) then
+       key = m
+       sid = int(lo - 1, int32)
+    else
+       key = ior(shiftl(m, cl%sbits), int(lo - 1, int64))
+       sid = 0_int32
+    end if
+  end subroutine CompactKeySidOf
+
+  !> Key of one box under cl's parameters (shape must exist in cl's table).
+  !> For wide layers returns the Morton-only key; callers needing both use CompactKeySidOf.
+  pure integer(kind=int64) function CompactKeyOf(cl, b) result(key)
+    type(CompactLayer), intent(in) :: cl
+    type(Box), intent(in) :: b
+    integer(kind=int32) :: sid
+    call CompactKeySidOf(cl, b, key, sid)
   end function CompactKeyOf
 
   !------------------------------------------------------------------ encode
@@ -337,6 +355,15 @@ contains
     j = 0
     !$omp do schedule(static)
     do i = 1, n
+       if (boxes(i)%x2 < boxes(i)%x1 .or. boxes(i)%y2 < boxes(i)%y1) then
+          bad = .true.
+          cycle
+       end if
+       if (int(boxes(i)%x2, int64) - int(boxes(i)%x1, int64) > K_MAX_WH .or. &
+           int(boxes(i)%y2, int64) - int(boxes(i)%y1, int64) > K_MAX_WH) then
+          wide_box = .true.
+          cycle
+       end if
        if (.not. ovf) then
           wh = wh_key(boxes(i))
           h = iand(shiftr(wh * (-7046029254386353131_int64), 64 - K_SH_LG), K_SH_TAB - 1)
@@ -355,9 +382,6 @@ contains
        sy = int(boxes(i)%y1, int64) + int(boxes(i)%y2, int64)
        ox = min(ox, sx); oy = min(oy, sy)
        mx = max(mx, sx); my = max(my, sy)
-       bad = bad .or. boxes(i)%x2 < boxes(i)%x1 .or. boxes(i)%y2 < boxes(i)%y1
-       wide_box = wide_box .or. int(boxes(i)%x2, int64) - int(boxes(i)%x1, int64) > K_MAX_WH .or. &
-            int(boxes(i)%y2, int64) - int(boxes(i)%y1, int64) > K_MAX_WH
        if (j /= 1_int64) then
           ! fast path: once j is the layer grid almost every offset is a multiple of it
           wh = abs(sx - rx)
@@ -828,14 +852,46 @@ contains
     deallocate(cl%keys)
     if (cl%wide) then
        if (allocated(cl%sidpack)) deallocate(cl%sidpack)
-       allocate(cl%sidpack(max(1_int64, (cl%n * cl%sbits + 63) / 64 + 1)))
-       cl%sidpack = 0
-       if (cl%sbits > 0) then
-          !$omp parallel do private(pos) schedule(static)
-          do i = 1, cl%n
-             pos = (i - 1) * cl%sbits
-             call gb_put_bits(cl%sidpack, pos / 64 + 1, mod(pos, 64_int64), int(cl%sid(i), int64), cl%sbits)
-          end do
+       allocate(cl%sidpack(max(1_int64, (cl%n * int(cl%sbits, int64) + 63_int64) / 64_int64 + 1_int64)))
+       cl%sidpack = 0_int64
+       if (cl%sbits > 0 .and. cl%n > 0) then
+          block
+            integer(kind=int64) :: lbuf(66), bit0, total_bits, w0, w1, lw, rel, kw
+            integer(kind=int32) :: sw, nw, off
+            sw = cl%sbits
+            !$omp parallel do private(i0, i1, i, lbuf, bit0, total_bits, w0, w1, nw, pos, lw, off, kw, rel) schedule(static)
+            do k = 1, cl%nblk
+               i0 = (k - 1_int64) * K_CL_BLOCK + 1_int64
+               i1 = min(cl%n, k * K_CL_BLOCK)
+               bit0 = (i0 - 1_int64) * int(sw, int64)
+               total_bits = (i1 - i0 + 1_int64) * int(sw, int64)
+               w0 = bit0 / 64_int64 + 1_int64
+               w1 = (bit0 + total_bits - 1_int64) / 64_int64 + 1_int64
+               nw = int(w1 - w0 + 1_int64, int32)
+               lbuf(1:nw) = 0_int64
+               pos = bit0 - (w0 - 1_int64) * 64_int64
+               do i = i0, i1
+                  lw = pos / 64_int64 + 1_int64
+                  off = int(iand(pos, 63_int64), int32)
+                  rel = int(cl%sid(i), int64)
+                  lbuf(lw) = ior(lbuf(lw), shiftl(rel, off))
+                  if (off + sw > 64) then
+                     lbuf(lw + 1_int64) = ior(lbuf(lw + 1_int64), shiftr(rel, 64 - off))
+                  end if
+                  pos = pos + int(sw, int64)
+               end do
+               !$omp atomic update
+               cl%sidpack(w0) = ior(cl%sidpack(w0), lbuf(1))
+               if (nw > 1) then
+                  do kw = 2, nw - 1
+                     cl%sidpack(w0 + kw - 1_int64) = lbuf(kw)
+                  end do
+                  !$omp atomic update
+                  cl%sidpack(w1) = ior(cl%sidpack(w1), lbuf(nw))
+               end if
+            end do
+            !$omp end parallel do
+          end block
        end if
        deallocate(cl%sid)
     end if
@@ -919,10 +975,6 @@ contains
     if (allocated(boxes)) deallocate(boxes)
     allocate(boxes(max(cl%n, 1_int64)))
     if (cl%n <= 0) return
-    if (allocated(cl%keys)) then
-       call CompactDecodeBlocks(cl, 1_int64, cl%nblk, boxes, nout)   ! hot form present: one pass
-       return
-    end if
     ng = (cl%nblk + G - 1) / G
     !$omp parallel do private(kb0, kb1, nout) schedule(dynamic, 4)
     do ig = 1, ng
@@ -1158,8 +1210,9 @@ contains
     integer, intent(out) :: status
     character(len=*), intent(out) :: why
     integer(kind=int64), parameter :: K_LIM_COORD = 4294967296_int64       ! 2**32
-    integer(kind=int64) :: nshape, kbits, klim, smask, span, wmax, hmax, k, i, i0, i1, cnt
+    integer(kind=int64) :: nshape, kbits, klim, smask, qx_max, qy_max, k, i, i0, i1, cnt
     integer(kind=int64) :: nbits, npk, pos, word, off, v, mask, key, prev, sid, need
+    integer(kind=int64) :: mkey, qx, qy, sx, sy, sw, sh
     integer(kind=int32) :: w
     logical :: hot
     status = 1
@@ -1193,23 +1246,16 @@ contains
        why = 'negative shape'; return
     end if
     ! every decoded coordinate must fit the 32-bit coordinate kind (and no int64 overflow):
-    ! centre sums lie in [o, o + (2**cbits - 1)*grid]; x1 = (sx - w)/2, x2 = x1 + w.
-    if (cl%grid < 1 .or. cl%grid > K_LIM_COORD) then
+    ! centre sums lie in [-2**32, 2**32 - 2]; x1 = (sx - w)/2, x2 = x1 + w.
+    if (cl%grid < 1 .or. cl%grid > 2_int64 * K_LIM_COORD) then
        why = 'grid out of range'; return
     end if
-    if (cl%ox > 2 * K_LIM_COORD .or. cl%ox < -2 * K_LIM_COORD .or. &
-        cl%oy > 2 * K_LIM_COORD .or. cl%oy < -2 * K_LIM_COORD) then
+    if (cl%ox > K_LIM_COORD - 2_int64 .or. cl%ox < -K_LIM_COORD .or. &
+        cl%oy > K_LIM_COORD - 2_int64 .or. cl%oy < -K_LIM_COORD) then
        why = 'origin out of range'; return
     end if
-    if (shiftl(1_int64, cl%cbits) - 1_int64 > (4_int64 * K_LIM_COORD) / cl%grid) then
-       why = 'coordinate span out of range'; return
-    end if
-    span = (shiftl(1_int64, cl%cbits) - 1_int64) * cl%grid
-    wmax = int(maxval(cl%shape_w), int64); hmax = int(maxval(cl%shape_h), int64)
-    if (cl%ox - wmax < -K_LIM_COORD .or. cl%ox + span + wmax > K_LIM_COORD - 2 .or. &
-        cl%oy - hmax < -K_LIM_COORD .or. cl%oy + span + hmax > K_LIM_COORD - 2) then
-       why = 'decoded boxes exceed 32-bit coordinates'; return
-    end if
+    qx_max = (K_LIM_COORD - 2_int64 - cl%ox) / cl%grid
+    qy_max = (K_LIM_COORD - 2_int64 - cl%oy) / cl%grid
 
     status = 2
     kbits = 2 * cl%cbits
@@ -1293,11 +1339,23 @@ contains
           prev = key
           if (cl%wide) then
              sid = sid_of(cl, i)
+             mkey = key
           else
              sid = iand(key, smask)
+             mkey = shiftr(key, cl%sbits)
           end if
           if (sid < 0 .or. sid >= nshape) then
              why = 'shape id out of range'; return
+          end if
+          qx = compact_bits(mkey); qy = compact_bits(shiftr(mkey, 1))
+          if (qx > qx_max .or. qy > qy_max) then
+             why = 'decoded boxes exceed 32-bit coordinates'; return
+          end if
+          sx = cl%ox + qx * cl%grid; sy = cl%oy + qy * cl%grid
+          sw = int(cl%shape_w(int(sid) + 1), int64); sh = int(cl%shape_h(int(sid) + 1), int64)
+          if (sx - sw < -K_LIM_COORD .or. sx + sw > K_LIM_COORD - 2_int64 .or. &
+              sy - sh < -K_LIM_COORD .or. sy + sh > K_LIM_COORD - 2_int64) then
+             why = 'decoded boxes exceed 32-bit coordinates'; return
           end if
        end do
     end do
@@ -1389,9 +1447,12 @@ contains
     type(CompactLayer), intent(in) :: cl
     character(len=*), intent(in) :: label
     real(kind=real64) :: bpb
+    integer(kind=int64) :: nshapes
+    nshapes = 0_int64
+    if (allocated(cl%shape_w)) nshapes = size(cl%shape_w, kind=int64)
     bpb = real(CompactBytes(cl), real64) / real(max(cl%n, 1_int64), real64)
     write(*,'(A,A,A,I0,A,I0,A,I0,A,I0,A,I0,A,I0,A,A,F6.2,A,F6.1,A)') 'COMPACT ', trim(label), ' n=', cl%n, &
-         ' (in ', cl%n_input, ') grid=', cl%grid, ' shapes=', size(cl%shape_w), ' cbits=', cl%cbits, &
+         ' (in ', cl%n_input, ') grid=', cl%grid, ' shapes=', nshapes, ' cbits=', cl%cbits, &
          ' sbits=', cl%sbits, merge(' (wide)', '       ', cl%wide), ' bytes/box=', bpb, ' (', 16.0_real64 * real(cl%n_input, real64) / &
          real(max(CompactBytes(cl), 1_int64), real64), 'x vs Box)'
   end subroutine CompactPrintStats

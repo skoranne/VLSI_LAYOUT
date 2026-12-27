@@ -142,7 +142,7 @@ contains
        i0 = 1
        do i = 2, n
           if (knots(i)%dir_given .or. i == n) then
-             call solve_open(knots, i0, i, closed, spans, nspans, cap, status)
+             call solve_open(knots, i0, i, spans, nspans, cap, status)
              if (status /= HOBBY_OK) return
              i0 = i
              if (i == n) exit
@@ -173,7 +173,7 @@ contains
   ! ---------------------------------------------------------------------------------------------
 
   !> Chord lengths and turning angles of a knot list given as an index map into `knots`.
-  subroutine path_geometry(knots, idx, m, closed, d, omega, psi)
+  pure subroutine path_geometry(knots, idx, m, closed, d, omega, psi)
     type(HobbyKnot), intent(in)  :: knots(:)
     integer(int32),  intent(in)  :: idx(:), m
     logical,         intent(in)  :: closed
@@ -222,10 +222,9 @@ contains
 
   !> Open piece of a path, knots i0..i1 of `knots` (i0 < i1), both ends fixed by a given direction or
   !> by their curl. Appends i1-i0 spans.
-  subroutine solve_open(knots, i0, i1, closed, spans, nspans, cap, status)
+  subroutine solve_open(knots, i0, i1, spans, nspans, cap, status)
     type(HobbyKnot), intent(in)    :: knots(:)
     integer(int32),  intent(in)    :: i0, i1
-    logical,         intent(in)    :: closed
     type(BezSpan),   intent(inout) :: spans(:)
     integer(int32),  intent(inout) :: nspans
     integer(int32),  intent(in)    :: cap
@@ -274,6 +273,12 @@ contains
     if (m < 2) return
     allocate(d(m), omega(m), psi(m))
     call path_geometry(knots, idx, m, .false., d, omega, psi)
+    do i = 1, m - 1
+       if (d(i) <= 1.0e-30_real64 .or. knots(idx(i))%tension_out <= 0.0_real64 .or. &
+           knots(idx(i + 1))%tension_in <= 0.0_real64) then
+          status = HOBBY_ERR_SINGULAR; return
+       end if
+    end do
     if (m == 2 .and. .not. knots(idx(1))%dir_given .and. .not. knots(idx(2))%dir_given) then
        ! two knots, no direction asked for at either: the curl conditions are the same equation twice,
        ! and the curve METAFONT draws is the straight chord
@@ -371,6 +376,12 @@ contains
     allocate(d(n), omega(n), psi(n), lo(n), di(n), up(n), rhs(n), theta(n), phi(n))
     call path_geometry(knots, idx, n, .true., d, omega, psi)
     do i = 1, n
+       if (d(i) <= 1.0e-30_real64 .or. knots(i)%tension_in <= 0.0_real64 .or. &
+           knots(i)%tension_out <= 0.0_real64) then
+          status = HOBBY_ERR_SINGULAR; return
+       end if
+    end do
+    do i = 1, n
        im = merge(n, i - 1, i == 1)
        ip = mod(i, n) + 1
        call interior_coeffs(1.0_real64 / knots(im)%tension_out, 1.0_real64 / knots(i)%tension_in, &
@@ -432,7 +443,7 @@ contains
   end subroutine emit_spans
 
   !> Thomas algorithm.
-  subroutine tridiag(lo, di, up, rhs, x, n, status)
+  pure subroutine tridiag(lo, di, up, rhs, x, n, status)
     real(real64),   intent(in)  :: lo(:), di(:), up(:), rhs(:)
     real(real64),   intent(out) :: x(:)
     integer(int32), intent(in)  :: n
@@ -461,13 +472,13 @@ contains
   end subroutine tridiag
 
   !> Cyclic tridiagonal solve by Sherman-Morrison (two Thomas passes).
-  subroutine cyclic_tridiag(lo, di, up, rhs, x, n, status)
+  pure subroutine cyclic_tridiag(lo, di, up, rhs, x, n, status)
     real(real64),   intent(in)  :: lo(:), di(:), up(:), rhs(:)
     real(real64),   intent(out) :: x(:)
     integer(int32), intent(in)  :: n
     integer(int32), intent(out) :: status
     real(real64), allocatable :: dm(:), u(:), y(:), z(:)
-    real(real64) :: alpha, beta, gamma, fact
+    real(real64) :: alpha, beta, gamma, fact, denom
     integer(int32) :: i
     status = HOBBY_OK
     if (n == 1) then
@@ -501,10 +512,16 @@ contains
     dm(n) = di(n) - alpha * beta / gamma
     call tridiag(lo, dm, up, rhs, y, n, status)
     if (status /= HOBBY_OK) return
-    u = 0.0_real64; u(1) = gamma; u(n) = alpha
+    ! Rank-1 update u*v^T with u = (gamma, 0, ..., beta)^T, v = (1, 0, ..., alpha/gamma)^T:
+    ! gives (1,1)=gamma, (1,n)=alpha, (n,1)=beta, (n,n)=alpha*beta/gamma.
+    u = 0.0_real64; u(1) = gamma; u(n) = beta
     call tridiag(lo, dm, up, u, z, n, status)
     if (status /= HOBBY_OK) return
-    fact = (y(1) + beta * y(n) / gamma) / (1.0_real64 + z(1) + beta * z(n) / gamma)
+    denom = 1.0_real64 + z(1) + alpha * z(n) / gamma
+    if (abs(denom) < 1.0e-300_real64) then
+       status = HOBBY_ERR_SINGULAR; return
+    end if
+    fact = (y(1) + alpha * y(n) / gamma) / denom
     do i = 1, n
        x(i) = y(i) - fact * z(i)
     end do
