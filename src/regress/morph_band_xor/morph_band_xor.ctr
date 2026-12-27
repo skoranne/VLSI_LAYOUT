@@ -1,0 +1,63 @@
+program morph_band_xor_identity
+# Disable CTR TRS / DAG rewrite optimization so the full GROW/SHRINK/NOT/XOR chain executes!
+var trs_enable 0
+var trs_rules none
+var dag_gc 0
+var execution flat
+var anyangle 1
+var abort_on_assert_zero 2
+var temporary_layers 2
+var temp_folder $WORKDIR/tmp/
+
+decl design d = $OASFILE
+decl memory m = nothing
+
+# --- Case 1: Rectilinear L-shape + narrow-tooth comb (exact square pen, a = 1.0 um) ---
+var grow_mode 2 64
+exec run m:g1  = d:L1_D0 GROW nothing 1.0
+exec run m:s1  = d:L1_D0 SHRINK nothing 1.0
+exec run m:sh1 = m:g1 @ m:s1
+exec run m:x1  = m:sh1 ^ d:L1_D1
+exec measure m:sh1
+exec measure m:x1
+exec run m:z1  = m:x1 ASSERT_ZERO nothing
+
+# --- Case 2: 30-deg rotated square (round pen, a = 1.5 um) ---
+var grow_mode 6 64
+exec run m:g2  = d:L2_D0 GROW nothing 1.5
+exec run m:s2  = d:L2_D0 SHRINK nothing 1.5
+exec run m:sh2 = m:g2 @ m:s2
+exec run m:x2  = m:sh2 ^ d:L2_D1
+exec measure m:sh2
+exec measure m:x2
+exec run m:z2  = m:x2 ASSERT_THIN nothing 10
+
+# --- Case 3: 5-petal Persian rose (round pen, a = 3.0 um) ---
+exec run m:g3  = d:L3_D0 GROW nothing 3.0
+exec run m:s3  = d:L3_D0 SHRINK nothing 3.0
+exec run m:sh3 = m:g3 @ m:s3
+exec run m:x3  = m:sh3 ^ d:L3_D1
+exec measure m:sh3
+exec measure m:x3
+exec run m:z3  = m:x3 ASSERT_THIN nothing 15
+
+# --- Case 4: 8-petal deep Persian rose (valley bridging + petal pinch, a = 6.0 um) ---
+exec run m:g4  = d:L4_D0 GROW nothing 6.0
+exec run m:s4  = d:L4_D0 SHRINK nothing 6.0
+exec run m:sh4 = m:g4 @ m:s4
+exec run m:x4  = m:sh4 ^ d:L4_D1
+exec measure m:sh4
+exec measure m:x4
+exec run m:z4  = m:x4 ASSERT_THIN nothing 25
+
+# --- Case 5: 6-petal Persian rose with concentric circular inner hole (a = 2.5 um) ---
+exec run m:r5  = d:L5_D0 @ d:L5_D2
+exec run m:g5  = m:r5 GROW nothing 2.5
+exec run m:s5  = m:r5 SHRINK nothing 2.5
+exec run m:sh5 = m:g5 @ m:s5
+exec run m:x5  = m:sh5 ^ d:L5_D1
+exec measure m:sh5
+exec measure m:x5
+exec run m:z5  = m:x5 ASSERT_THIN nothing 15
+
+end

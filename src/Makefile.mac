@@ -116,6 +116,9 @@ test_repetition.exe: test_repetition.f90 $(LIBRARY)
 test_c2_nurbs.exe: test_c2_nurbs.o curve_reference.o $(LIBRARY) db/liblayoutdb.a
 	$(FC) $(FCFLAGS) test_c2_nurbs.o curve_reference.o $(LIBRARY) -o $@ $(LDFLAGS) $(LDLIBS)
 
+test_morph_band_xor.exe: test_morph_band_xor.o $(LIBRARY) db/liblayoutdb.a
+	$(FC) $(FCFLAGS) test_morph_band_xor.o $(LIBRARY) -o $@ $(LDFLAGS) $(LDLIBS)
+
 C2CURVE.exe: c2curve_main.o curve_reference.o $(LIBRARY) db/liblayoutdb.a
 	$(FC) $(FCFLAGS) c2curve_main.o curve_reference.o $(LIBRARY) -o $@ $(LDFLAGS) $(LDLIBS)
 

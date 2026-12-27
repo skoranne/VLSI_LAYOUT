@@ -107,6 +107,7 @@ trap_morph.o: trapezoid.o trap_merge.o trap_pnum.o trap_out_capi.o
 trap_pred.o: wide_int.o trapezoid.o trap_pnum.o trap_out_capi.o
 region_capi.o: trapezoid.o trap_merge.o trap_pnum.o trap_morph.o wide_int.o
 test_trapmorph.o: trapezoid.o trap_merge.o trap_pnum.o trap_morph.o
+test_morph_band_xor.o: trapezoid.o trap_merge.o trap_pnum.o trap_morph.o trap_out_capi.o nurbs_curve.o nurbs_bool.o c2_nurbs.o
 test_traptopo.o: trapezoid.o trap_merge.o trap_topo.o
 test_replmemo.o: repl_trap.o
 test_trappred.o: trapezoid.o trap_merge.o trap_pnum.o trap_pred.o anyangle_ops.o

@@ -104,7 +104,9 @@ contains
     integer(int64), intent(out), contiguous, target :: arr(:)
     integer(int64), intent(out) :: iters
     integer(int64), allocatable, target :: parent(:)
-    integer(int8), allocatable, target :: touched(:)
+    ! Use int32 (4-byte aligned) for touched on GPU: nvfortran emits 32-bit PTX atomics for
+    ! `!$omp atomic write`, which faults with CUDA_ERROR_MISALIGNED_ADDRESS on 1-byte int8.
+    integer(int32), allocatable, target :: touched(:)
     integer(int64) :: i, e, ru, rv, hi, lo, p, gp, nchg, c, nch, chunk, s, t
     ! 1024-element chunks: ~n/1024 GPU threads for the two-level scan. With 65536 the scan
     ! ran on ~200 threads and cost 2/3 of the kernel time (nsys, MW4x4 cc_1).
@@ -119,21 +121,21 @@ contains
     ! mapping it, otherwise the map finds a stale, differently sized device buffer
     ! ("partially present: touched(:)", sdt_oasis GPU).
     call DevicePrepare(c_loc(parent(1)), int(size(parent, kind=int64)*8_int64, c_size_t))
-    call DevicePrepare(c_loc(touched(1)), int(size(touched, kind=int64), c_size_t))
+    call DevicePrepare(c_loc(touched(1)), int(size(touched, kind=int64)*4_int64, c_size_t))
     call DevicePrepare(c_loc(edges(1,1)), int(2_int64*ne*8_int64, c_size_t))
     call DevicePrepare(c_loc(arr(1)), int(n*8_int64, c_size_t))
     !$omp target data map(to: edges(:, 1:ne)) map(alloc: parent, touched) map(from: arr(1:n))
     !$omp target teams distribute parallel do
     do i = 1, n
        parent(i) = i
-       touched(i) = 0_int8
+       touched(i) = 0_int32
     end do
     !$omp target teams distribute parallel do
     do e = 1, ne
        !$omp atomic write
-       touched(edges(1, e)) = 1_int8
+       touched(edges(1, e)) = 1_int32
        !$omp atomic write
-       touched(edges(2, e)) = 1_int8
+       touched(edges(2, e)) = 1_int32
     end do
     nchg = 1
     do while (nchg > 0 .and. ne > 0)
