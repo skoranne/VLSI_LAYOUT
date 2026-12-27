@@ -266,3 +266,18 @@ python3 summary.py "label" workdir/dv.json workdir/mp_hier.json workdir/mp_flat.
 
 Davinci: `~/OSS_DOWNLOADS/davinci` (source) and `~/OSS_DOWNLOADS/davinci-venv` on GB10;
 `~/OSS_DOWNLOADS/davinci` and `~/OSS_DOWNLOADS/davinci-env` on rhel8-A.
+
+## Update 2026-12-27 (GB10, MAGPARSER `90f621c` / `2f7aa55`)
+
+Re-measured on GB10 (`spark-bc08`, 20 threads, idle host, `nvfortran` 26.1 + OpenMP GPU offload +
+nvCOMP) against Davinci 1.4.0 (`44d3522`) after landing kept merged layers (`flat_kernel`),
+parallel OASIS decoding / threaded flatten plan (PRs #17-#23), minimal-promotion datalake
+optimizations (`hier-datalake-perf`), and `pnum_cc` GPU `int32` alignment fix (`2f7aa55`).
+Per-operation tables: `results/gb10_20261227_*.md`.
+
+| design | matched ops | Davinci (s / peak RAM) | MAGPARSER default (s / peak RAM) | Davinci / MAGPARSER | areas |
+|---|---:|---:|---:|---:|---|
+| `SDT_16` (live idle back-to-back subset) | 15 | 197.6 s / 5.4 GiB | 0.4 s / 0.6 GiB | **534.2x** (688.5x Booleans, 80.4x sizing, 96.7x selectors, 19.9x distance, 8.1x predicates) | — |
+| `SDT_16` (all 41 ops; 1 DV timeout >240 s) | 40 | 631.3 s / 5.5 GiB | 0.6 s / 0.6 GiB (`--flat` GPU: 4.4 s / 1.0 GiB) | **1,018.3x** (1,345.4x Booleans; flat GPU 142.8x overall, 370.6x Booleans) | 27/27 equal |
+| `MICROWATT` (all 41 ops; 6 DV timeouts >300 s) | 35 | 404.0 s / 8.0 GiB | 2.2 s / 2.1 GiB (all 41/41: 5.0 s wall) | **182.0x** (218.3x Booleans, 275.4x sizing, 122.1x selectors, 36.2x distance, 23.4x predicates) | 21/21 equal |
+| `MW4x4` (all 16 ops; 9 DV timeout/OOM) | 7 | 305.9 s (+598.8 s merge) / 20.1 GiB | 13.1 s / 17.8 GiB (all 16/16: 106.1 s wall) | **23.4x** on 7 ops (>132x `met1_xor_met2`, 316.6x `met1_area_lt_0p083`) | — |
