@@ -1071,20 +1071,121 @@ struct ME {
             st.promoted_polys += count_rem(s.d) * cnt;
             if (v != mc[d].base) st.partial += cnt; else st.clean_refs += cnt;
             if (!s.up.empty()) {
-                if (s.up.size() > (size_t)(maxel * 4) / std::max<uint64_t>(1, cnt))
-                    throw std::runtime_error("promoted box budget exceeded");
-                st.promoted_boxes += s.up.size() * cnt;
-                res.reserve(res.size() + s.up.size() * (size_t)cnt);
+                // Exact abutting-array periodic seam coalescing (lean/HierBoolean/GroupRebuild.lean:
+                // periodic_seam_coalesce_x): when promoted boxes abut along an orthogonal array axis
+                // (ux > 0, uy == 0, b.x2 - b.x1 == ux; or vx == 0, vy > 0, b.y2 - b.y1 == vy) on
+                // uninterrupted runs of non-ext elements, coalesce K abutting strips into 1 box
+                // before pushing into parent res. Preserves exact pixel set while avoiding O(cols*rows)
+                // promoted-box blowup on abutting standard-cell/SRAM power rails.
                 const int64_t rk = ojobs[j].rep_k, rr = ojobs[j].rep_r;
-                for (int64_t r = ojobs[j].info.r0; r <= ojobs[j].info.r1; ++r) {
-                    for (int64_t k = ojobs[j].info.k0; k <= ojobs[j].info.k1; ++k) {
-                        const uint64_t l = (uint64_t)r * (uint64_t)p.cols + (uint64_t)k;
-                        if (!ext.empty() && std::binary_search(ext.begin(), ext.end(), l)) continue;
-                        const int64_t dx = (k - rk) * p.ux + (r - rr) * p.vx;
-                        const int64_t dy = (k - rk) * p.uy + (r - rr) * p.vy;
-                        for (auto& b : s.up) res.push_back(Box{ b.x1 + dx, b.y1 + dy, b.x2 + dx, b.y2 + dy });
+                const int64_t k0 = ojobs[j].info.k0, k1 = ojobs[j].info.k1;
+                const int64_t r0 = ojobs[j].info.r0, r1 = ojobs[j].info.r1;
+                const bool axis_k_x = (p.uy == 0 && p.ux > 0);
+                const bool axis_k_y = (p.ux == 0 && p.uy > 0);
+                const bool axis_r_x = (p.vy == 0 && p.vx > 0);
+                const bool axis_r_y = (p.vx == 0 && p.vy > 0);
+                auto is_ext = [&](int64_t k, int64_t r) -> bool {
+                    if (ext.empty()) return false;
+                    return std::binary_search(ext.begin(), ext.end(), (uint64_t)r * (uint64_t)p.cols + (uint64_t)k);
+                };
+                // Partition promoted template boxes into coalescable-along-k, coalescable-along-r, and general
+                std::vector<Box> coal_k, coal_r, gen_b;
+                for (const auto& b : s.up) {
+                    if ((axis_k_x && (b.x2 - b.x1) == p.ux) || (axis_k_y && (b.y2 - b.y1) == p.uy))
+                        coal_k.push_back(b);
+                    else if ((axis_r_x && (b.x2 - b.x1) == p.vx) || (axis_r_y && (b.y2 - b.y1) == p.vy))
+                        coal_r.push_back(b);
+                    else
+                        gen_b.push_back(b);
+                }
+                const uint64_t est_k = (uint64_t)coal_k.size() * (uint64_t)(r1 - r0 + 1);
+                const uint64_t est_r = (uint64_t)coal_r.size() * (uint64_t)(k1 - k0 + 1);
+                const uint64_t est_g = (uint64_t)gen_b.size() * cnt;
+                const uint64_t est_tot = est_k + est_r + est_g;
+                const uint64_t budget = (uint64_t)maxel * 4;
+                if (est_tot > budget)
+                    throw std::runtime_error("promoted box budget exceeded");
+                const size_t res_before = res.size();
+                res.reserve(res_before + (size_t)est_tot);
+                auto emit_k_run = [&](int64_t r, int64_t ks, int64_t ke) {
+                    if (res.size() - res_before + coal_k.size() > budget)
+                        throw std::runtime_error("promoted box budget exceeded");
+                    const int64_t dx0 = (ks - rk) * p.ux + (r - rr) * p.vx;
+                    const int64_t dy0 = (ks - rk) * p.uy + (r - rr) * p.vy;
+                    const int64_t span = ke - ks;
+                    for (const auto& b : coal_k) {
+                        if (axis_k_x) res.push_back(Box{ b.x1 + dx0, b.y1 + dy0, b.x2 + dx0 + span * p.ux, b.y2 + dy0 });
+                        else          res.push_back(Box{ b.x1 + dx0, b.y1 + dy0, b.x2 + dx0, b.y2 + dy0 + span * p.uy });
+                    }
+                };
+                auto emit_r_run = [&](int64_t k, int64_t rs, int64_t re) {
+                    if (res.size() - res_before + coal_r.size() > budget)
+                        throw std::runtime_error("promoted box budget exceeded");
+                    const int64_t dx0 = (k - rk) * p.ux + (rs - rr) * p.vx;
+                    const int64_t dy0 = (k - rk) * p.uy + (rs - rr) * p.vy;
+                    const int64_t span = re - rs;
+                    for (const auto& b : coal_r) {
+                        if (axis_r_x) res.push_back(Box{ b.x1 + dx0, b.y1 + dy0, b.x2 + dx0 + span * p.vx, b.y2 + dy0 });
+                        else          res.push_back(Box{ b.x1 + dx0, b.y1 + dy0, b.x2 + dx0, b.y2 + dy0 + span * p.vy });
+                    }
+                };
+                // Coalesce contiguous non-ext k-runs for each row r in O((r1-r0+1) + |ext|)
+                if (!coal_k.empty()) {
+                    for (int64_t r = r0; r <= r1; ++r) {
+                        if (ext.empty()) {
+                            emit_k_run(r, k0, k1);
+                            continue;
+                        }
+                        const uint64_t row_lo = (uint64_t)r * (uint64_t)p.cols + (uint64_t)k0;
+                        const uint64_t row_hi = (uint64_t)r * (uint64_t)p.cols + (uint64_t)k1;
+                        auto it = std::lower_bound(ext.begin(), ext.end(), row_lo);
+                        int64_t cur = k0;
+                        while (it != ext.end() && *it <= row_hi) {
+                            const int64_t ek = (int64_t)(*it - (uint64_t)r * (uint64_t)p.cols);
+                            if (ek > cur) emit_k_run(r, cur, ek - 1);
+                            if (ek >= cur) cur = ek + 1;
+                            ++it;
+                        }
+                        if (cur <= k1) emit_k_run(r, cur, k1);
                     }
                 }
+                // Coalesce contiguous non-ext r-runs for each col k in O((k1-k0+1) + |ext| log |ext|)
+                if (!coal_r.empty()) {
+                    if (ext.empty()) {
+                        for (int64_t k = k0; k <= k1; ++k) emit_r_run(k, r0, r1);
+                    } else {
+                        std::vector<std::pair<int64_t, int64_t>> ext_kr;
+                        for (uint64_t l : ext) {
+                            const int64_t er = (int64_t)(l / (uint64_t)p.cols);
+                            const int64_t ek = (int64_t)(l % (uint64_t)p.cols);
+                            if (ek >= k0 && ek <= k1 && er >= r0 && er <= r1) ext_kr.push_back({ ek, er });
+                        }
+                        std::sort(ext_kr.begin(), ext_kr.end());
+                        size_t ei = 0;
+                        for (int64_t k = k0; k <= k1; ++k) {
+                            int64_t cur = r0;
+                            while (ei < ext_kr.size() && ext_kr[ei].first == k) {
+                                const int64_t er = ext_kr[ei].second;
+                                if (er > cur) emit_r_run(k, cur, er - 1);
+                                if (er >= cur) cur = er + 1;
+                                ++ei;
+                            }
+                            if (cur <= r1) emit_r_run(k, cur, r1);
+                        }
+                    }
+                }
+                // General non-abutting promoted boxes
+                if (!gen_b.empty()) {
+                    for (int64_t r = r0; r <= r1; ++r) {
+                        for (int64_t k = k0; k <= k1; ++k) {
+                            if (is_ext(k, r)) continue;
+                            const int64_t dx = (k - rk) * p.ux + (r - rr) * p.vx;
+                            const int64_t dy = (k - rk) * p.uy + (r - rr) * p.vy;
+                            for (const auto& b : gen_b) res.push_back(Box{ b.x1 + dx, b.y1 + dy, b.x2 + dx, b.y2 + dy });
+                        }
+                    }
+                }
+                st.promoted_boxes += (uint64_t)(res.size() - res_before);
             }
             AP.orbits.push_back(ojobs[j].info);
             s = Slot();
