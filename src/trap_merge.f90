@@ -3064,7 +3064,7 @@ contains
     integer(int64), intent(in) :: sg, wlo, whi
     type(I64Buf), intent(inout) :: tb(0:)
     integer :: tid
-    integer(int64) :: i, ks, ksn, ksd, kq, kr, hx, klo, khi
+    integer(int64) :: i, ks, ksd, hx, klo, khi
     type(I64Buf) :: lb
     tid = omp_get_thread_num()
     if (allocated(tb(tid)%v)) call move_alloc(tb(tid)%v, lb%v)
@@ -3076,13 +3076,7 @@ contains
        khi = min(-fdiv(-E%y2(i), sg) - 1, fdiv(whi + 1, sg))
        do ks = klo, khi
           ksd = E%y2(i) - E%y1(i)
-          ksn = E%x1(i) * ksd + (E%x2(i) - E%x1(i)) * (ks * sg - E%y1(i))
-          kq = ksn / ksd; kr = ksn - kq * ksd
-          if (kr < 0) then
-             kq = kq - 1; kr = kr + ksd
-          end if
-          hx = kq
-          if (kr >= ksd - kr) hx = hx + 1
+          hx = E%x1(i) + i128_round_div(i128_mul64(E%x2(i) - E%x1(i), ks * sg - E%y1(i)), ksd)
           call buf_push(lb, (ks * sg + KB)*K31 + (hx + KB))
        end do
     end do

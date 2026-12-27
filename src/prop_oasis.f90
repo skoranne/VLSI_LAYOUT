@@ -344,7 +344,8 @@ contains
 
     subroutine write_loops( st )
       integer, intent(out) :: st
-      integer(int64) :: nloop, il, a, m, i, k, a2, nsel, nv, pass
+      integer(int64) :: nloop, il, a, m, i, k, nsel, nv, pass, x0, y0
+      real(real64) :: a2
       integer(int64), allocatable :: loff(:), lx(:), ly(:), po(:), qx(:), qy(:)
       logical, allocatable :: is_hole(:)
       st = 0
@@ -352,12 +353,14 @@ contains
       call TrapBoundaryLoops( L%traps, L%n_traps, nloop, loff, lx, ly )
       allocate( is_hole(max(nloop, 1_int64)) )
       do il = 1, nloop
-         a = loff(il); m = loff(il + 1) - a; a2 = 0
+         a = loff(il); m = loff(il + 1) - a; a2 = 0.0_real64
+         x0 = lx(a); y0 = ly(a)
          do i = 0, m - 1
             k = mod( i + 1, m )
-            a2 = a2 + lx(a + i) * ly(a + k) - lx(a + k) * ly(a + i)
+            a2 = a2 + real(lx(a + i) - x0, real64) * real(ly(a + k) - y0, real64) &
+                    - real(lx(a + k) - x0, real64) * real(ly(a + i) - y0, real64)
          end do
-         is_hole(il) = ( a2 < 0 )
+         is_hole(il) = ( a2 < 0.0_real64 )
       end do
       do pass = 0, 1
          nsel = 0; nv = 0

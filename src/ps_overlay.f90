@@ -152,24 +152,28 @@ contains
     if (show_curve) call draw_path(tol)
   end subroutine ps_overlay_draw
 
-  !> The offset region: every curved trapezoid as a strip of triangles between its two sides.
+  !> The offset region: every curved trapezoid triangulated across ALL vertices of both sides
+  !> via a monotone merge walk in y (no truncation when nl /= nr).
   subroutine draw_traps(tol)
     real(real64), intent(in) :: tol
     real(real64) :: lxy(2, PS_FLAT_MAX), rxy(2, PS_FLAT_MAX)
     real(real64) :: tri(6 * 2 * PS_FLAT_MAX)
-    integer(int32) :: nl, nr, k, m, nt
+    integer(int32) :: nl, nr, il, ir, nt
     integer(int64) :: i
     call viewer_gfx_set_color(0.95_c_float, 0.45_c_float, 0.10_c_float, 0.35_c_float)
     do i = 1, g_nt
        call ps_flatten_span(up_side(g_traps(i)%left),  tol, lxy, nl, PS_FLAT_MAX)
        call ps_flatten_span(up_side(g_traps(i)%right), tol, rxy, nr, PS_FLAT_MAX)
-       m = min(nl, nr)
-       if (m < 2) cycle
-       nt = 0
-       do k = 1, m - 1
-          ! the two sides are walked together, which is exact at the ends and close between them
-          call put_tri(tri, nt, lxy(:, k), rxy(:, k), rxy(:, k + 1))
-          call put_tri(tri, nt, lxy(:, k), rxy(:, k + 1), lxy(:, k + 1))
+       if (nl < 2 .or. nr < 2) cycle
+       nt = 0; il = 1; ir = 1
+       do while (il < nl .or. ir < nr)
+          if (il < nl .and. (ir >= nr .or. lxy(2, il + 1) <= rxy(2, ir + 1))) then
+             call put_tri(tri, nt, lxy(:, il), rxy(:, ir), lxy(:, il + 1))
+             il = il + 1
+          else
+             call put_tri(tri, nt, lxy(:, il), rxy(:, ir), rxy(:, ir + 1))
+             ir = ir + 1
+          end if
        end do
        if (nt > 0) call viewer_gfx_draw_triangles(tri, int(nt, c_int))
     end do

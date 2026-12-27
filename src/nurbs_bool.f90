@@ -182,23 +182,33 @@ contains
     end if
 
     if (.not. used_gpu_ov) then
-       allocate(ax0(nmono), ay0(nmono), ax1(nmono), ay1(nmono))
-       do i = 1, nmono
-          call bez_aabb(mono(i), ax0(i), ay0(i), ax1(i), ay1(i))
-       end do
-       do i = 1, nmono
-          do j = i + 1, nmono
-             if (ax1(i) + eps < ax0(j) .or. ax1(j) + eps < ax0(i)) cycle
-             if (ay1(i) + eps < ay0(j) .or. ay1(j) + eps < ay0(i)) cycle
-             nover = nover + 1
-             call bez_intersect(mono(i), mono(j), ni, ta, tb, ix, iy)
-             do k = 1, ni
-                ncross = ncross + 1
-                call push_split(i, ta(k))
-                call push_split(j, tb(k))
-             end do
-          end do
-       end do
+       block
+         integer(int64), allocatable :: ord(:)
+         integer(int64) :: ii, jj, p_i, p_j
+         allocate(ax0(nmono), ay0(nmono), ax1(nmono), ay1(nmono), ord(nmono))
+         do i = 1, nmono
+            call bez_aabb(mono(i), ax0(i), ay0(i), ax1(i), ay1(i))
+            ord(i) = i
+         end do
+         if (nmono > 1_int64) call qsort_idx_r64(ax0, ord, 1_int64, nmono)
+         ! Sweep-and-prune along X: breaks early once ax0(p_j) > ax1(p_i) + eps
+         do ii = 1, nmono
+            p_i = ord(ii)
+            do jj = ii + 1, nmono
+               p_j = ord(jj)
+               if (ax0(p_j) > ax1(p_i) + eps) exit
+               if (ay1(p_i) + eps < ay0(p_j) .or. ay1(p_j) + eps < ay0(p_i)) cycle
+               nover = nover + 1
+               call bez_intersect(mono(p_i), mono(p_j), ni, ta, tb, ix, iy)
+               do k = 1, ni
+                  ncross = ncross + 1
+                  call push_split(p_i, ta(k))
+                  call push_split(p_j, tb(k))
+               end do
+            end do
+         end do
+         deallocate(ord)
+       end block
     end if
 
     allocate(sp_cnt(nmono), sp_off(nmono + 1), sp_cur(nmono))
@@ -271,6 +281,37 @@ contains
       sp_t(nsp_tot)   = t
     end subroutine push_split
   end subroutine split_intersections
+
+  !> Sort index array ord(lo:hi) by ascending key(ord(i)).
+  recursive subroutine qsort_idx_r64(key, ord, lo, hi)
+    real(real64),   intent(in)    :: key(:)
+    integer(int64), intent(inout) :: ord(:)
+    integer(int64), intent(in)    :: lo, hi
+    integer(int64) :: i, j, piv_i, tmp
+    real(real64) :: piv
+    if (hi - lo <= 16_int64) then
+       do i = lo + 1, hi
+          piv_i = ord(i); piv = key(piv_i); j = i - 1
+          do while (j >= lo)
+             if (key(ord(j)) <= piv) exit
+             ord(j + 1) = ord(j); j = j - 1
+          end do
+          ord(j + 1) = piv_i
+       end do
+       return
+    end if
+    piv = key(ord((lo + hi) / 2_int64))
+    i = lo; j = hi
+    do
+       do while (key(ord(i)) < piv); i = i + 1; end do
+       do while (key(ord(j)) > piv); j = j - 1; end do
+       if (i >= j) exit
+       tmp = ord(i); ord(i) = ord(j); ord(j) = tmp
+       i = i + 1; j = j - 1
+    end do
+    if (lo < j) call qsort_idx_r64(key, ord, lo, j)
+    if (j + 1 < hi) call qsort_idx_r64(key, ord, j + 1, hi)
+  end subroutine qsort_idx_r64
 
   !> Sort real64 array ascending (quicksort with insertion sort cutoff).
   recursive subroutine qsort_r64(a, lo, hi)
@@ -529,10 +570,12 @@ contains
     logical, intent(in), optional :: use_gpu
 
     type(BezSpan), allocatable :: collar(:), emptyB(:)
-    type(BezSpan) :: sub, off, circ(4), c1, c2, rev_off
-    integer(int64) :: i, nc, cap, nsub, s
+    type(BezSpan) :: sub, off, outer_sp, circ(4), c1, c2, rev_off
+    integer(int64) :: i, iprev, nc, cap, nsub, s
     real(real64) :: ad, x0, y0, x1, y1, ox0, oy0, ox1, oy1, sd, t0, t1, a2
+    real(real64) :: px, py, pdx, pdy, cdx, cdy, lp, lc, dot_t, pad_out
     integer(int32) :: op
+    logical :: is_corner
 
     allocate(emptyB(0))
     if (nA <= 0 .or. abs(d) <= 1.0e-12_real64) then
@@ -542,6 +585,10 @@ contains
     ad = abs(d)
     sd = merge(ad, -ad, d > 0.0_real64)
     op = merge(NURBS_OR, NURBS_NOT, d > 0.0_real64)
+    ! For shrink (A \ collar), push the outer wall of the collar slightly outside A (+0.05*|d|)
+    ! so the collar never coincides with spA's boundary: A \ (collar U exterior) == A \ collar
+    ! exactly, eliminating all numerical boundary slivers along spA.
+    pad_out = 0.05_real64 * ad
 
     ! Estimate collar spans: per span, up to 4 sub-spans x 4 collar edges + 4 fillet arcs = 20
     cap = nA * 24_int64 + 16_int64
@@ -554,31 +601,53 @@ contains
           t1 = real(s,     real64) / real(nsub, real64)
           call bez_subspan(spA(i), t0, t1, sub)
           call offset_span_single(sub, sd, off)
-          call bez_eval(sub, 0.0_real64, x0, y0); call bez_eval(sub, 1.0_real64, x1, y1)
+          if (d < 0.0_real64) then
+             call offset_span_single(sub, pad_out, outer_sp)
+          else
+             outer_sp = sub
+          end if
+          call bez_eval(outer_sp, 0.0_real64, x0, y0); call bez_eval(outer_sp, 1.0_real64, x1, y1)
           call bez_eval(off, 0.0_real64, ox0, oy0); call bez_eval(off, 1.0_real64, ox1, oy1)
           c1 = bez_line(x1, y1, ox1, oy1)
           c2 = bez_line(ox0, oy0, x0, y0)
           rev_off = bez_reverse(off)
           ! Ensure CCW collar loop (signed area > 0)
-          a2 = bez_area2_gl(sub) + bez_area2_gl(c1) + bez_area2_gl(rev_off) + bez_area2_gl(c2)
+          a2 = bez_area2_gl(outer_sp) + bez_area2_gl(c1) + bez_area2_gl(rev_off) + bez_area2_gl(c2)
           if (a2 < 0.0_real64) then
-             collar(nc + 1) = bez_reverse(sub)
+             collar(nc + 1) = bez_reverse(outer_sp)
              collar(nc + 2) = bez_reverse(c2)
              collar(nc + 3) = off
              collar(nc + 4) = bez_reverse(c1)
           else
-             collar(nc + 1) = sub
+             collar(nc + 1) = outer_sp
              collar(nc + 2) = c1
              collar(nc + 3) = rev_off
              collar(nc + 4) = c2
           end if
           nc = nc + 4
        end do
-       ! Exact circular fillet disk of radius |d| at start vertex of span i
-       call bez_eval(spA(i), 0.0_real64, x0, y0)
-       call nurbs_circle_bez(x0, y0, ad, circ)
-       collar(nc + 1:nc + 4) = circ(1:4)
-       nc = nc + 4
+       ! Emit circular fillet disk only at actual G0 corners (skip smooth G1/C2 joints)
+       is_corner = .true.
+       if (nA > 1) then
+          iprev = merge(i - 1_int64, nA, i > 1_int64)
+          if (spA(iprev)%owner == spA(i)%owner) then
+             call bez_eval_deriv(spA(iprev), 1.0_real64, px, py, pdx, pdy)
+             call bez_eval_deriv(spA(i),     0.0_real64, x0, y0, cdx, cdy)
+             if (hypot(px - x0, py - y0) <= 1.0e-6_real64 * max(1.0_real64, ad)) then
+                lp = hypot(pdx, pdy); lc = hypot(cdx, cdy)
+                if (lp > 1.0e-15_real64 .and. lc > 1.0e-15_real64) then
+                   dot_t = (pdx * cdx + pdy * cdy) / (lp * lc)
+                   if (dot_t >= 1.0_real64 - 1.0e-6_real64) is_corner = .false.
+                end if
+             end if
+          end if
+       end if
+       if (is_corner) then
+          call bez_eval(spA(i), 0.0_real64, x0, y0)
+          call nurbs_circle_bez(x0, y0, ad, circ)
+          collar(nc + 1:nc + 4) = circ(1:4)
+          nc = nc + 4
+       end if
     end do
 
     call nurbs_curved_boolean(spA, nA, collar, nc, op, traps, ntraps, st, use_gpu)

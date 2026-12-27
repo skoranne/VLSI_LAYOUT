@@ -551,12 +551,22 @@ struct GroupPoly {
             holes_tmp.push_back({ { nd[(size_t)lo].y, nd[(size_t)lo].x }, lo });
         }
         if (!holes_tmp.empty()) bridge_holes(M, nm, holes_tmp, out);
-        long double want = 0;                                 // 2A of the trapezoids
+        i128 want_int = 0;                                    // exact integer part of 2A of the trapezoids
+        long double want_frac = 0;                            // bounded sum of fractional parts (< 4*nm)
+        auto add_q = [&](int64_t h, const Q& q, int sgn) {
+            const i128 num = (i128)h * q.n * sgn;
+            const i128 qi = num / q.d;
+            const i128 ri = num - qi * q.d;
+            want_int += qi;
+            want_frac += (long double)ri / (long double)q.d;
+        };
         for (int i = 0; i < nm; ++i) {
             const Trap& z = T[(size_t)M[i]];
-            const Q bl = side_x(z.l, z.y1, z.y1), br = side_x(z.r, z.y1, z.y1), tl = side_x(z.l, z.y1, z.y2), tr = side_x(z.r, z.y1, z.y2);
-            auto ld = [](const Q& q) { return (long double)q.n / (long double)q.d; };
-            want += (long double)(z.y2 - z.y1) * (ld(br) - ld(bl) + ld(tr) - ld(tl));
+            const int64_t h = z.y2 - z.y1;
+            add_q(h, side_x(z.r, z.y1, z.y1), +1);
+            add_q(h, side_x(z.l, z.y1, z.y1), -1);
+            add_q(h, side_x(z.r, z.y1, z.y2), +1);
+            add_q(h, side_x(z.l, z.y1, z.y2), -1);
         }
         const int64_t pts0 = (int64_t)out.pts.size();
         i128 got = 0;
@@ -578,10 +588,13 @@ struct GroupPoly {
             out.pstart.push_back((int64_t)out.pts.size());
             out.st.polygons++; out.st.poly_vertices += (int64_t)out.pts.size() - p0;
         }
-        if (std::fabs((long double)got - want) > 0.25L) {
+        const i128 diff_int = got - want_int;
+        const long double diff_ld = (long double)diff_int - want_frac;
+        if (std::fabs(diff_ld) > 0.25L) {
             out.st.anomalies++;
             if (std::getenv("LDB_TRAPOUT_DEBUG")) {
-                std::fprintf(stderr, "trapset: group area2 %.2Lf, polygons %.2Lf, %lld traps:", want, (long double)got, (long long)nm);
+                std::fprintf(stderr, "trapset: group area2 %.2Lf, polygons %.2Lf, %lld traps:",
+                             (long double)want_int + want_frac, (long double)got, (long long)nm);
                 for (int64_t q = pts0; q < (int64_t)out.pts.size(); ++q) std::fprintf(stderr, " (%lld,%lld)", (long long)out.pts[(size_t)q].x, (long long)out.pts[(size_t)q].y);
                 std::fprintf(stderr, "\n");
                 for (int i = 0; i < nm; ++i) { const Trap& z = T[(size_t)M[i]];

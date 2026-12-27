@@ -370,25 +370,25 @@ contains
              bx = tx(i); by = ty(i)
              cx = tx(mod(i, m) + 1); cy = ty(mod(i, m) + 1)
              e1x = bx - ax; e1y = by - ay; e2x = cx - bx; e2y = cy - by
-             s1 = e1x * e1x + e1y * e1y; s2 = e2x * e2x + e2y * e2y
-             ear = s1 <= 4 .and. s2 <= 4 .and. abs(e1x * e2y - e1y * e2x) <= 1 .and. e1x * e2x + e1y * e2y < 0
-             ! snap kink: a vertex that lies within 1 unit of the chord (prev, next), turns by less
-             ! than 30 deg, and has one edge at least 4 times shorter than the other (which is >= 10).
-             ! The short edge's direction is a lattice artefact (a slanted edge snapped through a hot
-             ! pixel: (-6,-3) for a true (-6,-3.5)); next to a sharp tip it is the edge the mode-2
-             ! cut is built from, and the cut turns with it (rational golden, fused UNDEROVER of the
-             ! rosette: 35 dbu at d = 500). The vertex is dropped and the triangle (prev, v, next)
-             ! goes into the collar, so GROW = A OR C and SHRINK = A NOT C move by at most 1 unit.
-             ! Real 1-unit jogs (turn 90 deg) and staircases (both edges short) are kept.
-             kink = kinks .and. ((s1 <= s2 / 16_int64 .and. s2 >= 100_int64) .or. &
-                    (s2 <= s1 / 16_int64 .and. s1 >= 100_int64)) .and. &
-                    e1x * e2x + e1y * e2y > 0_int64
-             if (kink) then
-                kink = 2.0_real64 * abs(real(e1x * e2y - e1y * e2x, real64)) <= &
-                       sqrt(real(s1, real64) * real(s2, real64)) .and. &
-                       real(e1x * e2y - e1y * e2x, real64)**2 <= &
-                       real(cx - ax, real64)**2 + real(cy - ay, real64)**2
-             end if
+             block
+               real(real64) :: rs1, rs2, rdot, rcr
+               rs1 = real(e1x, real64)**2 + real(e1y, real64)**2
+               rs2 = real(e2x, real64)**2 + real(e2y, real64)**2
+               rdot = real(e1x, real64) * real(e2x, real64) + real(e1y, real64) * real(e2y, real64)
+               rcr  = real(e1x, real64) * real(e2y, real64) - real(e1y, real64) * real(e2x, real64)
+               ear = (abs(e1x) <= 2_int64 .and. abs(e1y) <= 2_int64 .and. &
+                      abs(e2x) <= 2_int64 .and. abs(e2y) <= 2_int64)
+               if (ear) then
+                  s1 = e1x * e1x + e1y * e1y; s2 = e2x * e2x + e2y * e2y
+                  ear = s1 <= 4 .and. s2 <= 4 .and. abs(e1x * e2y - e1y * e2x) <= 1 .and. e1x * e2x + e1y * e2y < 0
+               end if
+               kink = kinks .and. ((rs1 <= rs2 / 16.0_real64 .and. rs2 >= 100.0_real64) .or. &
+                      (rs2 <= rs1 / 16.0_real64 .and. rs1 >= 100.0_real64)) .and. rdot > 0.0_real64
+               if (kink) then
+                  kink = 2.0_real64 * abs(rcr) <= sqrt(rs1 * rs2) .and. &
+                         rcr**2 <= real(cx - ax, real64)**2 + real(cy - ay, real64)**2
+               end if
+             end block
              if (m - (i - 1 - k) > 3 .and. (ear .or. kink)) then
                 changed = .true.          ! drop tx(i); the dropped triangle goes into the collar
                 if (3 * (nkt + 1) > size(ktx)) call grow_i64(ktx, kty, 6 * (nkt + 1))

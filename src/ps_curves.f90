@@ -538,10 +538,10 @@ contains
     integer(int32),    intent(out) :: status
     integer(int32), intent(in), optional :: append_unit
 
-    integer(int32) :: u, ios, npts, k
+    integer(int32) :: u, ios
     integer(int64) :: i, i0
-    real(real64) :: bbox(4), xy(2, 256)
-    logical :: own_unit, rational
+    real(real64) :: bbox(4)
+    logical :: own_unit
 
     status = 0
     own_unit = .not. present(append_unit)
@@ -587,31 +587,16 @@ contains
       integer(int64), intent(in) :: a, b
       logical,        intent(in) :: do_fill
       integer(int64) :: q
-      rational = .false.
-      do q = a, b
-         if (any(sp(q)%cw(1:sp(q)%degree + 1) /= 1.0_real64)) rational = .true.
-      end do
+      real(real64) :: sx0, sy0, sx1, sy1, span_sz
       write(uu,'(A)') 'newpath'
-      if (rational) then
-         ! rational spans: PostScript cannot express them, so write the flattened curve
-         block
-           real(real64) :: sx0, sy0, sx1, sy1, span_sz
-           do q = a, b
-              call bez_aabb(sp(q), sx0, sy0, sx1, sy1)
-              span_sz = max(1.0_real64, sx1 - sx0, sy1 - sy0)
-              call ps_flatten_span(sp(q), 1.0e-3_real64 * span_sz, xy, npts, 256)
-              do k = 1, npts
-                 if (q == a .and. k == 1) then
-                    write(uu,'(2(F0.4,1X),A)') xy(1, k), xy(2, k), 'm'
-                 else
-                    write(uu,'(2(F0.4,1X),A)') xy(1, k), xy(2, k), 'l'
-                 end if
-              end do
-           end do
-         end block
-      else
-         call write_path(uu, sp, a, b)
-      end if
+      ! Emit each span natively (line/quadratic->cubic/cubic) and flatten only rational spans
+      call bez_eval(sp(a), 0.0_real64, sx0, sy0)
+      write(uu,'(2(F0.4,1X),A)') sx0, sy0, 'm'
+      do q = a, b
+         call bez_aabb(sp(q), sx0, sy0, sx1, sy1)
+         span_sz = max(1.0_real64, sx1 - sx0, sy1 - sy0)
+         call write_seg(uu, sp(q), 1.0e-3_real64 * span_sz)
+      end do
       if (do_fill) then
          write(uu,'(A)') 'gsave f grestore s'
       else
@@ -697,17 +682,23 @@ contains
     end if
   end subroutine ps_write_curved_traps
 
-  !> One span as a path segment after its start point: exactly when PostScript can hold it
-  !> (a line or an integral cubic), as a flattened polyline when it cannot (rational spans,
-  !> which is what the exact circular fillets of an offset are made of).
+  !> One span as a path segment after its start point: exact for lines, degree-2 integral
+  !> quadratics (degree-elevated to cubic), and degree-3 integral cubics; flattened only for rational spans.
   subroutine write_seg(u, s, tol)
     integer(int32), intent(in) :: u
     type(BezSpan),  intent(in) :: s
     real(real64),   intent(in) :: tol
-    real(real64) :: xy(2, 256)
+    real(real64) :: xy(2, 256), q1x, q1y, q2x, q2y
     integer(int32) :: npts, k
     if (s%degree <= 1) then
        write(u,'(2(F0.4,1X),A)') s%cx(2), s%cy(2), 'l'
+    else if (s%degree == 2 .and. all(s%cw(1:3) == 1.0_real64)) then
+       ! Exact degree elevation of quadratic Bezier (P0, P1, P2) to PostScript cubic (P0, Q1, Q2, P2)
+       q1x = s%cx(1) + (2.0_real64 / 3.0_real64) * (s%cx(2) - s%cx(1))
+       q1y = s%cy(1) + (2.0_real64 / 3.0_real64) * (s%cy(2) - s%cy(1))
+       q2x = s%cx(3) + (2.0_real64 / 3.0_real64) * (s%cx(2) - s%cx(3))
+       q2y = s%cy(3) + (2.0_real64 / 3.0_real64) * (s%cy(2) - s%cy(3))
+       write(u,'(6(F0.4,1X),A)') q1x, q1y, q2x, q2y, s%cx(3), s%cy(3), 'c'
     else if (s%degree == 3 .and. all(s%cw(1:4) == 1.0_real64)) then
        write(u,'(6(F0.4,1X),A)') s%cx(2), s%cy(2), s%cx(3), s%cy(3), s%cx(4), s%cy(4), 'c'
     else

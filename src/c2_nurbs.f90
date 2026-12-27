@@ -218,7 +218,7 @@ contains
     type(C2Set),     intent(out) :: c
     type(C2FitStat), intent(out) :: st
     type(FitResult), allocatable :: r(:)
-    integer(int64) :: l, nl, a, n
+    integer(int64) :: l, nl, a, n, j
     real(real64)   :: m
     nl = size(lfirst, kind=int64) - 1
     allocate(r(nl), c%first(nl + 1))
@@ -246,10 +246,13 @@ contains
     end if
     c%unit = unit_for(m)
     allocate(c%xy(2, c%first(nl + 1) - 1), c%h(c%first(nl + 1) - 1))
-    !$omp parallel do schedule(dynamic) default(none) shared(nl, c, r) private(a, n)
+    !$omp parallel do schedule(dynamic) default(none) shared(nl, c, r) private(a, n, j)
     do l = 1, nl
        a = c%first(l); n = c%first(l + 1)
-       c%xy(:, a:n - 1) = nint(r(l)%d / c%unit, int32)
+       do j = 1_int64, n - a
+          c%xy(1, a + j - 1_int64) = sat_i32(r(l)%d(1, j) / c%unit)
+          c%xy(2, a + j - 1_int64) = sat_i32(r(l)%d(2, j) / c%unit)
+       end do
        c%h(a:n - 1) = r(l)%h
     end do
   end subroutine c2_fit
@@ -293,10 +296,8 @@ contains
        r%st%iterations = it; r%st%max_error = maxval(eq)
        if (r%st%max_error <= 0.93_real64 * tol) return    ! the points measured may miss the maximum
        if (minval(r%h) < 1.0e-3_real32 .or. n > 50000000) exit
-       ! shorter steps where the error is too large
-       do i = 1, n
-          if (eq(i) > 0.93_real64 * tol) call shorten(s, hs, u(i - 1), u(i), real(r%h(i), real64) / min(2.0_real64, 1.05_real64 * (eq(i) / tol)**0.25_real64))
-       end do
+       ! shorter steps where the error is too large (single O(n) batched merge per iteration)
+       call shorten_batch(s, hs, u, r%h, eq, n, tol)
     end do
     r%st%status = C2_NOT_CONVERGED
   end subroutine fit_loop
@@ -334,6 +335,76 @@ contains
     end do
     hs(0) = min(hs(0), hs(M * n)); hs(M * n) = hs(0)
   end subroutine wanted_steps
+
+  !> Single-pass O(n) batched version of shorten() for all failing spans of fit_loop.
+  subroutine shorten_batch(s, hs, u, rh, eq, n, tol)
+    real(real64), allocatable, intent(inout) :: s(:), hs(:)
+    real(real64), intent(in) :: u(0:), eq(:), tol
+    real(real32), intent(in) :: rh(:)
+    integer(int32), intent(in) :: n
+    real(real64), allocatable :: t(:), g(:)
+    real(real64) :: s0_orig, sN_orig, u0c, u1c, hnew, hmin
+    integer(int32) :: n0, i, k, p, m, nf
+    integer(int32), allocatable :: fidx(:)
+    real(real64),   allocatable :: fh(:)
+    n0 = ubound(s, 1)
+    s0_orig = s(0); sN_orig = s(n0)
+    allocate(fidx(n), fh(n))
+    nf = 0
+    do i = 1, n
+       if (eq(i) > 0.93_real64 * tol) then
+          nf = nf + 1
+          fidx(nf) = i
+          fh(nf) = real(rh(i), real64) / min(2.0_real64, 1.05_real64 * (eq(i) / tol)**0.25_real64)
+       end if
+    end do
+    if (nf == 0) return
+    allocate(t(0:n0 + 3 * nf + 4), g(0:n0 + 3 * nf + 4))
+    m = -1; p = 0
+    do k = 1, nf
+       i = fidx(k); hnew = fh(k)
+       u0c = max(s0_orig, min(sN_orig, u(i - 1)))
+       u1c = max(u0c, min(sN_orig, u(i)))
+       if (u1c - u0c <= 1.0e-12_real64) cycle
+       do while (p <= n0)
+          if (s(p) >= u0c - 1.0e-9_real64) exit
+          m = m + 1; t(m) = s(p); g(m) = hs(p)
+          p = p + 1
+       end do
+       hmin = hnew
+       do while (p <= n0)
+          if (s(p) > u1c + 1.0e-9_real64) exit
+          hmin = min(hmin, hs(p))
+          p = p + 1
+       end do
+       if (m < 0) u0c = s0_orig
+       if (p > n0) u1c = sN_orig
+       if (m >= 0) then
+          if (abs(t(m) - u0c) <= 1.0e-9_real64) then
+             g(m) = min(g(m), hmin)
+          else
+             m = m + 1; t(m) = u0c; g(m) = hmin
+          end if
+       else
+          m = m + 1; t(m) = u0c; g(m) = hmin
+       end if
+       m = m + 1; t(m) = 0.5_real64 * (u0c + u1c); g(m) = hmin
+       m = m + 1; t(m) = u1c; g(m) = hmin
+    end do
+    do while (p <= n0)
+       if (m >= 0) then
+          if (abs(t(m) - s(p)) <= 1.0e-9_real64) then
+             g(m) = min(g(m), hs(p)); p = p + 1; cycle
+          end if
+       end if
+       m = m + 1; t(m) = s(p); g(m) = hs(p)
+       p = p + 1
+    end do
+    t(0) = s0_orig; t(m) = sN_orig
+    g(0) = min(g(0), g(m)); g(m) = g(0)
+    deallocate(s, hs); allocate(s(0:m), hs(0:m))
+    s = t(0:m); hs = g(0:m)
+  end subroutine shorten_batch
 
   !> Steps of at most h between u0 and u1 (preserving exact loop endpoints s(0) and s(n)).
   subroutine shorten(s, hs, u0, u1, h)
@@ -685,21 +756,60 @@ contains
     s = s * t1 / (2 * N)
   end function piece_length
 
-  !> Parameter at arc length s.
+  !> Parameter at arc length s: 16-panel Gauss-2 table bracket + safeguarded Newton-bisection.
   pure real(real64) function param_at(b, s) result(t)
     type(BezSpan), intent(in) :: b
     real(real64),  intent(in) :: s
-    real(real64)   :: lo, hi
+    integer(int32), parameter :: NP = 16
+    real(real64), parameter :: D = 0.28867513459481288_real64
+    real(real64) :: tab(0:NP), lo, hi, slo, shi, x, y, dx, dy, spd, st, dt, tmid, m
     integer(int32) :: k
-    lo = 0.0_real64; hi = 1.0_real64
-    do k = 1, 40
-       t = 0.5_real64 * (lo + hi)
-       if (piece_length(b, t) < s) then
-          lo = t
-       else
-          hi = t
+    if (s <= 0.0_real64) then
+       t = 0.0_real64; return
+    end if
+    tab(0) = 0.0_real64
+    do k = 1, NP
+       m = real(k, real64) - 0.5_real64
+       call bez_eval_deriv(b, (m - D) / NP, x, y, dx, dy); st = hypot(dx, dy)
+       call bez_eval_deriv(b, (m + D) / NP, x, y, dx, dy); st = st + hypot(dx, dy)
+       tab(k) = tab(k - 1) + st / (2 * NP)
+    end do
+    if (s >= tab(NP)) then
+       t = 1.0_real64; return
+    end if
+    lo = 0.0_real64; hi = 1.0_real64; slo = 0.0_real64; shi = tab(NP)
+    do k = 1, NP
+       if (tab(k) >= s) then
+          lo = real(k - 1, real64) / NP; hi = real(k, real64) / NP
+          slo = tab(k - 1); shi = tab(k)
+          exit
        end if
     end do
+    t = lo + (hi - lo) * (s - slo) / max(shi - slo, 1.0e-30_real64)
+    do k = 1, 14
+       dt = t - lo
+       tmid = 0.5_real64 * (lo + t)
+       call bez_eval_deriv(b, tmid - D * dt, x, y, dx, dy); st = hypot(dx, dy)
+       call bez_eval_deriv(b, tmid + D * dt, x, y, dx, dy); st = st + hypot(dx, dy)
+       st = slo + 0.5_real64 * dt * st
+       if (abs(st - s) <= 1.0e-12_real64 * max(1.0_real64, tab(NP))) return
+       if (st < s) then
+          lo = t; slo = st
+       else
+          hi = t; shi = st
+       end if
+       if (hi - lo <= 1.0e-12_real64) exit
+       call bez_eval_deriv(b, t, x, y, dx, dy)
+       spd = hypot(dx, dy)
+       if (spd > 1.0e-15_real64) then
+          tmid = t - (st - s) / spd
+          if (tmid > lo .and. tmid < hi) then
+             t = tmid; cycle
+          end if
+       end if
+       t = 0.5_real64 * (lo + hi)
+    end do
+    t = 0.5_real64 * (lo + hi)
   end function param_at
 
   ! ---------------------------------------------------------------------------------- polygons

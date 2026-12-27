@@ -270,7 +270,7 @@ contains
     if( f1 .and. .not. keep1 ) call ldb_flat_forget_c( int(aL,c_int), int(aD,c_int) )
     if( f2 .and. .not. keep2 ) call ldb_flat_forget_c( int(bL,c_int), int(bD,c_int) )
     write(*,'(A,A,A,I0,A,A)') ' INFO: hier_bool_run=1 hierarchical boolean applied: op=', trim(op_str), &
-         ' boxes=', lhs_layer%n_used, ' src=', trim(fn1)
+         ' boxes=', LayerBoxCount(lhs_layer), ' src=', trim(fn1)
 
   contains
 

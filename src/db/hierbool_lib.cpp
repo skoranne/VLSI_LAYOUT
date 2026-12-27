@@ -1630,7 +1630,7 @@ static size_t g_kept_hier_bytes = 0;
 
 extern "C" int ldb_hier_keep_result(int db_id, int layer_id, ldb_hier_result_t* r){ LDB_API_TRY
     if(db_id<=0 || layer_id<=0 || !r || r->cells.size()<=1 || r->roots.empty()) return 0;
-    const size_t lim = (size_t)std::max(0.0, env_num("HIERBOOL_OUT_CACHE_MB", 512.0)) << 20;
+    const size_t lim = (size_t)std::max(0.0, env_num("HIERBOOL_OUT_CACHE_MB", 2048.0)) << 20;
     if(lim == 0) return 0;
     uint64_t hboxes=0; size_t bytes=0;
     for(auto& c: r->cells){ hboxes += c.box.size(); bytes += c.box.size()*sizeof(hb::Box) + c.inst.size()*sizeof(hb::TopoInst) + c.name.size() + sizeof(c); }
