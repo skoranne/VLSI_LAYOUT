@@ -27,6 +27,7 @@
 #include <cinttypes>
 #include <cstdlib>
 #include <cstring>
+#include <array>
 #include <map>
 #include <mutex>
 #include <future>
@@ -955,6 +956,7 @@ struct ldb_hier_result {
     hb::flat::Result flat; bool is_flat=false;     // the flat boxes themselves (flat_kernel_op), no cells
     struct C { std::vector<hb::Box> box; std::vector<hb::TopoInst> inst; std::string name; int64_t n=-1; bool has=false; hb::Box bb; };
     std::vector<C> cells; std::vector<int> roots; int64_t n=0;
+    int64_t merged_n=0; long double area=-1;       // boxes kept flat; area of the region, when known: cells kept beside the flat boxes
     // flat box count and hull of cell c, children first
     void measure(int c){
         C& x=cells[(size_t)c]; if(x.n>=0) return;
@@ -1610,9 +1612,12 @@ extern "C" int ldb_hierop_mem(const char* in, const char* op_s, int la,int da,in
                 saved_cells=std::move(R->cells); saved_roots=std::move(R->roots);
             }
             R.reset(new ldb_hier_result);
-            R->flat.add(hb::flat::merge_layer(std::move(b), false)->keep);
+            const auto M=hb::flat::merge_layer(std::move(b), false);
+            long double region=0;
+            if(!saved_cells.empty()) for(auto& q:M->box()) region+=(long double)((int64_t)q.x2-q.x1)*(long double)((int64_t)q.y2-q.y1);
+            R->flat.add(M->keep);
             R->is_flat=true; R->n=(int64_t)R->flat.size(); R->disjoint=true;
-            if(!saved_cells.empty()){ R->cells=std::move(saved_cells); R->roots=std::move(saved_roots); }
+            if(!saved_cells.empty()){ R->cells=std::move(saved_cells); R->roots=std::move(saved_roots); R->area=region; R->merged_n=R->n; }
         }
     }
     if(rc==0) *res=R.release();
@@ -1629,7 +1634,101 @@ struct KeptHierOut {
     std::vector<int> roots;
     int64_t flat_n = 0;
     size_t bytes = 0;
+    int64_t merged_n = 0;       // boxes of the flat layer
+    long double area = -1;      // of the region; -1: not known, and the cells do not overlap
 };
+// The union of two layers comes as two trees of cells, one a layer: LEAF and LEAF$B placed alike.
+// Cells placed alike in a cell become one that holds what both hold.  false: too many new cells.
+static bool fold_cells(ldb_hier_result& T){
+    const size_t lim=4*T.cells.size()+16;
+    std::vector<int64_t> uses(T.cells.size(),0); for(auto& c:T.cells) for(auto& in:c.inst) ++uses[(size_t)in.cell];
+    std::map<std::pair<int,int>,int> made; std::vector<char> done(T.cells.size(),0); bool ok=true;
+    auto both=[&](int a,int b){
+        const auto k=std::minmax(a,b); auto it=made.find(k); if(it!=made.end()) return it->second;
+        if(T.cells.size()>=lim){ ok=false; return a; }
+        ldb_hier_result::C c; c.name=T.cells[(size_t)a].name; c.box=T.cells[(size_t)a].box; c.inst=T.cells[(size_t)a].inst;
+        const auto& d=T.cells[(size_t)b]; c.box.insert(c.box.end(),d.box.begin(),d.box.end()); c.inst.insert(c.inst.end(),d.inst.begin(),d.inst.end());
+        const int z=(int)T.cells.size(); for(auto& in:c.inst) ++uses[(size_t)in.cell];
+        T.cells.push_back(std::move(c)); uses.push_back(0); done.push_back(0);
+        made[k]=z; return z; };
+    std::function<void(int)> norm=[&](int c){
+        if(done[(size_t)c] || !ok) return;
+        done[(size_t)c]=1;
+        std::vector<hb::Box> box=std::move(T.cells[(size_t)c].box); std::vector<hb::TopoInst> in=std::move(T.cells[(size_t)c].inst), out;
+        for(size_t i=0;i<in.size();++i){                          // a cell placed here only, and not moved: part of this one
+            const hb::TopoInst q=in[i]; if(!(q.cols*q.rows==1 && q.t==hb::Xf{} && uses[(size_t)q.cell]==1)){ out.push_back(q); continue; }
+            const auto& d=T.cells[(size_t)q.cell]; box.insert(box.end(),d.box.begin(),d.box.end()); in.insert(in.end(),d.inst.begin(),d.inst.end());
+        }
+        std::map<std::array<int64_t,13>,size_t> at; in.clear();
+        for(auto& q:out){
+            auto r=at.emplace(std::array<int64_t,13>{q.t.a,q.t.b,q.t.c,q.t.d,q.t.m,q.t.tx,q.t.ty,q.cols,q.rows,q.ux,q.uy,q.vx,q.vy},in.size());
+            if(r.second){ in.push_back(q); continue; }
+            int& have=in[r.first->second].cell; if(have!=q.cell){ have=both(have,q.cell); ++uses[(size_t)have]; }
+        }
+        T.cells[(size_t)c].box=std::move(box); T.cells[(size_t)c].inst=in;
+        for(auto& q:in) norm(q.cell); };
+    for(int r:T.roots) norm(r);
+    return ok;
+}
+// Make the boxes of the flattened cells disjoint, so that the areas of a file add up: cells placed
+// alike are joined, the boxes of one cell are merged, and what a cell draws over the cells placed in
+// it is cut away.  The region stays the same.  false: placements still overlap each other (or it is
+// too much work); only the flat boxes will do.
+static bool make_disjoint(KeptHierOut& kh){
+    if(kh.area<0) return true;
+    ldb_hier_result T; T.cells=std::move(kh.cells); T.roots=kh.roots;
+    struct Back { ldb_hier_result& t; KeptHierOut& k; ~Back(){ k.cells=std::move(t.cells); } } back{T,kh};
+    size_t nc=T.cells.size();
+    auto sum=[](const std::vector<hb::Box>& v){ long double a=0; for(auto& b:v) if(b.x2>b.x1 && b.y2>b.y1) a+=(long double)(b.x2-b.x1)*(long double)(b.y2-b.y1); return a; };
+    std::vector<int> order; std::vector<char> seen(nc,0);          // children first
+    std::function<void(int)> visit=[&](int c){ if(seen[(size_t)c]) return; seen[(size_t)c]=1; for(auto& in:T.cells[(size_t)c].inst) visit(in.cell); order.push_back(c); };
+    for(int r:T.roots) visit(r);
+    auto total=[&]{
+        std::vector<long double> a(nc,0);
+        for(int c:order){ long double t=sum(T.cells[(size_t)c].box);
+            for(auto& in:T.cells[(size_t)c].inst) t+=(long double)in.cols*(long double)in.rows*(long double)in.t.m*(long double)in.t.m*a[(size_t)in.cell];
+            a[(size_t)c]=t; }
+        long double t=0; for(int r:T.roots) t+=a[(size_t)r];
+        return t; };
+    if(total()==kh.area) return true;
+    if(!fold_cells(T)) return false;
+    nc=T.cells.size(); order.clear(); seen.assign(nc,0); for(int r:T.roots) visit(r);
+    for(size_t i=0;i<nc;++i) if(!seen[i]) T.cells[i].name.clear();      // not written: its name is free
+    // the merged boxes of a, or those of a without b
+    auto part=[](const std::vector<hb::Box>& a, const std::vector<hb::Box>* b, bool& ok){
+        if(a.size()+(b?b->size():0)<20000) return b? hb::region_op(a,*b,hb::OP_NOT) : hb::region_merge(a);
+        auto narrow=[&](const std::vector<hb::Box>& v){ hb::flat::Boxes o; o.resize(v.size());
+            for(size_t i=0;i<v.size();++i){ const auto& q=v[i]; if(q.x1<INT32_MIN || q.y1<INT32_MIN || q.x2>INT32_MAX || q.y2>INT32_MAX) ok=false;
+                o[i]=hb::flat::B32{(int32_t)q.x1,(int32_t)q.y1,(int32_t)q.x2,(int32_t)q.y2}; }
+            return o; };
+        std::vector<hb::Box> out; auto wide=[&](const hb::flat::Boxes& v){ out.reserve(v.size()); for(auto& q:v) out.push_back(hb::Box{q.x1,q.y1,q.x2,q.y2}); };
+        hb::flat::Boxes na=narrow(a), nb; if(b) nb=narrow(*b); if(!ok) return out;
+        const auto A=hb::flat::merge_layer(std::move(na));
+        if(!b) wide(A->box()); else { const auto B=hb::flat::merge_layer(std::move(nb)); wide(hb::flat::bool_op(*A,*B,hb::OP_NOT).take()); }
+        return out; };
+    for(int c:order){ auto& v=T.cells[(size_t)c].box; if(v.size()<2) continue;
+        bool ok=true; auto m=part(v,nullptr,ok); if(!ok) return false;
+        if(sum(m)<sum(v)) v=std::move(m); }
+    if(total()==kh.area) return true;
+    int64_t work=4*std::max<int64_t>(kh.flat_n,1000000); size_t mixed=0;
+    for(int c:order) if(!T.cells[(size_t)c].box.empty() && !T.cells[(size_t)c].inst.empty()) ++mixed;
+    if((double)mixed*(double)nc>1e9) return false;
+    for(int c:order){
+        auto& C=T.cells[(size_t)c]; if(C.box.empty() || C.inst.empty()) continue;
+        std::vector<hb::Box> own; own.swap(C.box);
+        hb::Box h; hb::bbox_of(own,h);
+        hb::detail::FlatWalk<ldb_hier_result> w(T,nc); const int64_t n=w.count(c);
+        std::vector<hb::Box> below((size_t)n); if((work-=n)>=0) w.run(std::vector<int>{c},[&](int64_t i,const hb::Box& b){ below[(size_t)i]=b; });
+        own.swap(C.box); if(work<0) return false;
+        below.erase(std::remove_if(below.begin(),below.end(),[&](const hb::Box& b){ return b.x1>=h.x2 || b.x2<=h.x1 || b.y1>=h.y2 || b.y2<=h.y1; }),below.end());
+        if(below.empty()) continue;
+        bool ok=true; auto m=part(C.box,&below,ok); if(!ok) return false;
+        if(sum(m)<sum(C.box)) C.box=std::move(m);
+    }
+    if(total()!=kh.area) return false;
+    int64_t n=0; for(int c:order) n+=(int64_t)T.cells[(size_t)c].box.size();
+    return n<=kh.merged_n;                                         // cut into more pieces than the flat layer has: that one then
+}
 static std::mutex g_kept_hier_mu;
 static std::map<std::pair<int,int>, KeptHierOut> g_kept_hier;
 static size_t g_kept_hier_bytes = 0;
@@ -1646,6 +1745,7 @@ extern "C" int ldb_hier_keep_result(int db_id, int layer_id, ldb_hier_result_t* 
     kh.cells = std::move(r->cells);
     kh.roots = std::move(r->roots);
     kh.flat_n = r->n;
+    kh.area = r->area; kh.merged_n = r->merged_n;
     kh.bytes = bytes;
     std::lock_guard<std::mutex> lk(g_kept_hier_mu);
     auto key = std::make_pair(db_id, layer_id);
@@ -1679,6 +1779,7 @@ extern "C" int ldb_hier_has_result(int db_id, int layer_id){ LDB_API_TRY
     return g_kept_hier.count({db_id, layer_id}) ? 1 : 0;
  LDB_API_CATCH(0) }
 
+// 1: nothing hierarchical to write, the caller writes the flat layer
 extern "C" int ldb_hier_write_oasis(int db_id, int layer_id, const char* path, int64_t layer_no, int64_t datatype,
                                     int64_t grid_per_micron, const char* lname, char* errbuf, size_t errbuf_sz){ LDB_API_TRY
     if(errbuf && errbuf_sz) errbuf[0]='\0';
@@ -1690,6 +1791,7 @@ extern "C" int ldb_hier_write_oasis(int db_id, int layer_id, const char* path, i
         if(it == g_kept_hier.end()){ if(errbuf) snprintf(errbuf,errbuf_sz,"no hierarchical result kept"); return 1; }
         kh = it->second;
     }
+    if(!make_disjoint(kh)){ if(errbuf) snprintf(errbuf,errbuf_sz,"placements of the result overlap"); return 1; }
     const size_t nc = kh.cells.size();
     std::vector<char> done(nc, 0), nonempty(nc, 0), emitted(nc, 0);
     std::function<bool(int)> ne = [&](int c) -> bool {

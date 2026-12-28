@@ -25,6 +25,7 @@ fail=0
 "$DB/test_hier_min" 300 7 > min.log 2>&1 && tail -1 min.log || { echo "FAIL test_hier_min"; tail -5 min.log; fail=1; }
 if HB_TOPO_MUTATE=2 "$DB/test_hier_min" 60 7 > mut.log 2>&1; then echo "FAIL mutation HB_TOPO_MUTATE=2 (no B conflicts) not caught"; fail=1; else echo "mutation HB_TOPO_MUTATE=2 caught: $(tail -1 mut.log)"; fi
 "$DB/test_hier_flat" 7 > flat.log 2>&1 && tail -1 flat.log || { echo "FAIL test_hier_flat"; tail -5 flat.log; fail=1; }
+"$DB/test_hier_oasout" 120 7 "$PWD" > oasout.log 2>&1 && tail -1 oasout.log || { echo "FAIL test_hier_oasout"; tail -5 oasout.log; fail=1; }
 "$DB/test_flat_plan" 7 > plan.log 2>&1 && tail -1 plan.log || { echo "FAIL test_flat_plan"; tail -5 plan.log; fail=1; }
 "$DB/test_hier_engine" 300 7 > engine.log 2>&1 && tail -1 engine.log || { echo "FAIL test_hier_engine"; tail -5 engine.log; fail=1; }
 "$KL" -b -r "$HERE/mk_hier_case.py" -rd out="$WD/hcase.oas" || exit 2

@@ -6054,6 +6054,7 @@ contains
     rc = ldb_hier_write_oasis_c( int(idb, c_int), int(il, c_int), trim(outpath)//c_null_char, &
          int(lno, c_int64_t), int(dt, c_int64_t), int(GetPrecision(), c_int64_t), &
          trim(lname)//c_null_char, errbuf, int(len(errbuf), c_size_t) )
+    if( rc == 1_c_int ) return        ! the cells overlap: the flat boxes, which do not, are written
     wrote = .true.
     if( rc /= 0_c_int ) then
        status = 1

@@ -26,7 +26,7 @@ CORE_CPP_OBJS = $(CORE_SRCS:.cpp=.o)
 GPU_FLAT_OBJ = $(if $(filter 1,$(CUDA_GEOM_ENABLED)),gpu_flat_kernel_cu.o,gpu_flat_kernel_stub.o)
 CORE_OBJS = $(CORE_CPP_OBJS) $(GPU_FLAT_OBJ)
 
-TESTS = MPW_MERGE db_extent db_extent_by_cell_layer db_hierarchy db_propnames db_roundtrip db_oasis2lefdef db_hier_extent bin2oas db_oasinfo db_oas_stats db_mvi db_defcheck db_def2oas db_oasis_selftest db_rotcheck db_def2oasis db_oasis2def db_netxcheck db_hierbool test_hier_engine test_hier_topo test_hier_dim test_hier_min test_hier_group_rebuild test_hier_flat test_flat_plan db_dxf2oas db_multigon db_keyhole_test db_dxf2oasis db_oasis2dxf db_picroute db_drc db_multibeam_writer db_metalfill db_defpdn db_oascheck
+TESTS = MPW_MERGE db_extent db_extent_by_cell_layer db_hierarchy db_propnames db_roundtrip db_oasis2lefdef db_hier_extent bin2oas db_oasinfo db_oas_stats db_mvi db_defcheck db_def2oas db_oasis_selftest db_rotcheck db_def2oasis db_oasis2def db_netxcheck db_hierbool test_hier_engine test_hier_topo test_hier_dim test_hier_min test_hier_group_rebuild test_hier_flat test_flat_plan test_hier_oasout db_dxf2oas db_multigon db_keyhole_test db_dxf2oasis db_oasis2dxf db_picroute db_drc db_multibeam_writer db_metalfill db_defpdn db_oascheck
 
 all: $(TESTS) liblayoutdb.a liblayoutdb.so
 
@@ -129,6 +129,9 @@ test_gpu_flat_fault: test_gpu_flat_fault.cpp hier_group_rebuild.o hier_topo.o hi
 
 # the loader's flatten plan == the box iterator, on random files: ./test_flat_plan [seed]
 test_flat_plan: test_flat_plan.cpp liblayoutdb.a
+	$(CXX) $(CXXFLAGS) $< liblayoutdb.a -o $@ $(LDFLAGS) -lpthread
+
+test_hier_oasout: test_hier_oasout.cpp liblayoutdb.a
 	$(CXX) $(CXXFLAGS) $< liblayoutdb.a -o $@ $(LDFLAGS) -lpthread
 
 # SKY130HD power grid (pdngen's sky130hd.pdn.tcl) written into a DEF; regressions/defpdn
