@@ -230,6 +230,19 @@ __global__ void k_sort_cells_block(const uint32_t* __restrict__ off, uint32_t* _
     for (uint32_t i = threadIdx.x; i < len; i += blockDim.x) idx[a + i] = s[i];
 }
 
+__global__ void k_huge_bounds(const uint32_t* __restrict__ off, const uint32_t* __restrict__ cells, uint32_t n,
+                              uint32_t* __restrict__ beg, uint32_t* __restrict__ end) {
+    const uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) { beg[i] = off[cells[i]]; end[i] = off[cells[i] + 1]; }
+}
+
+__global__ void k_huge_copy(const uint32_t* __restrict__ beg, const uint32_t* __restrict__ end, uint32_t n,
+                            const uint32_t* __restrict__ from, uint32_t* __restrict__ to) {
+    if (blockIdx.x >= n) return;
+    const uint64_t z = end[blockIdx.x];
+    for (uint64_t k = (uint64_t)beg[blockIdx.x] + threadIdx.x; k < z; k += blockDim.x) to[k] = from[k];
+}
+
 // Build adaptive spatial grid purely on GPU. Outputs device buffers d_off (nc+1), d_idx (nnz),
 // and grid metadata (ox, oy, nx, ny, shx, shy).
 struct DevGridResult {
@@ -338,7 +351,8 @@ static bool gpu_grid_build_dev(const B32* d_v, size_t n, double per_cell,
 
     // Sort each cell's idx list ascending for exact determinism
     DevBuf<uint32_t> d_med, d_huge, d_cnts;
-    if (!d_med.alloc(nc) || !d_huge.alloc(std::min<size_t>(nc, 65536)) || !d_cnts.alloc(2) || !d_cnts.zero(st))
+    // a huge cell has more than 2048 of the nnz entries, so there are at most nnz / 2049 of them
+    if (!d_med.alloc(nc) || !d_huge.alloc(std::min<size_t>(nc, g.nnz / 2049 + 1)) || !d_cnts.alloc(2) || !d_cnts.zero(st))
         return false;
     k_sort_cells_small<<<(int)((nc + bs - 1) / bs), bs, 0, st>>>(
         g.off.ptr, g.idx.ptr, nc, d_med.ptr, d_cnts.ptr, d_huge.ptr, d_cnts.ptr + 1);
@@ -348,26 +362,20 @@ static bool gpu_grid_build_dev(const B32* d_v, size_t n, double per_cell,
     if (h_cnts[0] > 0) {
         k_sort_cells_block<<<h_cnts[0], 256, 0, st>>>(g.off.ptr, g.idx.ptr, d_med.ptr, h_cnts[0]);
     }
-    if (h_cnts[1] > 0) {
-        // Rare cells with > 2048 entries: sort each with CUB DeviceRadixSort
-        std::vector<uint32_t> h_huge(h_cnts[1]);
-        if (!cuda_ok(cudaMemcpyAsync(h_huge.data(), d_huge.ptr, h_cnts[1] * 4, cudaMemcpyDeviceToHost, st), "huge_d2h"))
-            return false;
-        if (!cuda_ok(cudaStreamSynchronize(st), "huge_sync")) return false;
-        for (uint32_t c : h_huge) {
-            uint32_t ab[2] = { 0, 0 };
-            if (!cuda_ok(cudaMemcpyAsync(ab, g.off.ptr + c, 8, cudaMemcpyDeviceToHost, st), "copy")) return false;
-            if (!cuda_ok(cudaStreamSynchronize(st), "copy")) return false;
-            const uint32_t len = ab[1] - ab[0];
-            if (len <= 1) continue;
-            DevBuf<uint32_t> d_out;
-            if (!d_out.alloc(len)) return false;
-            size_t sb = 0;
-            if (!cuda_ok(cub::DeviceRadixSort::SortKeys(nullptr, sb, g.idx.ptr + ab[0], d_out.ptr, len, 0, 32, st), "cub")) return false;
-            if (!d_tmp.alloc(std::max<size_t>(sb, 64))) return false;
-            if (!cuda_ok(cub::DeviceRadixSort::SortKeys(d_tmp.ptr, sb, g.idx.ptr + ab[0], d_out.ptr, len, 0, 32, st), "cub")) return false;
-            if (!cuda_ok(cudaMemcpyAsync(g.idx.ptr + ab[0], d_out.ptr, len * 4, cudaMemcpyDeviceToDevice, st), "copy")) return false;
-        }
+    if (h_cnts[1] > 0) {                                         // all cells with > 2048 entries in one sort
+        const uint32_t nh = h_cnts[1];
+        DevBuf<uint32_t> d_beg, d_end, d_out;
+        if (!d_beg.alloc(nh) || !d_end.alloc(nh) || !d_out.alloc(g.nnz)) return false;
+        k_huge_bounds<<<(int)((nh + bs - 1) / bs), bs, 0, st>>>(g.off.ptr, d_huge.ptr, nh, d_beg.ptr, d_end.ptr);
+        auto sort = [&](void* tmp, size_t& bytes) {
+            return cub::DeviceSegmentedSort::SortKeys(tmp, bytes, (const uint32_t*)g.idx.ptr, d_out.ptr, (int64_t)g.nnz, (int64_t)nh,
+                                                      (const uint32_t*)d_beg.ptr, (const uint32_t*)d_end.ptr, st);
+        };
+        size_t sb = 0;
+        if (!cuda_ok(sort(nullptr, sb), "cub")) return false;
+        if (!d_tmp.alloc(std::max<size_t>(sb, 64))) return false;
+        if (!cuda_ok(sort(d_tmp.ptr, sb), "cub")) return false;
+        k_huge_copy<<<nh, 256, 0, st>>>(d_beg.ptr, d_end.ptr, nh, d_out.ptr, g.idx.ptr);
     }
     return cuda_ok(cudaStreamSynchronize(st), "grid_build_done");
 }

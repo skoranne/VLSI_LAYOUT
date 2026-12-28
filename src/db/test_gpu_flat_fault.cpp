@@ -5,6 +5,8 @@
 // each time (boxes twice, or whatever a reused buffer held, change one of them).
 //
 // Usage: ./test_gpu_flat_fault [N_boxes] [seed] [max_faults_per_op]     exit status 0: pass
+//        ./test_gpu_flat_fault grid [clusters_per_side]   the lookup grid of a layer with 4 * clusters^2 cells of
+//                                                   more than 2048 boxes each (default 133: 36 million boxes, 2 GB)
 // Without a GPU only the CPU answers are compared with set identities.
 #include "box_select.hpp"
 #include "flat_kernel.hpp"
@@ -60,7 +62,32 @@ static flat::Boxes layer(size_t n, int64_t chip, uint64_t seed) {
 
 static flat::Boxes copy(const flat::Boxes& v) { flat::Boxes r; r.resize(v.size()); std::copy(v.begin(), v.end(), r.begin()); return r; }
 
+// Stacks of equal boxes, each on a corner of four grid cells: the GPU's grid must be that of the CPU.
+static int crowded_grid(int k) {
+    const int per = 2050, side = 1 << 24;
+    flat::Boxes v; v.resize((size_t)k * k * per + 2);
+    size_t m = 0;
+    v[m++] = flat::B32{ 0, 0, 10, 10 }; v[m++] = flat::B32{ side - 10, side - 10, side, side };      // the hull
+    const int step = side / (k + 1) / 65536 * 65536;             // a multiple of every cell size that can come out
+    if (step == 0) { printf("FAIL grid: at most 254 clusters per side\n"); return 1; }
+    for (int j = 1; j <= k; ++j) for (int i = 1; i <= k; ++i) for (int c = 0; c < per; ++c)
+        v[m++] = flat::B32{ i * step - 9, j * step - 9, i * step + 9, j * step + 9 };
+    flat::Grid c, g;
+    flat::gpu_flat_test_fault(1, 2); c.build(v, 1.0);
+    flat::gpu_flat_test_fault(0, 0); g.build(v, 1.0);
+    const long failed = flat::gpu_flat_test_failed();
+    size_t huge = 0;
+    for (size_t i = 0; i + 1 < c.off.size(); ++i) huge += c.off[i + 1] - c.off[i] > 2048;
+    const bool same = c.nx == g.nx && c.ny == g.ny && c.shx == g.shx && c.shy == g.shy && c.off.size() == g.off.size() && c.idx.size() == g.idx.size()
+                   && std::equal(c.off.begin(), c.off.end(), g.off.begin()) && std::equal(c.idx.begin(), c.idx.end(), g.idx.begin());
+    const bool ok = same && huge == 4 * (size_t)k * k && failed == 0;
+    printf("%s crowded grid: %zu boxes, %lld x %lld cells, %zu with more than 2048 entries, %ld GPU errors, grids %s%s\n", ok ? "PASS" : "FAIL", v.size(),
+           (long long)c.nx, (long long)c.ny, huge, failed, same ? "equal" : "differ", flat::gpu_flat_enabled(v.size()) ? "" : " (no GPU: CPU only)");
+    return ok ? 0 : 1;
+}
+
 int main(int argc, char** argv) {
+    if (argc > 1 && std::string(argv[1]) == "grid") return crowded_grid(argc > 2 ? atoi(argv[2]) : 133);
     const size_t N = argc > 1 ? strtoull(argv[1], nullptr, 10) : 20000;
     const uint64_t seed = argc > 2 ? strtoull(argv[2], nullptr, 10) : 7;
     const long maxf = argc > 3 ? atol(argv[3]) : 400;
