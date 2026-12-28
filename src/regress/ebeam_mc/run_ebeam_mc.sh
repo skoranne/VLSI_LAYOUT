@@ -46,6 +46,12 @@ case "$LAYER" in
   *) echo "unknown layer $LAYER"; exit 2 ;;
 esac
 
+if [ "$GPU" -eq 1 ]; then
+  echo "== event counters =="
+  "$JULIA" --startup-file=no "$HERE/test_counters_gpu.jl" > "$OUT/counters.log" 2>&1 || fails=$((fails+1))
+  tail -1 "$OUT/counters.log"
+fi
+
 # GEANT4/G4CMP reference calibration (photon refs; phonon ref marked unavailable in bridge)
 echo "== GEANT4/G4CMP calibration =="
 "$JULIA" --startup-file=no "$HERE/calibrate_geant4.jl" --out "$OUT/calibration" > "$OUT/calibration.log" 2>&1

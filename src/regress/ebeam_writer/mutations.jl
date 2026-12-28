@@ -66,7 +66,9 @@ const MUTATIONS = [
      "correctable_fraction(s::Sensor, lambda) = (ge = g_eff(s, lambda); ge / (1 + ge))",
      "correctable_fraction(s::Sensor, lambda) = (ge = g_eff(s, lambda); ge / (1 + 0.5ge))"),
     ("sensor.jl", "feed-forward estimate without Wiener shrinkage",
-     "w = ge ./ (1 .+ ge)", "w = ones(size(ge))"),
+     "w = ge / (1.0 + ge)", "w = 1.0"),
+    ("sensor.jl", "footprint-averaged signal compared with the local command",
+     "sensor.gain) - lamb[i, j])", "sensor.gain) - lam[i, j])"),
     ("sensor.jl", "excess noise factor ignored",
      "g_eff(s::Sensor, lambda) = g_det(s) / (s.excess + ", "g_eff(s::Sensor, lambda) = g_det(s) / (1.0 + "),
 ]

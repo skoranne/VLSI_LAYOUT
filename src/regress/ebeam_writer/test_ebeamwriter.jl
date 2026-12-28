@@ -245,6 +245,14 @@ end
         th = g == 0 ? 1.0 : trim + (1 - trim) / (1 + g)
         @test isapprox(mean(vv), th; rtol = 0.08)
     end
+    # a wide footprint does not bias the dose: next to unwritten area the signal is low because the
+    # footprint reaches out of the pattern, not because electrons are missing
+    pad = zeros(96, 96); pad[33:64, 33:64] .= 1.0
+    wide = EW.Sensor(name = "w", kind = :bse, collection = 1.0, yield = 1.0, footprint_nm = 80.0, bandwidth_Hz = 1.0, latency_s = 0.0)
+    tot = zeros(96, 96)
+    for _ in 1:20; tot .+= sum(EW.feed_forward(rng, pad, N0, 2, wide; trim = trim)[1]) ./ 20; end
+    @test isapprox(mean(tot[33:64, 33:64]), 1.0; atol = 0.01)
+    @test isapprox(mean(tot[33:34, 33:34]), 1.0; atol = 0.03)
     # Lin-Joy SE1 yield falls with energy and peaks near E_m
     @test EW.se_yield(50.0).se1 < EW.se_yield(5.0).se1 < EW.se_yield(0.5).se1
 end

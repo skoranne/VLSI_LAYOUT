@@ -114,14 +114,15 @@ function feed_forward(rng, Dw::AbstractMatrix{Float64}, N0::Float64, passes::Int
             else
                 lamb = lam
             end
-            # linear MMSE (Wiener) estimate of the delivered count:  N_hat = lam + w (S/(gG) - lam).
+            # linear MMSE (Wiener) estimate of the delivered count:  N_hat = lam + w (S/(gG) - lamb):
+            # the signal is a footprint average, so its expectation is that of the commanded dose.
             # Masked strictly to written pixels (Dw > 0) so unexposed background is never fogged.
             area = fp > 0.5 ? 4pi * fp^2 : 1.0
             @inbounds for j in 1:k, i in 1:n
                 Dw[i, j] > 0 || continue
                 ge = g_eff(sensor, max(lamb[i, j] * area, 1e-9))
                 w = ge / (1.0 + ge)
-                Nh = lam[i, j] + w * (S[i, j] / (gdet * sensor.gain) - lam[i, j])
+                Nh = lam[i, j] + w * (S[i, j] / (gdet * sensor.gain) - lamb[i, j])
                 est[i, j] += Nh / N0
             end
         else

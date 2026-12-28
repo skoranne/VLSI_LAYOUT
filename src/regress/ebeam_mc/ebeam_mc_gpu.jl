@@ -14,13 +14,13 @@ using CUDA
 end
 
 function _simulate_gpu_cuda(mask, x0, y0, nx, ny, pixel_nm, thickness_nm, nprimary, energy_keV, seed)
-    nx_i = Int32(nx); ny_i = Int32(ny); nprimary_i = Int32(nprimary)
+    nx_i = Int32(nx); ny_i = Int32(ny); nprimary_i = Int64(nprimary)
     x0f = Float32(x0); y0f = Float32(y0); pnm = Float32(pixel_nm); thick = Float32(thickness_nm); e0 = Float32(energy_keV)
     seed64 = UInt64(seed)
     dose_d = CUDA.zeros(Float32, nx, ny)
     phonon_d = CUDA.zeros(Float32, nx, ny)
     photon_d = CUDA.zeros(Float32, nx, ny)
-    counts_d = CUDA.zeros(Int32, 3)   # [nphonon, nphoton, nback]
+    counts_d = CUDA.zeros(Int64, 3)   # [nphonon, nphoton, nback]
     # Compact list of written pixel coordinates (zero rejection sampling, 100% active warps)
     written = Int32[]
     @inbounds for j in 1:ny, i in 1:nx
@@ -35,12 +35,12 @@ function _simulate_gpu_cuda(mask, x0, y0, nx, ny, pixel_nm, thickness_nm, nprima
 
     function kernel!(dose, phonon, photon, counts, written_d, nwritten, nprimary, nx, ny, x0, y0, pixel_nm, thickness_nm, energy_keV, seed64)
         tid = Int32((blockIdx().x - 1) * blockDim().x + threadIdx().x)
-        stride = Int32(gridDim().x * blockDim().x)
+        stride = Int64(gridDim().x) * Int64(blockDim().x)
         inc = (UInt64(tid % UInt32) << 1) | UInt64(1)
         st = (seed64 ⊻ (UInt64(tid % UInt32) * UInt64(0x9E3779B97F4A7C15))) + inc
         st, _ = _pcg32_next(st, inc)
-        local_phn = Int32(0); local_pho = Int32(0); local_back = Int32(0)
-        p = tid
+        local_phn = Int64(0); local_pho = Int64(0); local_back = Int64(0)
+        p = Int64(tid)
         while p <= nprimary
             st, rpick = _pcg32_next(st, inc)
             idx = unsafe_trunc(Int32, floor(rpick * Float32(nwritten))) + Int32(1)
@@ -89,10 +89,10 @@ function _simulate_gpu_cuda(mask, x0, y0, nx, ny, pixel_nm, thickness_nm, nprima
                 dE = dE > E ? E : dE
                 E -= dE
                 phn = 0.65f0 * dE
-                local_phn += Int32(1)
+                local_phn += Int64(1)
                 st, rp = _pcg32_next(st, inc)
                 pho = rp < 0.02f0 ? 0.10f0 * dE : 0.0f0
-                if pho > 0.0f0; local_pho += Int32(1); end
+                if pho > 0.0f0; local_pho += Int64(1); end
                 if isfinite(x) && isfinite(y)
                     ixp = unsafe_trunc(Int32, floor((x - x0) / pixel_nm)) + Int32(1)
                     iyp = unsafe_trunc(Int32, floor((y - y0) / pixel_nm)) + Int32(1)
@@ -103,7 +103,7 @@ function _simulate_gpu_cuda(mask, x0, y0, nx, ny, pixel_nm, thickness_nm, nprima
                     end
                 end
                 if z < 0.0f0
-                    local_back += Int32(1)
+                    local_back += Int64(1)
                     break
                 elseif z > thickness_nm
                     break
