@@ -654,6 +654,84 @@ contains
     end if
   end subroutine offset_span_single
 
+  !> How the collar goes on from span `prev` to span `cur` of the same loop (sd: signed offset, pad: how
+  !> far the outer wall lies outside for a shrink, 0 for a grow).
+  !> kind 0: smooth. 1: a corner, which gets a disk. 2: a turn below 1.4 mrad, too small for a disk but
+  !> not for a gap: the two offset ends are |d| * turn apart. The collar of `cur` then starts from
+  !> the end of the collar of `prev`: (gx, gy) at the offset, (hx, hy) at the outer wall.
+  pure subroutine collar_joint(prev, cur, sd, pad, kind, gx, gy, hx, hy)
+    !$omp declare target
+    type(BezSpan), intent(in) :: prev, cur
+    real(real64), intent(in) :: sd, pad
+    integer(int32), intent(out) :: kind
+    real(real64), intent(out) :: gx, gy, hx, hy
+    type(BezSpan) :: sub, off
+    real(real64) :: px, py, pdx, pdy, x0, y0, cdx, cdy, lp, lc, t0, ex, ey
+    kind = 1_int32
+    gx = 0.0_real64; gy = 0.0_real64; hx = 0.0_real64; hy = 0.0_real64
+    if (prev%owner /= cur%owner) return
+    call bez_eval_d1(prev, 1.0_real64, px, py, pdx, pdy)
+    call bez_eval_d1(cur,  0.0_real64, x0, y0, cdx, cdy)
+    if (hypot(px - x0, py - y0) > 1.0e-6_real64 * max(1.0_real64, abs(sd))) return
+    lp = hypot(pdx, pdy); lc = hypot(cdx, cdy)
+    if (lp <= 1.0e-15_real64 .or. lc <= 1.0e-15_real64) return
+    if ((pdx * cdx + pdy * cdy) / (lp * lc) < 1.0_real64 - 1.0e-6_real64) return
+    ! the last piece of prev, computed as its own collar computes it: the two walls are then the same
+    t0 = merge(0.0_real64, 0.75_real64, prev%degree == 1)
+    call bez_subspan(prev, t0, 1.0_real64, sub)
+    call offset_span_single(sub, sd, off)
+    call bez_eval(off, 1.0_real64, gx, gy)
+    if (pad > 0.0_real64) then
+       call offset_span_single(sub, pad, off)
+       call bez_eval(off, 1.0_real64, hx, hy)
+    end if
+    ex = x0 + sd * cdy / lc; ey = y0 - sd * cdx / lc
+    kind = merge(2_int32, 0_int32, hypot(ex - gx, ey - gy) > 1.0e-7_real64 * abs(sd))
+  end subroutine collar_joint
+
+  !> One closed CCW loop q(1:nq) of the collar between the walls outer_sp and off. link: 0 closes it with
+  !> a straight wall; 1 (grow) and 2 (shrink) lead it over the end of the collar before it.
+  pure subroutine collar_loop(outer_sp, off, link, gx, gy, hx, hy, q, nq)
+    !$omp declare target
+    type(BezSpan), intent(in) :: outer_sp, off
+    integer(int32), intent(in) :: link
+    real(real64), intent(in) :: gx, gy, hx, hy
+    type(BezSpan), intent(out) :: q(6)
+    integer(int64), intent(out) :: nq
+    type(BezSpan) :: t
+    real(real64) :: x0, y0, x1, y1, ox0, oy0, ox1, oy1, a2
+    integer(int64) :: k
+    call bez_eval(outer_sp, 0.0_real64, x0, y0); call bez_eval(outer_sp, 1.0_real64, x1, y1)
+    call bez_eval(off, 0.0_real64, ox0, oy0); call bez_eval(off, 1.0_real64, ox1, oy1)
+    q(1) = outer_sp
+    q(2) = bez_line_dev(x1, y1, ox1, oy1, 0_int64)
+    q(3) = bez_reverse(off)
+    if (link == 0_int32) then
+       q(4) = bez_line_dev(ox0, oy0, x0, y0, 0_int64)
+    else
+       q(4) = bez_line_dev(ox0, oy0, gx, gy, 0_int64)
+       if (link == 1_int32) then
+          q(5) = bez_line_dev(gx, gy, x0, y0, 0_int64)
+       else
+          q(5) = bez_line_dev(gx, gy, hx, hy, 0_int64)
+          q(6) = bez_line_dev(hx, hy, x0, y0, 0_int64)
+       end if
+    end if
+    nq = 4_int64 + int(link, int64)
+    a2 = 0.0_real64
+    do k = 1, nq
+       a2 = a2 + bez_area2_gl(q(k))
+    end do
+    if (a2 < 0.0_real64) then
+       do k = 1, nq / 2
+          t = bez_reverse(q(k)); q(k) = bez_reverse(q(nq + 1 - k)); q(nq + 1 - k) = t
+       end do
+       if (mod(nq, 2_int64) == 1_int64) then
+          t = bez_reverse(q(nq / 2 + 1)); q(nq / 2 + 1) = t
+       end if
+    end if
+  end subroutine collar_loop
+
   !> N4: Native curvilinear offsetting (d > 0 grow, d < 0 shrink) with exact circular fillets
   !> at all vertices and global self-intersection / cusp trimming via N1-N3 Boolean.
   subroutine nurbs_offset(spA, nA, d, traps, ntraps, st, use_gpu)
@@ -666,12 +744,10 @@ contains
     logical, intent(in), optional :: use_gpu
 
     type(BezSpan), allocatable :: collar(:), emptyB(:)
-    type(BezSpan) :: sub, off, outer_sp, circ(4), c1, c2, rev_off
-    integer(int64) :: i, iprev, nc, cap, nsub, s
-    real(real64) :: ad, x0, y0, x1, y1, ox0, oy0, ox1, oy1, sd, t0, t1, a2
-    real(real64) :: px, py, pdx, pdy, cdx, cdy, lp, lc, dot_t, pad_out
-    integer(int32) :: op
-    logical :: is_corner
+    type(BezSpan) :: sub, off, outer_sp, circ(4), q(6)
+    integer(int64) :: i, nc, cap, nsub, s, nq
+    real(real64) :: ad, x0, y0, sd, t0, t1, gx, gy, hx, hy, pad_out
+    integer(int32) :: op, kind, link
 
     allocate(emptyB(0))
     if (nA <= 0 .or. abs(d) <= 1.0e-12_real64) then
@@ -686,7 +762,7 @@ contains
     ! exactly, eliminating all numerical boundary slivers along spA.
     pad_out = 0.05_real64 * ad
 
-    ! Estimate collar spans: per span, up to 4 sub-spans x 4 collar edges + 4 fillet arcs = 20
+    ! Estimate collar spans: per span, up to 4 sub-spans x 4 collar edges + 4 fillet arcs (or 2 links) = 20
     cap = nA * 24_int64 + 16_int64
     allocate(collar(cap))
     nc = 0
@@ -712,6 +788,10 @@ contains
 #endif
     do i = 1, nA
        nsub = merge(1_int64, 4_int64, spA(i)%degree == 1)
+       kind = 1_int32
+       if (nA > 1_int64) call collar_joint(spA(merge(i - 1_int64, nA, i > 1_int64)), spA(i), sd, &
+            merge(0.0_real64, pad_out, d > 0.0_real64), kind, gx, gy, hx, hy)
+       link = merge(merge(1_int32, 2_int32, d > 0.0_real64), 0_int32, kind == 2_int32)
        do s = 1, nsub
           t0 = real(s - 1, real64) / real(nsub, real64)
           t1 = real(s,     real64) / real(nsub, real64)
@@ -722,43 +802,12 @@ contains
           else
              outer_sp = sub
           end if
-          call bez_eval(outer_sp, 0.0_real64, x0, y0); call bez_eval(outer_sp, 1.0_real64, x1, y1)
-          call bez_eval(off, 0.0_real64, ox0, oy0); call bez_eval(off, 1.0_real64, ox1, oy1)
-          c1 = bez_line(x1, y1, ox1, oy1)
-          c2 = bez_line(ox0, oy0, x0, y0)
-          rev_off = bez_reverse(off)
-          ! Ensure CCW collar loop (signed area > 0)
-          a2 = bez_area2_gl(outer_sp) + bez_area2_gl(c1) + bez_area2_gl(rev_off) + bez_area2_gl(c2)
-          if (a2 < 0.0_real64) then
-             collar(nc + 1) = bez_reverse(outer_sp)
-             collar(nc + 2) = bez_reverse(c2)
-             collar(nc + 3) = off
-             collar(nc + 4) = bez_reverse(c1)
-          else
-             collar(nc + 1) = outer_sp
-             collar(nc + 2) = c1
-             collar(nc + 3) = rev_off
-             collar(nc + 4) = c2
-          end if
-          nc = nc + 4
+          call collar_loop(outer_sp, off, merge(link, 0_int32, s == 1_int64), gx, gy, hx, hy, q, nq)
+          collar(nc + 1:nc + nq) = q(1:nq)
+          nc = nc + nq
        end do
        ! Emit circular fillet disk only at actual G0 corners (skip smooth G1/C2 joints)
-       is_corner = .true.
-       if (nA > 1) then
-          iprev = merge(i - 1_int64, nA, i > 1_int64)
-          if (spA(iprev)%owner == spA(i)%owner) then
-             call bez_eval_deriv(spA(iprev), 1.0_real64, px, py, pdx, pdy)
-             call bez_eval_deriv(spA(i),     0.0_real64, x0, y0, cdx, cdy)
-             if (hypot(px - x0, py - y0) <= 1.0e-6_real64 * max(1.0_real64, ad)) then
-                lp = hypot(pdx, pdy); lc = hypot(cdx, cdy)
-                if (lp > 1.0e-15_real64 .and. lc > 1.0e-15_real64) then
-                   dot_t = (pdx * cdx + pdy * cdy) / (lp * lc)
-                   if (dot_t >= 1.0_real64 - 1.0e-6_real64) is_corner = .false.
-                end if
-             end if
-          end if
-       end if
-       if (is_corner) then
+       if (kind == 1_int32) then
           call bez_eval(spA(i), 0.0_real64, x0, y0)
           call nurbs_circle_bez(x0, y0, ad, circ)
           collar(nc + 1:nc + 4) = circ(1:4)
@@ -910,11 +959,10 @@ contains
 
     integer(int64), allocatable, target :: ccnt(:), coff(:)
     type(BezSpan), allocatable, target :: gcol(:)
-    integer(int64) :: i, iprev, nsub, s, base, m
-    real(real64) :: ad, sd, pad_out, t0, t1, x0, y0, x1, y1, ox0, oy0, ox1, oy1, a2
-    real(real64) :: px, py, pdx, pdy, cdx, cdy, lp, lc
-    type(BezSpan) :: sub, off, outer_sp, c1, c2, rev_off, circ(4)
-    logical :: is_corner
+    integer(int64) :: i, nsub, s, base, m, k, nq
+    real(real64) :: ad, sd, pad_out, pad_in, t0, t1, x0, y0, gx, gy, hx, hy
+    type(BezSpan) :: sub, off, outer_sp, q(6), circ(4)
+    integer(int32) :: kind, link, link2
     integer(c_int32_t) :: crc
     integer(c_size_t) :: sz_bez
 
@@ -923,6 +971,8 @@ contains
     ad = abs(d)
     sd = merge(ad, -ad, d > 0.0_real64)
     pad_out = 0.05_real64 * ad
+    pad_in = merge(0.0_real64, pad_out, d > 0.0_real64)
+    link2 = merge(1_int32, 2_int32, d > 0.0_real64)
     sz_bez = c_sizeof(spA(1))
 
     allocate(ccnt(nA), coff(nA))
@@ -931,24 +981,13 @@ contains
     call DevicePrepare(c_loc(coff(1)), int(nA, c_size_t) * 8_c_size_t)
     !$omp target enter data map(to: spA(1:nA)) map(alloc: ccnt, coff)
 
-    !$omp target teams distribute parallel do private(nsub, iprev, is_corner, px, py, pdx, pdy, x0, y0, cdx, cdy, lp, lc)
+    !$omp target teams distribute parallel do private(nsub, kind, gx, gy, hx, hy)
     do i = 1, nA
        nsub = merge(1_int64, 4_int64, spA(i)%degree == 1)
-       is_corner = .true.
-       if (nA > 1_int64) then
-          iprev = merge(i - 1_int64, nA, i > 1_int64)
-          if (spA(iprev)%owner == spA(i)%owner) then
-             call bez_eval_d1(spA(iprev), 1.0_real64, px, py, pdx, pdy)
-             call bez_eval_d1(spA(i),     0.0_real64, x0, y0, cdx, cdy)
-             if (hypot(px - x0, py - y0) <= 1.0e-6_real64 * max(1.0_real64, ad)) then
-                lp = hypot(pdx, pdy); lc = hypot(cdx, cdy)
-                if (lp > 1.0e-15_real64 .and. lc > 1.0e-15_real64) then
-                   if ((pdx * cdx + pdy * cdy) / (lp * lc) >= 1.0_real64 - 1.0e-6_real64) is_corner = .false.
-                end if
-             end if
-          end if
-       end if
-       ccnt(i) = 4_int64 * nsub + merge(4_int64, 0_int64, is_corner)
+       kind = 1_int32
+       if (nA > 1_int64) call collar_joint(spA(merge(i - 1_int64, nA, i > 1_int64)), spA(i), sd, pad_in, kind, gx, gy, hx, hy)
+       ccnt(i) = 4_int64 * nsub + merge(4_int64, 0_int64, kind == 1_int32) &
+            + merge(int(link2, int64), 0_int64, kind == 2_int32)
     end do
     !$omp end target teams distribute parallel do
 
@@ -967,12 +1006,14 @@ contains
     !$omp target enter data map(alloc: gcol)
 
     !$omp target teams distribute parallel do &
-    !$omp& private(nsub, s, base, m, t0, t1, sub, off, outer_sp, x0, y0, x1, y1, ox0, oy0, ox1, oy1, &
-    !$omp&         c1, c2, rev_off, a2, is_corner, iprev, px, py, pdx, pdy, cdx, cdy, lp, lc, circ)
+    !$omp& private(nsub, s, base, m, t0, t1, sub, off, outer_sp, x0, y0, q, nq, k, kind, link, gx, gy, hx, hy, circ)
     do i = 1, nA
        base = coff(i)
        m = 0_int64
        nsub = merge(1_int64, 4_int64, spA(i)%degree == 1)
+       kind = 1_int32
+       if (nA > 1_int64) call collar_joint(spA(merge(i - 1_int64, nA, i > 1_int64)), spA(i), sd, pad_in, kind, gx, gy, hx, hy)
+       link = merge(link2, 0_int32, kind == 2_int32)
        do s = 1, nsub
           t0 = real(s - 1, real64) / real(nsub, real64)
           t1 = real(s,     real64) / real(nsub, real64)
@@ -983,40 +1024,13 @@ contains
           else
              outer_sp = sub
           end if
-          call bez_eval(outer_sp, 0.0_real64, x0, y0); call bez_eval(outer_sp, 1.0_real64, x1, y1)
-          call bez_eval(off, 0.0_real64, ox0, oy0); call bez_eval(off, 1.0_real64, ox1, oy1)
-          c1 = bez_line_dev(x1, y1, ox1, oy1, 0_int64)
-          c2 = bez_line_dev(ox0, oy0, x0, y0, 0_int64)
-          rev_off = bez_reverse(off)
-          a2 = bez_area2_gl(outer_sp) + bez_area2_gl(c1) + bez_area2_gl(rev_off) + bez_area2_gl(c2)
-          if (a2 < 0.0_real64) then
-             gcol(base + m + 1) = bez_reverse(outer_sp)
-             gcol(base + m + 2) = bez_reverse(c2)
-             gcol(base + m + 3) = off
-             gcol(base + m + 4) = bez_reverse(c1)
-          else
-             gcol(base + m + 1) = outer_sp
-             gcol(base + m + 2) = c1
-             gcol(base + m + 3) = rev_off
-             gcol(base + m + 4) = c2
-          end if
-          m = m + 4_int64
+          call collar_loop(outer_sp, off, merge(link, 0_int32, s == 1_int64), gx, gy, hx, hy, q, nq)
+          do k = 1, nq
+             gcol(base + m + k) = q(k)
+          end do
+          m = m + nq
        end do
-       is_corner = .true.
-       if (nA > 1_int64) then
-          iprev = merge(i - 1_int64, nA, i > 1_int64)
-          if (spA(iprev)%owner == spA(i)%owner) then
-             call bez_eval_d1(spA(iprev), 1.0_real64, px, py, pdx, pdy)
-             call bez_eval_d1(spA(i),     0.0_real64, x0, y0, cdx, cdy)
-             if (hypot(px - x0, py - y0) <= 1.0e-6_real64 * max(1.0_real64, ad)) then
-                lp = hypot(pdx, pdy); lc = hypot(cdx, cdy)
-                if (lp > 1.0e-15_real64 .and. lc > 1.0e-15_real64) then
-                   if ((pdx * cdx + pdy * cdy) / (lp * lc) >= 1.0_real64 - 1.0e-6_real64) is_corner = .false.
-                end if
-             end if
-          end if
-       end if
-       if (is_corner) then
+       if (kind == 1_int32) then
           call bez_eval(spA(i), 0.0_real64, x0, y0)
           call nurbs_circle_bez(x0, y0, ad, circ)
           gcol(base + m + 1) = circ(1)

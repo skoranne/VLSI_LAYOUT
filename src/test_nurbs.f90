@@ -28,6 +28,7 @@ program test_nurbs
   call test_curve1_native_boolean_and_offset(nfail)
   call test_curvilinear_offset_and_collision(nfail)
   call test_banded_streaming_n5(nfail)
+  call test_small_turns(nfail)
 
   if (nfail == 0) then
      write(*,'(A)') 'test_nurbs: PASS'
@@ -247,5 +248,59 @@ contains
        call check_near('n5_banded_OR', a_band, want_or, 1.0e-6_real64, nfail)
     end do
   end subroutine test_banded_streaming_n5
+
+  !> Offsets of loops whose joints turn by about 1 mrad, too little for a corner disk, against Steiner's
+  !> formula: a convex figure grown by d has the area A + P d + pi d**2.  Every gap left at a joint
+  !> lacks d**2 * turn / 2.  Both the default route (the GPU where there is one) and the CPU.
+  subroutine test_small_turns(nfail)
+    integer, intent(inout) :: nfail
+    integer, parameter :: NC = 5236, NA = 64
+    real(real64), parameter :: PI = acos(-1.0_real64), R1 = 1000.0_real64, R2 = 600.0_real64, D = 100.0_real64
+    type(BezSpan) :: ring(2 * NC), arcs(NA)
+    real(real64) :: a1, p1, a2, p2, turn, al, r, h, c1, c2, mx, my, w
+    integer :: i, k
+    logical :: gpu
+    turn = 2.0_real64 * PI / real(NC, real64)
+    do i = 1, NC                                ! chords of a circle, and of a hole in it (clockwise)
+       c1 = turn * real(i - 1, real64); c2 = turn * real(modulo(i, NC), real64)
+       ring(i) = bez_line(R1 * cos(c1), R1 * sin(c1), R1 * cos(c2), R1 * sin(c2), 1_int64)
+       ring(NC + i) = bez_line(R2 * cos(c1), -R2 * sin(c1), R2 * cos(c2), -R2 * sin(c2), 2_int64)
+    end do
+    a1 = 0.5_real64 * NC * R1**2 * sin(turn); p1 = 2.0_real64 * NC * R1 * sin(0.5_real64 * turn)
+    a2 = 0.5_real64 * NC * R2**2 * sin(turn); p2 = 2.0_real64 * NC * R2 * sin(0.5_real64 * turn)
+    turn = 2.0_real64 * PI / real(NA, real64)
+    al = turn - 1.0e-3_real64                   ! arcs a little flatter than the circle through their ends
+    r = R1 * sin(0.5_real64 * turn) / sin(0.5_real64 * al)
+    h = 0.5_real64 * al; w = cos(h)
+    do i = 1, NA
+       c1 = turn * real(i - 1, real64); c2 = turn * real(modulo(i, NA), real64)
+       arcs(i) = bez_line(R1 * cos(c1), R1 * sin(c1), R1 * cos(c2), R1 * sin(c2), 1_int64)
+       mx = cos(c1 + 0.5_real64 * turn) * (R1 * cos(0.5_real64 * turn) + r * sin(h) * tan(h))
+       my = sin(c1 + 0.5_real64 * turn) * (R1 * cos(0.5_real64 * turn) + r * sin(h) * tan(h))
+       arcs(i)%degree = 2
+       arcs(i)%cx(3) = arcs(i)%cx(2); arcs(i)%cy(3) = arcs(i)%cy(2)
+       arcs(i)%cx(2) = mx; arcs(i)%cy(2) = my; arcs(i)%cw(2) = w
+    end do
+    do k = 1, 2
+       gpu = k == 1
+       call offset_area('chords grown', ring(1:NC), D, a1 + p1 * D + PI * D**2, gpu, nfail)
+       call offset_area('ring shrunk', ring, -D, (a1 - p1 * D + PI * D**2) - (a2 + p2 * D + PI * D**2), gpu, nfail)
+       call offset_area('ring grown', ring, D, (a1 + p1 * D + PI * D**2) - (a2 - p2 * D + PI * D**2), gpu, nfail)
+       call offset_area('arcs grown', arcs, D, 0.5_real64 * NA * (R1**2 * sin(turn) + r**2 * (al - sin(al))) + NA * r * al * D + PI * D**2, gpu, nfail)
+    end do
+  end subroutine test_small_turns
+
+  subroutine offset_area(tag, sp, dd, want, gpu, nfail)
+    character(len=*), intent(in) :: tag
+    type(BezSpan), intent(in) :: sp(:)
+    real(real64), intent(in) :: dd, want
+    logical, intent(in) :: gpu
+    integer, intent(inout) :: nfail
+    type(CurvedTrap), allocatable :: tr(:)
+    type(NurbsBoolStats) :: st
+    integer(int64) :: nt
+    call nurbs_offset(sp, size(sp, kind=int64), dd, tr, nt, st, use_gpu=gpu)
+    call check_near('small turns: ' // tag // merge(' (gpu)', ' (cpu)', gpu), nurbs_curved_area(tr, nt), want, 0.05_real64, nfail)
+  end subroutine offset_area
 
 end program test_nurbs
