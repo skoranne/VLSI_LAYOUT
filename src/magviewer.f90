@@ -939,7 +939,8 @@ contains
     integer :: i
     if (all(layers(1:n_layers)%cache_valid .or. .not. layers(1:n_layers)%visible)) return
     vis = layers(1:n_layers)%visible
-    geometry = tiled%choose_mode(vis, current_view, 2.0_real64 * real(max(1, min_span), real64))
+    geometry = tiled%choose_mode(vis, current_view, 2.0_real64 * real(max(1, min_span), real64), &
+         K_MAX_OPENGL_CAPACITY)
     if (geometry) call tiled%prepare(vis, current_view)
     density_stale = .true.
     !$omp parallel do default(shared) private(i) schedule(dynamic, 1)
@@ -953,6 +954,14 @@ contains
        layers(i)%vbo_gen = layers(i)%vbo_gen + 1
     end do
     !$omp end parallel do
+    ! The choice went by an estimate: a full buffer means boxes were left out, so show density.
+    if (geometry .and. any(vis .and. layers(1:n_layers)%vbo_count >= K_MAX_OPENGL_CAPACITY)) then
+       tiled%geometry = .false.
+       do i = 1, n_layers
+          if (.not. vis(i)) cycle
+          layers(i)%density = .true.; layers(i)%vbo_count = 0; layers(i)%vbo_gen = layers(i)%vbo_gen + 1
+       end do
+    end if
   end subroutine UpdateTiledLayerCaches
 
 
@@ -983,6 +992,7 @@ contains
           call RenderFrameGrid(cam)
           call RenderChipBox()
           call RenderErrorMarkers(cam)
+          if (net_hl_dirty) call RebuildNetHighlight()
           call RenderNetHighlight(cam)
           call ps_overlay_draw(cam%zoom / max(vstats%unit_per_um, 1.0_real64), .true., .true.)
           return
@@ -1139,14 +1149,18 @@ contains
        if (net_sel(i)) mask(i) = 1_c_int32_t
     end do
     cpath = trim(net_file) // c_null_char
-    got = oas_nets_shape_boxes_mask(cpath, mask, int(n_nets, c_int32_t), dummy, 0_c_int32_t)
+    ! the query finds the names of the selected nets in the reader's list, which LoadNets gave back
+    got = oas_nets_open(cpath)
+    if (got >= 0) got = oas_nets_shape_boxes_mask(cpath, mask, int(n_nets, c_int32_t), dummy, 0_c_int32_t)
     if (got <= 0) then
        if (got < 0) write(*,'(A)') 'NETS: highlight query failed'
+       call oas_nets_close()
        return
     end if
     if (allocated(net_hl_box)) deallocate(net_hl_box)
     allocate(net_hl_box(4, got))
     got = oas_nets_shape_boxes_mask(cpath, mask, int(n_nets, c_int32_t), net_hl_box, got)
+    call oas_nets_close()
     if (got < 0) then
        n_net_hl = 0
        write(*,'(A)') 'NETS: highlight query failed'

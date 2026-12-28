@@ -9,6 +9,7 @@
 !>    count the sidecar records
 !> 4. tiled geometry: for random windows, the boxes TiledLayout%geometry_quads returns
 !>    (min_span 0) equal a brute-force overlap count over all decoded boxes
+!> 5. density mode when a layer has more boxes in view than the drawing buffer takes
 !> Prints PASS / FAIL per check and exits 1 on any failure.
 program test_layout_files
   use, intrinsic :: iso_fortran_env, only: int32, int64, real64
@@ -105,6 +106,11 @@ program test_layout_files
      ok = tl%side%decode(ids, i, all_boxes, n)
      call check(ok .and. n == L%count, 'layer decode count')
      vis = .false.; vis(i) = .true.
+     ! 5. a layer over the drawing buffer is shown as density, whatever the frame budget
+     view = Box(int(L%bbox(1), int32), int(L%bbox(2), int32), int(L%bbox(3), int32), int(L%bbox(4), int32))
+     tl%frame_boxes = huge(1_int64)
+     call check(tl%choose_mode(vis, view, 0.0_real64, huge(1)), 'geometry when the buffer is large enough')
+     if (n > 10) call check(.not. tl%choose_mode(vis, view, 0.0_real64, int(n / 2)), 'density when a layer does not fit the buffer')
      wx = max(1_int64, int(real(L%bbox(3) - L%bbox(1), real64) * frac, int64))
      wy = max(1_int64, int(real(L%bbox(4) - L%bbox(2), real64) * frac, int64))
      nq = 0

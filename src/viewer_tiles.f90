@@ -156,20 +156,24 @@ contains
   !> (with hysteresis, so panning near the threshold does not flip modes). px = database
   !> units per pixel. The estimate sums the pyramid over tiles about 1/256 of the view, so
   !> it errs slightly on the large side at the view edges.
-  logical function tl_choose_mode(this, visible, view, px) result(geometry)
+  !> cap: the most boxes of one layer that can be drawn; a layer with more is shown as density.
+  logical function tl_choose_mode(this, visible, view, px, cap) result(geometry)
     class(TiledLayout), intent(inout) :: this
     logical, intent(in) :: visible(:)
     type(Box), intent(in) :: view
     real(real64), intent(in) :: px
+    integer, intent(in) :: cap
     integer :: i, lev
-    integer(int64) :: est
+    integer(int64) :: est, one, most
     real(real64) :: span
     span = max(real(int(view%x2, int64) - int(view%x1, int64), real64), &
                real(int(view%y2, int64) - int(view%y1, int64), real64))
     lev = this%side%level_for(span / 256.0_real64)
-    est = 0
+    est = 0; most = 0
     do i = 1, this%side%n_layers
-       if (visible(i)) est = est + this%count_in_view(i, view, lev)
+       if (.not. visible(i)) cycle
+       one = this%count_in_view(i, view, lev)
+       est = est + one; most = max(most, one)
     end do
     this%estimate = est
     ! hysteresis: leave geometry only when the view holds twice the budget
@@ -178,6 +182,7 @@ contains
     else
        geometry = est <= this%frame_boxes
     end if
+    if (most > cap) geometry = .false.
     this%geometry = geometry
   end function tl_choose_mode
 

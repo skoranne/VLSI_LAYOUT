@@ -97,7 +97,7 @@ removes those within a part. Pan frames are at 0.61 um/px.
   - `test_layout_files.exe file.oas [windows] [frac]`: Fortran API test. Tiled windows are checked against a brute-force oracle.
 - **Viewer** (`MAGVIEWER_SIDECAR=1`, the default for OASIS without `--hier`; code in `viewer_tiles.f90`, type `TiledLayout`). It opens instantly and picks a mode per frame:
   - **density:** a CPU-composited image of the pyramid for all visible layers;
-  - **geometry:** used when the pyramid estimate of boxes in view is at most `MAGVIEWER_FRAME_BOXES` (default 3M), with 2x hysteresis. It decodes the units the view touches into a tile LRU (`MAGVIEWER_CACHE_GB`, default 4). Sub-pixel boxes are drawn 1 px wide.
+  - **geometry:** used when the pyramid estimate of boxes in view is at most `MAGVIEWER_FRAME_BOXES` (default 3M), with 2x hysteresis, and no layer has more than the 4M boxes its drawing buffer takes. It decodes the units the view touches into a tile LRU (`MAGVIEWER_CACHE_GB`, default 4). Sub-pixel boxes are drawn 1 px wide.
   - The minimap is a density image of the whole design.
   - `MAGVIEWER_VIEW=x1,y1,x2,y2` (um) sets the start view.
 - **Fortran front end** (`layout_files.f90`, `LayoutFilesModule`): `LayoutFile`, `OasisTables`, `LayoutSidecar` own the C handles, with finalizers. Julia: `src/db/julia/LayoutDB`.
