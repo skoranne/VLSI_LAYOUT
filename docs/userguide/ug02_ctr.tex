@@ -267,9 +267,11 @@ memory database prints a \texttt{MEMORY LEAK: Reusing LHS Layer name} notice (ex
 \texttt{OVERUNDER}, \texttt{UNDEROVER}) and predicate values are given in user units: the
 number is microns; it is multiplied by the database units per micron and rounded. The first
 GDSII, OASIS or DXF design of the control file sets the database unit (1000 per micron when there
-is none), and OASIS outputs are written with it. A later design with another unit is an error,
-because coordinates are not rescaled. \texttt{var precision \textit{n}} sets the unit instead and
-turns that error into a warning. \texttt{.mag} and \texttt{.bin} files carry no unit.
+is none), and OASIS outputs are written with it. \texttt{var precision \textit{n}}, before the first
+design, sets the unit instead. A design with another unit is converted to the unit of the run when it
+is loaded, through a copy in the temporary folder, so a micron is the same length in every design. The
+conversion is exact: when a coordinate is not on the grid of the run, the run stops and names a
+\texttt{var precision} that suits both. \texttt{.mag} and \texttt{.bin} files carry no unit.
 \texttt{ASSERT\_THIN} takes an integer number of dbu.
 
 \paragraph{Execution.} Section~\ref{sec:ug-pipeline} lists the three execution paths. Every

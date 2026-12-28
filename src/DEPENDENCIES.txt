@@ -97,7 +97,7 @@ test_predicates.o: wide_int.o exact_predicates.o
 # Rotation-invariant layer measurements (exec measure)
 measure.o: geometry.o compact_layer.o
 test_measure.o: measure.o geometry.o
-anyangle_ops.o: design.o geometry.o compact_trap.o compact_layer.o trap_compact.o hashtable.o measure.o trap_merge.o trap_pnum.o trap_topo.o trap_morph.o trap_pred.o trapezoid.o wide_int.o trap_out_capi.o
+anyangle_ops.o: commonmodule.o design.o geometry.o compact_trap.o compact_layer.o trap_compact.o hashtable.o measure.o trap_merge.o trap_pnum.o trap_topo.o trap_morph.o trap_pred.o trapezoid.o wide_int.o trap_out_capi.o
 test_trapoverlap.o: trapezoid.o
 trap_arena.o: trapezoid.o
 trap_merge.o: wide_int.o exact_predicates.o trapezoid.o trap_arena.o compact_layer.o

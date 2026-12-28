@@ -27,7 +27,7 @@ module ControlModule
   use hash_mod
   use DesignModule
   use RTreeBuilder, only: RTreeNode
-  use layoutdb_f_api, only: fdef_layout_dbu, ldb_hier_adopt_want_c
+  use layoutdb_f_api, only: fdef_layout_dbu, ldb_rescale_to_oasis_c, ldb_hier_adopt_want_c
   use BandExecModule
   use SystemInformationModule
   use MagicVLSILayoutParser
@@ -77,6 +77,9 @@ module ControlModule
   !> 'db:layer' indices no longer equal to the source file ('db:*': the whole db), which the
   !> hierarchical hook must therefore not re-read from disk
   type(hash_type), save :: hier_dirty
+  !> files converted to the unit of the run (adopt_units): the copy and what it was made from
+  integer, save :: n_converted = 0, n_rescaled = 0
+  character(len=1024), allocatable, save :: converted(:,:)
   integer, save :: ctr_run_serial = 0     !> ParseControlFile calls in this process (spill names)
   type(Layer), pointer, save :: hook_collect_layer => null()
   integer, save :: hook_collect_layer_id = -1
@@ -1854,7 +1857,7 @@ contains
     character(len=32) :: spill_suffix
     character(len=4096) :: keyword
     character(len=:), allocatable :: primary_operator, rhs2_source_name
-    logical :: units_fixed, precision_from_var   !> set by a design or `var precision`; by `var precision`
+    logical :: units_fixed                       !> by a design, `var precision` or distances already used
     integer :: unit, ios, pos, line_number, db_count, i
     logical :: compact_on, dag_gc_on, dag_has_flush, dag_has_tech
     integer(kind=int64) :: compact_budget, entropy_budget
@@ -1920,10 +1923,10 @@ contains
        print *, "Error: Could not open expanded control file."
        error stop "could not open the expanded control file"
     end if
-    !> database units per micron: `var precision N`, else the unit of the first GDSII/OASIS design
+    !> database units per micron: `var precision N`, else the unit of the first GDSII/OASIS/DXF design
     call InitPrecision(1000)
     used_precision = GetPrecision()
-    units_fixed = .false.; precision_from_var = .false.
+    units_fixed = .false.; n_converted = 0
     line_number = 1
     ! Read line by line
     read_loop: do
@@ -2156,9 +2159,11 @@ contains
       case( 'precision' )        !> database units per micron; overrides the unit of the designs
          if( .not. var_integer( name, value, n ) ) return
          if( n < 1 .or. n > 1000000 ) call ctr_syntax_error( line_number-1, 'var precision needs 1 .. 1000000 (units per micron)' )
+         if( units_fixed .and. n /= used_precision ) call ctr_syntax_error( line_number-1, &
+              'var precision must come before the first design and operation' )
          call InitPrecision( int( n, K_COORDINATE_KIND ) )
          used_precision = GetPrecision()
-         units_fixed = .true.; precision_from_var = .true.
+         units_fixed = .true.
       case( 'temp_folder' )
          write(*,*) 'USING TEMP_FOLDER = ', trim(value)
          TEMPORARY_FOLDER = trim(value)
@@ -2254,6 +2259,7 @@ contains
     !> decl <kind> <name> = <file ...>
     subroutine run_decl_statement()
       character(len=len(rest)) :: kind_, name, value, spec
+      character(len=:), allocatable :: file
       integer :: p, eq, dup, q
       logical :: found
       rest = adjustl( rest )
@@ -2290,8 +2296,11 @@ contains
          kind_ = 'hierdesign'
       case( 'isodesign' )
          !> CHIP.oas REACH um: one copy of what is repeated in isolation, loaded like `decl design`
-         spec = trim(name)//' = '//trim(value)
-         call ExpandEnvVars( spec )
+         call ExpandEnvVars( value )
+         q = index( value, ' ' )              !> the chip itself on the unit of the run: exec isoout goes back to it
+         file = value(1:q-1)
+         call adopt_units( file )
+         spec = trim(name)//' = '//file//trim(value(q:))
          call IsoDeclToDesign( trim(spec), trim(TEMPORARY_FOLDER), value )
          kind_ = 'design'
       case( 'hierdesign', 'celldesign' )
@@ -2325,7 +2334,7 @@ contains
            end if
         case( 'design' )
            db%fileName = trim(value)
-           call adopt_units( trim(value) )
+           call adopt_units( db%fileName )
            if( load_only_used( trim(name) ) ) then
               call LoadDesignFileByExt( db, MAX_LAYERS, dag_last_use, trim(name)//':' )
            else
@@ -2374,6 +2383,7 @@ contains
       type(Design), intent(inout) :: db
       character(len=*), intent(in) :: files
       character(len=1024) :: names(256)
+      character(len=:), allocatable :: file
       integer :: n, a, b
       n = 0; a = 1
       do while( a <= len_trim(files) )
@@ -2385,10 +2395,12 @@ contains
          end if
          a = a + b
       end do
-      db%fileName = trim( names(n) )
       do a = 1, n
-         call adopt_units( trim(names(a)) )
+         file = trim( names(a) )
+         call adopt_units( file )
+         names(a) = file
       end do
+      db%fileName = trim( names(n) )
       if( load_only_used( db%designName ) ) then
          call LoadDesignFileByExtHier( db, MAX_LAYERS, dag_last_use, db%designName//':', lib_files=names(1:n-1), n_libs=n-1 )
       else
@@ -2397,16 +2409,24 @@ contains
       if( n > 1 ) call MarkHierDirty( db_count, 0 )   !> the hook opens one file, not its libraries
     end subroutine load_hierarchical
 
-    !> The first GDSII/OASIS design sets the database unit of the run. Coordinates of designs with
-    !> different units cannot be combined, so a second unit is an error unless `var precision` was given.
+    !> The first GDSII/OASIS/DXF design (or `var precision`) sets the database unit of the run. A file with
+    !> another unit is replaced by a copy on the unit of the run (path, in the temporary folder), so that a
+    !> micron is the same everywhere; a file that has points off that grid is an error.
     subroutine adopt_units( path )
-      use, intrinsic :: iso_c_binding, only: c_double, c_null_char
-      character(len=*), intent(in) :: path
+      use, intrinsic :: iso_c_binding, only: c_double, c_null_char, c_int64_t, c_char, c_size_t, c_int
+      character(len=:), allocatable, intent(inout) :: path
       real(c_double) :: units
-      logical :: whole
+      logical :: whole, dxf
+      integer(c_int64_t) :: fit
+      integer(c_int) :: rc
+      integer :: k
+      character(kind=c_char) :: err(512)
+      character(len=:), allocatable :: copy, why
+      character(len=32) :: tag
+      dxf = lower_f( path(index(path, '.', back=.true.)+1:) ) == 'dxf'
       if( is_stream_layout_name( path ) ) then
          if( fdef_layout_dbu( path//c_null_char, units ) /= 0 ) return     !> the loader reports a bad file
-      else if( lower_f( path(index(path, '.', back=.true.)+1:) ) == 'dxf' ) then
+      else if( dxf ) then
          units = DxfUnitsPerMicron()
       else
          return                                             !> .mag / .bin carry no unit
@@ -2414,24 +2434,56 @@ contains
       if( units <= 0 ) return
       whole = units > 0.5 .and. units < 1.0e6_c_double + 1
       if( whole ) whole = abs( units - nint(units) ) <= 1.0e-6_c_double*units
-      if( whole .and. abs( units - used_precision ) < 0.5_c_double ) then
-         units_fixed = .true.
-      else if( units_fixed ) then
-         write(*,'(A,I0,A,F0.3,A,I0)') 'line ', line_number-1, ': "'//path//'" has ', units, &
-              ' database units per micron, this run uses ', used_precision
-         if( .not. precision_from_var ) error stop "designs with different database units (rescale one, or give var precision)"
-         write(*,'(A)') 'WARNING: var precision overrides the unit of the file'
-      else if( .not. whole ) then
+      if( .not. whole ) then
          ctr_errors = ctr_errors + 1
          write(*,'(A,I0,A,F0.6,A)') 'ERROR: line ', line_number-1, ': "'//path//'" has ', units, &
-              ' database units per micron; a whole number 1..1000000 is needed (or give var precision)'
+              ' database units per micron; a whole number 1..1000000 is needed'
          error stop "unsupported database unit"
-      else
+      end if
+      if( abs( units - used_precision ) < 0.5_c_double ) then
+         units_fixed = .true.
+         return
+      end if
+      if( .not. units_fixed ) then
          call InitPrecision( int( nint(units), K_COORDINATE_KIND ) )
          used_precision = GetPrecision()
          units_fixed = .true.
          write(*,'(A,I0,A)') 'INFO: database units per micron: ', used_precision, ' (from '//path//')'
+         return
       end if
+      if( dxf ) then
+         ctr_errors = ctr_errors + 1
+         write(*,'(A,I0,A,I0,A,I0)') 'ERROR: line ', line_number-1, ': MAGPARSER_DXF_DBU gives ', nint(units), &
+              ' database units per micron, this run uses ', used_precision
+         error stop "designs with different database units"
+      end if
+      n_rescaled = n_rescaled + 1
+      write(tag,'(A,I0,A,I0)') 'units_', c_getpid(), '_', n_rescaled
+      copy = trim(TEMPORARY_FOLDER)
+      if( len(copy) > 0 ) then
+         if( copy(len(copy):) /= '/' ) copy = copy//'/'
+      end if
+      copy = copy//trim(tag)//'.oas'
+      call TempFileRegister( copy )
+      err = c_null_char
+      rc = ldb_rescale_to_oasis_c( path//c_null_char, copy//c_null_char, int( used_precision, c_int64_t ), fit, &
+           err, int( size(err), c_size_t ) )
+      if( rc /= 0 ) then
+         ctr_errors = ctr_errors + 1
+         why = ''
+         do k = 1, size(err)
+            if( err(k) == c_null_char ) exit
+            why = why//err(k)
+         end do
+         write(*,'(A,I0,3A,I0,A,I0,2A)') 'ERROR: line ', line_number-1, ': "', path, '" has ', nint(units), &
+              ' database units per micron, this run uses ', used_precision, ': ', why
+         if( rc == 2 ) write(*,'(A,I0,A)') 'ERROR: put "var precision ', fit, '" before the first design'
+         error stop "designs with different database units"
+      end if
+      write(*,'(3A,I0,A,I0,2A)') 'INFO: "', path, '" converted from ', nint(units), ' to ', used_precision, &
+           ' database units per micron: ', copy
+      call note_converted( copy, path )
+      path = copy
     end subroutine adopt_units
 
 
@@ -3839,6 +3891,7 @@ contains
       case( 'hierplan' )
          call exec_hierplan()
       case( 'shapes', 'widthcheck', 'spacecheck', 'sepcheck', 'xsect' )
+         units_fixed = .true.
          call RunPicCommand( trim(rest(1:pos-1)), trim(adjustl(rest(pos+1:))), ht, design_dbs, &
               line_number-1, real(used_precision, real64) )
       case( 'isoout' )
@@ -3875,6 +3928,7 @@ contains
       case( 'init' )
          call exec_init()
       case( 'run' )
+         units_fixed = .true.                    !> its distances are in the unit of the run
          call resolve_run_operands()
          if( len_trim(run_op) == 1 .and. index( '+@*%^~!', run_op(1:1) ) > 0 ) then
             call run_symbol_operator()
@@ -4258,7 +4312,7 @@ contains
        call hash_get( ht, specs(1)%s(1:k-1), idb, found )
        if( found ) then
           if( allocated( dbs(idb)%fileName ) ) then
-             call NetXCheckAfterConnect( rec, Ls, specs(1)%s(1:k-1), trim(dbs(idb)%fileName), status, msg )
+             call NetXCheckAfterConnect( rec, Ls, specs(1)%s(1:k-1), DeclaredFile(dbs(idb)%fileName), status, msg )
              if( status /= 0 ) then
                 ctr_errors = ctr_errors + 1
                 write(*,'(A,I0,A,A)') 'ERROR: line ', line_no, ': ', msg
@@ -4433,9 +4487,9 @@ contains
             integer :: schema, kc
             integer(int64) :: xs(16)
             logical :: strict
-            if( .not. Def2OasisInfo( trim(dbs(idb)%fileName), design, schema, writer ) ) then
+            if( .not. Def2OasisInfo( DeclaredFile(dbs(idb)%fileName), design, schema, writer ) ) then
                status = 1
-               msg = 'exec netxcheck: '//trim(dbs(idb)%fileName)//' is not a DEF2OASIS file (written by db_def2oasis)'
+               msg = 'exec netxcheck: '//DeclaredFile(dbs(idb)%fileName)//' is not a DEF2OASIS file (written by db_def2oasis)'
             else
                outp = trim(tok(1))//'_netxcheck.oas'; csvp = ''; strict = .false.
                do kc = 2, ntok
@@ -4449,9 +4503,9 @@ contains
                      outp = tok(kc)
                   end if
                end do
-               write(*,'(A,A,A,I0,A,A,A,A)') 'NETXCHECK ', trim(dbs(idb)%fileName), ' (schema ', schema, ', ', &
+               write(*,'(A,A,A,I0,A,A,A,A)') 'NETXCHECK ', DeclaredFile(dbs(idb)%fileName), ' (schema ', schema, ', ', &
                     trim(writer), ', design ', trim(design)//')'
-               call NetXCheckFile( trim(dbs(idb)%fileName), trim(outp), trim(csvp), xs, status, msg )
+               call NetXCheckFile( DeclaredFile(dbs(idb)%fileName), trim(outp), trim(csvp), xs, status, msg )
                if( status == 0 .and. strict .and. xs(9) + xs(11) + xs(13) > 0 ) then
                   status = 1
                   msg = 'netxcheck strict: shorts / opens / pin conflicts (see '//trim(outp)//')'
@@ -4469,7 +4523,7 @@ contains
           if( k > 1 ) call hash_get( ht, tok(1)(1:k-1), idb, found )
           if( found ) found = allocated( dbs(idb)%fileName )
           if( found ) then
-             tok(2) = trim(dbs(idb)%fileName)
+             tok(2) = DeclaredFile(dbs(idb)%fileName)
           else
              status = 1; msg = 'defcheck self: the db of '//trim(tok(1))//' was not read from a file'
           end if
@@ -4515,15 +4569,7 @@ contains
                   prefix = tok(kc)
                end if
             end do
-            !> the layout's own database units: from the file of the first member's db
-            ldbu = 0
-            kc = index( connect_records(rec)%specs(1)%s, ':' )
-            call hash_get( ht, connect_records(rec)%specs(1)%s(1:kc-1), idb, found )
-            if( found ) then
-               if( allocated( dbs(idb)%fileName ) ) then
-                  if( fdef_layout_dbu( trim(dbs(idb)%fileName)//c_null_char, ldbu ) /= 0 ) ldbu = 0
-               end if
-            end if
+            ldbu = 0                                       !> the layers are on the unit of the run
             if( status == 0 ) call DefCheck( rec, Ls, trim(tok(2)), trim(lefs), trim(prefix), ldbu, dstats, status, msg )
             if( status == 0 .and. strict ) then
                if( dstats(7) + dstats(10) + dstats(3) > 0 ) then
@@ -5922,6 +5968,30 @@ contains
   end subroutine ResetResultLayer
 
   !> Layer il of db idb (il = 0: all of them) is not what its source file holds.
+  subroutine note_converted( copy, original )
+    character(len=*), intent(in) :: copy, original
+    character(len=1024), allocatable :: grown(:,:)
+    if( .not. allocated( converted ) ) allocate( converted(2,16) )
+    if( n_converted == size( converted, 2 ) ) then
+       allocate( grown( 2, 2*n_converted ) )
+       grown(:,1:n_converted) = converted(:,1:n_converted)
+       call move_alloc( grown, converted )
+    end if
+    n_converted = n_converted + 1
+    converted(1,n_converted) = copy; converted(2,n_converted) = original
+  end subroutine note_converted
+
+  !> The file a design was declared with. Its properties (DEF2OASIS nets) are not in a converted copy.
+  function DeclaredFile( path ) result( original )
+    character(len=*), intent(in) :: path
+    character(len=:), allocatable :: original
+    integer :: k
+    original = trim(path)
+    do k = 1, n_converted
+       if( converted(1,k) == path ) original = trim( converted(2,k) )
+    end do
+  end function DeclaredFile
+
   subroutine MarkHierDirty( idb, il )
     integer, intent(in) :: idb, il
     character(len=32) :: key

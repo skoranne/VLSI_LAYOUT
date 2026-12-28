@@ -75,11 +75,6 @@ module FASCLConnectModule
        character(kind=c_char), intent(out) :: report(*)
        integer(c_int32_t), value :: rlen
      end function fnx_check
-     integer(c_int32_t) function fnx_layout_dbu( path, dbu ) bind(C, name='fdef_layout_dbu')
-       import :: c_char, c_int32_t, c_double
-       character(kind=c_char), intent(in) :: path(*)
-       real(c_double), intent(out) :: dbu
-     end function fnx_layout_dbu
      integer(c_int32_t) function fnx_error( buf, n ) bind(C, name='fnx_error')
        import :: c_char, c_int32_t
        character(kind=c_char), intent(out) :: buf(*)
@@ -832,7 +827,6 @@ contains
     integer :: schema, k, st2
     integer(int64) :: dstats(16), xstats(16)
     character(len=:), allocatable :: m2
-    real(c_double) :: ldbu
     status = 0; msg = ''
     if( netxcheck_mode == 0 ) return
     if( .not. Def2OasisInfo( path, design_name, schema, writer ) ) return
@@ -846,9 +840,7 @@ contains
     write(*,'(A,A,A,I0,A,A,A,A,A)') 'INFO: ', trim(path), ' is a DEF2OASIS data lake (schema ', schema, ', ', &
          trim(writer), ', design ', trim(design_name), '): cross-checking CONNECT against its net properties'
     dstats = 0
-    ldbu = 0
-    if( fnx_layout_dbu( trim(path)//c_null_char, ldbu ) /= 0 ) ldbu = 0
-    call DefCheck( rec, Ls, trim(path), '', '', real(ldbu, real64), dstats, st2, m2 )
+    call DefCheck( rec, Ls, trim(path), '', '', 0.0_real64, dstats, st2, m2 )     !> 0: the unit of the run
     if( st2 /= 0 ) write(*,'(A,A)') 'INFO: netxcheck: the per-net check against CONNECT was skipped: ', m2
     call NetXCheckFile( trim(path), trim(dbname)//'_netxcheck.oas', '', xstats, st2, m2 )
     if( st2 /= 0 ) then

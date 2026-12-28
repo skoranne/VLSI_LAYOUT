@@ -215,6 +215,7 @@ else:
     print("MAGPARSER: opens=%d shorts=%d missed DEF nets=%d" % (len(m_opens), len(m_shorts), len(m_miss)))
 
 polycsv = G.get("polycsv", "")
+up = int(round(float(G.get("run_upm", "0") or 0) * ly.dbu)) or 1      # the CSV is on the unit of the run (per um)
 if polycsv:
     k = names[a:b + 1].index(G.get("polylayer"))
     key = {}
@@ -224,7 +225,7 @@ if polycsv:
     bad = nrow = nnamed = 0
     for r in csv.DictReader(open(polycsv)):
         nrow += 1
-        kk = (int(r["x1"]), int(r["y1"]), int(r["x2"]), int(r["y2"]), int(r["area"]))
+        kk = tuple(int(r[c]) // up for c in ("x1", "y1", "x2", "y2")) + (int(r["area"]) // up ** 2,)
         if kk not in key:
             bad += 1
             if bad <= 3: print("  no reference polygon for", kk)

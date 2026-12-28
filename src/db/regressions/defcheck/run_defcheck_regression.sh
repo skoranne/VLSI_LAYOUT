@@ -36,7 +36,7 @@ grep -E "^CONNECT STACK|^DEFCHECK RESULT" magparser.log
 status=0
 ref() {   # layout def lefs stack prefix polycsv polylayer expect [lo hi]
   "$KLAYOUT" -b -r "$HERE/defcheck_kl.py" -rd layout="$1" -rd defp="$2" -rd lefs="$3" -rd stack="$4" \
-      -rd prefix="$5" -rd polycsv="$6" -rd polylayer="$7" -rd expect="$8" -rd lo="${9:-}" -rd hi="${10:-}" \
+      -rd prefix="$5" -rd polycsv="$6" -rd polylayer="$7" -rd expect="$8" -rd run_upm=4000 -rd lo="${9:-}" -rd hi="${10:-}" \
       2>&1 | grep -v "^Warning: Macro not found" || status=1
   [ "${PIPESTATUS[0]}" -eq 0 ] || status=1
 }

@@ -7,6 +7,9 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <memory>
+#include <set>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -174,4 +177,113 @@ extern "C" int ldb_write_oasis_opts(const ldb_file_t* fh, const char* out_path, 
 
 extern "C" int ldb_write_oasis(const ldb_file_t* fh, const char* out_path, char* errbuf, size_t errbuf_sz) { LDB_API_TRY
     return ldb_write_oasis_opts(fh, out_path, nullptr, errbuf, errbuf_sz);
+ LDB_API_CATCH_EB(-1, errbuf, errbuf_sz) }
+
+// ---------------------------------------------------------------------------
+// Change of database unit
+// ---------------------------------------------------------------------------
+namespace {
+struct OffGrid { std::string what; int64_t v; bool half; };
+
+// v database units of 1/from um in units of 1/to um: v * num / den, exact or OffGrid.
+struct Rescale {
+    int64_t num = 1, den = 1;
+    int64_t operator()(int64_t v, const char* what) const {
+        if (v % den) throw OffGrid{ what, v, false };
+        v /= den;
+        if (v > (INT64_MAX >> 2) / num || v < -((INT64_MAX >> 2) / num)) throw std::overflow_error("coordinate overflow");
+        return v * num;
+    }
+    int64_t width(int64_t w) const {                             // the edges lie w / 2 off the centre line
+        const __int128 p = (__int128)w * num;
+        if (p % ((__int128)2 * den)) throw OffGrid{ "half path width of", w, true };
+        return (int64_t)(p / den);
+    }
+};
+}  // namespace
+
+// `in_path` (GDSII or OASIS) written to `out_path` as OASIS with to_dbu database units per micron: the same
+// geometry and hierarchy in microns, other coordinates.  Exact: when a coordinate has no place on the new
+// grid nothing is written, 2 is returned and *fit is a unit on which all of them have one.  Left out:
+// properties, layer names, cells outside the declared top cells.  0 done, -1 error (errbuf).
+extern "C" int ldb_rescale_to_oasis(const char* in_path, const char* out_path, int64_t to_dbu, int64_t* fit,
+                                    char* errbuf, size_t errbuf_sz) { LDB_API_TRY
+    auto fail = [&](const std::string& m) { if (errbuf && errbuf_sz) snprintf(errbuf, errbuf_sz, "%s", m.c_str()); return -1; };
+    if (errbuf && errbuf_sz) errbuf[0] = '\0';
+    if (fit) *fit = 0;
+    ldb_open_opts_t oo{ LDB_OPEN_SHAPES | LDB_OPEN_CURVES, 0 };
+    std::unique_ptr<ldb_file_t, void (*)(ldb_file_t*)> h(ldb_open_opts(in_path, &oo, errbuf, errbuf_sz), ldb_close);
+    if (!h) return -1;
+    LdbFile& f = *(LdbFile*)h.get();
+    const double from_r = f.dbu_per_micron, from_n = std::round(from_r);
+    if (to_dbu < 1 || from_n < 1 || from_n > 1e9 || std::fabs(from_r - from_n) > 1e-6 * from_r)
+        return fail("the unit of the file is not a whole number per micron");
+    const int64_t from = (int64_t)from_n;
+    int64_t a = to_dbu, b = from;
+    while (b) { const int64_t t = a % b; a = b; b = t; }
+    const Rescale S{ to_dbu / a, from / a };
+
+    if (!f.declared_tops.empty()) {                              // the writer declares every root: keep the design's cells only
+        std::set<std::string> keep;
+        std::vector<std::string> todo(f.declared_tops.begin(), f.declared_tops.end());
+        while (!todo.empty()) {
+            const std::string n = todo.back(); todo.pop_back();
+            auto it = f.cell_index.find(n);
+            if (it == f.cell_index.end() || !keep.insert(n).second) continue;
+            for (auto& i : f.cells[it->second].instances) todo.push_back(i.ref_name.str());
+        }
+        if (!keep.empty()) {
+            f.cells.erase(std::remove_if(f.cells.begin(), f.cells.end(), [&](const LdbCell& c) { return !keep.count(c.name); }), f.cells.end());
+            f.cell_index.clear();
+            for (size_t i = 0; i < f.cells.size(); ++i) f.cell_index[f.cells[i].name] = i;
+        }
+    }
+    try {
+        for (auto& c : f.cells) {
+            if (c.boxes.empty() && (!c.boxes_compact.empty() || c.boxes_on_disk)) {
+                c.boxes = ldb_load_boxes_on_demand(c);
+                c.boxes_compact.clear(); c.boxes_on_disk = false;
+            }
+            const bool all = c.polys.empty();                    // else only rectangles are written from the boxes
+            for (auto& e : c.boxes) {
+                if (!all && !(c.polys_extra && e.kind == 2)) continue;
+                e.x1 = S(e.x1, "x"); e.y1 = S(e.y1, "y"); e.x2 = S(e.x2, "x"); e.y2 = S(e.y2, "y");
+            }
+            for (auto& p : c.polys) {
+                for (auto& q : p.pts) { q.x = S(q.x, "x"); q.y = S(q.y, "y"); }
+                if (p.kind == 1) {
+                    p.width = S.width(p.width);
+                    p.ext_begin = S(p.ext_begin, "path end"); p.ext_end = S(p.ext_end, "path end");
+                }
+            }
+            auto rep = [&](oasis_codec::Repetition& r) {
+                r.dx = S(r.dx, "step"); r.dy = S(r.dy, "step"); r.rdx = S(r.rdx, "step"); r.rdy = S(r.rdy, "step");
+                for (auto& o : r.offs) { o.x = S(o.x, "step"); o.y = S(o.y, "step"); }
+            };
+            for (auto& e : c.curves) {
+                e.x = S(e.x, "x"); e.y = S(e.y, "y"); rep(e.rep);
+                for (auto& p : e.shape.perimeters) {
+                    p.dx = S(p.dx, "x"); p.dy = S(p.dy, "y"); rep(p.rep);
+                    for (auto& s : p.sections) for (auto& q : s.pts) { q.x = S(q.x, "x"); q.y = S(q.y, "y"); }
+                }
+            }
+            for (auto& i : c.instances) {
+                auto& t = i.tr;
+                t.ox = S(t.ox, "placement x"); t.oy = S(t.oy, "placement y");
+                if (t.cols > 1) { t.dx = S(t.dx, "step"); t.dy = S(t.dy, "step"); }
+                if (t.rows > 1) { t.row_dx = S(t.row_dx, "step"); t.row_dy = S(t.row_dy, "step"); }
+            }
+            for (auto& t : c.texts) {                            // labels: the nearest grid point will do
+                t.x = (int64_t)std::llround((long double)t.x * S.num / S.den); t.y = (int64_t)std::llround((long double)t.y * S.num / S.den);
+            }
+        }
+    } catch (const OffGrid& g) {
+        if (fit) *fit = from * S.num * (g.half ? 2 : 1);         // lcm of the two units
+        fail(g.what + " " + std::to_string(g.v) + " is not on the grid of the run");
+        return 2;
+    }
+    f.dbu_per_micron = (double)to_dbu;
+    f.file_properties.clear(); for (auto& c : f.cells) c.properties.clear();
+    ldb_oasis_write_opts_t o; ldb_oasis_write_opts_default(&o); o.reencode = 1; o.deflate_level = 1;
+    return ldb_write_oasis_opts(h.get(), out_path, &o, errbuf, errbuf_sz);
  LDB_API_CATCH_EB(-1, errbuf, errbuf_sz) }

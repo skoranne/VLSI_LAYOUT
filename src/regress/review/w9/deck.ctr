@@ -1,0 +1,27 @@
+program deck
+var temporary_layers memory
+decl hierdesign d = ${W9_FILE}
+decl memory m = nothing
+exec run m:and = d:L1_D0 * d:L2_D0
+exec run m:or = d:L1_D0 + d:L3_D0
+exec run m:not = d:L1_D0 @ d:L3_D0
+exec run m:xor = d:L1_D0 ^ d:L3_D0
+exec run m:grow = d:L1_D0 GROW nothing 0.1 0.1 0.1 0.1
+exec run m:size = d:L2_D0 SIZE nothing 0.05
+exec run m:inter = d:L1_D0 INTERACT d:L2_D0
+exec run m:wid = d:L1_D0 DIM_WIDTH nothing 0.35
+exec run m:spc = d:L1_D0 DIM_SPACE nothing 0.9
+exec run m:enc = d:L2_D0 DIM_ENCLOSURE d:L1_D0 0.15
+exec run m:area = d:L1_D0 POLY_AREA nothing 0.5 100
+exec area m:and
+exec area m:or
+exec area m:not
+exec area m:xor
+exec area m:grow
+exec area m:size
+exec area m:inter
+exec area m:wid
+exec area m:spc
+exec area m:enc
+exec area m:area
+end

@@ -278,6 +278,17 @@ module layoutdb_f_api
        character(kind=c_char), intent(in) :: path(*)
        real(c_double), intent(out) :: dbu
      end function fdef_layout_dbu
+
+     !> a GDSII/OASIS file as OASIS with to_dbu database units per micron; 2: not exact, fit = a unit that is
+     integer(c_int) function ldb_rescale_to_oasis_c( in_path, out_path, to_dbu, fit, errbuf, errsz ) &
+          bind(C, name='ldb_rescale_to_oasis')
+       use, intrinsic :: iso_c_binding, only: c_int, c_int64_t, c_char, c_size_t
+       character(kind=c_char), intent(in) :: in_path(*), out_path(*)
+       integer(c_int64_t), value :: to_dbu
+       integer(c_int64_t), intent(out) :: fit
+       character(kind=c_char), intent(inout) :: errbuf(*)
+       integer(c_size_t), value :: errsz
+     end function ldb_rescale_to_oasis_c
   end interface
 
 end module layoutdb_f_api

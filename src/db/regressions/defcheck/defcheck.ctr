@@ -4,6 +4,8 @@
 # independent KLayout LEF/DEF reference (defcheck_kl.py).
 program defcheck
 var temp_folder /tmp
+# one unit for all of them: the 1000/um SKY130 layouts are converted, the 4000/um ones are used as they are
+var precision 4000
 # 1. TinySoC (SKY130, LibreLane; OASIS streamed from its DEF by KLayout): exact match
 decl design t1 = tiny_soc.oas
 CONNECT STACK SKY130 t1

@@ -51,12 +51,12 @@ report units_in_oasis_output $? "(rc=$rc, see $WORK/units_out.log)"
 run mixed "$HEAD
 decl design a = u1000.gds
 decl design b = u2000.gds
-end"; [ $? != 0 ] && has mixed 'database units'; report units_mixed_refused $?
+end" && has mixed 'converted from 2000 to 1000'; report units_mixed_converted $?
 run mixed_ok "$HEAD
-var precision 1000
+var precision 2000
 decl design a = u1000.gds
 decl design b = u2000.gds
-end" && has mixed_ok 'WARNING: var precision'; report units_var_precision_overrides $?
+end" && has mixed_ok 'converted from 1000 to 2000'; report units_var_precision_converts $?
 run ubad "$HEAD
 decl design a = ubad.gds
 end"; [ $? != 0 ]; report units_fraction_refused $?

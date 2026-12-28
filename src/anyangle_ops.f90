@@ -23,6 +23,7 @@ module AnyAngleOpsModule
   use omp_lib
   use DesignModule
   use GeometryModule, only: reset_to_infinity
+  use CommonModule, only: GetPrecision
   use hash_mod, only: hash_create, hash_put
   use LayerMeasureModule, only: LayerMeasures
   use WideIntModule
@@ -339,12 +340,12 @@ contains
     write(*, '(A,F0.3,A)') 'INFO: anyangle load done (', omp_get_wtime() - t0, ' s)'
   end subroutine LoadAnyAngleLayers
 
-  !> Database units per micron a DXF drawing is converted to (MAGPARSER_DXF_DBU in um, default 0.001).
+  !> Database units per micron a DXF drawing is converted to: MAGPARSER_DXF_DBU (um), else the unit of the run.
   real(real64) function DxfUnitsPerMicron() result(u)
     character(len=64) :: v
     real(real64) :: dbu
     integer :: ln, ist
-    u = 1000.0_real64
+    u = real( GetPrecision(), real64 )
     call get_environment_variable('MAGPARSER_DXF_DBU', v, ln, ist)
     if (ist /= 0 .or. ln == 0) return
     read(v, *, iostat=ist) dbu

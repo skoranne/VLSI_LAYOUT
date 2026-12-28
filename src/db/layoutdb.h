@@ -121,6 +121,10 @@ int ldb_write_oasis_opts(const ldb_file_t* f, const char* out_path, const ldb_oa
                          char* errbuf, size_t errbuf_sz);
 /* OASIS writer with the default options */
 int ldb_write_oasis(const ldb_file_t* f, const char* out_path, char* errbuf, size_t errbuf_sz);
+/* in_path (GDSII or OASIS) as OASIS with to_dbu database units per micron, the same geometry in microns.
+   Exact, or nothing: 2 = a coordinate is not on the new grid, *fit = a unit that suits all. 0 ok, -1 error */
+int ldb_rescale_to_oasis(const char* in_path, const char* out_path, int64_t to_dbu, int64_t* fit,
+                         char* errbuf, size_t errbuf_sz);
 /* create synthetic GEAR-like curvilinear MULTIGON OASIS for 3DIC test */
 int ldb_write_oasis_gear_multigon(const char* out_path, char* errbuf, size_t errbuf_sz);
 
