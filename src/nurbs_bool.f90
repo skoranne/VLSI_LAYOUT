@@ -1027,12 +1027,15 @@ contains
     end do
     !$omp end target teams distribute parallel do
 
-    ! Pre-touch host pages (120 B/span -> stride 32 ~ 3.8 KB/page) before GB10 D2H
+    ! Pre-touch host pages (120 B/span -> stride 32 ~ 3.8 KB/page) before GB10 D2H; with one memory for
+    ! host and device (APU) the page already holds the result
+#if !defined(MAGPARSER_APU)
     !$omp parallel do
     do i = 1, nc, 32
        gcol(i)%degree = 0
     end do
     !$omp end parallel do
+#endif
     !$omp target update from(gcol)
     !$omp target exit data map(delete: gcol, coff, spA(1:nA))
     deallocate(coff)
@@ -1601,11 +1604,13 @@ contains
     if (crc /= 0_c_int32_t) then
        rc = 11; goto 900
     end if
+#if !defined(MAGPARSER_APU)
     !$omp parallel do if (2_int64 * nfrags > 4096)
     do i = 1, 2_int64 * nfrags, 512
        ys(i) = 0.0_real64
     end do
     !$omp end parallel do
+#endif
     !$omp target update from(ys)
     !$omp target exit data map(delete: ys)
 
@@ -1802,16 +1807,19 @@ contains
 
     ! Pre-touch host pages of gtraps(1:gpu_nt) (264 B each -> stride 16 ~ 4 KB/page) before D2H
     if (gpu_nt > 0_int64) then
+#if !defined(MAGPARSER_APU)
        !$omp parallel do if (gpu_nt > 512)
        do i = 1, gpu_nt, 16
           gtraps(i)%y1 = 0.0_real64
        end do
        !$omp end parallel do
+#endif
        !$omp target update from(gtraps(1:gpu_nt))
     end if
 
     n_extra = 0_int64; cap_extra = 0_int64
     if (novf > 0_int64) then
+#if !defined(MAGPARSER_APU)
        !$omp parallel do if (nslabs > 2048)
        do k = 1, nslabs, 1024
           ovf(k) = 0_int32
@@ -1822,6 +1830,7 @@ contains
           frags(i)%degree = 0
        end do
        !$omp end parallel do
+#endif
        !$omp target update from(ovf, frags, fwA, fwB, fy1, fy2, soff, sfids)
        block
          type :: HostSlabOut

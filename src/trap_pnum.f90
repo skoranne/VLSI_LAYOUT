@@ -1106,7 +1106,9 @@ contains
        lpid(i) = int(i, int32)
     end do
     !$omp end target teams distribute parallel do
-    ! Pre-touch output host pages (1 write / 4 KB page) so GB10 D2H avoids Linux lazy page-fault stall
+    ! Pre-touch output host pages (1 write / 4 KB page) so GB10 D2H avoids Linux lazy page-fault stall.
+    ! Not with one memory for host and device: there the page already holds the result.
+#if !defined(MAGPARSER_APU)
     !$omp parallel do
     do i = 1, n, 512
        glab(i) = 0_int64
@@ -1117,6 +1119,7 @@ contains
        roots(j) = 0_int64
     end do
     !$omp end parallel do
+#endif
     !$omp target update from(glab, roots)
     !$omp target exit data map(delete: par, ord_of_root, ridx, glab, roots)
     deallocate(par, ord_of_root, ridx)
@@ -1230,14 +1233,17 @@ contains
     end do
     !$omp end target teams distribute parallel do
 
+#if !defined(MAGPARSER_APU)
     !$omp parallel do
     do c = 1, np, 512
        px1(c) = 0_int64; py1(c) = 0_int64; px2(c) = 0_int64; py2(c) = 0_int64
        pnp(c) = 0_int64; pa2(c) = 0_int64; ovf(c) = 0_int32
     end do
     !$omp end parallel do
+#endif
     !$omp target update from(px1, py1, px2, py2, pnp, pa2, ovf)
     if (novf > 0_int64) then
+#if !defined(MAGPARSER_APU)
        !$omp parallel do
        do i = 1, n, 1024
           lpid(i) = 0_int32
@@ -1248,6 +1254,7 @@ contains
           pstart(c) = 0_int64
        end do
        !$omp end parallel do
+#endif
        !$omp target update from(lpid, pstart)
     end if
     !$omp target exit data map(delete: px1, py1, px2, py2, pnp, pa2, ovf, lpid, pstart, t(1:n))
