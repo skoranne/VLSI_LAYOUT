@@ -47,7 +47,7 @@ Wired transparently into [flat_kernel.cpp](../../src/db/flat_kernel.cpp), [box_s
 
 ### Build
 - **NVIDIA GPU host (`Makefile.nvf`)**: `GPU_FLAT=1` is auto-detected by [src/db/cuda_geom.mk](../../src/db/cuda_geom.mk) whenever `nvcc`, `cuda_runtime.h`, and `cub/cub.cuh` exist (`GPU=0` or `GPU_FLAT=0` builds the CPU stub `gpu_flat_kernel_stub.o`).
-- **CPU-only hosts (`Makefile.ifx`, `Makefile.gfortran`, `Makefile.mac`)**: Pass `GPU_FLAT=0` to `make -C db` so `liblayoutdb.a` compiles `gpu_flat_kernel_stub.o` with zero CUDA dependencies. Distinct object names (`gpu_flat_kernel_cu.o` vs `gpu_flat_kernel_stub.o`) and `rm -f liblayoutdb.a` prevent stale archive members when switching modes.
+- **CPU-only hosts (`Makefile.ifx`, `Makefile.gfortran`, `Makefile.mac`)**: Pass `GPU_FLAT=0` to `make -C db` so `liblayoutdb.a` compiles `gpu_flat_kernel_stub.o` with zero CUDA dependencies. `db/.build_config` records the compilers and flags of the objects: a build with others (GPU on or off, nvCOMP, `CXXFLAGS`) compiles them again, so `liblayoutdb.a` never keeps the engine of an earlier build.
 
 ### Runtime Controls
 | Variable | Default | Purpose |

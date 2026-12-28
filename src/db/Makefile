@@ -30,6 +30,13 @@ TESTS = MPW_MERGE db_extent db_extent_by_cell_layer db_hierarchy db_propnames db
 
 all: $(TESTS) liblayoutdb.a liblayoutdb.so
 
+# What the objects were compiled with.  Changing it (GPU_FLAT, GPU, NVCOMP, CXX, flags) compiles them
+# again, so the library never keeps the engine of an earlier configuration.
+BUILD_CONFIG := $(CXX) $(CXXFLAGS) | $(if $(filter 1,$(CUDA_GEOM_ENABLED)),$(CUDA_GEOM_NVCC) $(CUDA_GEOM_NVCCFLAGS),no GPU kernel)
+$(shell echo '$(BUILD_CONFIG)' | cmp -s - .build_config || echo '$(BUILD_CONFIG)' > .build_config)
+.build_config: ;
+$(CORE_OBJS) oasis_rec.o lefdef_model.o: .build_config
+
 # Header dependencies: generated per object by the compiler (-MMD -MP -> *.d, included below);
 # the explicit list stays as a fallback for the first build.
 DEPFLAGS = -MMD -MP
@@ -214,7 +221,7 @@ print-ldflags:
 	@echo $(LDFLAGS)
 
 clean:
-	rm -f $(CORE_OBJS) oasis_rec.o lefdef_model.o $(TESTS) liblayoutdb.a liblayoutdb.so *.rt *.oas.out *.d
+	rm -f $(CORE_OBJS) oasis_rec.o lefdef_model.o $(TESTS) liblayoutdb.a liblayoutdb.so .build_config *.rt *.oas.out *.d
 
 .PHONY: all clean print-core-srcs print-ldflags
 net_xcheck.o: net_xcheck.hpp def_oasis_schema.hpp lefdef_model.hpp

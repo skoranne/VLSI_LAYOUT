@@ -10,6 +10,14 @@
 bash src/db/regressions/xor_regression.sh --quick
 ```
 
+## Building with and without the GPU engine
+- `build_switch/run_build_switch.sh`: `make -C db` after a build with another configuration (`GPU_FLAT`, flags)
+  compiles again, and the library holds the right engine. Stand-in compilers, takes a second.
+
+## The multibeam writer (`multibeam/`)
+- `run_multibeam_regression.sh [workdir]`: needs KLayout, numpy and scipy. `tiled_check.py WRITER WORKDIR` alone
+  checks `tiled=1` without KLayout.
+
 ## MAGPARSER CTR regressions (OASIS/GDSII direct frontend)
 Run with a fully built MAGPARSER (e.g. `make -C src -f Makefile.ifx` or `Makefile.nvf` on target host):
 - `SDT_oasis.ctr`: equivalent flow to `src/SDT.ctr` but loads `/scratch1/.../SMALL_SDT/SDT_16.oas` via OASIS frontend (layers `65:20 diff, 66:20 poly, 67:20 li1, 68:20 met1`) and runs the same boolean/size/XOR/ASSERT_ZERO checks.
