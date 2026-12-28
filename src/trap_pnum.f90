@@ -23,13 +23,17 @@
 module TrapPNumModule
   use, intrinsic :: iso_fortran_env, only: int32, int64, real64
   use omp_lib
-  use, intrinsic :: iso_c_binding, only: c_int, c_int32_t, c_int64_t, c_double
+  use, intrinsic :: iso_c_binding, only: c_int, c_int32_t, c_int64_t, c_size_t, c_ptr, c_loc
   use WideIntModule
   use TrapezoidModule
   use TrapOutCapiModule
   use CompactLayerModule, only: CompactSortPairs
   use SlabPairsModule, only: sort_by_key
+#if defined(MAGPARSER_OFFLOAD)
+  use DeviceRegistryModule, only: DevicePrepare
+#endif
   implicit none
+#include "omp_requires.inc"
   private
 
   integer(int64), parameter :: KB = 1073741824_int64        ! 2**30
@@ -59,10 +63,43 @@ module TrapPNumModule
 
   public :: TrapPNum, traps_touch, TrapPolyOutline, TrapRecords
 
+#if defined(MAGPARSER_OFFLOAD)
+  !> Existing CUB device-wide sort/scan/runs primitives (gpu_morton.cu), invoked on
+  !> OpenMP-mapped Fortran arrays via use_device_addr (same architecture as trap_merge.f90).
+  interface
+     integer(c_int32_t) function trap_gpu_sort_u64_i32(k, v, n, endbit) bind(c, name='trap_gpu_sort_u64_i32')
+       import :: c_ptr, c_int64_t, c_int32_t
+       type(c_ptr), value :: k, v
+       integer(c_int64_t), value :: n
+       integer(c_int32_t), value :: endbit
+     end function trap_gpu_sort_u64_i32
+
+     integer(c_int32_t) function trap_gpu_scan_i64(din, dout, n, total) bind(c, name='trap_gpu_scan_i64')
+       import :: c_ptr, c_int64_t, c_int32_t
+       type(c_ptr), value :: din, dout
+       integer(c_int64_t), value :: n
+       integer(c_int64_t), intent(out) :: total
+     end function trap_gpu_scan_i64
+
+     integer(c_int32_t) function trap_gpu_runs(k, n, ukey, ustart, nu, maxrun) bind(c, name='trap_gpu_runs')
+       import :: c_ptr, c_int64_t, c_int32_t
+       type(c_ptr), value :: k, ukey, ustart
+       integer(c_int64_t), value :: n
+       integer(c_int64_t), intent(out) :: nu, maxrun
+     end function trap_gpu_runs
+
+     integer(c_int) function trap_pnum_gpu_mem_info(free_b, total_b) bind(c, name='magparser_gpu_mem_info')
+       import :: c_int, c_size_t
+       integer(c_size_t), intent(out) :: free_b, total_b
+     end function trap_pnum_gpu_mem_info
+  end interface
+#endif
+
 
 contains
 
   pure logical function traps_touch(a, b, y) result(touch)
+    !$omp declare target
     ! closed x-extents of a and b at row y intersect: la <= rb and lb <= ra
     type(Trapezoid), intent(in) :: a, b
     integer(int64), intent(in) :: y
@@ -90,6 +127,39 @@ contains
     if (n == 0) then
        call alloc_props(P, 0_int64); return
     end if
+
+#if defined(MAGPARSER_OFFLOAD)
+    ! Pure-Fortran OpenMP GPU offload path (reuses WideIntModule + TrapezoidModule + CUB scan/sort/runs)
+    block
+      logical :: use_gpu
+      integer(int64) :: min_n
+      integer :: rc_g, estat, ios
+      character(len=32) :: ev
+      use_gpu = (omp_get_num_devices() > 0)
+      if (use_gpu) then
+         call get_environment_variable('MAGPARSER_TRAP_GPU', ev, status=estat)
+         if (estat == 0) then
+            if (trim(ev) == '0' .or. trim(ev) == 'false' .or. trim(ev) == 'no') use_gpu = .false.
+         end if
+         call get_environment_variable('OMP_TARGET_OFFLOAD', ev, status=estat)
+         if (estat == 0) then
+            if (trim(ev) == 'DISABLED' .or. trim(ev) == 'disabled') use_gpu = .false.
+         end if
+      end if
+      min_n = 2048_int64
+      if (use_gpu) then
+         call get_environment_variable('MAGPARSER_TRAP_GPU_MIN', ev, status=estat)
+         if (estat == 0 .and. len_trim(ev) > 0) then
+            read(ev, *, iostat=ios) min_n
+            if (ios /= 0) min_n = 2048_int64
+         end if
+      end if
+      if (use_gpu .and. n >= min_n .and. n < int(huge(1_int32), int64)) then
+         call trap_pnum_gpu(t(1:n), n, P, rc_g)
+         if (rc_g == 0) return
+      end if
+    end block
+#endif
     ! ---- piece bounding boxes (exact integers: floor / ceil of the four corners)
     allocate(bx1(n), bx2(n))
     xmin = huge(xmin); xmax = -huge(xmax); ymin = huge(ymin); ymax = -huge(ymax); sumarea = 0
@@ -643,6 +713,7 @@ contains
 
   !> Index of key k in the sorted unique keys (0 if absent).
   pure integer(int64) function find_cell(ukey, nu, k) result(p)
+    !$omp declare target
     integer(int64), intent(in) :: ukey(:), nu, k
     integer(int64) :: lo, hi, mid
     p = 0; lo = 1; hi = nu
@@ -657,5 +728,720 @@ contains
        end if
     end do
   end function find_cell
+
+#if defined(MAGPARSER_OFFLOAD)
+  pure integer(c_int32_t) function pnum_key_bits(vmax) result(b)
+    integer(int64), intent(in) :: vmax
+    integer(int64) :: v
+    b = 1_c_int32_t
+    v = max(vmax, 1_int64)
+    do while (v > 1_int64 .and. b < 64_c_int32_t)
+       v = v / 2_int64
+       b = b + 1_c_int32_t
+    end do
+  end function pnum_key_bits
+
+  logical function pnum_gpu_fits(need) result(ok)
+    integer(int64), intent(in) :: need
+    integer(c_size_t) :: fb, tb
+    integer(c_int) :: irc
+    irc = trap_pnum_gpu_mem_info(fb, tb)
+    if (irc /= 0_c_int) then
+       ok = .false.; return
+    end if
+    ok = (int(fb, int64) > 268435456_int64) .and. (need < int(fb, int64) / 2_int64)
+  end function pnum_gpu_fits
+
+  subroutine pnum_prep_i64(a, n)
+    integer(int64), intent(in) :: n
+    integer(int64), intent(in), target :: a(*)
+    if (n > 0_int64) call DevicePrepare(c_loc(a(1)), int(n, c_size_t) * 8_c_size_t)
+  end subroutine pnum_prep_i64
+
+  subroutine pnum_prep_i32(a, n)
+    integer(int64), intent(in) :: n
+    integer(int32), intent(in), target :: a(*)
+    if (n > 0_int64) call DevicePrepare(c_loc(a(1)), int(n, c_size_t) * 4_c_size_t)
+  end subroutine pnum_prep_i32
+
+  !> Pure-Fortran OpenMP GPU implementation of exact 128-bit TrapPNum.
+  !> Calls only the existing CUB scan/sort/runs helpers in gpu_morton.cu via use_device_addr.
+  !> Returns rc = 0 on success (P fully populated, bit-identical to CPU); rc /= 0 falls back to CPU.
+  subroutine trap_pnum_gpu(t, n, P, rc)
+    integer(int64), intent(in) :: n
+    type(Trapezoid), intent(in), target :: t(n)
+    type(TrapPolys), intent(inout) :: P
+    integer, intent(out) :: rc
+
+    integer(int64), allocatable, target :: bx1(:), bx2(:), nreg(:), roff(:), rkey(:), ukey(:), cstart(:)
+    integer(int64), allocatable, target :: cnt(:), coff(:), par(:), ckey(:), is_root(:), rpos(:)
+    integer(int64), allocatable, target :: roots(:), ord_of_root(:), glab(:), lkey(:), lukey(:), pstart(:)
+    integer(int64), allocatable, target :: px1(:), py1(:), px2(:), py2(:), pnp(:), pa2(:)
+    integer(int32), allocatable, target :: rval(:), ea(:), eb(:), ridx(:), lpid(:), ovf(:)
+    integer(int64) :: i, j, k, c, m, r, e, ru, rv, hi, lo, pv, gp, nchg, base, pos
+    integer(int64) :: xmin, xmax, ymin, ymax, s, gx0, gy0, ncx, ncy, cx1, cx2, cy1, cy2, cx, cy, a, b
+    integer(int64) :: tot, nu, maxc, npairs, np, lnu, lmax, kv, anom, novf
+    integer(int64) :: ya, h, q, rr, fi, fn, fd, sk, sd, ns, idx_s
+    integer(int64) :: skey(64), sdy(64)
+    type(i128) :: sacc(64), ip128, v128, q128
+    real(real64) :: sumarea, frac, t0
+    logical :: fex, is_int, found, ov_this
+    integer(c_int32_t) :: crc
+    logical :: t_mapped
+
+    rc = 0; t_mapped = .false.
+    t0 = omp_get_wtime()
+    if (.not. pnum_gpu_fits(n * 192_int64)) then
+       rc = 99; return
+    end if
+
+    ! ---- 1. Exact integer bounding boxes & hull reduction on GPU
+    allocate(bx1(n), bx2(n))
+    call DevicePrepare(c_loc(t(1)), int(n, c_size_t) * 40_c_size_t)
+    call pnum_prep_i64(bx1, n); call pnum_prep_i64(bx2, n)
+    !$omp target enter data map(to: t(1:n)) map(alloc: bx1, bx2)
+    t_mapped = .true.
+
+    xmin = huge(xmin); xmax = -huge(xmax); ymin = huge(ymin); ymax = -huge(ymax); sumarea = 0.0_real64
+    !$omp target teams distribute parallel do private(ya) &
+    !$omp& reduction(min:xmin,ymin) reduction(max:xmax,ymax) reduction(+:sumarea) &
+    !$omp& map(tofrom: xmin, xmax, ymin, ymax, sumarea)
+    do i = 1, n
+       ya = int(t(i)%y1, int64)
+       bx1(i) = min(side_x_floor(t(i)%l, ya, ya), side_x_floor(t(i)%l, ya, int(t(i)%y2, int64)))
+       bx2(i) = max(side_x_ceil(t(i)%r, ya, ya), side_x_ceil(t(i)%r, ya, int(t(i)%y2, int64)))
+       xmin = min(xmin, bx1(i)); xmax = max(xmax, bx2(i))
+       ymin = min(ymin, ya); ymax = max(ymax, int(t(i)%y2, int64))
+       sumarea = sumarea + real(bx2(i) - bx1(i) + 1_int64, real64) * &
+                           real(int(t(i)%y2, int64) - ya + 1_int64, real64)
+    end do
+    !$omp end target teams distribute parallel do
+
+    s = max(1_int64, int(sqrt(sumarea / real(n, real64)), int64))
+    gx0 = xmin; gy0 = ymin
+    ncx = (xmax - xmin) / s + 1_int64; ncy = (ymax - ymin) / s + 1_int64
+    do while (ncx > 0_int64 .and. ncy > huge(1_int64) / max(ncx, 1_int64) / 4_int64)
+       s = 2_int64 * s; ncx = (xmax - xmin) / s + 1_int64; ncy = (ymax - ymin) / s + 1_int64
+    end do
+
+    ! ---- 2. Uniform cell grid registration + CUB sort + CUB runs
+    allocate(nreg(n), roff(n))
+    call pnum_prep_i64(nreg, n); call pnum_prep_i64(roff, n)
+    !$omp target enter data map(alloc: nreg, roff)
+    !$omp target teams distribute parallel do
+    do i = 1, n
+       nreg(i) = ((bx2(i) - gx0) / s - (bx1(i) - gx0) / s + 1_int64) * &
+                 ((int(t(i)%y2, int64) - gy0) / s - (int(t(i)%y1, int64) - gy0) / s + 1_int64)
+    end do
+    !$omp end target teams distribute parallel do
+    !$omp target data use_device_addr(nreg, roff)
+    crc = trap_gpu_scan_i64(c_loc(nreg(1)), c_loc(roff(1)), n, tot)
+    !$omp end target data
+    !$omp target exit data map(delete: nreg)
+    deallocate(nreg)
+    if (crc /= 0_c_int32_t .or. tot <= 0_int64 .or. .not. pnum_gpu_fits(tot * 32_int64)) then
+       rc = 1; goto 900
+    end if
+
+    allocate(rkey(tot), rval(tot))
+    call pnum_prep_i64(rkey, tot); call pnum_prep_i32(rval, tot)
+    !$omp target enter data map(alloc: rkey, rval)
+    !$omp target teams distribute parallel do private(cx1, cx2, cy1, cy2, cx, cy, m)
+    do i = 1, n
+       cx1 = (bx1(i) - gx0) / s; cx2 = (bx2(i) - gx0) / s
+       cy1 = (int(t(i)%y1, int64) - gy0) / s; cy2 = (int(t(i)%y2, int64) - gy0) / s
+       m = roff(i)
+       do cy = cy1, cy2
+          do cx = cx1, cx2
+             m = m + 1_int64
+             rkey(m) = cy * ncx + cx
+             rval(m) = int(i, int32)
+          end do
+       end do
+    end do
+    !$omp end target teams distribute parallel do
+    !$omp target exit data map(delete: roff, bx2)
+    deallocate(roff, bx2)
+
+    !$omp target data use_device_addr(rkey, rval)
+    crc = trap_gpu_sort_u64_i32(c_loc(rkey(1)), c_loc(rval(1)), tot, pnum_key_bits(ncx * ncy))
+    !$omp end target data
+    if (crc /= 0_c_int32_t) then
+       rc = 2; goto 900
+    end if
+
+    allocate(ukey(tot), cstart(tot + 1))
+    call pnum_prep_i64(ukey, tot); call pnum_prep_i64(cstart, tot + 1)
+    !$omp target enter data map(alloc: ukey, cstart)
+    !$omp target data use_device_addr(rkey, ukey, cstart)
+    crc = trap_gpu_runs(c_loc(rkey(1)), tot, c_loc(ukey(1)), c_loc(cstart(1)), nu, maxc)
+    !$omp end target data
+    !$omp target exit data map(delete: rkey)
+    deallocate(rkey)
+    if (crc /= 0_c_int32_t) then
+       rc = 3; goto 900
+    end if
+    if (maxc > K_CROWDED) then
+       rc = 98; goto 900
+    end if
+    P%t_grid = omp_get_wtime() - t0; t0 = omp_get_wtime()
+
+    ! ---- 3. Exact 128-bit contact search on GPU (2-pass count -> CUB scan -> emit)
+    allocate(cnt(n), coff(n))
+    call pnum_prep_i64(cnt, n); call pnum_prep_i64(coff, n)
+    !$omp target enter data map(alloc: cnt, coff)
+    !$omp target teams distribute parallel do private(k, r, cy, cx1, cx2, cx, a, b, j, m)
+    do i = 1, n
+       m = 0_int64
+       do k = 1, 2
+          if (k == 1) then
+             r = int(t(i)%y1, int64)
+          else
+             r = int(t(i)%y2, int64)
+          end if
+          cy = (r - gy0) / s
+          cx1 = (side_x_floor(t(i)%l, int(t(i)%y1, int64), r) - gx0) / s
+          cx2 = (side_x_ceil(t(i)%r, int(t(i)%y1, int64), r) - gx0) / s
+          do cx = cx1, cx2
+             a = find_cell(ukey, nu, cy * ncx + cx)
+             if (a == 0_int64) cycle
+             do b = cstart(a), cstart(a + 1) - 1_int64
+                j = int(rval(b), int64)
+                if (j == i) cycle
+                if (r < int(t(j)%y1, int64) .or. r > int(t(j)%y2, int64)) cycle
+                if (max(cx1, (bx1(j) - gx0) / s) /= cx) cycle
+                if ((r == int(t(j)%y1, int64) .or. r == int(t(j)%y2, int64)) .and. j < i) cycle
+                if (.not. traps_touch(t(i), t(j), r)) cycle
+                m = m + 1_int64
+             end do
+          end do
+       end do
+       cnt(i) = m
+    end do
+    !$omp end target teams distribute parallel do
+
+    !$omp target data use_device_addr(cnt, coff)
+    crc = trap_gpu_scan_i64(c_loc(cnt(1)), c_loc(coff(1)), n, npairs)
+    !$omp end target data
+    !$omp target exit data map(delete: cnt)
+    deallocate(cnt)
+    if (crc /= 0_c_int32_t .or. .not. pnum_gpu_fits(max(npairs, 1_int64) * 16_int64)) then
+       rc = 4; goto 900
+    end if
+
+    if (npairs > 0_int64) then
+       allocate(ea(npairs), eb(npairs))
+       call pnum_prep_i32(ea, npairs); call pnum_prep_i32(eb, npairs)
+       !$omp target enter data map(alloc: ea, eb)
+       !$omp target teams distribute parallel do private(k, r, cy, cx1, cx2, cx, a, b, j, base, m)
+       do i = 1, n
+          base = coff(i)
+          m = 0_int64
+          do k = 1, 2
+             if (k == 1) then
+                r = int(t(i)%y1, int64)
+             else
+                r = int(t(i)%y2, int64)
+             end if
+             cy = (r - gy0) / s
+             cx1 = (side_x_floor(t(i)%l, int(t(i)%y1, int64), r) - gx0) / s
+             cx2 = (side_x_ceil(t(i)%r, int(t(i)%y1, int64), r) - gx0) / s
+             do cx = cx1, cx2
+                a = find_cell(ukey, nu, cy * ncx + cx)
+                if (a == 0_int64) cycle
+                do b = cstart(a), cstart(a + 1) - 1_int64
+                   j = int(rval(b), int64)
+                   if (j == i) cycle
+                   if (r < int(t(j)%y1, int64) .or. r > int(t(j)%y2, int64)) cycle
+                   if (max(cx1, (bx1(j) - gx0) / s) /= cx) cycle
+                   if ((r == int(t(j)%y1, int64) .or. r == int(t(j)%y2, int64)) .and. j < i) cycle
+                   if (.not. traps_touch(t(i), t(j), r)) cycle
+                   m = m + 1_int64
+                   ea(base + m) = int(i, int32)
+                   eb(base + m) = int(j, int32)
+                end do
+             end do
+          end do
+       end do
+       !$omp end target teams distribute parallel do
+    end if
+    !$omp target exit data map(delete: coff, bx1, ukey, cstart, rval)
+    deallocate(coff, bx1, ukey, cstart, rval)
+    P%contacts = npairs
+    P%t_contacts = omp_get_wtime() - t0; t0 = omp_get_wtime()
+
+    ! ---- 4. Shiloach-Vishkin lock-free GPU Union-Find (identical to pnum_cc.f90)
+    allocate(par(n))
+    call pnum_prep_i64(par, n)
+    !$omp target enter data map(alloc: par)
+    !$omp target teams distribute parallel do
+    do i = 1, n
+       par(i) = i
+    end do
+    !$omp end target teams distribute parallel do
+
+    nchg = 1_int64
+    do while (nchg > 0_int64 .and. npairs > 0_int64)
+       nchg = 0_int64
+       !$omp target teams distribute parallel do private(ru, rv, hi, lo, pv, gp) reduction(+:nchg) map(tofrom: nchg)
+       do e = 1, npairs
+          ru = int(ea(e), int64)
+          !$omp atomic read
+          pv = par(ru)
+          do while (pv /= ru)
+             !$omp atomic read
+             gp = par(pv)
+             if (gp /= pv) then
+                !$omp atomic update
+                par(ru) = min(par(ru), gp)
+             end if
+             ru = gp
+             !$omp atomic read
+             pv = par(ru)
+          end do
+          rv = int(eb(e), int64)
+          !$omp atomic read
+          pv = par(rv)
+          do while (pv /= rv)
+             !$omp atomic read
+             gp = par(pv)
+             if (gp /= pv) then
+                !$omp atomic update
+                par(rv) = min(par(rv), gp)
+             end if
+             rv = gp
+             !$omp atomic read
+             pv = par(rv)
+          end do
+          if (ru /= rv) then
+             hi = max(ru, rv); lo = min(ru, rv)
+             !$omp atomic update
+             par(hi) = min(par(hi), lo)
+             nchg = nchg + 1_int64
+          end if
+       end do
+       !$omp end target teams distribute parallel do
+       !$omp target teams distribute parallel do private(ru, pv)
+       do i = 1, n
+          ru = i
+          !$omp atomic read
+          pv = par(ru)
+          do while (pv /= ru)
+             ru = pv
+             !$omp atomic read
+             pv = par(ru)
+          end do
+          !$omp atomic write
+          par(i) = ru
+       end do
+       !$omp end target teams distribute parallel do
+    end do
+    if (allocated(ea)) then
+       !$omp target exit data map(delete: ea, eb)
+       deallocate(ea, eb)
+    end if
+
+    ! ---- 5. Canonical lowest-leftmost vertex keys + CUB root sort + P%lab
+    allocate(ckey(n), is_root(n), rpos(n))
+    call pnum_prep_i64(ckey, n); call pnum_prep_i64(is_root, n); call pnum_prep_i64(rpos, n)
+    !$omp target enter data map(alloc: ckey, is_root, rpos)
+    !$omp target teams distribute parallel do
+    do i = 1, n
+       ckey(i) = huge(1_int64)
+       is_root(i) = merge(1_int64, 0_int64, par(i) == i)
+    end do
+    !$omp end target teams distribute parallel do
+    !$omp target teams distribute parallel do private(r, kv)
+    do i = 1, n
+       r = par(i)
+       kv = (int(t(i)%y1, int64) + KB) * K31 + &
+            (side_x_floor(t(i)%l, int(t(i)%y1, int64), int(t(i)%y1, int64)) + KB)
+       !$omp atomic update
+       ckey(r) = min(ckey(r), kv)
+    end do
+    !$omp end target teams distribute parallel do
+    !$omp target data use_device_addr(is_root, rpos)
+    crc = trap_gpu_scan_i64(c_loc(is_root(1)), c_loc(rpos(1)), n, np)
+    !$omp end target data
+    if (crc /= 0_c_int32_t .or. np <= 0_int64) then
+       rc = 5; goto 900
+    end if
+
+    allocate(roots(np), ridx(np), ord_of_root(n))
+    call pnum_prep_i64(roots, np); call pnum_prep_i32(ridx, np); call pnum_prep_i64(ord_of_root, n)
+    !$omp target enter data map(alloc: roots, ridx, ord_of_root)
+    !$omp target teams distribute parallel do private(pos)
+    do i = 1, n
+       if (is_root(i) == 0_int64) cycle
+       pos = rpos(i) + 1_int64
+       roots(pos) = ckey(i)
+       ridx(pos) = int(i, int32)
+    end do
+    !$omp end target teams distribute parallel do
+    !$omp target exit data map(delete: ckey, is_root, rpos)
+    deallocate(ckey, is_root, rpos)
+
+    if (np > 1_int64) then
+       !$omp target data use_device_addr(roots, ridx)
+       crc = trap_gpu_sort_u64_i32(c_loc(roots(1)), c_loc(ridx(1)), np, 62_c_int32_t)
+       !$omp end target data
+       if (crc /= 0_c_int32_t) then
+          rc = 6; goto 900
+       end if
+    end if
+
+    allocate(glab(n), lkey(n), lpid(n))
+    call pnum_prep_i64(glab, n); call pnum_prep_i64(lkey, n); call pnum_prep_i32(lpid, n)
+    !$omp target enter data map(alloc: glab, lkey, lpid)
+    !$omp target teams distribute parallel do
+    do j = 1, np
+       ord_of_root(int(ridx(j), int64)) = j
+    end do
+    !$omp end target teams distribute parallel do
+    !$omp target teams distribute parallel do private(pos)
+    do i = 1, n
+       pos = ord_of_root(par(i))
+       glab(i) = pos
+       lkey(i) = pos
+       lpid(i) = int(i, int32)
+    end do
+    !$omp end target teams distribute parallel do
+    ! Pre-touch output host pages (1 write / 4 KB page) so GB10 D2H avoids Linux lazy page-fault stall
+    !$omp parallel do
+    do i = 1, n, 512
+       glab(i) = 0_int64
+    end do
+    !$omp end parallel do
+    !$omp parallel do
+    do j = 1, np, 512
+       roots(j) = 0_int64
+    end do
+    !$omp end parallel do
+    !$omp target update from(glab, roots)
+    !$omp target exit data map(delete: par, ord_of_root, ridx, glab, roots)
+    deallocate(par, ord_of_root, ridx)
+    P%t_union = omp_get_wtime() - t0; t0 = omp_get_wtime()
+
+    ! ---- 6. Per-polygon exact 128-bit properties (area2, bbox, npieces) on GPU
+    !$omp target data use_device_addr(lkey, lpid)
+    crc = trap_gpu_sort_u64_i32(c_loc(lkey(1)), c_loc(lpid(1)), n, pnum_key_bits(np + 1_int64))
+    !$omp end target data
+    if (crc /= 0_c_int32_t) then
+       rc = 7; goto 900
+    end if
+    allocate(lukey(np), pstart(np + 1))
+    call pnum_prep_i64(lukey, np); call pnum_prep_i64(pstart, np + 1)
+    !$omp target enter data map(alloc: lukey, pstart)
+    !$omp target data use_device_addr(lkey, lukey, pstart)
+    crc = trap_gpu_runs(c_loc(lkey(1)), n, c_loc(lukey(1)), c_loc(pstart(1)), lnu, lmax)
+    !$omp end target data
+    !$omp target exit data map(delete: lkey, lukey)
+    deallocate(lkey, lukey)
+    if (crc /= 0_c_int32_t .or. lnu /= np) then
+       rc = 8; goto 900
+    end if
+
+    allocate(px1(np), py1(np), px2(np), py2(np), pnp(np), pa2(np), ovf(np))
+    call pnum_prep_i64(px1, np); call pnum_prep_i64(py1, np)
+    call pnum_prep_i64(px2, np); call pnum_prep_i64(py2, np)
+    call pnum_prep_i64(pnp, np); call pnum_prep_i64(pa2, np); call pnum_prep_i32(ovf, np)
+    !$omp target enter data map(alloc: px1, py1, px2, py2, pnp, pa2, ovf)
+
+    anom = 0_int64; novf = 0_int64
+    !$omp target teams distribute parallel do &
+    !$omp& private(j, i, ya, h, q, rr, fi, fn, fd, frac, fex, is_int, sk, sd, ns, idx_s, &
+    !$omp&         found, ov_this, skey, sdy, sacc, ip128, v128, q128, cx1, cy1, cx2, cy2) &
+    !$omp& reduction(+:anom, novf) map(tofrom: anom, novf)
+    do c = 1, np
+       ns = 0_int64
+       ov_this = .false.
+       ovf(c) = 0_int32
+       ip128 = i128_from_int64(0_int64)
+       cx1 = huge(1_int64); cy1 = huge(1_int64); cx2 = -huge(1_int64); cy2 = -huge(1_int64)
+       pnp(c) = pstart(c + 1) - pstart(c)
+       do j = pstart(c), pstart(c + 1) - 1_int64
+          i = int(lpid(j), int64)
+          ya = int(t(i)%y1, int64)
+          h = int(t(i)%y2, int64) - ya
+          ip128 = i128_add(ip128, i128_mul64(2_int64 * h, int(t(i)%r%ax, int64) - int(t(i)%l%ax, int64)))
+          cy1 = min(cy1, ya); cy2 = max(cy2, int(t(i)%y2, int64))
+          cx1 = min(cx1, side_x_floor(t(i)%l, ya, ya), side_x_floor(t(i)%l, ya, int(t(i)%y2, int64)))
+          cx2 = max(cx2, side_x_ceil(t(i)%r, ya, ya), side_x_ceil(t(i)%r, ya, int(t(i)%y2, int64)))
+          if (t(i)%r%dx /= 0_int32 .and. .not. ov_this) then
+             sk = slope_key(t(i)%r); sd = int(t(i)%r%dy, int64)
+             v128 = i128_mul_i64(i128_mul64(h, 2_int64 * int(t(i)%r%k, int64) + h), int(t(i)%r%dx, int64))
+             found = .false.
+             do idx_s = 1, ns
+                if (skey(idx_s) == sk) then
+                   sacc(idx_s) = i128_add(sacc(idx_s), v128)
+                   found = .true.; exit
+                end if
+             end do
+             if (.not. found) then
+                if (ns < 64_int64) then
+                   ns = ns + 1_int64
+                   skey(ns) = sk; sdy(ns) = sd; sacc(ns) = v128
+                else
+                   ov_this = .true.
+                end if
+             end if
+          end if
+          if (t(i)%l%dx /= 0_int32 .and. .not. ov_this) then
+             sk = slope_key(t(i)%l); sd = int(t(i)%l%dy, int64)
+             v128 = i128_neg(i128_mul_i64(i128_mul64(h, 2_int64 * int(t(i)%l%k, int64) + h), int(t(i)%l%dx, int64)))
+             found = .false.
+             do idx_s = 1, ns
+                if (skey(idx_s) == sk) then
+                   sacc(idx_s) = i128_add(sacc(idx_s), v128)
+                   found = .true.; exit
+                end if
+             end do
+             if (.not. found) then
+                if (ns < 64_int64) then
+                   ns = ns + 1_int64
+                   skey(ns) = sk; sdy(ns) = sd; sacc(ns) = v128
+                else
+                   ov_this = .true.
+                end if
+             end if
+          end if
+       end do
+       px1(c) = cx1; py1(c) = cy1; px2(c) = cx2; py2(c) = cy2
+       if (ov_this) then
+          ovf(c) = 1_int32
+          novf = novf + 1_int64
+          pa2(c) = 0_int64
+          cycle
+       end if
+       frac = 0.0_real64; fi = 0_int64; fn = 0_int64; fd = 1_int64; fex = .true.
+       do idx_s = 1, ns
+          if (sdy(idx_s) == 1_int64) then
+             ip128 = i128_add(ip128, sacc(idx_s))
+          else
+             call i128_divmod_i128(sacc(idx_s), sdy(idx_s), q128, rr)
+             ip128 = i128_add(ip128, q128)
+             call frac_acc_add(rr, sdy(idx_s), fi, fn, fd, frac, fex)
+          end if
+       end do
+       call frac_acc_final(fi, fn, fd, frac, fex, q, is_int)
+       if (.not. is_int) anom = anom + 1_int64
+       ip128 = i128_add(ip128, i128_from_int64(q))
+       pa2(c) = ip128%hi * 4611686018427387904_int64 + ip128%lo
+    end do
+    !$omp end target teams distribute parallel do
+
+    !$omp parallel do
+    do c = 1, np, 512
+       px1(c) = 0_int64; py1(c) = 0_int64; px2(c) = 0_int64; py2(c) = 0_int64
+       pnp(c) = 0_int64; pa2(c) = 0_int64; ovf(c) = 0_int32
+    end do
+    !$omp end parallel do
+    !$omp target update from(px1, py1, px2, py2, pnp, pa2, ovf)
+    if (novf > 0_int64) then
+       !$omp parallel do
+       do i = 1, n, 1024
+          lpid(i) = 0_int32
+       end do
+       !$omp end parallel do
+       !$omp parallel do
+       do c = 1, np + 1, 512
+          pstart(c) = 0_int64
+       end do
+       !$omp end parallel do
+       !$omp target update from(lpid, pstart)
+    end if
+    !$omp target exit data map(delete: px1, py1, px2, py2, pnp, pa2, ovf, lpid, pstart, t(1:n))
+    t_mapped = .false.
+
+    ! Rare polygons with > 64 distinct slopes: exact host SlopeTab finish
+    if (novf > 0_int64) then
+       block
+         type(SlopeTab) :: TT
+         call stab_init(TT, 256_int64)
+         do c = 1, np
+            if (ovf(c) == 0_int32) cycle
+            call stab_clear(TT)
+            ip128 = i128_from_int64(0_int64)
+            do j = pstart(c), pstart(c + 1) - 1_int64
+               i = int(lpid(j), int64)
+               ya = int(t(i)%y1, int64)
+               h = int(t(i)%y2, int64) - ya
+               ip128 = i128_add(ip128, i128_mul64(2_int64 * h, int(t(i)%r%ax, int64) - int(t(i)%l%ax, int64)))
+               if (t(i)%r%dx /= 0_int32) then
+                  v128 = i128_mul_i64(i128_mul64(h, 2_int64 * int(t(i)%r%k, int64) + h), int(t(i)%r%dx, int64))
+                  call stab_add(TT, slope_key(t(i)%r), int(t(i)%r%dy, int64), v128)
+               end if
+               if (t(i)%l%dx /= 0_int32) then
+                  v128 = i128_neg(i128_mul_i64(i128_mul64(h, 2_int64 * int(t(i)%l%k, int64) + h), int(t(i)%l%dx, int64)))
+                  call stab_add(TT, slope_key(t(i)%l), int(t(i)%l%dy, int64), v128)
+               end if
+            end do
+            frac = 0.0_real64; fi = 0_int64; fn = 0_int64; fd = 1_int64; fex = .true.
+            do h = 1, TT%n
+               j = TT%slot(h)
+               if (TT%dy(j) == 1_int64) then
+                  ip128 = i128_add(ip128, TT%acc(j))
+               else
+                  call i128_divmod_i128(TT%acc(j), TT%dy(j), q128, rr)
+                  ip128 = i128_add(ip128, q128)
+                  call frac_acc_add(rr, TT%dy(j), fi, fn, fd, frac, fex)
+               end if
+            end do
+            call frac_acc_final(fi, fn, fd, frac, fex, q, is_int)
+            if (.not. is_int) anom = anom + 1_int64
+            ip128 = i128_add(ip128, i128_from_int64(q))
+            pa2(c) = ip128%hi * 4611686018427387904_int64 + ip128%lo
+         end do
+       end block
+    end if
+    deallocate(ovf, lpid, pstart)
+
+    P%np = np
+    P%anomalies = anom
+    call move_alloc(glab, P%lab)
+    call move_alloc(px1, P%x1); call move_alloc(py1, P%y1)
+    call move_alloc(px2, P%x2); call move_alloc(py2, P%y2)
+    call move_alloc(pnp, P%npieces); call move_alloc(pa2, P%area2)
+    allocate(P%vx(np), P%vy(np))
+    !$omp parallel do
+    do j = 1, np
+       P%vy(j) = roots(j) / K31 - KB
+       P%vx(j) = mod(roots(j), K31) - KB
+    end do
+    !$omp end parallel do
+    deallocate(roots)
+    P%t_props = omp_get_wtime() - t0
+    return
+
+900 continue
+    if (allocated(bx1)) then
+       !$omp target exit data map(delete: bx1)
+       deallocate(bx1)
+    end if
+    if (allocated(bx2)) then
+       !$omp target exit data map(delete: bx2)
+       deallocate(bx2)
+    end if
+    if (allocated(nreg)) then
+       !$omp target exit data map(delete: nreg)
+       deallocate(nreg)
+    end if
+    if (allocated(roff)) then
+       !$omp target exit data map(delete: roff)
+       deallocate(roff)
+    end if
+    if (allocated(rkey)) then
+       !$omp target exit data map(delete: rkey)
+       deallocate(rkey)
+    end if
+    if (allocated(rval)) then
+       !$omp target exit data map(delete: rval)
+       deallocate(rval)
+    end if
+    if (allocated(ukey)) then
+       !$omp target exit data map(delete: ukey)
+       deallocate(ukey)
+    end if
+    if (allocated(cstart)) then
+       !$omp target exit data map(delete: cstart)
+       deallocate(cstart)
+    end if
+    if (allocated(cnt)) then
+       !$omp target exit data map(delete: cnt)
+       deallocate(cnt)
+    end if
+    if (allocated(coff)) then
+       !$omp target exit data map(delete: coff)
+       deallocate(coff)
+    end if
+    if (allocated(ea)) then
+       !$omp target exit data map(delete: ea)
+       deallocate(ea)
+    end if
+    if (allocated(eb)) then
+       !$omp target exit data map(delete: eb)
+       deallocate(eb)
+    end if
+    if (allocated(par)) then
+       !$omp target exit data map(delete: par)
+       deallocate(par)
+    end if
+    if (allocated(ckey)) then
+       !$omp target exit data map(delete: ckey)
+       deallocate(ckey)
+    end if
+    if (allocated(is_root)) then
+       !$omp target exit data map(delete: is_root)
+       deallocate(is_root)
+    end if
+    if (allocated(rpos)) then
+       !$omp target exit data map(delete: rpos)
+       deallocate(rpos)
+    end if
+    if (allocated(roots)) then
+       !$omp target exit data map(delete: roots)
+       deallocate(roots)
+    end if
+    if (allocated(ridx)) then
+       !$omp target exit data map(delete: ridx)
+       deallocate(ridx)
+    end if
+    if (allocated(ord_of_root)) then
+       !$omp target exit data map(delete: ord_of_root)
+       deallocate(ord_of_root)
+    end if
+    if (allocated(glab)) then
+       !$omp target exit data map(delete: glab)
+       deallocate(glab)
+    end if
+    if (allocated(lkey)) then
+       !$omp target exit data map(delete: lkey)
+       deallocate(lkey)
+    end if
+    if (allocated(lpid)) then
+       !$omp target exit data map(delete: lpid)
+       deallocate(lpid)
+    end if
+    if (allocated(lukey)) then
+       !$omp target exit data map(delete: lukey)
+       deallocate(lukey)
+    end if
+    if (allocated(pstart)) then
+       !$omp target exit data map(delete: pstart)
+       deallocate(pstart)
+    end if
+    if (allocated(px1)) then
+       !$omp target exit data map(delete: px1)
+       deallocate(px1)
+    end if
+    if (allocated(py1)) then
+       !$omp target exit data map(delete: py1)
+       deallocate(py1)
+    end if
+    if (allocated(px2)) then
+       !$omp target exit data map(delete: px2)
+       deallocate(px2)
+    end if
+    if (allocated(py2)) then
+       !$omp target exit data map(delete: py2)
+       deallocate(py2)
+    end if
+    if (allocated(pnp)) then
+       !$omp target exit data map(delete: pnp)
+       deallocate(pnp)
+    end if
+    if (allocated(pa2)) then
+       !$omp target exit data map(delete: pa2)
+       deallocate(pa2)
+    end if
+    if (allocated(ovf)) then
+       !$omp target exit data map(delete: ovf)
+       deallocate(ovf)
+    end if
+    if (t_mapped) then
+       !$omp target exit data map(delete: t(1:n))
+    end if
+  end subroutine trap_pnum_gpu
+#endif
 
 end module TrapPNumModule

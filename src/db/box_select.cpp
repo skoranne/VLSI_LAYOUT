@@ -2,6 +2,7 @@
 // classify_edge (design_topo_impl.f90, edge_cover.f90), box against box: how a layer is cut into
 // boxes matters, so the lists come from the caller and are never merged here.
 #include "box_select.hpp"
+#include "gpu_flat_kernel.hpp"
 #include "kernel_util.hpp"
 
 namespace hb {
@@ -135,6 +136,7 @@ B32 edge_box(const B32& a, int e) {
 
 bool box_select(const B32* A, size_t na, const B32* B, size_t nb, int op, Result& out) {
     if (op < 101 || op > 132 || nb >= UINT32_MAX) return false;
+    if (gpu_box_select(A, na, B, nb, op, out)) return true;
     const int base = op - (op - 101) % 2; const bool neg = op != base;
     const std::shared_ptr<const Grid> gp = nb ? grid_of(B, nb) : std::make_shared<const Grid>(); const Grid& g = *gp;
     const bool edges = base >= kInsideEdge && base <= kCoincOut;

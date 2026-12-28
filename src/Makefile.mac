@@ -84,7 +84,7 @@ $(LIBRARY): $(LIB_OBJS) $(TSV_OBJS)
 
 # --- Executables ---
 db/liblayoutdb.a: FORCE
-	$(MAKE) -C db
+	$(MAKE) -C db GPU_FLAT=0
 
 MAGPARSER.exe: mainmagparser.o $(LIBRARY) db/liblayoutdb.a
 	$(FC) $(FCFLAGS) mainmagparser.o $(LIBRARY) -o $@ $(LDFLAGS) $(LDLIBS)
@@ -118,6 +118,9 @@ test_c2_nurbs.exe: test_c2_nurbs.o curve_reference.o $(LIBRARY) db/liblayoutdb.a
 
 test_morph_band_xor.exe: test_morph_band_xor.o $(LIBRARY) db/liblayoutdb.a
 	$(FC) $(FCFLAGS) test_morph_band_xor.o $(LIBRARY) -o $@ $(LDFLAGS) $(LDLIBS)
+
+test_gpu_curvilinear_anyangle.exe: test_gpu_curvilinear_anyangle.o $(LIBRARY) db/liblayoutdb.a
+	$(FC) $(FCFLAGS) test_gpu_curvilinear_anyangle.o $(LIBRARY) -o $@ $(LDFLAGS) $(LDLIBS)
 
 C2CURVE.exe: c2curve_main.o curve_reference.o $(LIBRARY) db/liblayoutdb.a
 	$(FC) $(FCFLAGS) c2curve_main.o curve_reference.o $(LIBRARY) -o $@ $(LDFLAGS) $(LDLIBS)

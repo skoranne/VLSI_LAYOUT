@@ -917,8 +917,10 @@ extern "C"
 #endif
     }
 
-    // CPU-stub fallbacks for GPU trap snap-rounding helpers (returns nonzero -> Fortran CPU path).
+    // CPU-stub fallbacks for GPU trap snap-rounding / curvilinear helpers (returns nonzero -> Fortran CPU path).
     int32_t trap_gpu_sort_u64_i32(uint64_t *, int32_t *, int64_t, int32_t) { return 1; }
+    int32_t trap_gpu_sort_u64_f64(uint64_t *, double *, int64_t, int32_t) { return 1; }
+    int32_t trap_gpu_sort_f64(double *, int64_t) { return 1; }
     int32_t trap_gpu_sort_u64(uint64_t *, int64_t, int32_t) { return 1; }
     int32_t trap_gpu_scan_i64(const int64_t *, int64_t *, int64_t, int64_t *h_total) { if (h_total) *h_total = 0; return 1; }
     int32_t trap_gpu_runs(const uint64_t *, int64_t, uint64_t *, int64_t *, int64_t *h_nu, int64_t *h_maxrun) {
@@ -1671,6 +1673,21 @@ namespace trapgpu
             TG_CK(cudaMemcpyAsync(k, dk.Current(), (size_t)n * 8, cudaMemcpyDeviceToDevice, s));
         TG_CK(cudaStreamSynchronize(s));
     }
+    void sort_keys_f64(double *k, int64_t n, cudaStream_t s)
+    {
+        if (n <= 1)
+            return;
+        if (n > INT32_MAX)
+            throw std::bad_alloc();
+        Tmp tk, tt;
+        cub::DoubleBuffer<double> dk(k, (double *)tk.get((size_t)n * sizeof(double)));
+        size_t tb = 0;
+        TG_CK(cub::DeviceRadixSort::SortKeys(nullptr, tb, dk, (int)n, 0, 64, s));
+        TG_CK(cub::DeviceRadixSort::SortKeys(tt.get(tb), tb, dk, (int)n, 0, 64, s));
+        if (dk.Current() != k)
+            TG_CK(cudaMemcpyAsync(k, dk.Current(), (size_t)n * sizeof(double), cudaMemcpyDeviceToDevice, s));
+        TG_CK(cudaStreamSynchronize(s));
+    }
     // out[0..n) = exclusive prefix sum of in[0..n); returns the total (synchronises)
     int64_t excl_scan(const int64_t *in, int64_t *out, int64_t n, cudaStream_t s)
     {
@@ -2028,6 +2045,16 @@ extern "C"
     {
         return trapgpu::guarded([&](cudaStream_t s)
                                 { trapgpu::sort_pairs(d_k, d_v, n, endbit, s); });
+    }
+    int32_t trap_gpu_sort_u64_f64(uint64_t *d_k, double *d_v, int64_t n, int32_t endbit)
+    {
+        return trapgpu::guarded([&](cudaStream_t s)
+                                { trapgpu::sort_pairs(d_k, d_v, n, endbit, s); });
+    }
+    int32_t trap_gpu_sort_f64(double *d_k, int64_t n)
+    {
+        return trapgpu::guarded([&](cudaStream_t s)
+                                { trapgpu::sort_keys_f64(d_k, n, s); });
     }
     int32_t trap_gpu_sort_u64(uint64_t *d_k, int64_t n, int32_t endbit)
     {

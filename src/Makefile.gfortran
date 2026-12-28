@@ -65,7 +65,7 @@ $(LIBRARY): $(LIB_OBJS) $(TSV_OBJS)
 	ar rcs $@ $^
 
 db/liblayoutdb.a: FORCE
-	$(MAKE) -C db liblayoutdb.a NVCOMP=0
+	$(MAKE) -C db liblayoutdb.a NVCOMP=0 GPU_FLAT=0
 
 MAGPARSER.exe: mainmagparser.o $(LIBRARY) db/liblayoutdb.a
 	$(FC) $(FCFLAGS) $^ -o $@ $(LDFLAGS) $(LDLIBS)

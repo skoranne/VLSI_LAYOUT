@@ -1,6 +1,7 @@
 // flat_kernel.cpp -- see flat_kernel.hpp.  Every loop over a layer runs in threads, and no result
 // depends on their number: parts are cut by content and joined in order.
 #include "flat_kernel.hpp"
+#include "gpu_flat_kernel.hpp"
 #include "kernel_util.hpp"
 
 #include <algorithm>
@@ -405,6 +406,7 @@ void margins(const Box& b, const std::vector<Box>& oc, const std::vector<Box>& i
 }  // namespace
 
 void Grid::build(const B32* p, size_t n, double per_cell) {
+    if (gpu_grid_build(p, n, per_cell, *this)) return;
     const View v{ p, n };
     nx = ny = 0; if (v.empty()) return;
     const B32 h = hull_of(v); ox = h.x1; oy = h.y1;
@@ -454,6 +456,13 @@ size_t FlatMerged::bytes() const {
 }
 
 std::shared_ptr<FlatMerged> merge_layer(Boxes&& raw_in, bool need_grid) {
+    {
+        std::shared_ptr<FlatMerged> gm;
+        if (gpu_merge_layer(raw_in, need_grid, gm)) {
+            Boxes().swap(raw_in);
+            return gm;
+        }
+    }
     static const bool verbose = getenv("HIERBOOL_KERNEL_VERBOSE") != nullptr;
     auto t0 = std::chrono::steady_clock::now();
     auto lap = [&](const char* what) { const auto t = std::chrono::steady_clock::now(); if (verbose) fprintf(stderr, "[flatkernel]   %-9s %.3f s\n", what, std::chrono::duration<double>(t - t0).count()); t0 = t; };
@@ -585,6 +594,7 @@ std::shared_ptr<FlatMerged> merge_layer(Boxes&& raw_in, bool need_grid) {
 bool supported_bool(int op) { return op == OP_AND || op == OP_OR || op == OP_NOT || op == OP_XOR; }
 Result bool_op(const FlatMerged& A, const FlatMerged& B, int op) {
     Result r;
+    if (gpu_bool_op(A, B, op, r)) return r;
     switch (op) {
     case OP_AND: return both(A, B);
     case OP_NOT: return minus(A, B);
@@ -697,6 +707,10 @@ Result edge_op(const FlatMerged& A, const FlatMerged* B, int op, const TopoParam
 }  // namespace
 
 Result topo_op(const FlatMerged& A, const FlatMerged* B, int op, const TopoParam& P, uint64_t& npoly) {
+    {
+        Result gr;
+        if (gpu_topo_op(A, B, op, P, npoly, gr)) return gr;
+    }
     const int base = op & ~1; const bool neg = op & 1;
     if (topo_is_edge(op)) { npoly = 0; return edge_op(A, B, op, P); }
     if (base == T_EQUAL || base == T_CONTAINS || base == T_COVERS || base == T_OVERLAPS) return pick_pairs(A, *B, op, npoly);
@@ -741,6 +755,10 @@ Result topo_op(const FlatMerged& A, const FlatMerged* B, int op, const TopoParam
 
 Result dim_op(const FlatMerged& A, const FlatMerged* B, int op, int64_t d) {
     if (d <= 0 || A.box().empty()) return Result();
+    {
+        Result gr;
+        if (gpu_dim_op(A, B, op, d, gr)) return gr;
+    }
     const size_t G = 1024;
     if (op == D_ENCL) {
         if (!B || B->box().empty()) return Result();
@@ -820,12 +838,20 @@ Result dim_op(const FlatMerged& A, const FlatMerged* B, int op, int64_t d) {
 }
 
 Result grow_op(const FlatMerged& A, int64_t d) {
+    {
+        Result gr;
+        if (gpu_grow_op(A, d, gr)) return gr;
+    }
     Boxes r; r.resize(A.box().size());
     blocks(r.size(), 1u << 16, [&](size_t i, size_t e) { for (; i < e; ++i) { const B32& b = A.box()[i]; r[i] = B32{ (int32_t)(b.x1 - d), (int32_t)(b.y1 - d), (int32_t)(b.x2 + d), (int32_t)(b.y2 + d) }; } });
     Result res; res.add(std::move(r)); return res;
 }
 
 Result shrink_op(const FlatMerged& A, int64_t d) {
+    {
+        Result gr;
+        if (gpu_shrink_op(A, d, gr)) return gr;
+    }
     // a square is a horizontal segment plus a vertical one, and so is the erosion by it: maximal x
     // intervals lose d at both ends, then the maximal y intervals of what is left do.
     // Giant polygons (>= kBigPolygon) use parallel merge_big on the main thread.

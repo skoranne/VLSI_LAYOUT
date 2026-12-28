@@ -16,11 +16,15 @@ endif
 NVCC ?= nvcc
 # GPU CBLOCK decompression via nvCOMP: auto-detected (see nvcomp.mk; NVCOMP=0 disables).
 include $(dir $(lastword $(MAKEFILE_LIST)))nvcomp.mk
-CXXFLAGS += $(NVCOMP_CXXFLAGS)
-LDFLAGS += $(NVCOMP_LDLIBS) $(NVCOMP_CUDART) -pthread
+# GPU Manhattan geometry engine (gpu_flat_kernel.cu): auto-detected (see cuda_geom.mk; GPU_FLAT=0 disables).
+include $(dir $(lastword $(MAKEFILE_LIST)))cuda_geom.mk
+CXXFLAGS += $(NVCOMP_CXXFLAGS) $(CUDA_GEOM_CXXFLAGS)
+LDFLAGS += $(NVCOMP_LDLIBS) $(NVCOMP_CUDART) $(CUDA_GEOM_CUDART) -pthread
 
 CORE_SRCS = layoutdb.cpp layoutdb_hier.cpp layoutdb_flatplan.cpp anyangle_capi.cpp array_synth.cpp iso_cells.cpp trap_out.cpp gdsii.cpp oasis.cpp oasis_writer.cpp multigon.cpp oasis_model_writer.cpp db_stats.cpp nvcomp_support.cpp lefdef_export.cpp oasis_tables.cpp oasis_sidecar.cpp prop_oasis_writer.cpp def_probe.cpp net_xcheck.cpp hier_engine.cpp hier_topo.cpp hier_min.cpp hier_group_rebuild.cpp hier_flat.cpp flat_kernel.cpp box_select.cpp hierbool_lib.cpp dxf_reader.cpp keyhole.cpp dxf_model.cpp pic_geom.cpp pic_route.cpp drc_engine.cpp drc_checks.cpp metal_fill.cpp
-CORE_OBJS = $(CORE_SRCS:.cpp=.o)
+CORE_CPP_OBJS = $(CORE_SRCS:.cpp=.o)
+GPU_FLAT_OBJ = $(if $(filter 1,$(CUDA_GEOM_ENABLED)),gpu_flat_kernel_cu.o,gpu_flat_kernel_stub.o)
+CORE_OBJS = $(CORE_CPP_OBJS) $(GPU_FLAT_OBJ)
 
 TESTS = MPW_MERGE db_extent db_extent_by_cell_layer db_hierarchy db_propnames db_roundtrip db_oasis2lefdef db_hier_extent bin2oas db_oasinfo db_oas_stats db_mvi db_defcheck db_def2oas db_oasis_selftest db_rotcheck db_def2oasis db_oasis2def db_netxcheck db_hierbool test_hier_engine test_hier_topo test_hier_dim test_hier_min test_hier_group_rebuild test_hier_flat test_flat_plan db_dxf2oas db_multigon db_keyhole_test db_dxf2oasis db_oasis2dxf db_picroute db_drc db_multibeam_writer db_metalfill db_defpdn db_oascheck
 
@@ -29,11 +33,19 @@ all: $(TESTS) liblayoutdb.a liblayoutdb.so
 # Header dependencies: generated per object by the compiler (-MMD -MP -> *.d, included below);
 # the explicit list stays as a fallback for the first build.
 DEPFLAGS = -MMD -MP
-$(CORE_OBJS): %.o: %.cpp layoutdb.h layoutdb_internal.hpp db_stats.h fracture.hpp oasis_codec.hpp multigon.hpp nvcomp_support.hpp oasis_parser.hpp oasis_writer.hpp flat_xform.hpp str_table.hpp ldb_guard.hpp pic_api.h drc_engine.hpp drc_checks.hpp metal_fill.hpp
+$(CORE_CPP_OBJS): %.o: %.cpp layoutdb.h layoutdb_internal.hpp db_stats.h fracture.hpp oasis_codec.hpp multigon.hpp nvcomp_support.hpp oasis_parser.hpp oasis_writer.hpp flat_xform.hpp str_table.hpp ldb_guard.hpp pic_api.h drc_engine.hpp drc_checks.hpp metal_fill.hpp
 	$(CXX) $(CXXFLAGS) $(DEPFLAGS) -c $< -o $@
 
+ifeq ($(CUDA_GEOM_ENABLED),1)
+gpu_flat_kernel_cu.o: gpu_flat_kernel.cu gpu_flat_dev.cuh gpu_flat_kernel.hpp flat_kernel.hpp kernel_util.hpp hier_group_rebuild.hpp
+	$(CUDA_GEOM_NVCC) $(CUDA_GEOM_NVCCFLAGS) -c gpu_flat_kernel.cu -o $@
+else
+gpu_flat_kernel_stub.o: gpu_flat_kernel_stub.cpp gpu_flat_kernel.hpp flat_kernel.hpp hier_group_rebuild.hpp
+	$(CXX) $(CXXFLAGS) $(DEPFLAGS) -c gpu_flat_kernel_stub.cpp -o $@
+endif
+
 liblayoutdb.a: $(CORE_OBJS)
-	$(AR) rcs $@ $^
+	rm -f $@ && $(AR) rcs $@ $^
 
 # Shared library for Julia (julia/LayoutDB) and other FFI users.
 liblayoutdb.so: $(CORE_OBJS)
@@ -73,32 +85,36 @@ db_hierbool: db_hierbool.cpp $(CORE_OBJS)
 	$(CXX) $(CXXFLAGS) $(filter %.cpp %.o %.a,$^) -o $@ $(LDFLAGS)
 
 # HPLAN H2 property test (pure engine, no I/O): ./test_hier_engine [n_dags] [seed]
-flat_kernel.o box_select.o hierbool_lib.o hier_flat.o layoutdb_flatplan.o layoutdb_hier.o: flat_kernel.hpp kernel_util.hpp box_select.hpp region_split.hpp hier_flat.hpp hier_engine.hpp hier_topo.hpp cell_split.hpp
+flat_kernel.o box_select.o hierbool_lib.o hier_flat.o layoutdb_flatplan.o layoutdb_hier.o: flat_kernel.hpp gpu_flat_kernel.hpp kernel_util.hpp box_select.hpp region_split.hpp hier_flat.hpp hier_engine.hpp hier_topo.hpp cell_split.hpp
 test_hier_engine: test_hier_engine.cpp hier_engine.o hier_engine.hpp
 	$(CXX) $(CXXFLAGS) test_hier_engine.cpp hier_engine.o -o $@ -lpthread
 # exact polygon / edge topological selectors: flat vs pixel oracle, decomposition independence,
 # D4xZ2 equivariance, hierarchical vs flat on random deep/arrayed DAGs: ./test_hier_topo [n_dags] [seed]
-test_hier_topo: test_hier_topo.cpp hier_topo.o hier_min.o hier_flat.o flat_kernel.o hier_engine.o hier_topo.hpp hier_engine.hpp
-	$(CXX) $(CXXFLAGS) test_hier_topo.cpp hier_topo.o hier_min.o hier_flat.o flat_kernel.o hier_engine.o -o $@ -lpthread
+test_hier_topo: test_hier_topo.cpp hier_topo.o hier_min.o hier_flat.o flat_kernel.o $(GPU_FLAT_OBJ) hier_engine.o hier_topo.hpp hier_engine.hpp
+	$(CXX) $(CXXFLAGS) test_hier_topo.cpp hier_topo.o hier_min.o hier_flat.o flat_kernel.o $(GPU_FLAT_OBJ) hier_engine.o -o $@ $(CUDA_GEOM_LDLIBS) -lpthread
 # DIMENSIONAL checks + polygon / edge predicates: pixel oracle, multi-threshold, D4xZ2, hier vs flat
 # (random DAGs + exhaustive placement space): ./test_hier_dim [n_dags] [seed]
-test_hier_dim: test_hier_dim.cpp hier_topo.o hier_min.o hier_flat.o flat_kernel.o hier_engine.o hier_topo.hpp hier_engine.hpp
-	$(CXX) $(CXXFLAGS) test_hier_dim.cpp hier_topo.o hier_min.o hier_flat.o flat_kernel.o hier_engine.o -o $@ -lpthread
+test_hier_dim: test_hier_dim.cpp hier_topo.o hier_min.o hier_flat.o flat_kernel.o $(GPU_FLAT_OBJ) hier_engine.o hier_topo.hpp hier_engine.hpp
+	$(CXX) $(CXXFLAGS) test_hier_dim.cpp hier_topo.o hier_min.o hier_flat.o flat_kernel.o $(GPU_FLAT_OBJ) hier_engine.o -o $@ $(CUDA_GEOM_LDLIBS) -lpthread
 
 # minimal promotion (hier_min.cpp): Booleans vs flat, promoted set == Lean conflict set (oracle),
 # variant sharing, determinism: ./test_hier_min [n_random] [seed]
-test_hier_min: test_hier_min.cpp hier_topo.o hier_min.o hier_flat.o flat_kernel.o hier_engine.o hier_topo.hpp hier_engine.hpp
-	$(CXX) $(CXXFLAGS) test_hier_min.cpp hier_topo.o hier_min.o hier_flat.o flat_kernel.o hier_engine.o -o $@ -lpthread
+test_hier_min: test_hier_min.cpp hier_topo.o hier_min.o hier_flat.o flat_kernel.o $(GPU_FLAT_OBJ) hier_engine.o hier_topo.hpp hier_engine.hpp
+	$(CXX) $(CXXFLAGS) test_hier_min.cpp hier_topo.o hier_min.o hier_flat.o flat_kernel.o $(GPU_FLAT_OBJ) hier_engine.o -o $@ $(CUDA_GEOM_LDLIBS) -lpthread
 
 # group-theoretic N x M x L product, D4 x Z^2 optimal hierarchy rebuild, abutting-array coalescing,
 # hierarchical CMP density (incl. 100B-box reticle), and vectorized multi-op batching:
-test_hier_group_rebuild: test_hier_group_rebuild.cpp hier_group_rebuild.o hier_topo.o hier_min.o hier_flat.o flat_kernel.o hier_engine.o hier_group_rebuild.hpp hier_topo.hpp hier_engine.hpp
-	$(CXX) $(CXXFLAGS) test_hier_group_rebuild.cpp hier_group_rebuild.o hier_topo.o hier_min.o hier_flat.o flat_kernel.o hier_engine.o -o $@ -lpthread
+test_hier_group_rebuild: test_hier_group_rebuild.cpp hier_group_rebuild.o hier_topo.o hier_min.o hier_flat.o flat_kernel.o $(GPU_FLAT_OBJ) hier_engine.o hier_group_rebuild.hpp hier_topo.hpp hier_engine.hpp
+	$(CXX) $(CXXFLAGS) test_hier_group_rebuild.cpp hier_group_rebuild.o hier_topo.o hier_min.o hier_flat.o flat_kernel.o $(GPU_FLAT_OBJ) hier_engine.o -o $@ $(CUDA_GEOM_LDLIBS) -lpthread
 
 # large flat inputs: tiled / parallel kernels vs their sequential forms, flat pass vs hierarchical
 # plan on deep random hierarchies: ./test_hier_flat [seed]
-test_hier_flat: test_hier_flat.cpp hier_topo.o hier_min.o hier_flat.o flat_kernel.o box_select.o hier_engine.o hier_topo.hpp hier_engine.hpp hier_flat.hpp flat_kernel.hpp kernel_util.hpp box_select.hpp
-	$(CXX) $(CXXFLAGS) test_hier_flat.cpp hier_topo.o hier_min.o hier_flat.o flat_kernel.o box_select.o hier_engine.o -o $@ -lpthread
+test_hier_flat: test_hier_flat.cpp hier_topo.o hier_min.o hier_flat.o flat_kernel.o $(GPU_FLAT_OBJ) box_select.o hier_engine.o hier_topo.hpp hier_engine.hpp hier_flat.hpp flat_kernel.hpp kernel_util.hpp box_select.hpp
+	$(CXX) $(CXXFLAGS) test_hier_flat.cpp hier_topo.o hier_min.o hier_flat.o flat_kernel.o $(GPU_FLAT_OBJ) box_select.o hier_engine.o -o $@ $(CUDA_GEOM_LDLIBS) -lpthread
+
+# GPU vs CPU flat Manhattan computational geometry benchmark & parity self-test:
+test_gpu_flat_kernel: test_gpu_flat_kernel.cpp hier_group_rebuild.o hier_topo.o hier_min.o hier_flat.o flat_kernel.o $(GPU_FLAT_OBJ) box_select.o hier_engine.o gpu_flat_kernel.hpp
+	$(CXX) $(CXXFLAGS) test_gpu_flat_kernel.cpp hier_group_rebuild.o hier_topo.o hier_min.o hier_flat.o flat_kernel.o $(GPU_FLAT_OBJ) box_select.o hier_engine.o -o $@ $(CUDA_GEOM_LDLIBS) -lpthread
 
 # the loader's flatten plan == the box iterator, on random files: ./test_flat_plan [seed]
 test_flat_plan: test_flat_plan.cpp liblayoutdb.a
@@ -188,7 +204,7 @@ db_hier_extent: db_hier_extent.cpp $(CORE_OBJS)
 
 # Sources of the core library (regressions/fuzz/run_fuzz.sh builds them with sanitizers).
 print-core-srcs:
-	@echo $(CORE_SRCS)
+	@echo $(CORE_SRCS) gpu_flat_kernel_stub.cpp
 # Link flags a program linking liblayoutdb.a needs (zlib, nvCOMP/cudart when enabled).
 print-ldflags:
 	@echo $(LDFLAGS)

@@ -54,6 +54,8 @@ struct Grid {
     void build(const B32* v, size_t n, double per_cell);
     void build(const Boxes& v, double per_cell) { build(v.data(), v.size(), per_cell); }
 };
+struct GpuFlatLayer;
+
 struct FlatMerged {
     std::shared_ptr<const Boxes> keep;  // the boxes; shared with results that contain all of them
     const Boxes& box() const { return *keep; }
@@ -62,6 +64,7 @@ struct FlatMerged {
     Grid grid;
     B32 hull{ 0, 0, 0, 0 };
     size_t np = 0;
+    mutable std::shared_ptr<GpuFlatLayer> gpu;  // optional GPU-resident shadow (gpu_flat_kernel.cu)
     size_t npoly() const { return np; }
     uint32_t at(size_t q) const { return off.empty() ? (uint32_t)q : off[q]; }
     uint32_t poly(size_t i) const { if (off.empty()) return (uint32_t)i; uint32_t q = mark[i >> 4]; while (off[q + 1] <= i) ++q; return q; }

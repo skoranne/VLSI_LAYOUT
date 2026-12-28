@@ -7,10 +7,12 @@ module NurbsCurveModule
   use, intrinsic :: iso_fortran_env, only: int32, int64, real64
   use, intrinsic :: iso_c_binding,   only: c_int, c_int64_t, c_double, c_ptr
   implicit none
+#include "omp_requires.inc"
   private
 
   public :: BezSpan, CurvedTrap, NURBS_MAX_DEG
-  public :: bez_line, bez_eval, bez_eval_deriv, bez_curvature, bez_split, bez_subspan, bez_reverse
+  public :: bez_line, bez_line_dev, bez_eval, bez_eval_d1, bez_eval_deriv, bez_curvature
+  public :: bez_split, bez_subspan, bez_reverse
   public :: bez_y_extrema, bez_make_y_monotone, bez_x_at_y, bez_aabb
   public :: bez_area2_green, bez_perimeter, bez_area2_gl, bez_perim_gl, curved_trap_area
   public :: bez_intersect, nurbs_to_beziers
@@ -83,19 +85,29 @@ module NurbsCurveModule
 
 contains
 
+  pure function bez_line_dev(x0, y0, x1, y1, owner) result(b)
+    !$omp declare target
+    real(real64), intent(in) :: x0, y0, x1, y1
+    integer(int64), intent(in) :: owner
+    type(BezSpan) :: b
+    b%degree = 1; b%flags = 0; b%band = 0_int64; b%owner = owner
+    b%cx(1) = x0; b%cx(2) = x1; b%cx(3) = 0.0_real64; b%cx(4) = 0.0_real64
+    b%cy(1) = y0; b%cy(2) = y1; b%cy(3) = 0.0_real64; b%cy(4) = 0.0_real64
+    b%cw(1) = 1.0_real64; b%cw(2) = 1.0_real64; b%cw(3) = 1.0_real64; b%cw(4) = 1.0_real64
+  end function bez_line_dev
+
   pure function bez_line(x0, y0, x1, y1, owner) result(b)
     real(real64), intent(in) :: x0, y0, x1, y1
     integer(int64), intent(in), optional :: owner
     type(BezSpan) :: b
-    b%degree = 1; b%flags = 0; b%band = 0_int64
-    b%owner = 0_int64
-    if (present(owner)) b%owner = owner
-    b%cx = [x0, x1, 0.0_real64, 0.0_real64]
-    b%cy = [y0, y1, 0.0_real64, 0.0_real64]
-    b%cw = [1.0_real64, 1.0_real64, 1.0_real64, 1.0_real64]
+    integer(int64) :: ow
+    ow = 0_int64
+    if (present(owner)) ow = owner
+    b = bez_line_dev(x0, y0, x1, y1, ow)
   end function bez_line
 
   pure function bez_reverse(b) result(r)
+    !$omp declare target
     type(BezSpan), intent(in) :: b
     type(BezSpan) :: r
     integer(int32) :: i, p
@@ -108,6 +120,7 @@ contains
   end function bez_reverse
 
   pure elemental subroutine bez_eval(b, t, x, y)
+    !$omp declare target
     type(BezSpan), intent(in)  :: b
     real(real64),  intent(in)  :: t
     real(real64),  intent(out) :: x, y
@@ -137,6 +150,43 @@ contains
        x = b%cx(1); y = b%cy(1)
     end if
   end subroutine bez_eval
+
+  !> Device-safe first derivative C(t), C'(t) (no optional arguments for OpenMP target ABI).
+  pure subroutine bez_eval_d1(b, t, x, y, dx, dy)
+    !$omp declare target
+    type(BezSpan), intent(in)  :: b
+    real(real64),  intent(in)  :: t
+    real(real64),  intent(out) :: x, y, dx, dy
+    real(real64) :: hx(4), hy(4), hw(4), u
+    real(real64) :: xv, yv, wv, hdx, hdy, hdw, invw, invw2
+    integer(int32) :: p, j
+    p = b%degree; u = 1.0_real64 - t
+    do j = 1, p + 1
+       hx(j) = b%cx(j) * b%cw(j); hy(j) = b%cy(j) * b%cw(j); hw(j) = b%cw(j)
+    end do
+    if (p == 1) then
+       xv = u*hx(1) + t*hx(2); yv = u*hy(1) + t*hy(2); wv = u*hw(1) + t*hw(2)
+       hdx = hx(2) - hx(1); hdy = hy(2) - hy(1); hdw = hw(2) - hw(1)
+    else if (p == 2) then
+       xv  = u*u*hx(1) + 2.0_real64*u*t*hx(2) + t*t*hx(3)
+       yv  = u*u*hy(1) + 2.0_real64*u*t*hy(2) + t*t*hy(3)
+       wv  = u*u*hw(1) + 2.0_real64*u*t*hw(2) + t*t*hw(3)
+       hdx = 2.0_real64*(u*(hx(2)-hx(1)) + t*(hx(3)-hx(2)))
+       hdy = 2.0_real64*(u*(hy(2)-hy(1)) + t*(hy(3)-hy(2)))
+       hdw = 2.0_real64*(u*(hw(2)-hw(1)) + t*(hw(3)-hw(2)))
+    else
+       xv  = u*u*u*hx(1) + 3.0_real64*u*u*t*hx(2) + 3.0_real64*u*t*t*hx(3) + t*t*t*hx(4)
+       yv  = u*u*u*hy(1) + 3.0_real64*u*u*t*hy(2) + 3.0_real64*u*t*t*hy(3) + t*t*t*hy(4)
+       wv  = u*u*u*hw(1) + 3.0_real64*u*u*t*hw(2) + 3.0_real64*u*t*t*hw(3) + t*t*t*hw(4)
+       hdx = 3.0_real64*(u*u*(hx(2)-hx(1)) + 2.0_real64*u*t*(hx(3)-hx(2)) + t*t*(hx(4)-hx(3)))
+       hdy = 3.0_real64*(u*u*(hy(2)-hy(1)) + 2.0_real64*u*t*(hy(3)-hy(2)) + t*t*(hy(4)-hy(3)))
+       hdw = 3.0_real64*(u*u*(hw(2)-hw(1)) + 2.0_real64*u*t*(hw(3)-hw(2)) + t*t*(hw(4)-hw(3)))
+    end if
+    invw = 1.0_real64 / wv; invw2 = invw * invw
+    x = xv * invw; y = yv * invw
+    dx = (hdx * wv - xv * hdw) * invw2
+    dy = (hdy * wv - yv * hdw) * invw2
+  end subroutine bez_eval_d1
 
   !> Exact analytical C(t), C'(t), C''(t) for rational Bezier of degree <= 3.
   pure subroutine bez_eval_deriv(b, t, x, y, dx, dy, ddx, ddy)
@@ -206,6 +256,7 @@ contains
 
   !> Exact homogeneous de Casteljau split at t in (0, 1).
   pure subroutine bez_split(b, t, L, R)
+    !$omp declare target
     type(BezSpan), intent(in)  :: b
     real(real64),  intent(in)  :: t
     type(BezSpan), intent(out) :: L, R
@@ -234,6 +285,7 @@ contains
 
   !> Exact sub-span extraction on [t0, t1] subset [0, 1].
   pure subroutine bez_subspan(b, t0, t1, sub)
+    !$omp declare target
     type(BezSpan), intent(in)  :: b
     real(real64),  intent(in)  :: t0, t1
     type(BezSpan), intent(out) :: sub
@@ -257,6 +309,7 @@ contains
   end subroutine bez_subspan
 
   pure subroutine bez_aabb(b, x0, y0, x1, y1)
+    !$omp declare target
     type(BezSpan), intent(in)  :: b
     real(real64),  intent(out) :: x0, y0, x1, y1
     integer(int32) :: i
@@ -269,6 +322,7 @@ contains
 
   !> Exact analytical y-extrema roots in (0, 1) for degree <= 3 rational/non-rational Bezier.
   pure subroutine bez_y_extrema(b, nroots, roots)
+    !$omp declare target
     type(BezSpan), intent(in)  :: b
     integer(int32), intent(out) :: nroots
     real(real64),  intent(out) :: roots(4)
@@ -348,9 +402,9 @@ contains
        return
     end if
     ! Rational degree 3: analytical dy/dt 64-sample isolation + strict-bracket bisection
-    call bez_eval_deriv(b, 0.0_real64, x, y, dx, prev)
+    call bez_eval_d1(b, 0.0_real64, x, y, dx, prev)
     do i = 1, 64
-       call bez_eval_deriv(b, real(i, real64) / 64.0_real64, x, y, dx, cur)
+       call bez_eval_d1(b, real(i, real64) / 64.0_real64, x, y, dx, cur)
        if (cur == 0.0_real64 .and. i < 64) then
           r = real(i, real64) / 64.0_real64
           dup = .false.
@@ -365,7 +419,7 @@ contains
           flo = prev
           do it = 1, 56
              mid = 0.5_real64 * (lo + hi)
-             call bez_eval_deriv(b, mid, x, y, dx, fm)
+             call bez_eval_d1(b, mid, x, y, dx, fm)
              if (flo * fm <= 0.0_real64) then
                 hi = mid
              else
@@ -389,6 +443,7 @@ contains
 
   !> Split into y-monotone spans. nout <= 5.
   pure subroutine bez_make_y_monotone(b, nout, out)
+    !$omp declare target
     type(BezSpan), intent(in)  :: b
     integer(int32), intent(out) :: nout
     type(BezSpan), intent(out) :: out(8)
@@ -419,6 +474,7 @@ contains
 
   !> Exact inverse x(y) on a y-monotone BezSpan b. Returns t in [0,1], x, and ok=.true. if y in range.
   pure subroutine bez_x_at_y(b, y, t, x, ok)
+    !$omp declare target
     type(BezSpan), intent(in)  :: b
     real(real64),  intent(in)  :: y
     real(real64),  intent(out) :: t, x
@@ -477,7 +533,7 @@ contains
     lo = 0.0_real64; hi = 1.0_real64; ylo = ya - y
     t = max(0.0_real64, min(1.0_real64, (y - ya) / (yb - ya)))
     do it = 1, 48
-       call bez_eval_deriv(b, t, xm, ym, dx, dy)
+       call bez_eval_d1(b, t, xm, ym, dx, dy)
        if (abs(ym - y) <= 1.0e-13_real64 * (abs(y) + 1.0_real64)) exit
        if (ylo * (ym - y) <= 0.0_real64) then
           hi = t
@@ -498,10 +554,31 @@ contains
     call bez_eval(b, t, x, ym)
   end subroutine bez_x_at_y
 
+  !> 16-point Gauss-Legendre node & weight on [0, 1] (pure + declare target without static array symbol).
+  pure subroutine gl16_node(i, gx, gw)
+    !$omp declare target
+    integer(int32), intent(in)  :: i
+    real(real64),   intent(out) :: gx, gw
+    integer(int32) :: k
+    k = merge(i, 17_int32 - i, i <= 8_int32)
+    select case (k)
+    case (1); gx = 0.005299532504175034_real64; gw = 0.013576229705877047_real64
+    case (2); gx = 0.027712488463383712_real64; gw = 0.031126761969323946_real64
+    case (3); gx = 0.067184398806084126_real64; gw = 0.047579255841246392_real64
+    case (4); gx = 0.122297795822498480_real64; gw = 0.062314485627766936_real64
+    case (5); gx = 0.191061877798678122_real64; gw = 0.074797994408288370_real64
+    case (6); gx = 0.270991611171386308_real64; gw = 0.084578259697501269_real64
+    case (7); gx = 0.359198224610370543_real64; gw = 0.091301707522461791_real64
+    case default; gx = 0.452493745081181279_real64; gw = 0.094725305227534250_real64
+    end select
+    if (i > 8_int32) gx = 1.0_real64 - gx
+  end subroutine gl16_node
+
   !> 16-point Gauss-Legendre Green's theorem 2*area contribution (machine precision ~1e-14).
   pure real(real64) function bez_area2_gl(b) result(a2)
+    !$omp declare target
     type(BezSpan), intent(in) :: b
-    real(real64) :: x, y, dx, dy
+    real(real64) :: x, y, dx, dy, gx, gw
     integer(int32) :: i
     if (b%degree == 1 .and. abs(b%cw(1) - b%cw(2)) < 1.0e-15_real64) then
        a2 = b%cx(1)*b%cy(2) - b%cx(2)*b%cy(1)
@@ -509,15 +586,17 @@ contains
     end if
     a2 = 0.0_real64
     do i = 1, 16
-       call bez_eval_deriv(b, GL16_X(i), x, y, dx, dy)
-       a2 = a2 + GL16_W(i) * (x*dy - y*dx)
+       call gl16_node(i, gx, gw)
+       call bez_eval_d1(b, gx, x, y, dx, dy)
+       a2 = a2 + gw * (x*dy - y*dx)
     end do
   end function bez_area2_gl
 
   !> 16-point Gauss-Legendre arc length.
   pure real(real64) function bez_perim_gl(b) result(per)
+    !$omp declare target
     type(BezSpan), intent(in) :: b
-    real(real64) :: x, y, dx, dy
+    real(real64) :: x, y, dx, dy, gx, gw
     integer(int32) :: i
     if (b%degree == 1) then
        per = hypot(b%cx(2) - b%cx(1), b%cy(2) - b%cy(1))
@@ -525,14 +604,16 @@ contains
     end if
     per = 0.0_real64
     do i = 1, 16
-       call bez_eval_deriv(b, GL16_X(i), x, y, dx, dy)
-       per = per + GL16_W(i) * hypot(dx, dy)
+       call gl16_node(i, gx, gw)
+       call bez_eval_d1(b, gx, x, y, dx, dy)
+       per = per + gw * hypot(dx, dy)
     end do
   end function bez_perim_gl
 
   !> Exact area of one CurvedTrap (left & right oriented upward y1 -> y2).
   !> Origin-shifted to (xL1, y1) to prevent catastrophic cancellation at large coordinates.
   pure real(real64) function curved_trap_area(ct) result(area)
+    !$omp declare target
     type(CurvedTrap), intent(in) :: ct
     type(BezSpan) :: sl, sr
     real(real64) :: xL1, yL1, xL2, yL2, xR1, yR1, xR2, yR2, a2, y2s
@@ -585,13 +666,50 @@ contains
     end do
   end function bez_perimeter
 
-  !> Curve-curve intersection for degree <= 3 rational Bezier spans (recursive AABB subdivision +
-  !> 2D Newton-Raphson polishing). Returns up to 16 distinct intersections in [0,1]x[0,1].
-  subroutine bez_intersect(a, b, nint, ta, tb, ix, iy)
+  !> Exact convex-hull separating-axis test between two positive-weight rational Bezier spans.
+  pure logical function bez_sep_axis_disjoint(sa, sb, nx_in, ny_in, scl, pad) result(disj)
+    !$omp declare target
+    type(BezSpan), intent(in) :: sa, sb
+    real(real64),  intent(in) :: nx_in, ny_in, scl, pad
+    real(real64) :: nl, invl, nx, ny, amin, amax, bmin, bmax, v
+    integer(int32) :: j
+    disj = .false.
+    nl = hypot(nx_in, ny_in)
+    if (nl <= 1.0e-15_real64 * scl) return
+    invl = 1.0_real64 / nl
+    nx = nx_in * invl; ny = ny_in * invl
+    amin = sa%cx(1)*nx + sa%cy(1)*ny; amax = amin
+    do j = 2, sa%degree + 1
+       v = sa%cx(j)*nx + sa%cy(j)*ny
+       if (v < amin) amin = v
+       if (v > amax) amax = v
+    end do
+    bmin = sb%cx(1)*nx + sb%cy(1)*ny; bmax = bmin
+    do j = 2, sb%degree + 1
+       v = sb%cx(j)*nx + sb%cy(j)*ny
+       if (v < bmin) bmin = v
+       if (v > bmax) bmax = v
+    end do
+    disj = (amax + pad < bmin) .or. (bmax + pad < amin)
+  end function bez_sep_axis_disjoint
+
+  !> Iterative stack-based exact curve-curve intersection for degree <= 3 rational Beziers
+  !> with convex-hull shared-endpoint & separating-axis pruning + 2D Newton-Raphson polish.
+  !> Pure & declare target: identical code runs on CPU and OpenMP GPU!
+  pure subroutine bez_intersect(a, b, nint, ta, tb, ix, iy)
+    !$omp declare target
     type(BezSpan), intent(in)  :: a, b
     integer(int32), intent(out) :: nint
     real(real64),  intent(out) :: ta(16), tb(16), ix(16), iy(16)
-    real(real64) :: ax0, ay0, ax1, ay1, bx0, by0, bx1, by1, det, s, u, scl, den
+    real(real64) :: ax0, ay0, ax1, ay1, bx0, by0, bx1, by1, det, s, u, scl, den, pad, leaf_tol
+    real(real64) :: st_a0(64), st_a1(64), st_b0(64), st_b1(64)
+    integer(int32) :: st_dep(64), top, dep, it, k, j, ia, ib, ea, eb, a_adj, b_adj, cc
+    real(real64) :: ca0, ca1, cb0, cb1, x0a, y0a, x1a, y1a, x0b, y0b, x1b, y1b, da, db
+    real(real64) :: u0, v0, xa, ya, dxa, dya, xb, yb, dxb, dyb, fx, fy, du, dv, am, bm
+    real(real64) :: px, py, dep_ep, adx, ady, bdx, bdy, cxn(6), cyn(6), nl, nx, ny, amin, amax, bmin, bmax, v, gap
+    type(BezSpan) :: sa, sb
+    logical :: pos_w, diverged, dup
+
     nint = 0; ta = 0.0_real64; tb = 0.0_real64; ix = 0.0_real64; iy = 0.0_real64
     call bez_aabb(a, ax0, ay0, ax1, ay1)
     call bez_aabb(b, bx0, by0, bx1, by1)
@@ -618,68 +736,189 @@ contains
        end if
        return
     end if
-    if (ax1 + 1.0e-11_real64 * scl < bx0 .or. bx1 + 1.0e-11_real64 * scl < ax0) return
-    if (ay1 + 1.0e-11_real64 * scl < by0 .or. by1 + 1.0e-11_real64 * scl < ay0) return
-    call rec_isect(a, 0.0_real64, 1.0_real64, b, 0.0_real64, 1.0_real64, 0, nint, ta, tb, ix, iy)
-  contains
-    recursive subroutine rec_isect(sa, a0, a1, sb, b0, b1, depth, ni, ota, otb, oix, oiy)
-      type(BezSpan), intent(in) :: sa, sb
-      real(real64),  intent(in) :: a0, a1, b0, b1
-      integer(int32), intent(in) :: depth
-      integer(int32), intent(inout) :: ni
-      real(real64),  intent(inout) :: ota(16), otb(16), oix(16), oiy(16)
-      real(real64) :: x0a, y0a, x1a, y1a, x0b, y0b, x1b, y1b, da, db, u0, v0
-      real(real64) :: xa, ya, dxa, dya, xb, yb, dxb, dyb, fx, fy, det, du, dv
-      type(BezSpan) :: la, ra, lb, rb
-      integer(int32) :: it, k
-      logical :: dup
-      if (ni >= 16) return
-      call bez_aabb(sa, x0a, y0a, x1a, y1a)
-      call bez_aabb(sb, x0b, y0b, x1b, y1b)
-      if (x1a + 1.0e-11_real64 * scl < x0b .or. x1b + 1.0e-11_real64 * scl < x0a) return
-      if (y1a + 1.0e-11_real64 * scl < y0b .or. y1b + 1.0e-11_real64 * scl < y0a) return
-      da = max(x1a - x0a, y1a - y0a)
-      db = max(x1b - x0b, y1b - y0b)
-      if (max(da, db) < 1.0e-6_real64 * max(1.0_real64, min(ax1 - ax0 + ay1 - ay0, bx1 - bx0 + by1 - by0)) &
-          .or. depth >= 26) then
-         ! 2D Newton-Raphson polish on original curves a, b
-         u0 = 0.5_real64 * (a0 + a1); v0 = 0.5_real64 * (b0 + b1)
-         do it = 1, 14
-            call bez_eval_deriv(a, u0, xa, ya, dxa, dya)
-            call bez_eval_deriv(b, v0, xb, yb, dxb, dyb)
-            fx = xa - xb; fy = ya - yb
-            if (hypot(fx, fy) < 1.0e-12_real64 * scl) exit
-            det = -dxa*dyb + dya*dxb
-            if (abs(det) < 1.0e-22_real64 * scl * scl) exit
-            du = (-dyb*fx + dxb*fy) / det
-            dv = (-dya*fx + dxa*fy) / det
-            u0 = u0 - du; v0 = v0 - dv
-            if (u0 < -0.05_real64 .or. u0 > 1.05_real64 .or. v0 < -0.05_real64 .or. v0 > 1.05_real64) return
-         end do
-         u0 = max(0.0_real64, min(1.0_real64, u0))
-         v0 = max(0.0_real64, min(1.0_real64, v0))
-         call bez_eval(a, u0, xa, ya); call bez_eval(b, v0, xb, yb)
-         if (hypot(xa - xb, ya - yb) > 1.0e-7_real64 * scl) return
-         dup = .false.
-         do k = 1, ni
-            if (abs(ota(k) - u0) < 1.0e-6_real64 .and. abs(otb(k) - v0) < 1.0e-6_real64) dup = .true.
-            if (hypot(oix(k) - xa, oiy(k) - ya) < 1.0e-6_real64 * scl) dup = .true.
-         end do
-         if (.not. dup .and. ni < 16) then
-            ni = ni + 1; ota(ni) = u0; otb(ni) = v0; oix(ni) = 0.5_real64*(xa+xb); oiy(ni) = 0.5_real64*(ya+yb)
+    pad = 1.0e-11_real64 * scl
+    if (ax1 + pad < bx0 .or. bx1 + pad < ax0) return
+    if (ay1 + pad < by0 .or. by1 + pad < ay0) return
+
+    ! Fast exact coincident-curve check for y-monotone spans (e.g., offset collar inner wall
+    ! lying on the original spline): avoids 26-level subdivision along overlapping segments and
+    ! emits ONLY the overlap boundary split parameters!
+    if (iand(a%flags, 2_int32) /= 0_int32 .and. iand(b%flags, 2_int32) /= 0_int32) then
+       block
+         real(real64) :: ylo_c, yhi_c, yc, ta_c, xa_c, tb_c, xb_c, t0a, t1a, t0b, t1b, x0c, x1c
+         real(real64) :: dxa_c, dya_c, dxb_c, dyb_c, xac, yac, xbc, ybc, la_c, lb_c
+         logical :: oka, okb, all_eq
+         integer(int32) :: kc
+         ylo_c = max(min(a%cy(1), a%cy(a%degree+1)), min(b%cy(1), b%cy(b%degree+1)))
+         yhi_c = min(max(a%cy(1), a%cy(a%degree+1)), max(b%cy(1), b%cy(b%degree+1)))
+         if (yhi_c - ylo_c > 1.0e-9_real64 * scl) then
+            all_eq = .true.
+            t0a = 0.0_real64; t1a = 1.0_real64; t0b = 0.0_real64; t1b = 1.0_real64
+            x0c = 0.0_real64; x1c = 0.0_real64
+            do kc = 0, 4
+               yc = ylo_c + (yhi_c - ylo_c) * (0.25_real64 * real(kc, real64))
+               call bez_x_at_y(a, yc, ta_c, xa_c, oka)
+               call bez_x_at_y(b, yc, tb_c, xb_c, okb)
+               if (.not. oka .or. .not. okb .or. abs(xa_c - xb_c) > 1.0e-9_real64 * scl) then
+                  all_eq = .false.; exit
+               end if
+               if (kc == 0) then
+                  t0a = ta_c; t0b = tb_c; x0c = 0.5_real64 * (xa_c + xb_c)
+               else if (kc == 2) then
+                  call bez_eval_d1(a, ta_c, xac, yac, dxa_c, dya_c)
+                  call bez_eval_d1(b, tb_c, xbc, ybc, dxb_c, dyb_c)
+                  la_c = hypot(dxa_c, dya_c); lb_c = hypot(dxb_c, dyb_c)
+                  if (la_c > 1.0e-15_real64 .and. lb_c > 1.0e-15_real64) then
+                     if (abs(dxa_c*dyb_c - dya_c*dxb_c) > 1.0e-6_real64 * la_c * lb_c) then
+                        all_eq = .false.; exit
+                     end if
+                  end if
+               else if (kc == 4) then
+                  t1a = ta_c; t1b = tb_c; x1c = 0.5_real64 * (xa_c + xb_c)
+               end if
+            end do
+            if (all_eq) then
+               nint = 2
+               ta(1) = t0a; tb(1) = t0b; ix(1) = x0c; iy(1) = ylo_c
+               ta(2) = t1a; tb(2) = t1b; ix(2) = x1c; iy(2) = yhi_c
+               return
+            end if
          end if
-         return
-      end if
-      if (da >= db) then
-         call bez_split(sa, 0.5_real64, la, ra)
-         call rec_isect(la, a0, 0.5_real64*(a0+a1), sb, b0, b1, depth + 1, ni, ota, otb, oix, oiy)
-         call rec_isect(ra, 0.5_real64*(a0+a1), a1, sb, b0, b1, depth + 1, ni, ota, otb, oix, oiy)
-      else
-         call bez_split(sb, 0.5_real64, lb, rb)
-         call rec_isect(sa, a0, a1, lb, b0, 0.5_real64*(b0+b1), depth + 1, ni, ota, otb, oix, oiy)
-         call rec_isect(sa, a0, a1, rb, 0.5_real64*(b0+b1), b1, depth + 1, ni, ota, otb, oix, oiy)
-      end if
-    end subroutine rec_isect
+       end block
+    end if
+
+    pos_w = .true.
+    do j = 1, a%degree + 1
+       if (a%cw(j) <= 0.0_real64) pos_w = .false.
+    end do
+    do j = 1, b%degree + 1
+       if (b%cw(j) <= 0.0_real64) pos_w = .false.
+    end do
+
+    if (pos_w) then
+       if (bez_sep_axis_disjoint(a, b, -(a%cy(a%degree+1) - a%cy(1)), a%cx(a%degree+1) - a%cx(1), scl, pad)) return
+       if (bez_sep_axis_disjoint(a, b, -(b%cy(b%degree+1) - b%cy(1)), b%cx(b%degree+1) - b%cx(1), scl, pad)) return
+
+       ! Shared-endpoint convex-hull separation theorem (eliminates 26-level subdivision on smooth spline joints)
+       do ia = 1, 2
+          ea = merge(1_int32, a%degree + 1_int32, ia == 1)
+          px = a%cx(ea); py = a%cy(ea)
+          do ib = 1, 2
+             eb = merge(1_int32, b%degree + 1_int32, ib == 1)
+             dep_ep = hypot(px - b%cx(eb), py - b%cy(eb))
+             if (dep_ep > 1.0e-11_real64 * scl) cycle
+             a_adj = merge(2_int32, a%degree, ea == 1)
+             b_adj = merge(2_int32, b%degree, eb == 1)
+             adx = a%cx(a_adj) - px; ady = a%cy(a_adj) - py
+             bdx = b%cx(b_adj) - px; bdy = b%cy(b_adj) - py
+             cxn(1) = bdx - adx; cyn(1) = bdy - ady
+             cxn(2) = bdx;       cyn(2) = bdy
+             cxn(3) = -adx;      cyn(3) = -ady
+             cxn(4) = -(a%cy(a%degree+1) - a%cy(1)); cyn(4) = a%cx(a%degree+1) - a%cx(1)
+             cxn(5) = 1.0_real64; cyn(5) = 0.0_real64
+             cxn(6) = 0.0_real64; cyn(6) = 1.0_real64
+             do cc = 1, 6
+                nl = hypot(cxn(cc), cyn(cc))
+                if (nl <= 1.0e-15_real64 * scl) cycle
+                nx = cxn(cc) / nl; ny = cyn(cc) / nl
+                amin = 1.0e300_real64; amax = -1.0e300_real64
+                do j = 1, a%degree + 1
+                   if (j == ea) cycle
+                   v = (a%cx(j) - px)*nx + (a%cy(j) - py)*ny
+                   if (v < amin) amin = v
+                   if (v > amax) amax = v
+                end do
+                bmin = 1.0e300_real64; bmax = -1.0e300_real64
+                do j = 1, b%degree + 1
+                   if (j == eb) cycle
+                   v = (b%cx(j) - px)*nx + (b%cy(j) - py)*ny
+                   if (v < bmin) bmin = v
+                   if (v > bmax) bmax = v
+                end do
+                gap = 0.0_real64
+                if (amax < 0.0_real64 .and. bmin > 0.0_real64) then
+                   gap = min(-amax, bmin)
+                else if (bmax < 0.0_real64 .and. amin > 0.0_real64) then
+                   gap = min(-bmax, amin)
+                end if
+                if (gap > 0.0_real64 .and. dep_ep <= 1.0e-10_real64 * gap) then
+                   nint = 1
+                   ta(1) = merge(0.0_real64, 1.0_real64, ea == 1)
+                   tb(1) = merge(0.0_real64, 1.0_real64, eb == 1)
+                   ix(1) = 0.5_real64 * (px + b%cx(eb))
+                   iy(1) = 0.5_real64 * (py + b%cy(eb))
+                   return
+                end if
+             end do
+          end do
+       end do
+    end if
+
+    leaf_tol = 1.0e-6_real64 * max(1.0_real64, min(ax1 - ax0 + ay1 - ay0, bx1 - bx0 + by1 - by0))
+    top = 1
+    st_a0(1) = 0.0_real64; st_a1(1) = 1.0_real64
+    st_b0(1) = 0.0_real64; st_b1(1) = 1.0_real64
+    st_dep(1) = 0
+
+    do while (top > 0 .and. nint < 16)
+       ca0 = st_a0(top); ca1 = st_a1(top)
+       cb0 = st_b0(top); cb1 = st_b1(top)
+       dep = st_dep(top)
+       top = top - 1
+       call bez_subspan(a, ca0, ca1, sa)
+       call bez_subspan(b, cb0, cb1, sb)
+       call bez_aabb(sa, x0a, y0a, x1a, y1a)
+       call bez_aabb(sb, x0b, y0b, x1b, y1b)
+       if (x1a + pad < x0b .or. x1b + pad < x0a) cycle
+       if (y1a + pad < y0b .or. y1b + pad < y0a) cycle
+       if (pos_w .and. dep >= 1) then
+          if (bez_sep_axis_disjoint(sa, sb, -(sa%cy(sa%degree+1) - sa%cy(1)), sa%cx(sa%degree+1) - sa%cx(1), scl, pad)) cycle
+          if (bez_sep_axis_disjoint(sa, sb, -(sb%cy(sb%degree+1) - sb%cy(1)), sb%cx(sb%degree+1) - sb%cx(1), scl, pad)) cycle
+       end if
+       da = max(x1a - x0a, y1a - y0a)
+       db = max(x1b - x0b, y1b - y0b)
+       if (max(da, db) < leaf_tol .or. dep >= 26 .or. top >= 62) then
+          u0 = 0.5_real64 * (ca0 + ca1); v0 = 0.5_real64 * (cb0 + cb1)
+          diverged = .false.
+          do it = 1, 14
+             call bez_eval_d1(a, u0, xa, ya, dxa, dya)
+             call bez_eval_d1(b, v0, xb, yb, dxb, dyb)
+             fx = xa - xb; fy = ya - yb
+             if (hypot(fx, fy) < 1.0e-12_real64 * scl) exit
+             det = -dxa*dyb + dya*dxb
+             if (abs(det) < 1.0e-22_real64 * scl * scl) exit
+             du = (-dyb*fx + dxb*fy) / det
+             dv = (-dya*fx + dxa*fy) / det
+             u0 = u0 - du; v0 = v0 - dv
+             if (u0 < -0.05_real64 .or. u0 > 1.05_real64 .or. v0 < -0.05_real64 .or. v0 > 1.05_real64) then
+                diverged = .true.; exit
+             end if
+          end do
+          if (diverged) cycle
+          u0 = max(0.0_real64, min(1.0_real64, u0))
+          v0 = max(0.0_real64, min(1.0_real64, v0))
+          call bez_eval(a, u0, xa, ya); call bez_eval(b, v0, xb, yb)
+          if (hypot(xa - xb, ya - yb) > 1.0e-7_real64 * scl) cycle
+          dup = .false.
+          do k = 1, nint
+             if (abs(ta(k) - u0) < 1.0e-6_real64 .and. abs(tb(k) - v0) < 1.0e-6_real64) dup = .true.
+             if (hypot(ix(k) - xa, iy(k) - ya) < 1.0e-6_real64 * scl) dup = .true.
+          end do
+          if (.not. dup .and. nint < 16) then
+             nint = nint + 1
+             ta(nint) = u0; tb(nint) = v0
+             ix(nint) = 0.5_real64*(xa + xb); iy(nint) = 0.5_real64*(ya + yb)
+          end if
+       else if (da >= db) then
+          am = 0.5_real64 * (ca0 + ca1)
+          top = top + 1; st_a0(top) = am;  st_a1(top) = ca1; st_b0(top) = cb0; st_b1(top) = cb1; st_dep(top) = dep + 1
+          top = top + 1; st_a0(top) = ca0; st_a1(top) = am;  st_b0(top) = cb0; st_b1(top) = cb1; st_dep(top) = dep + 1
+       else
+          bm = 0.5_real64 * (cb0 + cb1)
+          top = top + 1; st_a0(top) = ca0; st_a1(top) = ca1; st_b0(top) = bm;  st_b1(top) = cb1; st_dep(top) = dep + 1
+          top = top + 1; st_a0(top) = ca0; st_a1(top) = ca1; st_b0(top) = cb0; st_b1(top) = bm;  st_dep(top) = dep + 1
+       end if
+    end do
   end subroutine bez_intersect
 
   !> Exact Bohm knot insertion: decompose a clamped degree-p (p <= 3) rational NURBS curve
@@ -801,11 +1040,26 @@ contains
     spans(4)%cx(1:3) = [cx0,    cx0+rx, cx0+rx]; spans(4)%cy(1:3) = [cy0-ry, cy0-ry, cy0]
   end subroutine nurbs_ellipse_bez
 
-  !> Build 4 quarter-circle rational quadratic Bezier spans (CCW).
+  !> Build 4 quarter-circle rational quadratic Bezier spans (CCW). Device-safe.
   pure subroutine nurbs_circle_bez(cx0, cy0, r, spans)
+    !$omp declare target
     real(real64), intent(in) :: cx0, cy0, r
     type(BezSpan), intent(out) :: spans(4)
-    call nurbs_ellipse_bez(cx0, cy0, r, r, spans)
+    real(real64), parameter :: wq = 0.70710678118654752440_real64
+    integer(int32) :: k
+    do k = 1, 4
+       spans(k)%degree = 2; spans(k)%flags = 1; spans(k)%owner = 0_int64; spans(k)%band = 0_int64
+       spans(k)%cw(1) = 1.0_real64; spans(k)%cw(2) = wq; spans(k)%cw(3) = 1.0_real64; spans(k)%cw(4) = 1.0_real64
+       spans(k)%cx(4) = 0.0_real64; spans(k)%cy(4) = 0.0_real64
+    end do
+    spans(1)%cx(1) = cx0+r; spans(1)%cx(2) = cx0+r; spans(1)%cx(3) = cx0
+    spans(1)%cy(1) = cy0;   spans(1)%cy(2) = cy0+r; spans(1)%cy(3) = cy0+r
+    spans(2)%cx(1) = cx0;   spans(2)%cx(2) = cx0-r; spans(2)%cx(3) = cx0-r
+    spans(2)%cy(1) = cy0+r; spans(2)%cy(2) = cy0+r; spans(2)%cy(3) = cy0
+    spans(3)%cx(1) = cx0-r; spans(3)%cx(2) = cx0-r; spans(3)%cx(3) = cx0
+    spans(3)%cy(1) = cy0;   spans(3)%cy(2) = cy0-r; spans(3)%cy(3) = cy0-r
+    spans(4)%cx(1) = cx0;   spans(4)%cx(2) = cx0+r; spans(4)%cx(3) = cx0+r
+    spans(4)%cy(1) = cy0-r; spans(4)%cy(2) = cy0-r; spans(4)%cy(3) = cy0
   end subroutine nurbs_circle_bez
 
   !> curve1.json outer wire (5 curves) as Bezier spans.
@@ -840,6 +1094,7 @@ contains
   !> Roots of a t^2 + b t + c with s = sqrt(b^2 - 4 a c), a /= 0: t1 = (-b-s)/2a, t2 = (-b+s)/2a,
   !> without the cancellation of the textbook formula when |b| ~ s.
   pure subroutine quadratic_roots(a, b, c, s, t1, t2)
+    !$omp declare target
     real(real64), intent(in)  :: a, b, c, s
     real(real64), intent(out) :: t1, t2
     real(real64) :: q

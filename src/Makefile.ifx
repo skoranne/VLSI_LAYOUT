@@ -77,7 +77,7 @@ LIBRARY = libmagparser.a
 # FORCE: always let db/Makefile decide; without it a stale library (e.g. an old
 # OASIS reader) is linked into MAGPARSER.exe after src/db/*.cpp change.
 db/liblayoutdb.a: FORCE
-	$(MAKE) -C db all
+	$(MAKE) -C db all GPU_FLAT=0
 
 include DEPENDENCIES.txt
 LIB_OBJS += omp_target_stubs.o
@@ -271,6 +271,9 @@ test_trapmorph.exe: test_trapmorph.o $(LIBRARY) db/liblayoutdb.a
 
 test_morph_band_xor.exe: test_morph_band_xor.o $(LIBRARY) db/liblayoutdb.a
 	$(FORTRAN_COMPILER) $(FCFLAGS) test_morph_band_xor.o $(LIBRARY) -o $@ $(LDFLAGS) $(LDLIBS)
+
+test_gpu_curvilinear_anyangle.exe: test_gpu_curvilinear_anyangle.o $(LIBRARY) db/liblayoutdb.a
+	$(FORTRAN_COMPILER) $(FCFLAGS) test_gpu_curvilinear_anyangle.o $(LIBRARY) -o $@ $(LDFLAGS) $(LDLIBS)
 
 test_trappred.exe: test_trappred.o $(LIBRARY) db/liblayoutdb.a
 	$(FORTRAN_COMPILER) $(FCFLAGS) test_trappred.o $(LIBRARY) -o $@ $(LDFLAGS) $(LDLIBS)

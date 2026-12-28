@@ -2,6 +2,7 @@
 // D4 x Z^2 canonical cell quotienting, 2D lattice array synthesis, optimal hierarchy rebuild,
 // hierarchical sliding-window CMP density, and vectorized multi-op batching (X = op Y).
 #include "hier_group_rebuild.hpp"
+#include "gpu_flat_kernel.hpp"
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -870,6 +871,12 @@ static void finish_density_windows(const std::vector<int64_t>& grid, const Box& 
 DensityResult flat_density(const std::vector<Box>& canon_boxes, const Box& chip_bbox,
                            int64_t step_dbu, int64_t win_dbu, double min_d, double max_d,
                            size_t max_viol_boxes) {
+    {
+        DensityResult gr;
+        if (flat::gpu_flat_density(canon_boxes.data(), canon_boxes.size(), chip_bbox,
+                                   step_dbu, win_dbu, min_d, max_d, max_viol_boxes, gr))
+            return gr;
+    }
     const double t0 = now_sec();
     DensityResult R;
     if (step_dbu <= 0 || win_dbu <= 0 || !okb(chip_bbox)) { R.error = "invalid density parameters"; return R; }

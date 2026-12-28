@@ -78,6 +78,7 @@ contains
   !> genuine fraction 1/d with d > 1e6 as an integer.  If the lcm would exceed 2**62
   !> the accumulator degrades to real64 (exact = .false.), which callers report.
   pure subroutine frac_acc_add(r, d, ipart, num, den, fsum, exact)
+    !$omp declare target
     integer(int64), intent(in) :: r, d
     integer(int64), intent(inout) :: ipart, num, den
     real(real64), intent(inout) :: fsum
@@ -105,6 +106,7 @@ contains
 
   !> Round ipart + num/den (or ipart + fsum when inexact) half-up; is_int = exact zero fraction.
   pure subroutine frac_acc_final(ipart, num, den, fsum, exact, q, is_int)
+    !$omp declare target
     integer(int64), intent(in) :: ipart, num, den
     real(real64), intent(in) :: fsum
     logical, intent(in) :: exact
@@ -697,6 +699,7 @@ contains
   end subroutine sort_by_key
 
   elemental pure function slope_key(s) result(k)
+    !$omp declare target
     type(TrapSide), intent(in) :: s
     integer(int64) :: k
     k = int(s%dx, int64) * 4294967296_int64 + int(s%dy, int64)

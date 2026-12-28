@@ -30,7 +30,8 @@ GPU_CC ?= ccnative
 #   ccnative -> -arch=native, ccXY -> -arch=sm_XY (e.g. cc121 -> sm_121 for GB10).
 NVCC_ARCH ?= $(if $(filter ccnative,$(GPU_CC)),native,$(patsubst cc%,sm_%,$(firstword $(subst $(comma), ,$(GPU_CC)))))
 comma := ,
-NVCCFLAGS ?= -arch=$(NVCC_ARCH) -DUSE_GPU -O3 -lineinfo -std=c++17
+NVCC_CCCL_INC := $(if $(wildcard $(NVHPC_CUDA_BIN)/../include/cccl/cub/cub.cuh),-I$(NVHPC_CUDA_BIN)/../include/cccl,$(if $(wildcard /usr/local/cuda/include/cccl/cub/cub.cuh),-I/usr/local/cuda/include/cccl,))
+NVCCFLAGS ?= -arch=$(NVCC_ARCH) -DUSE_GPU -O3 -lineinfo -std=c++17 $(NVCC_CCCL_INC)
 NSYS ?= nsys
 NSYS_DELAY ?= 0
 NSYS_DUR ?= 0
@@ -175,7 +176,7 @@ $(LIBRARY): $(LIB_OBJS) $(TSV_OBJS)
 # By linking against the library, we don't have to list out all objects again.
 # The layout DB (GDSII/OASIS reader, C++) is a sub-make; always re-run it so edits there relink.
 db/liblayoutdb.a: FORCE
-	$(MAKE) -C db liblayoutdb.a NVCOMP=$(NVCOMP)
+	$(MAKE) -C db liblayoutdb.a NVCOMP=$(NVCOMP) GPU=$(GPU)
 FORCE:
 .PHONY: FORCE
 
@@ -373,6 +374,9 @@ test_trapmorph.exe: test_trapmorph.o $(LIBRARY) db/liblayoutdb.a
 
 test_morph_band_xor.exe: test_morph_band_xor.o $(LIBRARY) db/liblayoutdb.a
 	$(FORTRAN_COMPILER) $(FCFLAGS) test_morph_band_xor.o $(LIBRARY) -o $@ $(LDFLAGS) $(LDLIBS)
+
+test_gpu_curvilinear_anyangle.exe: test_gpu_curvilinear_anyangle.o $(LIBRARY) db/liblayoutdb.a
+	$(FORTRAN_COMPILER) $(FCFLAGS) test_gpu_curvilinear_anyangle.o $(LIBRARY) -o $@ $(LDFLAGS) $(LDLIBS)
 
 test_traptopo.exe: test_traptopo.o $(LIBRARY) db/liblayoutdb.a
 	$(FORTRAN_COMPILER) $(FCFLAGS) test_traptopo.o $(LIBRARY) -o $@ $(LDFLAGS) $(LDLIBS)

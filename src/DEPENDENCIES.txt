@@ -85,7 +85,7 @@ trap_merge.o: region_split.o slab_pairs.o wide_int.o exact_predicates.o trapezoi
 test_trapmerge.o: trap_merge.o trapezoid.o
 test_trapbool.o: trap_merge.o trapezoid.o trap_pnum.o
 test_trapscan.o: wide_int.o trapezoid.o trap_merge.o
-trap_pnum.o: slab_pairs.o trapezoid.o wide_int.o compact_layer.o trap_out_capi.o
+trap_pnum.o: slab_pairs.o trapezoid.o wide_int.o compact_layer.o trap_out_capi.o device_registry.o
 trap_out_capi.o: trapezoid.o
 trapbool_main.o: trap_merge.o trapezoid.o trap_pnum.o
 repl_trap.o: trap_merge.o trapezoid.o wide_int.o trap_dedup.o device_registry.o
@@ -108,6 +108,7 @@ trap_pred.o: wide_int.o trapezoid.o trap_pnum.o trap_out_capi.o
 region_capi.o: trapezoid.o trap_merge.o trap_pnum.o trap_morph.o wide_int.o
 test_trapmorph.o: trapezoid.o trap_merge.o trap_pnum.o trap_morph.o
 test_morph_band_xor.o: trapezoid.o trap_merge.o trap_pnum.o trap_morph.o trap_out_capi.o nurbs_curve.o nurbs_bool.o c2_nurbs.o
+test_gpu_curvilinear_anyangle.o: trapezoid.o trap_merge.o trap_pnum.o nurbs_curve.o nurbs_bool.o c2_nurbs.o
 test_traptopo.o: trapezoid.o trap_merge.o trap_topo.o
 test_replmemo.o: repl_trap.o
 test_trappred.o: trapezoid.o trap_merge.o trap_pnum.o trap_pred.o anyangle_ops.o
@@ -115,7 +116,7 @@ test_trapstream.o: trapezoid.o trap_merge.o trap_band_stream.o
 
 
 nurbs_curve.o:
-nurbs_bool.o: nurbs_curve.o
+nurbs_bool.o: nurbs_curve.o device_registry.o
 c2_nurbs.o: nurbs_curve.o
 curve_reference.o: nurbs_curve.o
 c2curve_main.o: nurbs_curve.o c2_nurbs.o curve_reference.o
