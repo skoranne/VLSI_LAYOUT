@@ -3553,6 +3553,14 @@ __global__ void k_box_select_edges_mask(const B32* __restrict__ A, uint32_t na,
     ecnt[idx] = c;
 }
 
+__global__ void k_box_select_edges_put(const uint32_t* __restrict__ idx, const uint8_t* __restrict__ m, uint32_t n,
+                                       uint8_t* __restrict__ mask, uint32_t* __restrict__ ecnt) {
+    const uint32_t k = blockIdx.x * blockDim.x + threadIdx.x;
+    if (k >= n) return;
+    mask[idx[k]] = m[k];
+    ecnt[idx[k]] = (uint32_t)__popc((unsigned)m[k]);
+}
+
 __global__ void k_box_select_edges_emit(const B32* __restrict__ A, uint32_t na,
                                         const uint8_t* __restrict__ mask, const uint32_t* __restrict__ off,
                                         B32* __restrict__ out) {
@@ -4311,11 +4319,11 @@ bool gpu_dim_op(const FlatMerged& A, const FlatMerged* B, int op, int64_t d, Res
     return false;
 }
 
-bool gpu_box_select(const B32* A, size_t na, const B32* B, size_t nb, int op, Result& out) {
+bool gpu_box_select(const B32* A, size_t na, const B32* B, size_t nb, int op, Result& out, const CrowdedEdges& edges_of) {
     if (op < 101 || op > 132 || nb >= UINT32_MAX || na >= UINT32_MAX) return false;
     if (!gpu_flat_enabled(na + nb)) return false;
     if (na == 0) return true;
-    std::lock_guard<std::mutex> lk(gpu_exec_mu());
+    std::unique_lock<std::mutex> lk(gpu_exec_mu());
     cudaGetLastError();              // not from this operation (cuda_ok reports what is pending)
     cudaStream_t st = stream();
     const int base = op - (op - 101) % 2;
@@ -4361,7 +4369,7 @@ bool gpu_box_select(const B32* A, size_t na, const B32* B, size_t nb, int op, Re
         return true;
     }
 
-    // Edge box selectors: preserve exact A order; fall back cleanly to CPU if any box overflows 48 hits
+    // Edge box selectors: preserve exact A order; boxes over 64 cells or 48 hits are answered on the CPU
     DevBuf<uint8_t> d_mask, d_ofl;
     DevBuf<uint32_t> d_ecnt, d_ocnt, d_oidx;
     if (!d_mask.alloc(na) || !d_ofl.alloc(na) || !d_ecnt.alloc(na + 1) || !d_ecnt.zero(st) ||
@@ -4373,7 +4381,18 @@ bool gpu_box_select(const B32* A, size_t na, const B32* B, size_t nb, int op, Re
     uint32_t h_ovf = 0;
     if (!cuda_ok(cudaMemcpyAsync(&h_ovf, d_ocnt.ptr, 4, cudaMemcpyDeviceToHost, st), "bse_ov")) return false;
     if (!cuda_ok(cudaStreamSynchronize(st), "bse_s")) return false;
-    if (h_ovf > 0) return false;  // rare crowded box edge -> CPU keeps exact order effortlessly
+    if (h_ovf > 0) {
+        std::vector<uint32_t> idx(h_ovf); std::vector<uint8_t> m(h_ovf);
+        if (!cuda_ok(cudaMemcpyAsync(idx.data(), d_oidx.ptr, h_ovf * sizeof(uint32_t), cudaMemcpyDeviceToHost, st), "bse_oi")) return false;
+        if (!cuda_ok(cudaStreamSynchronize(st), "bse_ois")) return false;
+        lk.unlock();                 // the CPU side may build its grid here on the GPU
+        edges_of(idx.data(), h_ovf, m.data());
+        lk.lock();
+        DevBuf<uint8_t> d_m;
+        if (!d_m.upload(m.data(), h_ovf, st)) return false;
+        k_box_select_edges_put<<<(int)((h_ovf + bs - 1) / bs), bs, 0, st>>>(d_oidx.ptr, d_m.ptr, h_ovf, d_mask.ptr, d_ecnt.ptr);
+        if (!cuda_ok(cudaStreamSynchronize(st), "bse_put")) return false;   // m is read until here
+    }
 
     size_t sb = 0;
     if (!cuda_ok(cub::DeviceScan::ExclusiveSum(nullptr, sb, d_ecnt.ptr, d_ecnt.ptr, na + 1, st), "cub")) return false;

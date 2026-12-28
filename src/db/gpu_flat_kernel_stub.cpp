@@ -22,7 +22,7 @@ bool gpu_topo_op(const FlatMerged&, const FlatMerged*, int, const TopoParam&, ui
 bool gpu_dim_op(const FlatMerged&, const FlatMerged*, int, int64_t, Result&) { return false; }
 bool gpu_shrink_op(const FlatMerged&, int64_t, Result&) { return false; }
 bool gpu_grow_op(const FlatMerged&, int64_t, Result&) { return false; }
-bool gpu_box_select(const B32*, size_t, const B32*, size_t, int, Result&) { return false; }
+bool gpu_box_select(const B32*, size_t, const B32*, size_t, int, Result&, const CrowdedEdges&) { return false; }
 bool gpu_flat_density(const Box*, size_t, const Box&, int64_t, int64_t, double, double, size_t, DensityResult&) {
     return false;
 }

@@ -279,6 +279,10 @@ int main(int argc, char** argv) {
     select_case(field(500, 150, 25, 6), field(400, 150, 40, 6), kc++);
     select_case(field(300, 400, 9, 2), field(300, 400, 9, 8), kc++);
     select_case(field(60, 60, 9, 2), {}, kc++);
+    { // rails over many boxes: more neighbours than the GPU takes for one box
+      std::vector<Box> s = field(300, 400, 9, 2), t = field(900, 400, 9, 8);
+      for (int i = 0; i < 8; ++i) { const int64_t y = -350 + 90 * i; s.insert(s.begin() + 37 * i, Box{ -400, y, 400, y + 4 }); t.push_back(Box{ -400 + i, y + (i & 3), 380, y + 4 }); }
+      select_case(s, t, kc++); select_case(t, s, kc++); }
     // ---- 6
     wide_case(field(200, 1500, 900, 40), field(9000, 1500, 25, 6), 0);
     wide_case({ Box{ -900, -900, 900, 900 }, Box{ -900, 1000, 900, 1100 } }, lattice(3000, 100, 3), 1);

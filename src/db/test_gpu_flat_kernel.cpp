@@ -181,6 +181,36 @@ int main(int argc, char** argv) {
         check((size_t)(r1.size() + r2.size()) == A->box().size(), "box_select partition");
     }
 
+    // Edge selectors with rails over the whole chip among the boxes: only the rails go to the CPU,
+    // the others stay on the GPU, and the result is that of the CPU alone, in the same order
+    {
+        flat::Boxes a; const auto& av = A->box(); const auto& h = A->hull;
+        const size_t rails = 64, every = av.size() / rails + 1;
+        for (size_t i = 0; i < av.size(); ++i) {
+            if (i % every == 0) { const int32_t y = (int32_t)(h.y1 + (int64_t)(h.y2 - (int64_t)h.y1) * (int64_t)(i / every) / (int64_t)rails); a.push_back(flat::B32{ h.x1, y, h.x2, y + 4 }); }
+            a.push_back(av[i]);
+        }
+        flat::Result g, c;
+        double ts = now_s();
+        check(flat::box_select(a.data(), a.size(), B->box().data(), B->box().size(), 115, g), "box_select COINCIDENT_INSIDE_EDGE");
+        const double dtg = now_s() - ts;
+        size_t handed = 0;
+        flat::Result r;
+        const bool on_gpu = flat::gpu_box_select(a.data(), a.size(), B->box().data(), B->box().size(), 115, r,
+            [&](const uint32_t*, size_t n, uint8_t* m) { handed = n; std::fill(m, m + n, (uint8_t)0); });
+        const bool want = flat::gpu_flat_enabled(a.size() + B->box().size());
+        check(on_gpu == want, "edge selector stays on the GPU");
+        if (want) check(handed >= 1 && handed < a.size() / 10, "only crowded boxes go to the CPU");
+        flat::gpu_flat_test_fault(1, 2);          // every GPU call fails: the CPU does it
+        ts = now_s();
+        check(flat::box_select(a.data(), a.size(), B->box().data(), B->box().size(), 115, c), "box_select on the CPU");
+        const double dtc = now_s() - ts;
+        flat::gpu_flat_test_fault(0, 0);
+        const flat::Boxes gb = g.take(), cb = c.take();
+        check(gb.size() == cb.size() && (gb.empty() || !memcmp(gb.data(), cb.data(), gb.size() * sizeof gb[0])), "edge selector GPU == CPU");
+        printf("[%-14s] COINCIDENT_INSIDE_EDGE=%zu t=%.4f s (CPU alone %.4f s), %zu of %zu boxes handed to the CPU\n", "box_select", gb.size(), dtg, dtc, handed, a.size());
+    }
+
     // Sliding-window CMP Density
     {
         std::vector<Box> ab; ab.reserve(A->box().size());

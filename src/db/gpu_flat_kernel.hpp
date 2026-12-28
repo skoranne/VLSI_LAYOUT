@@ -20,6 +20,7 @@
 #include "hier_group_rebuild.hpp"
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <memory>
 
 namespace hb {
@@ -53,7 +54,10 @@ bool gpu_topo_op(const FlatMerged& A, const FlatMerged* B, int op, const TopoPar
 bool gpu_dim_op(const FlatMerged& A, const FlatMerged* B, int op, int64_t d, Result& out);
 bool gpu_shrink_op(const FlatMerged& A, int64_t d, Result& out);
 bool gpu_grow_op(const FlatMerged& A, int64_t d, Result& out);
-bool gpu_box_select(const B32* A, size_t na, const B32* B, size_t nb, int op, Result& out);
+// edges(idx, n, mask): the caller's answer for the n boxes A[idx[k]] with too many neighbours for the
+// GPU, bit s of mask[k] = edge s is selected.  Called at most once, by the *_EDGE operations.
+using CrowdedEdges = std::function<void(const uint32_t* idx, size_t n, uint8_t* mask)>;
+bool gpu_box_select(const B32* A, size_t na, const B32* B, size_t nb, int op, Result& out, const CrowdedEdges& edges);
 bool gpu_flat_density(const Box* canon_boxes, size_t n, const Box& chip_bb,
                       int64_t step_dbu, int64_t win_dbu, double min_d, double max_d,
                       size_t max_viol_boxes, DensityResult& out);

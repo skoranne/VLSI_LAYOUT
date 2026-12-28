@@ -136,13 +136,23 @@ B32 edge_box(const B32& a, int e) {
 
 bool box_select(const B32* A, size_t na, const B32* B, size_t nb, int op, Result& out) {
     if (op < 101 || op > 132 || nb >= UINT32_MAX) return false;
-    if (gpu_box_select(A, na, B, nb, op, out)) return true;
     const int base = op - (op - 101) % 2; const bool neg = op != base;
+    // which edges of a are selected, bit by bit
+    auto edges_of = [&](const Grid& g, const B32& a) {
+        static thread_local std::vector<B32> t; static thread_local std::vector<Run> run;
+        t.clear(); query(B, g, a.x1, a.y1, a.x2, a.y2, [&](uint32_t, const B32& b) { t.push_back(b); });
+        unsigned m = 0;
+        for (int s = 0; s < 4; ++s) if (edge_is(a, s, base, t, run) != neg) m |= 1u << s;
+        return (uint8_t)m;
+    };
+    if (gpu_box_select(A, na, B, nb, op, out, [&](const uint32_t* idx, size_t n, uint8_t* mask) {
+            const std::shared_ptr<const Grid> g = nb ? grid_of(B, nb) : std::make_shared<const Grid>();
+            blocks(n, 16, [&](size_t i, size_t e) { for (; i < e; ++i) mask[i] = edges_of(*g, A[idx[i]]); });
+        })) return true;
     const std::shared_ptr<const Grid> gp = nb ? grid_of(B, nb) : std::make_shared<const Grid>(); const Grid& g = *gp;
     const bool edges = base >= kInsideEdge && base <= kCoincOut;
     const std::vector<Chunk> c = chunks(A, na, g);
     out = gather(c.size(), 1, [&](size_t k, size_t, std::vector<B32>& o) {
-        static thread_local std::vector<B32> t; static thread_local std::vector<Run> run;
         for (size_t i = c[k].i; i < c[k].e; ++i) {
             const B32& a = A[i];
             if (!edges) {
@@ -157,8 +167,8 @@ bool box_select(const B32* A, size_t na, const B32* B, size_t nb, int op, Result
                 if (holds(base, f) != neg) o.push_back(a);
                 continue;
             }
-            t.clear(); query(B, g, a.x1, a.y1, a.x2, a.y2, [&](uint32_t, const B32& b) { t.push_back(b); });
-            for (int s = 0; s < 4; ++s) if (edge_is(a, s, base, t, run) != neg) o.push_back(edge_box(a, s));
+            const unsigned m = edges_of(g, a);
+            for (int s = 0; s < 4; ++s) if (m & (1u << s)) o.push_back(edge_box(a, s));
         }
     });
     return true;
