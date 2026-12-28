@@ -60,6 +60,7 @@ module DrawUsingOpenGL
   use ViewerTileSourceModule,       only: TiledLayout
   use LayoutDBLoaderModule,         only: LayoutPlacements, PlacementAt, OrientName
   use PsOverlayModule,              only: ps_overlay_loaded, ps_overlay_draw, ps_overlay_ntraps, &
+                                          ps_overlay_bbox, &
                                           ps_overlay_set_offset, ps_overlay_bump_offset, &
                                           ps_overlay_offset_distance, ps_overlay_report
   implicit none
@@ -1950,6 +1951,18 @@ contains
           if (.not. layers(idx)%index%is_empty()) mbr = mbr + layers(idx)%index%layer_mbr
        end if
     end do
+    if (.not. is_valid(mbr) .and. ps_overlay_loaded()) then
+       block
+         real(real64) :: px1, py1, px2, py2, pad
+         call ps_overlay_bbox(px1, py1, px2, py2)
+         pad = max(0.0_real64, ps_overlay_offset_distance()) + &
+               0.05_real64 * max(px2 - px1, py2 - py1, 1.0_real64)
+         mbr%x1 = int(floor(px1 - pad), K_COORDINATE_KIND)
+         mbr%y1 = int(floor(py1 - pad), K_COORDINATE_KIND)
+         mbr%x2 = int(ceiling(px2 + pad), K_COORDINATE_KIND)
+         mbr%y2 = int(ceiling(py2 + pad), K_COORDINATE_KIND)
+       end block
+    end if
     if (.not. is_valid(mbr)) then
        mbr%x1 = 0; mbr%y1 = 0; mbr%x2 = 1000; mbr%y2 = 1000
     else
@@ -2638,7 +2651,7 @@ program magviewer
   real(real64)   :: t_load_s, t_lod_ms, t_full_ms, t_zoom1_ms, t_zoom2_ms, ratio
   character(len=512) :: arg, filename
   character(len=16)  :: fext
-  logical :: is_layoutdb, is_single_layer, use_hier, headless_info
+  logical :: is_layoutdb, is_single_layer, use_hier, headless_info, ps_only
   type(OasisTables) :: tables
   type(TiledLayout), allocatable, target :: tiled_src
   type(SidecarLayer) :: sl
@@ -2668,9 +2681,10 @@ program magviewer
 
   narg = command_argument_count()
   if (narg < 1) then
-     write(*,'(A)') 'Usage: MAGVIEWER.exe <layout.mag|layout.gds|layout.oas|layer.bin|layer.snap> ' // &
+     write(*,'(A)') 'Usage: MAGVIEWER.exe <layout.mag|layout.gds|layout.oas|layer.bin|layer.snap|curves.ps|curves.eps> ' // &
           '[max_layers] [--flatten] [--cell NAME] [--errors ERRORS.oas] ' // &
           '[--ps CURVES.ps [--ps-offset D]] [--info|--headless] [--keys]'
+     write(*,'(A)') '  A PostScript/EPS file can also be opened standalone (MAGVIEWER.exe curves.ps or --ps curves.ps).'
      write(*,'(A)') '  GDS/OASIS with placements open as a cell view of the top cell (its own shapes,' // &
           ' placements as outlines);'
      write(*,'(A)') '  --flatten (alias --hier, -H) expands the hierarchy while reading; --cell NAME' // &
@@ -2752,19 +2766,59 @@ program magviewer
      end select
   end do
 
-  if (len_trim(filename) == 0) then
-     write(*,'(A)') 'ERROR: missing input layout filename.'
+  ! Determine file format from lowercase extension; allow standalone .ps/.eps or --ps without a layout.
+  fext = ''
+  if (len_trim(filename) > 0) then
+     extpos = index(trim(filename), '.', back=.true.)
+     if (extpos > 0) fext = filename(extpos + 1:)
+     do j = 1, len_trim(fext)
+        ch = iachar(fext(j:j))
+        if (ch >= iachar('A') .and. ch <= iachar('Z')) fext(j:j) = achar(ch + 32)
+     end do
+     if ((trim(fext) == 'ps' .or. trim(fext) == 'eps') .and. len_trim(ps_path) == 0) then
+        ps_path  = trim(filename)
+        filename = ''
+     end if
+  end if
+
+  ps_only = (len_trim(filename) == 0 .and. len_trim(ps_path) > 0)
+  if (len_trim(filename) == 0 .and. .not. ps_only) then
+     write(*,'(A)') 'ERROR: missing input layout or PostScript filename.'
      stop 2
   end if
 
-  ! Determine file format from lowercase extension
-  fext = ''
-  extpos = index(trim(filename), '.', back=.true.)
-  if (extpos > 0) fext = filename(extpos + 1:)
-  do j = 1, len_trim(fext)
-     ch = iachar(fext(j:j))
-     if (ch >= iachar('A') .and. ch <= iachar('Z')) fext(j:j) = achar(ch + 32)
-  end do
+  if (ps_only) then
+     block
+       integer(int32) :: pst
+       integer(int64) :: pns
+       vstats%file        = trim(ps_path)
+       vstats%format      = 'PostScript'
+       vstats%unit_per_um = 1.0_real64
+       call ps_overlay_load(trim(ps_path), 1.0_real64, pst, pns)
+       if (pst /= 0) then
+          write(*,'(A,A,A,I0)') 'ERROR: MAGVIEWER could not read curves from ', trim(ps_path), ', status ', pst
+          stop 2
+       end if
+       write(*,'(A,I0,A,A)') 'INFO: MAGVIEWER loaded ', pns, ' curve span(s) from ', trim(ps_path)
+       if (ps_offset_d /= 0.0_real64) then
+          call ps_overlay_set_offset(ps_offset_d, pst)
+          ps_offset_on = .true.
+          if (pst /= 0) write(*,'(A,F0.4)') 'INFO: MAGVIEWER could not offset the curves by ', ps_offset_d
+       end if
+       call ps_overlay_report(output_unit)
+       if (headless_info) stop 0
+       allocate(empty_idx(1), drawn_layers(1))
+       drawn_layers(1)%name    = 'PS_CURVES'
+       drawn_layers(1)%label   = 'PostScript curves'
+       drawn_layers(1)%index   => empty_idx(1)
+       drawn_layers(1)%visible = .true.
+       call SimpleWindow(1, drawn_layers, 1600.0, 900.0)
+       call drawn_layers(1)%destroy()
+       call empty_idx(1)%destroy()
+       deallocate(drawn_layers, empty_idx)
+       stop 0
+     end block
+  end if
 
   is_layoutdb = (trim(fext) == 'oas' .or. trim(fext) == 'oasis' .or. &
                  trim(fext) == 'gds' .or. trim(fext) == 'gds2'  .or. trim(fext) == 'gdsii')

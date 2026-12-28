@@ -87,6 +87,7 @@ program test_ps_offset
 
   ! --------------------------------------------------- reading what PostScript writes
   call relative_and_ctm_case(trim(outdir), nfail)
+  call reflected_ctm_case(trim(outdir), nfail)
 
   write(output_unit,'(A)') ''
   if (nfail == 0) then
@@ -284,6 +285,82 @@ contains
        call check_r('mixed: after grestore', rd(5)%cx(2), 10.0_real64, 1.0e-6_real64, nfail)
     end if
   end subroutine relative_and_ctm_case
+
+  !> Reflecting CTM (-1 1 scale) must preserve closed-loop orientation (outer CCW, inner CW)
+  !> so nurbs_offset grows outward and shrinks inward identically to the unreflected shape,
+  !> while leaving open strokes in their original pen direction.
+  subroutine reflected_ctm_case(outdir, nfail)
+    character(len=*), intent(in) :: outdir
+    integer(int32), intent(inout) :: nfail
+    character(len=512) :: f
+    integer(int32) :: u, status
+    type(BezSpan), allocatable :: rd(:)
+    type(PsReadStats) :: rst
+    integer(int64) :: nrd
+    real(real64) :: k10, k20
+
+    k10 = KAPPA * 10.0_real64
+    k20 = KAPPA * 20.0_real64
+
+    ! 1. Mirrored rcurveto circle (r=10, -1 1 scale): grow +2 -> 452.52, shrink -2 -> 201.12
+    f = trim(outdir) // '/ps_reflect_circle.eps'
+    open(newunit=u, file=trim(f), status='replace', action='write')
+    write(u,'(A)') '%!PS-Adobe-3.0 EPSF-3.0'
+    write(u,'(A)') '%%BoundingBox: -20 -20 20 20'
+    write(u,'(A)') 'gsave -1 1 scale newpath'
+    write(u,'(A)') '10 0 moveto'
+    write(u,'(6(F12.6,1X),A)') 0.0_real64, k10, k10 - 10.0_real64, 10.0_real64, -10.0_real64, 10.0_real64, 'rcurveto'
+    write(u,'(6(F12.6,1X),A)') -k10, 0.0_real64, -10.0_real64, k10 - 10.0_real64, -10.0_real64, -10.0_real64, 'rcurveto'
+    write(u,'(6(F12.6,1X),A)') 0.0_real64, -k10, 10.0_real64 - k10, -10.0_real64, 10.0_real64, -10.0_real64, 'rcurveto'
+    write(u,'(6(F12.6,1X),A)') k10, 0.0_real64, 10.0_real64, 10.0_real64 - k10, 10.0_real64, 10.0_real64, 'rcurveto'
+    write(u,'(A)') 'closepath fill grestore showpage'
+    close(u)
+    call ps_read_spans(trim(f), 1.0_real64, rd, nrd, rst, status)
+    call check_i('reflect circle: read status', status, 0, nfail)
+    call check_i64('reflect circle: spans', nrd, 4_int64, nfail)
+    call offset_case('reflect circle +2', rd, nrd, 2.0_real64, PI * 144.0_real64 * 1.00028_real64, &
+                     trim(outdir) // '/ps_reflect_circle_grow.eps', nfail)
+    call offset_case('reflect circle -2', rd, nrd, -2.0_real64, PI * 64.0_real64 * 1.00028_real64, &
+                     trim(outdir) // '/ps_reflect_circle_shrink.eps', nfail)
+
+    ! 2. Mirrored concentric annulus (R=20 CCW outer, r=10 CW hole, -1 1 scale) + open stroke
+    f = trim(outdir) // '/ps_reflect_annulus.eps'
+    open(newunit=u, file=trim(f), status='replace', action='write')
+    write(u,'(A)') '%!PS-Adobe-3.0 EPSF-3.0'
+    write(u,'(A)') '%%BoundingBox: -30 -30 30 30'
+    write(u,'(A)') 'gsave -1 1 scale newpath'
+    write(u,'(A)') '20 0 moveto'
+    write(u,'(6(F12.6,1X),A)') 20.0_real64, k20, k20, 20.0_real64, 0.0_real64, 20.0_real64, 'curveto'
+    write(u,'(6(F12.6,1X),A)') -k20, 20.0_real64, -20.0_real64, k20, -20.0_real64, 0.0_real64, 'curveto'
+    write(u,'(6(F12.6,1X),A)') -20.0_real64, -k20, -k20, -20.0_real64, 0.0_real64, -20.0_real64, 'curveto'
+    write(u,'(6(F12.6,1X),A)') k20, -20.0_real64, 20.0_real64, -k20, 20.0_real64, 0.0_real64, 'curveto'
+    write(u,'(A)') 'closepath'
+    write(u,'(A)') '10 0 moveto'
+    write(u,'(6(F12.6,1X),A)') 10.0_real64, -k10, k10, -10.0_real64, 0.0_real64, -10.0_real64, 'curveto'
+    write(u,'(6(F12.6,1X),A)') -k10, -10.0_real64, -10.0_real64, -k10, -10.0_real64, 0.0_real64, 'curveto'
+    write(u,'(6(F12.6,1X),A)') -10.0_real64, k10, -k10, 10.0_real64, 0.0_real64, 10.0_real64, 'curveto'
+    write(u,'(6(F12.6,1X),A)') k10, 10.0_real64, 10.0_real64, k10, 10.0_real64, 0.0_real64, 'curveto'
+    write(u,'(A)') 'closepath eofill grestore showpage'
+    close(u)
+    call ps_read_spans(trim(f), 1.0_real64, rd, nrd, rst, status)
+    call check_i('reflect annulus: read status', status, 0, nfail)
+    call offset_case('reflect annulus +2', rd, nrd, 2.0_real64, PI * (484.0_real64 - 64.0_real64) * 1.00028_real64, &
+                     trim(outdir) // '/ps_reflect_annulus_grow.eps', nfail)
+
+    ! 3. Open reflected stroke keeps pen direction (0,0) -> (-10,0)
+    f = trim(outdir) // '/ps_reflect_open.eps'
+    open(newunit=u, file=trim(f), status='replace', action='write')
+    write(u,'(A)') '%!PS-Adobe-3.0 EPSF-3.0'
+    write(u,'(A)') 'gsave -1 1 scale newpath 0 0 moveto 10 0 lineto stroke grestore'
+    close(u)
+    call ps_read_spans(trim(f), 1.0_real64, rd, nrd, rst, status)
+    call check_i('reflect open: read status', status, 0, nfail)
+    call check_i64('reflect open: spans', nrd, 1_int64, nfail)
+    if (nrd >= 1) then
+       call check_r('reflect open: start x', rd(1)%cx(1), 0.0_real64, 1.0e-6_real64, nfail)
+       call check_r('reflect open: end x',   rd(1)%cx(2), -10.0_real64, 1.0e-6_real64, nfail)
+    end if
+  end subroutine reflected_ctm_case
 
   subroutine check_i(name, got, want, nfail)
     character(len=*), intent(in) :: name

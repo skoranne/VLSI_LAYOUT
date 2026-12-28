@@ -151,8 +151,8 @@ contains
     type(PsCtm)  :: ctm, gs(PS_GSAVE)
     integer(int32) :: u, ios, ns, ngs, i, j, n, p, depth
     real(real64) :: cx, cy, sx, sy, px(3), py(3), ux, uy, ang, ca, sa, t
-    logical :: have_cur, have_start, in_string
-    integer(int64) :: owner
+    logical :: have_cur, have_start, in_string, sub_reflected
+    integer(int64) :: owner, sub_start
     type(PsCtm) :: m
 
     nspans = 0_int64
@@ -164,6 +164,8 @@ contains
     have_cur = .false.; have_start = .false.
     in_string = .false.; depth = 0
     owner = 0_int64
+    sub_start = 1_int64
+    sub_reflected = .false.
     allocate(spans(256))
 
     open(newunit=u, file=trim(path), status='old', action='read', iostat=ios)
@@ -276,8 +278,10 @@ contains
 
           select case (trim(tok))
           case ('newpath')
+             call finish_subpath(spans, sub_start, nspans, sub_reflected, .false.)
              have_cur = .false.; have_start = .false.; ns = 0
           case ('moveto', 'rmoveto', 'm')
+             call finish_subpath(spans, sub_start, nspans, sub_reflected, .false.)
              if (ns >= 2) then
                 ux = stk(ns - 1); uy = stk(ns)
                 if (trim(tok) == 'rmoveto' .and. have_cur) then
@@ -292,6 +296,8 @@ contains
                 sx = cx; sy = cy
                 have_cur = .true.; have_start = .true.
                 owner = owner + 1_int64
+                sub_start = nspans + 1_int64
+                sub_reflected = (ctm%a * ctm%d - ctm%b * ctm%c < 0.0_real64)
                 st%nsubpaths = st%nsubpaths + 1_int64
              end if
              ns = 0
@@ -325,9 +331,11 @@ contains
                 end if
                 cx = sx; cy = sy
                 st%nclosed = st%nclosed + 1_int64
+                call finish_subpath(spans, sub_start, nspans, sub_reflected, .true.)
              end if
              ns = 0
           case ('fill', 'eofill', 'stroke', 'clip', 'eoclip', 'f', 's')
+             call finish_subpath(spans, sub_start, nspans, sub_reflected, .false.)
              have_cur = .false.; have_start = .false.; ns = 0
           case ('gsave')
              if (ngs < PS_GSAVE) then
@@ -351,6 +359,8 @@ contains
              if (ns >= 2) then
                 ctm%a = ctm%a * stk(ns - 1); ctm%b = ctm%b * stk(ns - 1)
                 ctm%c = ctm%c * stk(ns);     ctm%d = ctm%d * stk(ns)
+                if (have_cur .and. nspans < sub_start) &
+                     sub_reflected = (ctm%a * ctm%d - ctm%b * ctm%c < 0.0_real64)
              end if
              ns = 0
           case ('rotate')
@@ -370,9 +380,49 @@ contains
           end select
        end do
     end do
+    call finish_subpath(spans, sub_start, nspans, sub_reflected, .false.)
     close(u)
     st%nspans = nspans
   end subroutine ps_read_spans
+
+  !> Reverse spans(lo:hi) in place and reverse each span's parameterization, restoring
+  !> CCW/CW loop orientation after a reflecting CTM (det(CTM) < 0, e.g. `-1 1 scale`).
+  pure subroutine reverse_subpath(sp, lo, hi)
+    type(BezSpan),  intent(inout) :: sp(:)
+    integer(int64), intent(in)    :: lo, hi
+    integer(int64) :: a, b
+    type(BezSpan)  :: tmp
+    if (lo > hi) return
+    a = lo; b = hi
+    do while (a < b)
+       tmp   = bez_reverse(sp(a))
+       sp(a) = bez_reverse(sp(b))
+       sp(b) = tmp
+       a = a + 1_int64; b = b - 1_int64
+    end do
+    if (a == b) sp(a) = bez_reverse(sp(a))
+  end subroutine reverse_subpath
+
+  !> Finalize the current subpath: if constructed under a reflecting CTM and closed
+  !> (explicitly via closepath or geometrically), reverse its span order so outward
+  !> normals remain consistent for subsequent nurbs_offset / Boolean operations.
+  pure subroutine finish_subpath(sp, sub_start, nspans, reflected, closed_flag)
+    type(BezSpan),  intent(inout) :: sp(:)
+    integer(int64), intent(inout) :: sub_start
+    integer(int64), intent(in)    :: nspans
+    logical,        intent(inout) :: reflected
+    logical,        intent(in)    :: closed_flag
+    type(BezSpan) :: s0, s1
+    logical :: is_closed
+    if (reflected .and. nspans >= sub_start) then
+       s0 = sp(sub_start); s1 = sp(nspans)
+       is_closed = closed_flag .or. &
+            (hypot(s1%cx(s1%degree + 1) - s0%cx(1), s1%cy(s1%degree + 1) - s0%cy(1)) <= 1.0e-9_real64)
+       if (is_closed) call reverse_subpath(sp, sub_start, nspans)
+    end if
+    reflected = .false.
+    sub_start = nspans + 1_int64
+  end subroutine finish_subpath
 
   !> One path coordinate pair, absolute or relative to the current point.
   pure subroutine rel_or_abs(ctm, scale_out, relative, cx, cy, ux, uy, ox, oy)
