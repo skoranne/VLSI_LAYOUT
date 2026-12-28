@@ -312,7 +312,7 @@ static bool gpu_grid_build_dev(const B32* d_v, size_t n, double per_cell,
 
     // Exclusive prefix sum on g.off[0..nc]
     size_t scan_bytes = 0;
-    cub::DeviceScan::ExclusiveSum(nullptr, scan_bytes, g.off.ptr, g.off.ptr, nc + 1, st);
+    if (!cuda_ok(cub::DeviceScan::ExclusiveSum(nullptr, scan_bytes, g.off.ptr, g.off.ptr, nc + 1, st), "cub")) return false;
     DevBuf<uint8_t> d_tmp;
     if (!d_tmp.alloc(std::max<size_t>(scan_bytes, 64))) return false;
     if (!cuda_ok(cub::DeviceScan::ExclusiveSum(d_tmp.ptr, scan_bytes, g.off.ptr, g.off.ptr, nc + 1, st), "grid_scan"))
@@ -356,17 +356,17 @@ static bool gpu_grid_build_dev(const B32* d_v, size_t n, double per_cell,
         if (!cuda_ok(cudaStreamSynchronize(st), "huge_sync")) return false;
         for (uint32_t c : h_huge) {
             uint32_t ab[2] = { 0, 0 };
-            cudaMemcpyAsync(ab, g.off.ptr + c, 8, cudaMemcpyDeviceToHost, st);
-            cudaStreamSynchronize(st);
+            if (!cuda_ok(cudaMemcpyAsync(ab, g.off.ptr + c, 8, cudaMemcpyDeviceToHost, st), "copy")) return false;
+            if (!cuda_ok(cudaStreamSynchronize(st), "copy")) return false;
             const uint32_t len = ab[1] - ab[0];
             if (len <= 1) continue;
             DevBuf<uint32_t> d_out;
             if (!d_out.alloc(len)) return false;
             size_t sb = 0;
-            cub::DeviceRadixSort::SortKeys(nullptr, sb, g.idx.ptr + ab[0], d_out.ptr, len, 0, 32, st);
+            if (!cuda_ok(cub::DeviceRadixSort::SortKeys(nullptr, sb, g.idx.ptr + ab[0], d_out.ptr, len, 0, 32, st), "cub")) return false;
             if (!d_tmp.alloc(std::max<size_t>(sb, 64))) return false;
-            cub::DeviceRadixSort::SortKeys(d_tmp.ptr, sb, g.idx.ptr + ab[0], d_out.ptr, len, 0, 32, st);
-            cudaMemcpyAsync(g.idx.ptr + ab[0], d_out.ptr, len * 4, cudaMemcpyDeviceToDevice, st);
+            if (!cuda_ok(cub::DeviceRadixSort::SortKeys(d_tmp.ptr, sb, g.idx.ptr + ab[0], d_out.ptr, len, 0, 32, st), "cub")) return false;
+            if (!cuda_ok(cudaMemcpyAsync(g.idx.ptr + ab[0], d_out.ptr, len * 4, cudaMemcpyDeviceToDevice, st), "copy")) return false;
         }
     }
     return cuda_ok(cudaStreamSynchronize(st), "grid_build_done");
@@ -1060,7 +1060,7 @@ static bool gpu_merge_polygons_bucketed(const B32* d_pbox, const uint32_t* d_pof
 
     // Exclusive scan d_out_off[0..np] -> total nm_out
     size_t sb = 0;
-    cub::DeviceScan::ExclusiveSum(nullptr, sb, d_out_off.ptr, d_out_off.ptr, np + 1, st);
+    if (!cuda_ok(cub::DeviceScan::ExclusiveSum(nullptr, sb, d_out_off.ptr, d_out_off.ptr, np + 1, st), "cub")) return false;
     DevBuf<uint8_t> d_tmp;
     if (!d_tmp.alloc(std::max<size_t>(sb, 64))) return false;
     if (!cuda_ok(cub::DeviceScan::ExclusiveSum(d_tmp.ptr, sb, d_out_off.ptr, d_out_off.ptr, np + 1, st), "moff_scan"))
@@ -1263,7 +1263,7 @@ static bool gpu_both_impl(const FlatMerged& A_in, const FlatMerged& B_in, Result
     k_and_pass1_normal<<<gs, bs, 0, st>>>(va.v.box, na, vb.v.box, vb.v.grid, d_cnt.ptr, d_wfl.ptr);
 
     size_t sb = 0;
-    cub::DeviceScan::ExclusiveSum(nullptr, sb, d_cnt.ptr, d_cnt.ptr, na + 1, st);
+    if (!cuda_ok(cub::DeviceScan::ExclusiveSum(nullptr, sb, d_cnt.ptr, d_cnt.ptr, na + 1, st), "cub")) return false;
     DevBuf<uint8_t> d_tmp;
     if (!d_tmp.alloc(std::max<size_t>(sb, 64))) return false;
     if (!cuda_ok(cub::DeviceScan::ExclusiveSum(d_tmp.ptr, sb, d_cnt.ptr, d_cnt.ptr, na + 1, st), "and_scan"))
@@ -1300,9 +1300,9 @@ static bool gpu_both_impl(const FlatMerged& A_in, const FlatMerged& B_in, Result
             k_and_wide_tasks<false><<<(int)((nt + bs - 1) / bs), bs, 0, st>>>(
                 va.v.box, vb.v.box, vb.v.grid, d_tk.ptr, nt, d_tcnt.ptr, nullptr);
             size_t wb = 0;
-            cub::DeviceScan::ExclusiveSum(nullptr, wb, d_tcnt.ptr, d_tcnt.ptr, nt + 1, st);
+            if (!cuda_ok(cub::DeviceScan::ExclusiveSum(nullptr, wb, d_tcnt.ptr, d_tcnt.ptr, nt + 1, st), "cub")) return false;
             if (!d_tmp.alloc(std::max<size_t>(wb, 64))) return false;
-            cub::DeviceScan::ExclusiveSum(d_tmp.ptr, wb, d_tcnt.ptr, d_tcnt.ptr, nt + 1, st);
+            if (!cuda_ok(cub::DeviceScan::ExclusiveSum(d_tmp.ptr, wb, d_tcnt.ptr, d_tcnt.ptr, nt + 1, st), "cub")) return false;
             uint32_t wn = 0;
             if (!cuda_ok(cudaMemcpyAsync(&wn, d_tcnt.ptr + nt, 4, cudaMemcpyDeviceToHost, st), "and_woutn")) return false;
             if (!cuda_ok(cudaStreamSynchronize(st), "and_wout_sync")) return false;
@@ -1810,7 +1810,7 @@ static bool gpu_minus_impl(const Boxes& A_boxes, const B32* d_va,
     }
 
     size_t sb = 0;
-    cub::DeviceScan::ExclusiveSum(nullptr, sb, d_cnt.ptr, d_cnt.ptr, na + 1, st);
+    if (!cuda_ok(cub::DeviceScan::ExclusiveSum(nullptr, sb, d_cnt.ptr, d_cnt.ptr, na + 1, st), "cub")) return false;
     DevBuf<uint8_t> d_tmp;
     if (!d_tmp.alloc(std::max<size_t>(sb, 64))) return false;
     if (!cuda_ok(cub::DeviceScan::ExclusiveSum(d_tmp.ptr, sb, d_cnt.ptr, d_cnt.ptr, na + 1, st), "not_scan"))
@@ -2006,10 +2006,10 @@ static bool gpu_shrink_impl(const FlatMerged& A, int64_t d, Result& res, cudaStr
         if (!d_fl.alloc(nb) || !d_sel.alloc(nb) || !d_nsel.alloc(1)) return false;
         k_shrink_single_all_flag<<<(int)((nb + bs - 1) / bs), bs, 0, st>>>(va.v.box, nb, d, d_fl.ptr);
         size_t sb = 0;
-        cub::DeviceSelect::Flagged(nullptr, sb, va.v.box, d_fl.ptr, d_sel.ptr, d_nsel.ptr, nb, st);
+        if (!cuda_ok(cub::DeviceSelect::Flagged(nullptr, sb, va.v.box, d_fl.ptr, d_sel.ptr, d_nsel.ptr, nb, st), "cub")) return false;
         DevBuf<uint8_t> d_tmp;
         if (!d_tmp.alloc(std::max<size_t>(sb, 64))) return false;
-        cub::DeviceSelect::Flagged(d_tmp.ptr, sb, va.v.box, d_fl.ptr, d_sel.ptr, d_nsel.ptr, nb, st);
+        if (!cuda_ok(cub::DeviceSelect::Flagged(d_tmp.ptr, sb, va.v.box, d_fl.ptr, d_sel.ptr, d_nsel.ptr, nb, st), "cub")) return false;
         uint32_t nsel = 0;
         if (!cuda_ok(cudaMemcpyAsync(&nsel, d_nsel.ptr, 4, cudaMemcpyDeviceToHost, st), "sh_ns")) return false;
         if (!cuda_ok(cudaStreamSynchronize(st), "sh_ns_sync")) return false;
@@ -2030,11 +2030,11 @@ static bool gpu_shrink_impl(const FlatMerged& A, int64_t d, Result& res, cudaStr
     k_shrink_box_classify<<<(int)((nb + bs - 1) / bs), bs, 0, st>>>(va.v, d, d_scnt.ptr, d_mcnt.ptr);
 
     size_t sb = 0;
-    cub::DeviceScan::ExclusiveSum(nullptr, sb, d_scnt.ptr, d_scnt.ptr, np + 1, st);
+    if (!cuda_ok(cub::DeviceScan::ExclusiveSum(nullptr, sb, d_scnt.ptr, d_scnt.ptr, np + 1, st), "cub")) return false;
     DevBuf<uint8_t> d_tmp;
     if (!d_tmp.alloc(std::max<size_t>(sb, 64))) return false;
-    cub::DeviceScan::ExclusiveSum(d_tmp.ptr, sb, d_scnt.ptr, d_scnt.ptr, np + 1, st);
-    cub::DeviceScan::ExclusiveSum(d_tmp.ptr, sb, d_mcnt.ptr, d_mcnt.ptr, np + 1, st);
+    if (!cuda_ok(cub::DeviceScan::ExclusiveSum(d_tmp.ptr, sb, d_scnt.ptr, d_scnt.ptr, np + 1, st), "cub")) return false;
+    if (!cuda_ok(cub::DeviceScan::ExclusiveSum(d_tmp.ptr, sb, d_mcnt.ptr, d_mcnt.ptr, np + 1, st), "cub")) return false;
 
     uint32_t h_sn = 0, h_mn = 0;
     if (!cuda_ok(cudaMemcpyAsync(&h_sn, d_scnt.ptr + np, 4, cudaMemcpyDeviceToHost, st), "sh_sn")) return false;
@@ -2081,9 +2081,9 @@ static bool gpu_shrink_impl(const FlatMerged& A, int64_t d, Result& res, cudaStr
             if (!d_yfl.alloc(ny_tot) || !d_ysel.alloc(ny_tot) || !d_nysel.alloc(1)) return false;
             k_shrink_y_flag<<<(int)((ny_tot + bs - 1) / bs), bs, 0, st>>>(d_ymerged.ptr, ny_tot, d, d_yfl.ptr);
             size_t fsb = 0;
-            cub::DeviceSelect::Flagged(nullptr, fsb, d_ymerged.ptr, d_yfl.ptr, d_ysel.ptr, d_nysel.ptr, ny_tot, st);
+            if (!cuda_ok(cub::DeviceSelect::Flagged(nullptr, fsb, d_ymerged.ptr, d_yfl.ptr, d_ysel.ptr, d_nysel.ptr, ny_tot, st), "cub")) return false;
             if (!d_tmp.alloc(std::max<size_t>(fsb, 64))) return false;
-            cub::DeviceSelect::Flagged(d_tmp.ptr, fsb, d_ymerged.ptr, d_yfl.ptr, d_ysel.ptr, d_nysel.ptr, ny_tot, st);
+            if (!cuda_ok(cub::DeviceSelect::Flagged(d_tmp.ptr, fsb, d_ymerged.ptr, d_yfl.ptr, d_ysel.ptr, d_nysel.ptr, ny_tot, st), "cub")) return false;
             uint32_t h_yn = 0;
             if (!cuda_ok(cudaMemcpyAsync(&h_yn, d_nysel.ptr, 4, cudaMemcpyDeviceToHost, st), "sh_yn")) return false;
             if (!cuda_ok(cudaStreamSynchronize(st), "sh_ysync")) return false;
@@ -2229,10 +2229,10 @@ static bool gpu_pick_polygons(const FlatMerged& A, const GpuLayerView& va,
     k_sel_to_box_flag<<<(int)((nb + bs - 1) / bs), bs, 0, st>>>(va, d_psel, d_bfl.ptr);
 
     size_t sb = 0;
-    cub::DeviceSelect::Flagged(nullptr, sb, va.box, d_bfl.ptr, d_out.ptr, d_nout.ptr, nb, st);
+    if (!cuda_ok(cub::DeviceSelect::Flagged(nullptr, sb, va.box, d_bfl.ptr, d_out.ptr, d_nout.ptr, nb, st), "cub")) return false;
     DevBuf<uint8_t> d_tmp;
     if (!d_tmp.alloc(std::max<size_t>(sb, 64))) return false;
-    cub::DeviceSelect::Flagged(d_tmp.ptr, sb, va.box, d_bfl.ptr, d_out.ptr, d_nout.ptr, nb, st);
+    if (!cuda_ok(cub::DeviceSelect::Flagged(d_tmp.ptr, sb, va.box, d_bfl.ptr, d_out.ptr, d_nout.ptr, nb, st), "cub")) return false;
 
     uint32_t h_nb = 0;
     if (!cuda_ok(cudaMemcpyAsync(&h_nb, d_nout.ptr, 4, cudaMemcpyDeviceToHost, st), "pick_nb")) return false;
@@ -2535,10 +2535,10 @@ static bool gpu_topo_pairs_impl(const FlatMerged& A, const FlatMerged& B, int op
         k_topo_pairs_normal<false><<<gs, bs, 0, st>>>(drv, tgt, drv_is_A, d_cnt.ptr, d_wfl.ptr, nullptr, nullptr);
 
         size_t sb = 0;
-        cub::DeviceScan::ExclusiveSum(nullptr, sb, d_cnt.ptr, d_cnt.ptr, nd + 1, st);
+        if (!cuda_ok(cub::DeviceScan::ExclusiveSum(nullptr, sb, d_cnt.ptr, d_cnt.ptr, nd + 1, st), "cub")) return false;
         DevBuf<uint8_t> d_tmp;
         if (!d_tmp.alloc(std::max<size_t>(sb, 64))) return false;
-        cub::DeviceScan::ExclusiveSum(d_tmp.ptr, sb, d_cnt.ptr, d_cnt.ptr, nd + 1, st);
+        if (!cuda_ok(cub::DeviceScan::ExclusiveSum(d_tmp.ptr, sb, d_cnt.ptr, d_cnt.ptr, nd + 1, st), "cub")) return false;
 
         if (!d_widx.alloc(nd) || !d_wcnt.alloc(1) || !d_wcnt.zero(st)) return false;
         k_flag_indices<<<gs, bs, 0, st>>>(d_wfl.ptr, nd, d_widx.ptr, d_wcnt.ptr);
@@ -2562,9 +2562,9 @@ static bool gpu_topo_pairs_impl(const FlatMerged& A, const FlatMerged& B, int op
                 k_topo_pairs_wide<false><<<(int)((nt + bs - 1) / bs), bs, 0, st>>>(
                     drv, tgt, drv_is_A, d_wtk.ptr, nt, d_wtcnt.ptr, nullptr, nullptr);
                 size_t wsb = 0;
-                cub::DeviceScan::ExclusiveSum(nullptr, wsb, d_wtcnt.ptr, d_wtcnt.ptr, nt + 1, st);
+                if (!cuda_ok(cub::DeviceScan::ExclusiveSum(nullptr, wsb, d_wtcnt.ptr, d_wtcnt.ptr, nt + 1, st), "cub")) return false;
                 if (!d_tmp.alloc(std::max<size_t>(wsb, 64))) return false;
-                cub::DeviceScan::ExclusiveSum(d_tmp.ptr, wsb, d_wtcnt.ptr, d_wtcnt.ptr, nt + 1, st);
+                if (!cuda_ok(cub::DeviceScan::ExclusiveSum(d_tmp.ptr, wsb, d_wtcnt.ptr, d_wtcnt.ptr, nt + 1, st), "cub")) return false;
                 if (!cuda_ok(cudaMemcpyAsync(&n_wout, d_wtcnt.ptr + nt, 4, cudaMemcpyDeviceToHost, st), "tp_wo"))
                     return false;
                 if (!cuda_ok(cudaStreamSynchronize(st), "tp_wos")) return false;
@@ -2587,18 +2587,18 @@ static bool gpu_topo_pairs_impl(const FlatMerged& A, const FlatMerged& B, int op
             }
             if (!d_k2.alloc((size_t)ntot) || !d_v2.alloc((size_t)ntot)) return false;
             size_t rsb = 0;
-            cub::DeviceRadixSort::SortPairs(nullptr, rsb, d_k1.ptr, d_k2.ptr, d_v1.ptr, d_v2.ptr, (int)ntot, 0, 64, st);
+            if (!cuda_ok(cub::DeviceRadixSort::SortPairs(nullptr, rsb, d_k1.ptr, d_k2.ptr, d_v1.ptr, d_v2.ptr, (int)ntot, 0, 64, st), "cub")) return false;
             if (!d_tmp.alloc(std::max<size_t>(rsb, 64))) return false;
-            cub::DeviceRadixSort::SortPairs(d_tmp.ptr, rsb, d_k1.ptr, d_k2.ptr, d_v1.ptr, d_v2.ptr, (int)ntot, 0, 64, st);
+            if (!cuda_ok(cub::DeviceRadixSort::SortPairs(d_tmp.ptr, rsb, d_k1.ptr, d_k2.ptr, d_v1.ptr, d_v2.ptr, (int)ntot, 0, 64, st), "cub")) return false;
             d_k1.reset(); d_v1.reset();
 
             if (!d_uk.alloc((size_t)ntot) || !d_uv.alloc((size_t)ntot) || !d_nu.alloc(1)) return false;
             size_t redb = 0;
-            cub::DeviceReduce::ReduceByKey(nullptr, redb, d_k2.ptr, d_uk.ptr, d_v2.ptr, d_uv.ptr,
-                                           d_nu.ptr, AddU64{}, (int)ntot, st);
+            if (!cuda_ok(cub::DeviceReduce::ReduceByKey(nullptr, redb, d_k2.ptr, d_uk.ptr, d_v2.ptr, d_uv.ptr,
+                                           d_nu.ptr, AddU64{}, (int)ntot, st), "cub")) return false;
             if (!d_tmp.alloc(std::max<size_t>(redb, 64))) return false;
-            cub::DeviceReduce::ReduceByKey(d_tmp.ptr, redb, d_k2.ptr, d_uk.ptr, d_v2.ptr, d_uv.ptr,
-                                           d_nu.ptr, AddU64{}, (int)ntot, st);
+            if (!cuda_ok(cub::DeviceReduce::ReduceByKey(d_tmp.ptr, redb, d_k2.ptr, d_uk.ptr, d_v2.ptr, d_uv.ptr,
+                                           d_nu.ptr, AddU64{}, (int)ntot, st), "cub")) return false;
             uint32_t h_nu = 0;
             if (!cuda_ok(cudaMemcpyAsync(&h_nu, d_nu.ptr, 4, cudaMemcpyDeviceToHost, st), "tp_nu")) return false;
             if (!cuda_ok(cudaStreamSynchronize(st), "tp_nus")) return false;
@@ -3629,6 +3629,21 @@ __global__ void k_density_accum_wide(const Box* __restrict__ boxes, const uint32
 // =============================================================================
 using namespace gpuk;
 
+// ---- test hook (test_gpu_flat_fault): the nth check from now fails (mode 1), every check from the
+// nth on fails (mode 2), or a launch just before the nth check is refused by the runtime (mode 3)
+namespace gpuk {
+__global__ void k_nothing() {}
+cudaError_t fault_point(cudaError_t e) {
+    const long k = ++g_fault.seen;
+    if (g_fault.nth <= 0 || k < g_fault.nth || (g_fault.mode != 2 && k > g_fault.nth)) return e;
+    if (g_fault.mode == 3) { k_nothing<<<1, 1 << 20, 0, stream()>>>(); return e; }
+    return cudaErrorUnknown;
+}
+}  // namespace gpuk
+void gpu_flat_test_fault(long nth, int mode) { g_fault.nth = nth; g_fault.mode = mode; g_fault.seen = g_fault.failed = 0; }
+long gpu_flat_test_checks() { return g_fault.seen; }
+long gpu_flat_test_failed() { return g_fault.failed; }
+
 bool gpu_flat_available() { return caps().ok; }
 
 bool gpu_flat_enabled(size_t n_work) {
@@ -3669,13 +3684,15 @@ void gpu_ensure_resident(const FlatMerged& M) {
     if (!caps().ok || !resident_enabled()) return;
     std::lock_guard<std::mutex> lk(gpu_exec_mu());
     ScopedLayerView v;
+    cudaGetLastError();
     v.init(M, !M.grid.off.empty(), stream());
-    cudaStreamSynchronize(stream());
+    cuda_ok(cudaStreamSynchronize(stream()), "resident");
 }
 
 bool gpu_grid_build(const B32* v, size_t n, double per_cell, Grid& out_grid) {
     if (!gpu_flat_enabled(n) || n == 0 || n >= UINT32_MAX) return false;
     std::lock_guard<std::mutex> lk(gpu_exec_mu());
+    cudaGetLastError();              // not from this operation (cuda_ok reports what is pending)
     cudaStream_t st = stream();
     DevBuf<B32> d_tmp_v;
     const B32* d_v = v;
@@ -3699,6 +3716,7 @@ bool gpu_grid_build(const B32* v, size_t n, double per_cell, Grid& out_grid) {
 bool gpu_merge_layer(const Boxes& raw_in, bool need_grid, std::shared_ptr<FlatMerged>& out) {
     if (!gpu_flat_enabled(raw_in.size()) || raw_in.size() >= UINT32_MAX) return false;
     std::lock_guard<std::mutex> lk(gpu_exec_mu());
+    cudaGetLastError();              // not from this operation (cuda_ok reports what is pending)
     cudaStream_t st = stream();
     auto t0 = std::chrono::steady_clock::now();
     auto lap = [&](const char* what) {
@@ -3726,10 +3744,10 @@ bool gpu_merge_layer(const Boxes& raw_in, bool need_grid, std::shared_ptr<FlatMe
     k_flag_valid_b32<<<(int)((n0 + bs - 1) / bs), bs, 0, st>>>(d_in, n0, d_fl.ptr);
 
     size_t sb = 0;
-    cub::DeviceSelect::Flagged(nullptr, sb, d_in, d_fl.ptr, d_valid.ptr, d_nval.ptr, n0, st);
+    if (!cuda_ok(cub::DeviceSelect::Flagged(nullptr, sb, d_in, d_fl.ptr, d_valid.ptr, d_nval.ptr, n0, st), "cub")) return false;
     DevBuf<uint8_t> d_tmp;
     if (!d_tmp.alloc(std::max<size_t>(sb, 64))) return false;
-    cub::DeviceSelect::Flagged(d_tmp.ptr, sb, d_in, d_fl.ptr, d_valid.ptr, d_nval.ptr, n0, st);
+    if (!cuda_ok(cub::DeviceSelect::Flagged(d_tmp.ptr, sb, d_in, d_fl.ptr, d_valid.ptr, d_nval.ptr, n0, st), "cub")) return false;
 
     uint32_t nv = 0;
     if (!cuda_ok(cudaMemcpyAsync(&nv, d_nval.ptr, 4, cudaMemcpyDeviceToHost, st), "ml_nv")) return false;
@@ -3744,13 +3762,13 @@ bool gpu_merge_layer(const Boxes& raw_in, bool need_grid, std::shared_ptr<FlatMe
     if (!d_k1.alloc(nv) || !d_k2.alloc(nv) || !d_v1.alloc(nv) || !d_v2.alloc(nv)) return false;
     k_make_key_yx2<<<(int)((nv + bs - 1) / bs), bs, 0, st>>>(d_valid.ptr, nv, d_k1.ptr, d_v1.ptr);
     size_t rsb = 0;
-    cub::DeviceRadixSort::SortPairs(nullptr, rsb, d_k1.ptr, d_k2.ptr, d_v1.ptr, d_v2.ptr, nv, 0, 64, st);
+    if (!cuda_ok(cub::DeviceRadixSort::SortPairs(nullptr, rsb, d_k1.ptr, d_k2.ptr, d_v1.ptr, d_v2.ptr, nv, 0, 64, st), "cub")) return false;
     if (!d_tmp.alloc(std::max<size_t>(rsb, 64))) return false;
-    cub::DeviceRadixSort::SortPairs(d_tmp.ptr, rsb, d_k1.ptr, d_k2.ptr, d_v1.ptr, d_v2.ptr, nv, 0, 64, st);
+    if (!cuda_ok(cub::DeviceRadixSort::SortPairs(d_tmp.ptr, rsb, d_k1.ptr, d_k2.ptr, d_v1.ptr, d_v2.ptr, nv, 0, 64, st), "cub")) return false;
     if (!d_s1.alloc(nv)) return false;
     k_gather_make_morton1<<<(int)((nv + bs - 1) / bs), bs, 0, st>>>(d_valid.ptr, d_v2.ptr, nv, d_s1.ptr, d_k1.ptr, d_v1.ptr);
     d_valid.reset();
-    cub::DeviceRadixSort::SortPairs(d_tmp.ptr, rsb, d_k1.ptr, d_k2.ptr, d_v1.ptr, d_v2.ptr, nv, 0, 64, st);
+    if (!cuda_ok(cub::DeviceRadixSort::SortPairs(d_tmp.ptr, rsb, d_k1.ptr, d_k2.ptr, d_v1.ptr, d_v2.ptr, nv, 0, 64, st), "cub")) return false;
     d_k1.reset(); d_k2.reset(); d_v1.reset();
     if (!d_s2.alloc(nv)) return false;
     k_gather_b32<<<(int)((nv + bs - 1) / bs), bs, 0, st>>>(d_s1.ptr, d_v2.ptr, nv, d_s2.ptr);
@@ -3758,9 +3776,9 @@ bool gpu_merge_layer(const Boxes& raw_in, bool need_grid, std::shared_ptr<FlatMe
     // Deduplicate adjacent equal B32
     k_flag_unique_b32<<<(int)((nv + bs - 1) / bs), bs, 0, st>>>(d_s2.ptr, nv, d_fl.ptr);
     size_t usb = 0;
-    cub::DeviceSelect::Flagged(nullptr, usb, d_s2.ptr, d_fl.ptr, d_s1.ptr, d_nval.ptr, nv, st);
+    if (!cuda_ok(cub::DeviceSelect::Flagged(nullptr, usb, d_s2.ptr, d_fl.ptr, d_s1.ptr, d_nval.ptr, nv, st), "cub")) return false;
     if (!d_tmp.alloc(std::max<size_t>(usb, 64))) return false;
-    cub::DeviceSelect::Flagged(d_tmp.ptr, usb, d_s2.ptr, d_fl.ptr, d_s1.ptr, d_nval.ptr, nv, st);
+    if (!cuda_ok(cub::DeviceSelect::Flagged(d_tmp.ptr, usb, d_s2.ptr, d_fl.ptr, d_s1.ptr, d_nval.ptr, nv, st), "cub")) return false;
     uint32_t n = 0;
     if (!cuda_ok(cudaMemcpyAsync(&n, d_nval.ptr, 4, cudaMemcpyDeviceToHost, st), "ml_nu")) return false;
     if (!cuda_ok(cudaStreamSynchronize(st), "ml_nus")) return false;
@@ -3796,9 +3814,9 @@ bool gpu_merge_layer(const Boxes& raw_in, bool need_grid, std::shared_ptr<FlatMe
     if (!d_rpid.alloc(n + 1) || !d_rpid.zero(st)) return false;
     k_uf_flatten_mark<<<(int)((n + bs - 1) / bs), bs, 0, st>>>(d_par.ptr, d_rpid.ptr, n);
     size_t psb = 0;
-    cub::DeviceScan::ExclusiveSum(nullptr, psb, d_rpid.ptr, d_rpid.ptr, n + 1, st);
+    if (!cuda_ok(cub::DeviceScan::ExclusiveSum(nullptr, psb, d_rpid.ptr, d_rpid.ptr, n + 1, st), "cub")) return false;
     if (!d_tmp.alloc(std::max<size_t>(psb, 64))) return false;
-    cub::DeviceScan::ExclusiveSum(d_tmp.ptr, psb, d_rpid.ptr, d_rpid.ptr, n + 1, st);
+    if (!cuda_ok(cub::DeviceScan::ExclusiveSum(d_tmp.ptr, psb, d_rpid.ptr, d_rpid.ptr, n + 1, st), "cub")) return false;
     uint32_t np = 0;
     if (!cuda_ok(cudaMemcpyAsync(&np, d_rpid.ptr + n, 4, cudaMemcpyDeviceToHost, st), "ml_np")) return false;
     if (!cuda_ok(cudaStreamSynchronize(st), "ml_nps")) return false;
@@ -3807,11 +3825,11 @@ bool gpu_merge_layer(const Boxes& raw_in, bool need_grid, std::shared_ptr<FlatMe
     DevBuf<B32> d_pbox;
     if (!d_poff.alloc(np + 1) || !d_poff.zero(st)) return false;
     k_count_poly_boxes<<<(int)((n + bs - 1) / bs), bs, 0, st>>>(d_par.ptr, d_rpid.ptr, d_poff.ptr, n);
-    cub::DeviceScan::ExclusiveSum(nullptr, psb, d_poff.ptr, d_poff.ptr, np + 1, st);
+    if (!cuda_ok(cub::DeviceScan::ExclusiveSum(nullptr, psb, d_poff.ptr, d_poff.ptr, np + 1, st), "cub")) return false;
     if (!d_tmp.alloc(std::max<size_t>(psb, 64))) return false;
-    cub::DeviceScan::ExclusiveSum(d_tmp.ptr, psb, d_poff.ptr, d_poff.ptr, np + 1, st);
+    if (!cuda_ok(cub::DeviceScan::ExclusiveSum(d_tmp.ptr, psb, d_poff.ptr, d_poff.ptr, np + 1, st), "cub")) return false;
     if (!d_pcur.alloc(np + 1) || !d_pbox.alloc(n)) return false;
-    cudaMemcpyAsync(d_pcur.ptr, d_poff.ptr, (np + 1) * 4, cudaMemcpyDeviceToDevice, st);
+    if (!cuda_ok(cudaMemcpyAsync(d_pcur.ptr, d_poff.ptr, (np + 1) * 4, cudaMemcpyDeviceToDevice, st), "copy")) return false;
     k_scatter_poly_boxes<<<(int)((n + bs - 1) / bs), bs, 0, st>>>(
         d_s1.ptr, d_par.ptr, d_rpid.ptr, d_pcur.ptr, d_pbox.ptr, n);
     d_s1.reset(); d_par.reset(); d_rpid.reset(); d_pcur.reset();
@@ -3891,6 +3909,7 @@ bool gpu_merge_layer(const Boxes& raw_in, bool need_grid, std::shared_ptr<FlatMe
 bool gpu_bool_op(const FlatMerged& A, const FlatMerged& B, int op, Result& out) {
     if (!gpu_flat_enabled(A.box().size() + B.box().size())) return false;
     std::lock_guard<std::mutex> lk(gpu_exec_mu());
+    cudaGetLastError();              // not from this operation (cuda_ok reports what is pending)
     cudaStream_t st = stream();
     switch (op) {
     case OP_AND: return gpu_both_impl(A, B, out, st);
@@ -3899,8 +3918,11 @@ bool gpu_bool_op(const FlatMerged& A, const FlatMerged& B, int op, Result& out) 
         const bool a_big = A.box().size() >= B.box().size();
         const FlatMerged& x = a_big ? A : B;
         const FlatMerged& y = a_big ? B : A;
+        Result r;
+        if (!gpu_minus_layers(y, x, r, st)) return false;       // nothing in `out` unless all of it is there
         out.add(x.keep);
-        return gpu_minus_layers(y, x, out, st);
+        out.add(std::move(r));
+        return true;
     }
     case OP_XOR: {
         Result r1, r2;
@@ -3918,6 +3940,7 @@ bool gpu_grow_op(const FlatMerged& A, int64_t d, Result& out) {
     if (!gpu_flat_enabled(n)) return false;
     if (n == 0) return true;
     std::lock_guard<std::mutex> lk(gpu_exec_mu());
+    cudaGetLastError();              // not from this operation (cuda_ok reports what is pending)
     cudaStream_t st = stream();
     ScopedLayerView va;
     if (!va.init(A, false, st)) return false;
@@ -3934,6 +3957,7 @@ bool gpu_grow_op(const FlatMerged& A, int64_t d, Result& out) {
 bool gpu_shrink_op(const FlatMerged& A, int64_t d, Result& out) {
     if (!gpu_flat_enabled(A.box().size())) return false;
     std::lock_guard<std::mutex> lk(gpu_exec_mu());
+    cudaGetLastError();              // not from this operation (cuda_ok reports what is pending)
     return gpu_shrink_impl(A, d, out, stream());
 }
 
@@ -3942,6 +3966,7 @@ bool gpu_topo_op(const FlatMerged& A, const FlatMerged* B, int op, const TopoPar
     const size_t nwork = A.box().size() + (B ? B->box().size() : 0);
     if (!gpu_flat_enabled(nwork)) return false;
     std::lock_guard<std::mutex> lk(gpu_exec_mu());
+    cudaGetLastError();              // not from this operation (cuda_ok reports what is pending)
     cudaStream_t st = stream();
     const int bs = 256;
     const int base = op & ~1;
@@ -3963,10 +3988,10 @@ bool gpu_topo_op(const FlatMerged& A, const FlatMerged* B, int op, const TopoPar
         k_topo_edge_op<false><<<gs, bs, 0, st>>>(va.v, bv, op, P.lo, P.hi, d_cnt.ptr, d_ofl.ptr, nullptr);
 
         size_t sb = 0;
-        cub::DeviceScan::ExclusiveSum(nullptr, sb, d_cnt.ptr, d_cnt.ptr, na + 1, st);
+        if (!cuda_ok(cub::DeviceScan::ExclusiveSum(nullptr, sb, d_cnt.ptr, d_cnt.ptr, na + 1, st), "cub")) return false;
         DevBuf<uint8_t> d_tmp;
         if (!d_tmp.alloc(std::max<size_t>(sb, 64))) return false;
-        cub::DeviceScan::ExclusiveSum(d_tmp.ptr, sb, d_cnt.ptr, d_cnt.ptr, na + 1, st);
+        if (!cuda_ok(cub::DeviceScan::ExclusiveSum(d_tmp.ptr, sb, d_cnt.ptr, d_cnt.ptr, na + 1, st), "cub")) return false;
 
         if (!d_oidx.alloc(na) || !d_ocnt.alloc(1) || !d_ocnt.zero(st)) return false;
         k_flag_indices<<<gs, bs, 0, st>>>(d_ofl.ptr, na, d_oidx.ptr, d_ocnt.ptr);
@@ -4091,6 +4116,7 @@ bool gpu_dim_op(const FlatMerged& A, const FlatMerged* B, int op, int64_t d, Res
     if (!gpu_flat_enabled(nwork)) return false;
     if (d <= 0 || A.box().empty()) return true;
     std::lock_guard<std::mutex> lk(gpu_exec_mu());
+    cudaGetLastError();              // not from this operation (cuda_ok reports what is pending)
     cudaStream_t st = stream();
     const int bs = 256;
 
@@ -4104,9 +4130,9 @@ bool gpu_dim_op(const FlatMerged& A, const FlatMerged* B, int op, int64_t d, Res
             if (!d_fl.alloc(nb) || !d_sel.alloc(nb) || !d_ns.alloc(1)) return false;
             k_width_single_flag<<<(int)((nb + bs - 1) / bs), bs, 0, st>>>(va.v.box, nb, d, d_fl.ptr);
             size_t sb = 0;
-            cub::DeviceSelect::Flagged(nullptr, sb, va.v.box, d_fl.ptr, d_sel.ptr, d_ns.ptr, nb, st);
+            if (!cuda_ok(cub::DeviceSelect::Flagged(nullptr, sb, va.v.box, d_fl.ptr, d_sel.ptr, d_ns.ptr, nb, st), "cub")) return false;
             DevBuf<uint8_t> d_tmp; if (!d_tmp.alloc(std::max<size_t>(sb, 64))) return false;
-            cub::DeviceSelect::Flagged(d_tmp.ptr, sb, va.v.box, d_fl.ptr, d_sel.ptr, d_ns.ptr, nb, st);
+            if (!cuda_ok(cub::DeviceSelect::Flagged(d_tmp.ptr, sb, va.v.box, d_fl.ptr, d_sel.ptr, d_ns.ptr, nb, st), "cub")) return false;
             uint32_t ns = 0;
             if (!cuda_ok(cudaMemcpyAsync(&ns, d_ns.ptr, 4, cudaMemcpyDeviceToHost, st), "dw_ns")) return false;
             if (!cuda_ok(cudaStreamSynchronize(st), "dw_s")) return false;
@@ -4122,14 +4148,14 @@ bool gpu_dim_op(const FlatMerged& A, const FlatMerged* B, int op, int64_t d, Res
         DevBuf<B32> d_hsel;
         if (!d_hsel.alloc(nb)) return false;
         size_t sb = 0;
-        cub::DeviceSelect::Flagged(nullptr, sb, va.v.box, d_hfl.ptr, d_hsel.ptr, d_nh.ptr, nb, st);
+        if (!cuda_ok(cub::DeviceSelect::Flagged(nullptr, sb, va.v.box, d_hfl.ptr, d_hsel.ptr, d_nh.ptr, nb, st), "cub")) return false;
         DevBuf<uint8_t> d_tmp; if (!d_tmp.alloc(std::max<size_t>(sb, 64))) return false;
-        cub::DeviceSelect::Flagged(d_tmp.ptr, sb, va.v.box, d_hfl.ptr, d_hsel.ptr, d_nh.ptr, nb, st);
+        if (!cuda_ok(cub::DeviceSelect::Flagged(d_tmp.ptr, sb, va.v.box, d_hfl.ptr, d_hsel.ptr, d_nh.ptr, nb, st), "cub")) return false;
 
         size_t ssb = 0;
-        cub::DeviceScan::ExclusiveSum(nullptr, ssb, d_mcnt.ptr, d_mcnt.ptr, np + 1, st);
+        if (!cuda_ok(cub::DeviceScan::ExclusiveSum(nullptr, ssb, d_mcnt.ptr, d_mcnt.ptr, np + 1, st), "cub")) return false;
         if (!d_tmp.alloc(std::max<size_t>(ssb, 64))) return false;
-        cub::DeviceScan::ExclusiveSum(d_tmp.ptr, ssb, d_mcnt.ptr, d_mcnt.ptr, np + 1, st);
+        if (!cuda_ok(cub::DeviceScan::ExclusiveSum(d_tmp.ptr, ssb, d_mcnt.ptr, d_mcnt.ptr, np + 1, st), "cub")) return false;
 
         uint32_t nh = 0, nm_in = 0;
         if (!cuda_ok(cudaMemcpyAsync(&nh, d_nh.ptr, 4, cudaMemcpyDeviceToHost, st), "dw_nh")) return false;
@@ -4146,7 +4172,7 @@ bool gpu_dim_op(const FlatMerged& A, const FlatMerged* B, int op, int64_t d, Res
         if (nm_in > 0) {
             DevBuf<uint32_t> d_mcur; DevBuf<B32> d_tbox;
             if (!d_mcur.alloc(np + 1) || !d_tbox.alloc(nm_in)) return false;
-            cudaMemcpyAsync(d_mcur.ptr, d_mcnt.ptr, (np + 1) * 4, cudaMemcpyDeviceToDevice, st);
+            if (!cuda_ok(cudaMemcpyAsync(d_mcur.ptr, d_mcnt.ptr, (np + 1) * 4, cudaMemcpyDeviceToDevice, st), "copy")) return false;
             k_width_scatter_trans<<<(int)((nb + bs - 1) / bs), bs, 0, st>>>(va.v, d_mcur.ptr, d_tbox.ptr);
             d_mcur.reset();
             DevBuf<B32> d_ym; DevBuf<uint32_t> d_yoff; uint32_t nym = 0;
@@ -4157,9 +4183,9 @@ bool gpu_dim_op(const FlatMerged& A, const FlatMerged* B, int op, int64_t d, Res
                 if (!d_vfl.alloc(nym) || !d_vsel.alloc(nym) || !d_nv.alloc(1)) return false;
                 k_width_h_flag<<<(int)((nym + bs - 1) / bs), bs, 0, st>>>(d_ym.ptr, nym, d, d_vfl.ptr);
                 size_t vsb = 0;
-                cub::DeviceSelect::Flagged(nullptr, vsb, d_ym.ptr, d_vfl.ptr, d_vsel.ptr, d_nv.ptr, nym, st);
+                if (!cuda_ok(cub::DeviceSelect::Flagged(nullptr, vsb, d_ym.ptr, d_vfl.ptr, d_vsel.ptr, d_nv.ptr, nym, st), "cub")) return false;
                 if (!d_tmp.alloc(std::max<size_t>(vsb, 64))) return false;
-                cub::DeviceSelect::Flagged(d_tmp.ptr, vsb, d_ym.ptr, d_vfl.ptr, d_vsel.ptr, d_nv.ptr, nym, st);
+                if (!cuda_ok(cub::DeviceSelect::Flagged(d_tmp.ptr, vsb, d_ym.ptr, d_vfl.ptr, d_vsel.ptr, d_nv.ptr, nym, st), "cub")) return false;
                 uint32_t nv = 0;
                 if (!cuda_ok(cudaMemcpyAsync(&nv, d_nv.ptr, 4, cudaMemcpyDeviceToHost, st), "dw_nv")) return false;
                 if (!cuda_ok(cudaStreamSynchronize(st), "dw_vs")) return false;
@@ -4186,17 +4212,17 @@ bool gpu_dim_op(const FlatMerged& A, const FlatMerged* B, int op, int64_t d, Res
         const int gs = (int)((nb + bs - 1) / bs);
         k_dim_space<false><<<gs, bs, 0, st>>>(va.v, d, d_hcnt.ptr, d_vcnt.ptr, d_ofl.ptr, nullptr, nullptr);
         size_t sb = 0;
-        cub::DeviceScan::ExclusiveSum(nullptr, sb, d_hcnt.ptr, d_hcnt.ptr, nb + 1, st);
+        if (!cuda_ok(cub::DeviceScan::ExclusiveSum(nullptr, sb, d_hcnt.ptr, d_hcnt.ptr, nb + 1, st), "cub")) return false;
         DevBuf<uint8_t> d_tmp; if (!d_tmp.alloc(std::max<size_t>(sb, 64))) return false;
-        cub::DeviceScan::ExclusiveSum(d_tmp.ptr, sb, d_hcnt.ptr, d_hcnt.ptr, nb + 1, st);
-        cub::DeviceScan::ExclusiveSum(d_tmp.ptr, sb, d_vcnt.ptr, d_vcnt.ptr, nb + 1, st);
+        if (!cuda_ok(cub::DeviceScan::ExclusiveSum(d_tmp.ptr, sb, d_hcnt.ptr, d_hcnt.ptr, nb + 1, st), "cub")) return false;
+        if (!cuda_ok(cub::DeviceScan::ExclusiveSum(d_tmp.ptr, sb, d_vcnt.ptr, d_vcnt.ptr, nb + 1, st), "cub")) return false;
         if (!d_oidx.alloc(nb) || !d_ocnt.alloc(1) || !d_ocnt.zero(st)) return false;
         k_flag_indices<<<gs, bs, 0, st>>>(d_ofl.ptr, nb, d_oidx.ptr, d_ocnt.ptr);
 
         uint32_t nh = 0, nv = 0, no = 0;
-        cudaMemcpyAsync(&nh, d_hcnt.ptr + nb, 4, cudaMemcpyDeviceToHost, st);
-        cudaMemcpyAsync(&nv, d_vcnt.ptr + nb, 4, cudaMemcpyDeviceToHost, st);
-        cudaMemcpyAsync(&no, d_ocnt.ptr, 4, cudaMemcpyDeviceToHost, st);
+        if (!cuda_ok(cudaMemcpyAsync(&nh, d_hcnt.ptr + nb, 4, cudaMemcpyDeviceToHost, st), "copy")) return false;
+        if (!cuda_ok(cudaMemcpyAsync(&nv, d_vcnt.ptr + nb, 4, cudaMemcpyDeviceToHost, st), "copy")) return false;
+        if (!cuda_ok(cudaMemcpyAsync(&no, d_ocnt.ptr, 4, cudaMemcpyDeviceToHost, st), "copy")) return false;
         if (!cuda_ok(cudaStreamSynchronize(st), "ds_s1")) return false;
 
         DevBuf<B32> d_hout, d_vout;
@@ -4237,17 +4263,17 @@ bool gpu_dim_op(const FlatMerged& A, const FlatMerged* B, int op, int64_t d, Res
         const int gs = (int)((nb + bs - 1) / bs);
         k_dim_encl<false><<<gs, bs, 0, st>>>(va.v, vb.v, d, d_hcnt.ptr, d_vcnt.ptr, d_ofl.ptr, nullptr, nullptr);
         size_t sb = 0;
-        cub::DeviceScan::ExclusiveSum(nullptr, sb, d_hcnt.ptr, d_hcnt.ptr, nb + 1, st);
+        if (!cuda_ok(cub::DeviceScan::ExclusiveSum(nullptr, sb, d_hcnt.ptr, d_hcnt.ptr, nb + 1, st), "cub")) return false;
         DevBuf<uint8_t> d_tmp; if (!d_tmp.alloc(std::max<size_t>(sb, 64))) return false;
-        cub::DeviceScan::ExclusiveSum(d_tmp.ptr, sb, d_hcnt.ptr, d_hcnt.ptr, nb + 1, st);
-        cub::DeviceScan::ExclusiveSum(d_tmp.ptr, sb, d_vcnt.ptr, d_vcnt.ptr, nb + 1, st);
+        if (!cuda_ok(cub::DeviceScan::ExclusiveSum(d_tmp.ptr, sb, d_hcnt.ptr, d_hcnt.ptr, nb + 1, st), "cub")) return false;
+        if (!cuda_ok(cub::DeviceScan::ExclusiveSum(d_tmp.ptr, sb, d_vcnt.ptr, d_vcnt.ptr, nb + 1, st), "cub")) return false;
         if (!d_oidx.alloc(nb) || !d_ocnt.alloc(1) || !d_ocnt.zero(st)) return false;
         k_flag_indices<<<gs, bs, 0, st>>>(d_ofl.ptr, nb, d_oidx.ptr, d_ocnt.ptr);
 
         uint32_t nh = 0, nv = 0, no = 0;
-        cudaMemcpyAsync(&nh, d_hcnt.ptr + nb, 4, cudaMemcpyDeviceToHost, st);
-        cudaMemcpyAsync(&nv, d_vcnt.ptr + nb, 4, cudaMemcpyDeviceToHost, st);
-        cudaMemcpyAsync(&no, d_ocnt.ptr, 4, cudaMemcpyDeviceToHost, st);
+        if (!cuda_ok(cudaMemcpyAsync(&nh, d_hcnt.ptr + nb, 4, cudaMemcpyDeviceToHost, st), "copy")) return false;
+        if (!cuda_ok(cudaMemcpyAsync(&nv, d_vcnt.ptr + nb, 4, cudaMemcpyDeviceToHost, st), "copy")) return false;
+        if (!cuda_ok(cudaMemcpyAsync(&no, d_ocnt.ptr, 4, cudaMemcpyDeviceToHost, st), "copy")) return false;
         if (!cuda_ok(cudaStreamSynchronize(st), "de_s1")) return false;
 
         DevBuf<B32> d_hout, d_vout;
@@ -4282,6 +4308,7 @@ bool gpu_box_select(const B32* A, size_t na, const B32* B, size_t nb, int op, Re
     if (!gpu_flat_enabled(na + nb)) return false;
     if (na == 0) return true;
     std::lock_guard<std::mutex> lk(gpu_exec_mu());
+    cudaGetLastError();              // not from this operation (cuda_ok reports what is pending)
     cudaStream_t st = stream();
     const int base = op - (op - 101) % 2;
     const bool neg = (op != base);
@@ -4312,9 +4339,9 @@ bool gpu_box_select(const B32* A, size_t na, const B32* B, size_t nb, int op, Re
         if (!d_keep.alloc(na) || !d_out.alloc(na) || !d_nout.alloc(1)) return false;
         k_box_select_boxes<<<gs, bs, 0, st>>>(d_a, (uint32_t)na, d_b, gv, base, neg, d_keep.ptr);
         size_t sb = 0;
-        cub::DeviceSelect::Flagged(nullptr, sb, d_a, d_keep.ptr, d_out.ptr, d_nout.ptr, na, st);
+        if (!cuda_ok(cub::DeviceSelect::Flagged(nullptr, sb, d_a, d_keep.ptr, d_out.ptr, d_nout.ptr, na, st), "cub")) return false;
         DevBuf<uint8_t> d_tmp; if (!d_tmp.alloc(std::max<size_t>(sb, 64))) return false;
-        cub::DeviceSelect::Flagged(d_tmp.ptr, sb, d_a, d_keep.ptr, d_out.ptr, d_nout.ptr, na, st);
+        if (!cuda_ok(cub::DeviceSelect::Flagged(d_tmp.ptr, sb, d_a, d_keep.ptr, d_out.ptr, d_nout.ptr, na, st), "cub")) return false;
         uint32_t nout = 0;
         if (!cuda_ok(cudaMemcpyAsync(&nout, d_nout.ptr, 4, cudaMemcpyDeviceToHost, st), "bs_no")) return false;
         if (!cuda_ok(cudaStreamSynchronize(st), "bs_s")) return false;
@@ -4341,9 +4368,9 @@ bool gpu_box_select(const B32* A, size_t na, const B32* B, size_t nb, int op, Re
     if (h_ovf > 0) return false;  // rare crowded box edge -> CPU keeps exact order effortlessly
 
     size_t sb = 0;
-    cub::DeviceScan::ExclusiveSum(nullptr, sb, d_ecnt.ptr, d_ecnt.ptr, na + 1, st);
+    if (!cuda_ok(cub::DeviceScan::ExclusiveSum(nullptr, sb, d_ecnt.ptr, d_ecnt.ptr, na + 1, st), "cub")) return false;
     DevBuf<uint8_t> d_tmp; if (!d_tmp.alloc(std::max<size_t>(sb, 64))) return false;
-    cub::DeviceScan::ExclusiveSum(d_tmp.ptr, sb, d_ecnt.ptr, d_ecnt.ptr, na + 1, st);
+    if (!cuda_ok(cub::DeviceScan::ExclusiveSum(d_tmp.ptr, sb, d_ecnt.ptr, d_ecnt.ptr, na + 1, st), "cub")) return false;
     uint32_t nout = 0;
     if (!cuda_ok(cudaMemcpyAsync(&nout, d_ecnt.ptr + na, 4, cudaMemcpyDeviceToHost, st), "bse_no")) return false;
     if (!cuda_ok(cudaStreamSynchronize(st), "bse_s2")) return false;
@@ -4372,6 +4399,7 @@ bool gpu_flat_density(const Box* canon_boxes, size_t n, const Box& chip_bb,
     if (R.nx <= 0 || R.ny <= 0 || R.nx * R.ny > 100000000LL) return false;
 
     std::lock_guard<std::mutex> lk(gpu_exec_mu());
+    cudaGetLastError();              // not from this operation (cuda_ok reports what is pending)
     cudaStream_t st = stream();
     const size_t ntiles = (size_t)(R.nx * R.ny);
     DevBuf<unsigned long long> d_grid;

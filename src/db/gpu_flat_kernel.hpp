@@ -34,6 +34,12 @@ bool gpu_flat_enabled(size_t n_work);
 bool gpu_flat_verify_mode();
 void gpu_flat_drop_caches();
 
+// For test_gpu_flat_fault: make the nth CUDA check from now fail (mode 1: once, 2: from there on,
+// 3: a refused kernel launch just before it; nth = 0: off); the checks since then, and those that failed.
+void gpu_flat_test_fault(long nth, int mode);
+long gpu_flat_test_checks();
+long gpu_flat_test_failed();
+
 // Attach or query GPU-resident shadow on a FlatMerged layer (no-op on CPU-only builds).
 void gpu_ensure_resident(const FlatMerged& M);
 

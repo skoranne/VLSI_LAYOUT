@@ -116,6 +116,10 @@ test_hier_flat: test_hier_flat.cpp hier_topo.o hier_min.o hier_flat.o flat_kerne
 test_gpu_flat_kernel: test_gpu_flat_kernel.cpp hier_group_rebuild.o hier_topo.o hier_min.o hier_flat.o flat_kernel.o $(GPU_FLAT_OBJ) box_select.o hier_engine.o gpu_flat_kernel.hpp
 	$(CXX) $(CXXFLAGS) test_gpu_flat_kernel.cpp hier_group_rebuild.o hier_topo.o hier_min.o hier_flat.o flat_kernel.o $(GPU_FLAT_OBJ) box_select.o hier_engine.o -o $@ $(CUDA_GEOM_LDLIBS) -lpthread
 
+# every CUDA check of the flat GPU kernels made to fail, one at a time: the CPU answer each time
+test_gpu_flat_fault: test_gpu_flat_fault.cpp hier_group_rebuild.o hier_topo.o hier_min.o hier_flat.o flat_kernel.o $(GPU_FLAT_OBJ) box_select.o hier_engine.o gpu_flat_kernel.hpp
+	$(CXX) $(CXXFLAGS) test_gpu_flat_fault.cpp hier_group_rebuild.o hier_topo.o hier_min.o hier_flat.o flat_kernel.o $(GPU_FLAT_OBJ) box_select.o hier_engine.o -o $@ $(CUDA_GEOM_LDLIBS) -lpthread
+
 # the loader's flatten plan == the box iterator, on random files: ./test_flat_plan [seed]
 test_flat_plan: test_flat_plan.cpp liblayoutdb.a
 	$(CXX) $(CXXFLAGS) $< liblayoutdb.a -o $@ $(LDFLAGS) -lpthread

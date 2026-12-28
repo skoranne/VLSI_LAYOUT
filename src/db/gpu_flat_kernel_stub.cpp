@@ -10,6 +10,9 @@ bool gpu_flat_available() { return false; }
 bool gpu_flat_enabled(size_t) { return false; }
 bool gpu_flat_verify_mode() { return false; }
 void gpu_flat_drop_caches() {}
+void gpu_flat_test_fault(long, int) {}
+long gpu_flat_test_checks() { return 0; }
+long gpu_flat_test_failed() { return 0; }
 void gpu_ensure_resident(const FlatMerged&) {}
 
 bool gpu_grid_build(const B32*, size_t, double, Grid&) { return false; }

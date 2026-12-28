@@ -25,6 +25,7 @@ program test_gpu_curvilinear_anyangle
   write(output_unit, '(A)') '== GPU Curvilinear NURBS & Any-Angle Exact Trapezoid Parity + Benchmark =='
   write(output_unit, '(A,I0)') 'nurbs_gpu_available=', nurbs_gpu_available()
 
+  call check_nurbs_many_crossings(100, nfail)
   call bench_nurbs_circles_grid(12, nfail)
   call bench_nurbs_circles_grid(32, nfail)
   call bench_nurbs_persian_roses(8, nfail)
@@ -39,6 +40,54 @@ program test_gpu_curvilinear_anyangle
   end if
 
 contains
+
+  !> N bars across N bars, turned by 0.3 rad: 2 N crossings on every long side. The splits of both
+  !> spans of a crossing are needed only when both have many (one of them brings its row into the
+  !> sweep), and the GPU once kept 128 of a span. All areas are known.
+  subroutine check_nurbs_many_crossings(N, nfail)
+    integer, intent(in) :: N
+    integer, intent(inout) :: nfail
+    type(BezSpan), allocatable :: a(:), b(:)
+    type(CurvedTrap), allocatable :: tr(:)
+    type(NurbsBoolStats) :: st
+    integer(int64) :: nt
+    integer :: i, g
+    real(real64) :: area, want(4)
+    real(real64), parameter :: w = 0.4_real64
+    integer(int32), parameter :: ops(4) = [NURBS_OR, NURBS_AND, NURBS_NOT, NURBS_XOR]
+    allocate(a(4 * N), b(4 * N))
+    do i = 1, N
+       call bar(a(4*i-3:4*i), 0.0_real64, real(i, real64), N + 2.0_real64, i + w, 1_int64)
+       call bar(b(4*i-3:4*i), real(i, real64), 0.0_real64, i + w, N + 2.0_real64, 2_int64)
+    end do
+    want(2) = (N * w)**2; want(3) = N * w * (N + 2) - want(2); want(4) = 2 * want(3); want(1) = want(4) + want(2)
+    do g = 0, 1
+       do i = 1, 4
+          call nurbs_curved_boolean(a, int(4 * N, int64), b, int(4 * N, int64), ops(i), tr, nt, st, use_gpu=(g == 1))
+          area = nurbs_curved_area(tr, nt)
+          if (abs(area - want(i)) > 1.0e-7_real64 * want(i)) then
+             write(output_unit, '(A,I0,A,I0,2(A,F14.6))') 'FAIL many crossings op ', i, ' use_gpu ', g, &
+                  ': area ', area, ' should be ', want(i)
+             nfail = nfail + 1
+          end if
+       end do
+    end do
+    write(output_unit, '(A,I0,A,L1)') '[NURBS many crossings] per long side: ', 2 * N, ' gpu=', st%used_gpu
+  end subroutine check_nurbs_many_crossings
+
+  !> the box x1 y1 x2 y2, counterclockwise, turned by 0.3 rad
+  subroutine bar(s, x1, y1, x2, y2, owner)
+    type(BezSpan), intent(out) :: s(4)
+    real(real64), intent(in) :: x1, y1, x2, y2
+    integer(int64), intent(in) :: owner
+    real(real64) :: x(5), y(5), c, d
+    integer :: k
+    c = cos(0.3_real64); d = sin(0.3_real64)
+    x = [x1, x2, x2, x1, x1]; y = [y1, y1, y2, y2, y1]
+    do k = 1, 4
+       s(k) = bez_line(c*x(k) - d*y(k), d*x(k) + c*y(k), c*x(k+1) - d*y(k+1), d*x(k+1) + c*y(k+1), owner)
+    end do
+  end subroutine bar
 
   subroutine bench_nurbs_circles_grid(G, nfail)
     integer, intent(in) :: G

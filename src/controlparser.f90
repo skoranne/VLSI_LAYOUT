@@ -3930,6 +3930,7 @@ contains
            if( ins .and. lhs_layer_index >= 1 .and. lhs_layer_index <= size(design_dbs(lhs_db_index)%layers) ) then
               call ClearLayer( design_dbs(lhs_db_index)%layers(lhs_layer_index) )
               call MarkHierDirty( lhs_db_index, lhs_layer_index )
+              call drop_hier_out( lhs_db_index, lhs_layer_index )
            else
               write(*,*) 'INFO: DELETE layer not found: ', del_tok, ' line: ', line_number-1
            end if
@@ -3941,6 +3942,7 @@ contains
               error stop "ERROR: DELETE db-index not found."
            end if
            call DeleteDesign( design_dbs( lhs_db_index ) )
+           call drop_hier_out( lhs_db_index, 0 )
            !> any use of this db after this point in the file is an ERROR
            call hash_remove( ht, del_tok, ins )
            if( .not. ins ) then
@@ -4018,6 +4020,7 @@ contains
     end if
     L => dbs(idb)%layers(il)
     call MarkHierDirty( idb, il )   !> resolved to be written
+    call drop_hier_out( idb, il )   !> `exec oasout` must not write the cells of the earlier result
   end subroutine ResolveOrCreateLayer
 
   !> exec shapes L <geometry> | widthcheck A limit [M] | spacecheck A limit [M] |

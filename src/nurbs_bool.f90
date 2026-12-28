@@ -1061,12 +1061,12 @@ contains
     integer(int64) :: ntot, nmono, tot_reg, nu, maxc, npairs, sp_cap, nsp_tot, ncross, nfrags
     integer(int64) :: ny, nslabs, tot_act, tcap, gpu_nt, novf, nx, ny_g, dummy_tot
     integer(int64) :: i, j, k, p, q, u, a_s, z_s, ia, ib, base, m, pos, ci0, ci1, cj0, cj1, cx, cy
-    integer(int64) :: ai0, ai1, aj0, aj1, bi0, bi1, bj0, bj1, lo_i, hi_i, ns, cap_s, nu_t, sa_s, sz_s, nraw, nact, left_id, ig
+    integer(int64) :: ai0, ai1, aj0, aj1, bi0, bi1, bj0, bj1, lo_i, hi_i, ns, sa_s, sz_s, nraw, nact, left_id, ig
     integer(int64) :: lsid(32), act(K_SLAB_CAP)
     integer(int32) :: ksub, ni, kk, curA, curB, iwA, attempt
     real(real64) :: gx0, gy0, gx1, gy1, sw, sh, W, H, s_cell, ox, oy, inv_s, eps, t0, t1, t2
     real(real64) :: x0, y0, x1, y1, ya, yb, ym, tv, xv, xeps, tL0, tL1, tR0, tR1, xd, xtmp, key_t
-    real(real64) :: ta(16), tb(16), ix(16), iy(16), lt(32), tl(130), ax_loc(K_SLAB_CAP)
+    real(real64) :: ta(16), tb(16), ix(16), iy(16), lt(32), ax_loc(K_SLAB_CAP)
     type(BezSpan) :: tmp(8), sp_tmp, sub, subL, subR
     logical :: ok, prev_in, now_in, okL0, okL1, okR0, okR1, yuniq_mapped
     integer(c_int32_t) :: crc
@@ -1452,7 +1452,10 @@ contains
        end if
        if (nsp_tot > 0_int64) then
           !$omp target data use_device_addr(sp_sid, sp_t)
-          crc = nurbs_cub_sort_u64_f64(c_loc(sp_sid(1)), c_loc(sp_t(1)), nsp_tot, nurbs_key_bits(nmono + 1_int64))
+          ! by t, then (stable) by span: t > 0, so its bits order as an integer
+          crc = nurbs_cub_sort_u64_f64(c_loc(sp_t(1)), c_loc(sp_sid(1)), nsp_tot, 64_c_int32_t)
+          if (crc == 0_c_int32_t) &
+               crc = nurbs_cub_sort_u64_f64(c_loc(sp_sid(1)), c_loc(sp_t(1)), nsp_tot, nurbs_key_bits(nmono + 1_int64))
           !$omp end target data
           if (crc /= 0_c_int32_t) then
              rc = 8; goto 900
@@ -1500,37 +1503,24 @@ contains
     call DevicePrepare(c_loc(foff(1)), int(nmono, c_size_t) * 8_c_size_t)
     !$omp target enter data map(alloc: fcnt, foff)
 
-    !$omp target teams distribute parallel do private(a_s, z_s, ns, cap_s, k, j, key_t, tl, nu_t, m, sub)
+    !$omp target teams distribute parallel do private(a_s, z_s, ns, k, key_t, tv, m, sub)
     do i = 1, nmono
        a_s = sp_off(i); z_s = sp_off(i + 1)
        ns = z_s - a_s
        if (ns == 0_int64) then
           fcnt(i) = 1_int64; cycle
        end if
-       cap_s = min(ns, 128_int64)
-       tl(1) = 0.0_real64
-       do k = 1, cap_s
-          tl(k + 1) = sp_t(a_s + k)
-       end do
-       do k = 3, cap_s + 1
-          key_t = tl(k); j = k - 1
-          do while (j >= 2)
-             if (tl(j) <= key_t) exit
-             tl(j + 1) = tl(j); j = j - 1
-          end do
-          tl(j + 1) = key_t
-       end do
-       nu_t = 1_int64
-       do k = 2, cap_s + 1
-          if (tl(k) - tl(nu_t) >= 1.0e-7_real64) then
-             nu_t = nu_t + 1_int64; tl(nu_t) = tl(k)
+       ! the splits of a span are in order of t; any number of them
+       m = 0_int64; tv = 0.0_real64
+       do k = a_s + 1, z_s + 1
+          key_t = 1.0_real64
+          if (k <= z_s) then
+             key_t = sp_t(k)
+             if (key_t - tv < 1.0e-7_real64) cycle
           end if
-       end do
-       nu_t = nu_t + 1_int64; tl(nu_t) = 1.0_real64
-       m = 0_int64
-       do k = 1, nu_t - 1
-          if (tl(k + 1) - tl(k) <= 1.0e-9_real64) cycle
-          call bez_subspan(mono(i), tl(k), tl(k + 1), sub)
+          if (key_t - tv <= 1.0e-9_real64) cycle
+          call bez_subspan(mono(i), tv, key_t, sub)
+          tv = key_t
           if (abs(sub%cy(sub%degree + 1) - sub%cy(1)) <= 1.0e-11_real64) cycle
           m = m + 1_int64
        end do
@@ -1558,7 +1548,7 @@ contains
     call DevicePrepare(c_loc(fwB(1)), int(nfrags, c_size_t) * 4_c_size_t)
     !$omp target enter data map(alloc: frags, fwA, fwB)
 
-    !$omp target teams distribute parallel do private(a_s, z_s, ns, cap_s, k, j, key_t, tl, nu_t, base, m, sub)
+    !$omp target teams distribute parallel do private(a_s, z_s, ns, k, key_t, tv, base, m, sub)
     do i = 1, nmono
        a_s = sp_off(i); z_s = sp_off(i + 1)
        ns = z_s - a_s
@@ -1566,30 +1556,17 @@ contains
        if (ns == 0_int64) then
           frags(base + 1) = mono(i); fwA(base + 1) = wA(i); fwB(base + 1) = wB(i); cycle
        end if
-       cap_s = min(ns, 128_int64)
-       tl(1) = 0.0_real64
-       do k = 1, cap_s
-          tl(k + 1) = sp_t(a_s + k)
-       end do
-       do k = 3, cap_s + 1
-          key_t = tl(k); j = k - 1
-          do while (j >= 2)
-             if (tl(j) <= key_t) exit
-             tl(j + 1) = tl(j); j = j - 1
-          end do
-          tl(j + 1) = key_t
-       end do
-       nu_t = 1_int64
-       do k = 2, cap_s + 1
-          if (tl(k) - tl(nu_t) >= 1.0e-7_real64) then
-             nu_t = nu_t + 1_int64; tl(nu_t) = tl(k)
+       ! the splits of a span are in order of t; any number of them
+       m = 0_int64; tv = 0.0_real64
+       do k = a_s + 1, z_s + 1
+          key_t = 1.0_real64
+          if (k <= z_s) then
+             key_t = sp_t(k)
+             if (key_t - tv < 1.0e-7_real64) cycle
           end if
-       end do
-       nu_t = nu_t + 1_int64; tl(nu_t) = 1.0_real64
-       m = 0_int64
-       do k = 1, nu_t - 1
-          if (tl(k + 1) - tl(k) <= 1.0e-9_real64) cycle
-          call bez_subspan(mono(i), tl(k), tl(k + 1), sub)
+          if (key_t - tv <= 1.0e-9_real64) cycle
+          call bez_subspan(mono(i), tv, key_t, sub)
+          tv = key_t
           if (abs(sub%cy(sub%degree + 1) - sub%cy(1)) <= 1.0e-11_real64) cycle
           m = m + 1_int64
           frags(base + m) = sub; fwA(base + m) = wA(i); fwB(base + m) = wB(i)

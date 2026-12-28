@@ -26,8 +26,24 @@ namespace gpuk {
 // -----------------------------------------------------------------------------
 // Error checking & runtime configuration
 // -----------------------------------------------------------------------------
+inline cudaStream_t stream();
+
+struct FaultHook { long nth = 0, seen = 0, failed = 0; int mode = 0; };
+inline FaultHook g_fault;                       // see gpu_flat_test_fault
+cudaError_t fault_point(cudaError_t e);
+
+// False when `e`, or an earlier kernel launch of this thread, is an error.  A launch the runtime
+// refuses returns nothing and the copies after it still succeed, on whatever the pooled buffers
+// held; it only leaves an error for cudaGetLastError.  Every operation ends in a copy or a
+// synchronization checked here, so no result gets out after a refused launch.
 inline bool cuda_ok(cudaError_t e, const char* where = nullptr) {
+    e = fault_point(e);
+    const cudaError_t pending = cudaGetLastError();
+    if (e == cudaSuccess) e = pending;
     if (e == cudaSuccess) return true;
+    ++g_fault.failed;
+    cudaStreamSynchronize(stream());            // copies under way may write to locals of the caller
+    cudaGetLastError();
     if (getenv("MAGPARSER_GPU_FLAT_VERBOSE")) {
         fprintf(stderr, "[gpu_flat] CUDA error at %s: %s\n",
                 where ? where : "?", cudaGetErrorString(e));
@@ -110,11 +126,13 @@ public:
             }
         }
         void* p = nullptr;
+        if (!cuda_ok(cudaSuccess, "launch before malloc")) return nullptr;   // the retry below clears the error state
         cudaError_t rc = cudaMalloc(&p, bucket);
         if (rc != cudaSuccess) {
             // Reclaim pooled memory and retry once
             trim(0);
             rc = cudaMalloc(&p, bucket);
+            cudaGetLastError();
             if (rc != cudaSuccess) return nullptr;
         }
         return p;
@@ -252,9 +270,11 @@ public:
         return s;
     }
     bool ensure() {
-        if (buf_[0] && buf_[1]) return true;
-        if (!buf_[0] && cudaHostAlloc(&buf_[0], kChunk, cudaHostAllocDefault) != cudaSuccess) return false;
-        if (!buf_[1] && cudaHostAlloc(&buf_[1], kChunk, cudaHostAllocDefault) != cudaSuccess) return false;
+        for (void*& b : buf_)
+            if (!b && cudaHostAlloc(&b, kChunk, cudaHostAllocDefault) != cudaSuccess) {
+                b = nullptr; cudaGetLastError();        // the plain copy is used instead
+                return false;
+            }
         return true;
     }
     void* buf(int i) const { return buf_[i]; }
@@ -270,6 +290,7 @@ private:
 
 inline bool fast_d2h(void* dst, const void* d_src, size_t bytes, cudaStream_t st) {
     if (bytes == 0) return true;
+    if (!cuda_ok(cudaSuccess, "launch before d2h")) return false;
     if (bytes <= 65536 || !PinnedStage::instance().ensure()) {
         if (!cuda_ok(cudaMemcpyAsync(dst, d_src, bytes, cudaMemcpyDeviceToHost, st), "d2h_sm"))
             return false;

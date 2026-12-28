@@ -593,8 +593,8 @@ std::shared_ptr<FlatMerged> merge_layer(Boxes&& raw_in, bool need_grid) {
 
 bool supported_bool(int op) { return op == OP_AND || op == OP_OR || op == OP_NOT || op == OP_XOR; }
 Result bool_op(const FlatMerged& A, const FlatMerged& B, int op) {
+    { Result gr; if (gpu_bool_op(A, B, op, gr)) return gr; }     // its own result: a GPU attempt that fails may leave boxes in it
     Result r;
-    if (gpu_bool_op(A, B, op, r)) return r;
     switch (op) {
     case OP_AND: return both(A, B);
     case OP_NOT: return minus(A, B);
