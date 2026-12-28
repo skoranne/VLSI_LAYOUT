@@ -24,8 +24,25 @@ Output: shot CSV, report, shot-map text dump (`*.shots.oasis.txt`).
   [layer=L[/D]] [pixel_nm=20] [field_um=200] [dac_bits=16] \
   [beams=256] [current_nA=1.0] [dwell_ns=100] [dose_uC_cm2=100] \
   [fog_sigma_um=10] [eta=0.5] [passes=1] [mode=meander|raster] \
+  [pec_mode=legacy|edge] [tiled=0|1] [dose_max=2.5] [eta_fog=0] [fog_sigma_mm=5] [dither=0|1] \
+  [compact_oas=0|1] [no_csv=0|1] [threads=0] [stage_speed_mm_s=0] \
   [fracture=pixel|circle]   # circle mode keys: see "Circular shots" below
 ```
+
+`pec_mode=legacy` drives the exposure of covered pixels to 1, `pec_mode=edge` that of the pattern edges to 0.5.
+
+`tiled=1` writes field by field, for layouts over the 20M pixels of the default path:
+- Both corrections work, each field with its surroundings (3 `sigma_long`, at most half a field).
+- `dose_max` is the relative dose of the highest code, the same in every field (`dose_rel_full_scale` in the
+  report). The correction stops there, so the reported residual is that of the doses written. Pixels at the
+  limit are counted in `clamped_pixels`. Up to December 2026 doses were cut at 2.0 after the correction, so
+  the codes of older files stand for 0..2.0, not 0..2.5.
+- Fog (`eta_fog`) comes from the density of the fields: each polygon counts in every field for the area it
+  has there (`fog_background_min`, `fog_background_max` in the report).
+- The shots go to `OUT.shots.csv` as without `tiled=1`; pass `no_csv=1` on reticles.
+
+Regression: `src/db/regressions/multibeam/run_multibeam_regression.sh` (`tiled_check.py` simulates the written
+doses again).
 
 ## Report fields
 - bbox/input rects/grid

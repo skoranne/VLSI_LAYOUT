@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # db_multibeam_writer regression: exact polygon input (any-angle, flattened arrays, layer filter),
 # PEC convergence + pass flag, KLayout check that the written shots cover the layer exactly.
+# tiled_check.py: tiled=1 (dose range, fog, correction mode, shots CSV; needs numpy and scipy).
 # Usage: run_multibeam_regression.sh [workdir]   exit 0 = pass
 set -u
 HERE=$(cd "$(dirname "$0")" && pwd); DB=$(cd "$HERE/../.." && pwd)
@@ -16,5 +17,6 @@ grep -q 'pass=true' o.oas.report.txt || { echo "FAIL: report pass=false"; fail=1
 grep -q ' OK$' chk.log || fail=1
 "$DB/db_multibeam_writer" t.oas o1.oas layer=10/0 pixel_nm=20 passes=1 > dwell.log 2>&1
 [ $? = 1 ] && grep -q 'pass=false' o1.oas.report.txt || { echo "FAIL: dwell over limit must fail"; fail=1; }
+python3 "$HERE/tiled_check.py" "$DB/db_multibeam_writer" "$WD/tiled" || { echo "FAIL: tiled=1"; fail=1; }
 [ $fail = 0 ] && echo "PASS multibeam ($WD)" || echo "FAIL multibeam ($WD)"
 exit $fail
