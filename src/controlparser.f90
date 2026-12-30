@@ -3700,17 +3700,22 @@ contains
                 dx=nint(rvar(1)*used_precision, int64), dy=nint(rvar(2)*used_precision, int64) ) )
          end block
       case ('EXTENTS','EXTENT_PER_OBJECT')
-         !> d1:poly EXTENTS nothing  (per-object bbox; boxes are already AABBs => per-box extent)
+         !> d1:poly EXTENTS nothing: the bounding box of every polygon (KLayout extents). A polygon
+         !> is a set of boxes joined by shared segments or area, as in the property table (a common point does not join).
          if( .not. is_nothing_ref( rhs2_source_name ) ) &
               error stop "EXTENTS must use nothing as second layer"
+         call PolygonExtentsLayer( rhs1_layer, lhs_layer, trim(rhs1_ctr_key) )
+      case ('SNAP','SNAPPED')
+         !> d1:poly SNAP nothing gx [gy]: every coordinate to the nearest multiple of the grid
+         !> (ties upwards, as KLayout snapped); boxes that become empty are dropped
+         if( .not. is_nothing_ref( rhs2_source_name ) ) &
+              error stop "SNAP must use nothing as second layer"
          block
-           integer(kind=int64) :: bi
-           call ClearLayer(lhs_layer)
-           do bi=1, rhs1_layer%n_used
-              call push_box(rhs1_layer%layer_boxes(bi), lhs_layer)
-           end do
-           lhs_layer%layerState = iand( rhs1_layer%layerState, LAYER_STATE_HEAL )
-           lhs_layer%overlap_merged = rhs1_layer%overlap_merged
+           integer(int64) :: gx, gy
+           gx = nint( rvar(1)*used_precision, int64 ); gy = gx
+           if( run_nargs >= 2 ) gy = nint( rvar(2)*used_precision, int64 )
+           if( gx < 1 .or. gy < 1 ) call ctr_syntax_error( line_number-1, 'exec run: SNAP grid must be at least 1 dbu' )
+           call SnapBoxLayer( rhs1_layer, lhs_layer, gx, gy, line_number-1 )
          end block
       case ('WORMHOLE')
          write(*,*) 'Found PRIMARY_OPERATOR = WORMHOLE'
@@ -6006,6 +6011,8 @@ contains
        nmin = 0; nmax = 2
     case( 'MOVE', 'MOVED', 'TRANSLATE' )
        nmin = 2; nmax = 2                          !> dx dy (user units)
+    case( 'SNAP', 'SNAPPED' )
+       nmin = 1; nmax = 2                          !> gx [gy] (user units)
     case( 'SCALE', 'SCALED' )
        nmin = 1; nmax = 2                          !> fx [fy]
     case( 'ROTATE', 'ROTATED', 'MIRROR', 'MIRRORED' )
@@ -6246,6 +6253,67 @@ contains
     dst%n_used = k
     dst%n_alloc = src%n_used
   end subroutine TransformBoxLayer
+
+  !> dst = the bounding box of every polygon of src (boxes of different polygons may overlap)
+  subroutine PolygonExtentsLayer( src, dst, name )
+    type(Layer), intent(inout) :: src, dst
+    character(len=*), intent(in) :: name
+    integer(int64) :: i, o, np
+    type(Box), allocatable :: bb(:)
+    if( src%n_used == 0 ) then
+       call ResetResultLayer( dst )
+       return
+    end if
+    call LayerEnsureProperties( src, name )
+    np = src%props%n_poly
+    if( size( src%props%box_ord, kind=int64 ) /= src%n_used ) error stop "EXTENTS: polygon index out of date"
+    allocate( bb(np) )
+    do o = 1, np
+       bb(o)%x1 = huge(bb(o)%x1); bb(o)%y1 = huge(bb(o)%y1)
+       bb(o)%x2 = -huge(bb(o)%x2); bb(o)%y2 = -huge(bb(o)%y2)
+    end do
+    do i = 1, src%n_used
+       o = src%props%box_ord(i)
+       bb(o)%x1 = min( bb(o)%x1, src%layer_boxes(i)%x1 ); bb(o)%y1 = min( bb(o)%y1, src%layer_boxes(i)%y1 )
+       bb(o)%x2 = max( bb(o)%x2, src%layer_boxes(i)%x2 ); bb(o)%y2 = max( bb(o)%y2, src%layer_boxes(i)%y2 )
+    end do
+    call ResetResultLayer( dst )
+    allocate( dst%layer_boxes(np) )
+    dst%layer_boxes(1:np) = bb(1:np)
+    dst%n_used = np
+    dst%n_alloc = np
+  end subroutine PolygonExtentsLayer
+
+  !> dst = src with every coordinate on the grid (gx, gy) dbu: c -> g * floor( (c + g/2) / g )
+  subroutine SnapBoxLayer( src, dst, gx, gy, line_no )
+    type(Layer), intent(in)    :: src
+    type(Layer), intent(inout) :: dst
+    integer(int64), intent(in) :: gx, gy
+    integer, intent(in)        :: line_no
+    integer(int64) :: i, k, c(4), lim
+    call ResetResultLayer( dst )
+    if( src%n_used == 0 ) return
+    allocate( dst%layer_boxes(src%n_used) )
+    lim = int( huge( dst%layer_boxes(1)%x1 ), int64 )
+    k = 0
+    do i = 1, src%n_used
+       c(1) = snap1( int( src%layer_boxes(i)%x1, int64 ), gx ); c(2) = snap1( int( src%layer_boxes(i)%y1, int64 ), gy )
+       c(3) = snap1( int( src%layer_boxes(i)%x2, int64 ), gx ); c(4) = snap1( int( src%layer_boxes(i)%y2, int64 ), gy )
+       if( any( abs(c) > lim ) ) call ctr_syntax_error( line_no, 'snapped boxes leave the int32 coordinate range' )
+       if( c(3) <= c(1) .or. c(4) <= c(2) ) cycle
+       k = k + 1
+       dst%layer_boxes(k) = Box( int(c(1), K_COORDINATE_KIND), int(c(2), K_COORDINATE_KIND), &
+                                 int(c(3), K_COORDINATE_KIND), int(c(4), K_COORDINATE_KIND) )
+    end do
+    dst%n_used = k
+    dst%n_alloc = src%n_used
+  contains
+    pure integer(int64) function snap1( v, g ) result(r)
+      integer(int64), intent(in) :: v, g
+      r = v + g/2
+      r = r - modulo( r, g )
+    end function snap1
+  end subroutine SnapBoxLayer
 
   subroutine ForgetSpill( D, L )
     type(Design), intent(in) :: D

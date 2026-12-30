@@ -117,6 +117,25 @@ cd src
 ./MAGPARSER.exe MW4x4_OASIS_SELFTEST.ctr 64
 ```
 
+### Layer transforms, polygon extents and grid snap
+
+One-operand operators of `exec run`; the second operand is `nothing`, lengths are in microns.
+
+```
+exec run m:a = d:L1_D0 MOVE nothing 10 -2.5          # dx dy (also TRANSLATE, MOVED)
+exec run m:b = d:L1_D0 ROTATE nothing 90             # 0, 90, 180, 270 about the origin
+exec run m:c = d:L1_D0 MIRROR nothing 0              # axis: 0 = x, 1 = y
+exec run m:e = d:L1_D0 SCALE nothing 2 [0.5]         # fx [fy], about the origin
+exec run m:f = d:L1_D0 TRANSFORM nothing 10 0 90 1   # dx dy degrees mirror_x
+exec run m:g = d:L1_D0 EXTENTS nothing               # the bounding box of every polygon
+exec run m:h = d:L1_D0 SNAP nothing 0.035 [0.05]     # every coordinate to the grid gx [gy]
+```
+
+`EXTENTS` takes a polygon as boxes that share a segment or area; shapes that meet only in a point are
+different polygons with a box each (KLayout `extents` with `min_coherence = True`); `EXTENT` / `BBOX` is the one box around the layer. `SNAP` rounds to the nearest multiple of the
+grid, ties upwards (KLayout `snapped`), and drops what becomes empty. Both are checked against KLayout by
+`src/regress/ctr_ops/run_ctr_ops_regression.sh`. These operators run flat and take box layers only.
+
 ### DEF2OASIS data lakes: net cross-check (`CONNECT`, `exec netxcheck`, `exec defcheck ... self`)
 
 An OASIS file written by `db_def2oasis` carries the global file property `DEF2OASIS` (schema
