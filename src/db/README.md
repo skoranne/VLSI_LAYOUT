@@ -381,6 +381,16 @@ db_dxf2oasis IN.dxf OUT.oas [--tol dbu] [--dbu um] [--unit um] [--layermap f] [-
 db_oasis2dxf IN.oas OUT.dxf [--stats]
 ```
 
+## db_hierconnect: polygons and nets of a layer stack without flattening
+
+`db_hierconnect FILE L:D L:D L:D ... [--verify [MAXBOXES]] [--at K X Y]` (`hier_connect.cpp`,
+C API `ldb_hierconnect`, `ldb_hiernet_at`, `ldb_hiernet_verify`). The members are routing, cut, routing, ...;
+one member alone gives the polygons of that layer. Each cell is evaluated once, sibling contacts are cached
+by relative transform, and arrays are folded into halves (`HIERNET_FOLD`, `HIERNET_SPLIT`; `HIERNET_VERBOSE=1`
+prints the phases). `--verify` flattens and compares counts and both partitions with a flat union-find.
+MAGPARSER's `CONNECT` uses it (`var connect`, see `../FASCL.md`). Unit test `test_hier_connect [n] [seed]`,
+regression `regressions/hierconnect/run_hierconnect_regression.sh`.
+
 ## db_netxcheck: geometry against the data lake's net properties
 
 `db_netxcheck in.oas [errors.oas] [--csv f] [--max-per-pair N] [--max N] [--lines N]` takes a

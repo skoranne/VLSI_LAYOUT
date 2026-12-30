@@ -131,6 +131,7 @@ extracted nets against the file's own net properties, once per file:
 ```ctr
 decl design bs = mkBubblesort.oas
 var netxcheck 1                          # 0 off, 1 report (default), strict: stop on errors
+var connect check                        # CONNECT: auto (default: hierarchical when the members are layers of one OASIS file), flat, hier, check (both, compared)
 CONNECT STACK SKY130 bs                  # prints DEFCHECK and NETXCHECK results
 exec netxcheck bs bs_errors.oas csv=bs_errors.csv [strict]
 exec defcheck bs:met1 self bsd           # the db's own file as the DEF (also bsd_netxcheck.oas)

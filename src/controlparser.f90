@@ -67,6 +67,10 @@ module ControlModule
   !> path otherwise.  FLAT is opt-in: MAGPARSER.exe ... --flat, MAGPARSER_EXECUTION=flat,
   !> or in the CTR `var execution flat` / `var hier_bool_run 0`.
   integer, save :: hier_bool_run = 1
+  !> CONNECT over layers of one hierarchical file, as loaded: -1 = hierarchical when the execution
+  !> is (default), 0 = flat, 1 = hierarchical, 2 = check (both, every net number compared).
+  !> `var connect flat|hier|check`, MAGPARSER_CONNECT.
+  integer, save :: connect_mode = -1
   character(len=128), allocatable, save :: dag_use_key(:)
   integer, allocatable, save :: dag_use_line(:)
   !> per design: last use of each layer index over all of its names (see dag_build_eff)
@@ -2192,6 +2196,16 @@ contains
             netxcheck_mode = merge( 1, 0, n /= 0 )
          end if
          write(*,*) 'INFO: VAR changing netxcheck = ', netxcheck_mode
+      case( 'connect' )
+         select case( lower_f( trim(value) ) )
+         case( 'flat' );                 connect_mode = 0
+         case( 'hier', 'hierarchical' ); connect_mode = 1
+         case( 'check' );                connect_mode = 2
+         case( 'auto' );                 connect_mode = -1
+         case default
+            write(*,*) 'WARNING: var connect takes flat|hier|check|auto, line: ', line_number-1
+         end select
+         write(*,*) 'INFO: VAR connect = ', connect_mode
       case( 'execution' )
          select case( lower_f( trim(value) ) )
          case( 'flat' );                 hier_bool_run = 0
@@ -4293,7 +4307,29 @@ contains
           if( status /= 0 ) exit
        end do
     end if
-    if( status == 0 ) call ConnectNew( specs, Ls, rec, status, msg )
+    if( status == 0 ) then
+       block
+         integer, allocatable :: mdb(:), mly(:), hl(:), hd(:)
+         character(len=:), allocatable :: hfn
+         integer :: md
+         call ConnectMembers( specs, ht, dbs, mdb, mly )
+         md = ConnectHierMode( dbs, mdb, mly, hfn, hl, hd )
+         call ConnectNew( specs, Ls, rec, status, msg, mdb, mly, md, hfn, hl, hd )
+         !> a data lake is cross-checked right away: that reads the net tables
+         if( status == 0 ) then
+            if( connect_records(rec)%pending .and. netxcheck_mode /= 0 ) then
+               if( allocated( dbs(mdb(1))%fileName ) ) then
+                  block
+                    character(len=512) :: dn, wr
+                    integer :: sc
+                    if( Def2OasisInfo( DeclaredFile(dbs(mdb(1))%fileName), dn, sc, wr ) ) &
+                         call ConnectMaterialize( rec, Ls, status, msg )
+                  end block
+               end if
+            end if
+         end if
+       end block
+    end if
     if( status == 0 .and. len_trim(stack_tech) > 0 ) then
        connect_records(rec)%tech = stack_tech
        allocate( connect_records(rec)%defn(n) )
@@ -4338,6 +4374,8 @@ contains
     logical :: member, stale
     status = 0
     msg = ''
+    call PendingNetsFor( L, ht, dbs, status, msg )
+    if( status /= 0 ) return
     if( .not. allocated( L%props ) ) return
     rec = L%props%net_rec
     if( rec <= 0 .or. rec > n_connect_records ) return
@@ -4368,6 +4406,112 @@ contains
        call ConnectCompute( rec, Ls, status, msg )
     end if
   end subroutine EnsureNetsFresh
+
+  !> (db, layer index) of every member of a CONNECT (0, 0: not resolved)
+  subroutine ConnectMembers( specs, ht, dbs, mdb, mly )
+    type(PropString), intent(in) :: specs(:)
+    type(hash_type), intent(in) :: ht
+    type(Design), intent(inout), target :: dbs(:)
+    integer, allocatable, intent(out) :: mdb(:), mly(:)
+    integer :: k, p, idb, il
+    logical :: found
+    allocate( mdb(size(specs)), mly(size(specs)) )
+    mdb = 0; mly = 0
+    do k = 1, size(specs)
+       p = index( specs(k)%s, ':' )
+       if( p <= 1 ) cycle
+       call hash_get( ht, specs(k)%s(1:p-1), idb, found )
+       if( .not. found ) cycle
+       call hash_get( dbs(idb)%ht, trim(specs(k)%s(p+1:)), il, found )
+       if( .not. found ) cycle
+       mdb(k) = idb; mly(k) = il
+    end do
+  end subroutine ConnectMembers
+
+  !> How a CONNECT over these members runs: 1 hierarchical or 2 check when every member is a
+  !> layer L<l>_D<d> of one OASIS file, still as loaded and without any-angle geometry (then fn,
+  !> hl, hd name them); else 0 (flat).
+  integer function ConnectHierMode( dbs, mdb, mly, fn, hl, hd ) result(md)
+    type(Design), intent(inout), target :: dbs(:)
+    integer, intent(in) :: mdb(:), mly(:)
+    character(len=:), allocatable, intent(out) :: fn
+    integer, allocatable, intent(out) :: hl(:), hd(:)
+    character(len=:), allocatable :: ext
+    character(len=32) :: key, ev
+    integer :: k, d, dv, dpos, ln, st, want
+    logical :: hit
+    md = 0; fn = ''
+    allocate( hl(size(mdb)), hd(size(mdb)) )
+    hl = 0; hd = 0
+    want = connect_mode
+    call get_environment_variable( 'MAGPARSER_CONNECT', ev, ln, st )
+    if( st == 0 .and. ln > 0 ) then
+       select case( lower_f( ev(1:ln) ) )
+       case( 'flat' );  want = 0
+       case( 'hier' );  want = 1
+       case( 'check' ); want = 2
+       end select
+    end if
+    if( want < 0 ) want = merge( 1, 0, hier_bool_run == 1 )
+    if( want == 0 .or. size(mdb) < 3 ) return
+    d = mdb(1)
+    if( d <= 0 .or. any( mdb /= d ) .or. any( mly <= 0 ) ) return
+    if( .not. allocated( dbs(d)%fileName ) ) return
+    fn = trim( dbs(d)%fileName )
+    dpos = index( fn, '.', back=.true. )
+    if( dpos == 0 ) return
+    ext = lower_f( fn(dpos+1:) )
+    if( ext /= 'oas' .and. ext /= 'oasis' ) return
+    write(key,'(I0,A)') d, ':*'
+    call hash_get( hier_dirty, trim(key), dv, hit )
+    if( hit ) return
+    do k = 1, size(mly)
+       if( mly(k) > size( dbs(d)%layers ) ) return
+       write(key,'(I0,A,I0)') d, ':', mly(k)
+       call hash_get( hier_dirty, trim(key), dv, hit )
+       if( hit ) return
+       if( dbs(d)%layers(mly(k))%n_traps > 0 ) return
+       if( .not. parse_ld_name( dbs(d)%layerNames(mly(k)), hl(k), hd(k) ) ) return
+       if( any( hl(1:k-1) == hl(k) .and. hd(1:k-1) == hd(k) ) ) return
+    end do
+    md = want
+  end function ConnectHierMode
+
+  !> A CONNECT that has only its hierarchical plan and L as a member: its net tables are
+  !> filled in now (from the plan; flat when a member is no longer the geometry of the file).
+  subroutine PendingNetsFor( L, ht, dbs, status, msg )
+    type(Layer), pointer, intent(in) :: L
+    type(hash_type), intent(in) :: ht
+    type(Design), intent(inout), target :: dbs(:)
+    integer, intent(out) :: status
+    character(len=:), allocatable, intent(out) :: msg
+    type(LayerPtr), allocatable :: Ls(:)
+    integer, allocatable :: hl(:), hd(:)
+    character(len=:), allocatable :: fn
+    integer :: rec, k, n
+    logical :: member
+    status = 0; msg = ''
+    do rec = 1, n_connect_records
+       if( .not. connect_records(rec)%live .or. .not. connect_records(rec)%pending ) cycle
+       n = size( connect_records(rec)%specs )
+       if( allocated( Ls ) ) deallocate( Ls )
+       allocate( Ls(n) )
+       member = .false.
+       do k = 1, n
+          call ResolveLayerSpec( connect_records(rec)%specs(k)%s, ht, dbs, Ls(k)%p, status, msg )
+          if( status /= 0 ) return
+          if( associated( Ls(k)%p, L ) ) member = .true.
+       end do
+       if( .not. member ) cycle
+       if( ConnectHierMode( dbs, connect_records(rec)%mdb, connect_records(rec)%mly, fn, hl, hd ) == 0 ) then
+          write(*,'(A,I0,A)') 'INFO: CONNECT #', rec, ': members no longer as loaded, computing nets flat'
+          call ConnectCompute( rec, Ls, status, msg )
+       else
+          call ConnectMaterialize( rec, Ls, status, msg )
+       end if
+       if( status /= 0 ) return
+    end do
+  end subroutine PendingNetsFor
 
   !> Add the layer names of technology `tech` (met1, M3, BV0 ...) as aliases of the
   !> L<layer>_<datatype> layers present in design D.
@@ -6121,6 +6265,13 @@ contains
     debug_verbosity = 0
     temporary_layers = K_TEMPORARY_LAYER_MEMORY
     netxcheck_mode = 1
+    connect_mode = -1
+    block
+      integer :: r
+      do r = 1, n_connect_records           ! hierarchical plans of an earlier run
+         call ConnectHierDrop( r )
+      end do
+    end block
     n_dag_uses = 0
     if( allocated( dag_eff ) ) deallocate( dag_eff )
     call BandResetState()     !> band_override and the heal-once cache (band_exec.f90)

@@ -214,6 +214,16 @@ Sweep performance:
 - **Memo digest:** the memo digest (m pieces × 256 copies) runs as an OpenMP target kernel. `MAGPARSER_DIGEST_GPU=0` keeps it on the host.
 - **Measured** on 13 heavy MW4x4 16x16 bands, 7 operations, memo mode: 315 s before, 129 s after. The sweep went from 9 s to 2–3 s per band.
 
+## hierconnect/ — hierarchical CONNECT (polygons and nets over the cells)
+
+`hierconnect/run_hierconnect_regression.sh [MAGPARSER.exe] [workdir]` (exit 0 = pass, about a
+minute). Needs `make -C src/db db_hierconnect test_hier_connect`, a KLayout with Python (`KLAYOUT`)
+and numpy/scipy. It runs `test_hier_connect` (also at two thread counts and with two mutations),
+then six random hierarchical OASIS files from `mk_hiernet_case.py`: `db_hierconnect --verify` and
+its counts against a pixel reference (`ref_nets.py` on the boxes KLayout flattens), and MAGPARSER
+with `var connect hier|flat|check` (reference counts, identical `NET_ID` tables).
+`HIERCONNECT_EXTRA="file.oas L:D L:D L:D"` adds a file of your own.
+
 ## hiertopo/ — hierarchical exact POLYGON / EDGE topological selectors
 
 `hiertopo/run_hiertopo_regression.sh [n_dags] [seed]` (exit 0 = pass, about 2 minutes). Needs

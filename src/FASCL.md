@@ -14,8 +14,10 @@ Every `Layer` may carry a `PropertyTable` (`layer%props`), OASIS-like `NAME -> V
 * **Polygons** are the connected components of the layer's boxes, as numbered by the PNum pass
   (`PerformMerge` + `fullreduce`): multi-box polygons have labels `1..R`, single-rect polygons get
   `R+1..R+S` in box order, exactly as `uf%expand_roots` numbers them (the "Polygons"/"Rects" NSPT
-  counts of the PNumLoop table). That number is the `id` a lambda receives. Boxes that touch at a
-  corner belong to the same polygon.
+  counts of the PNumLoop table). That number is the `id` a lambda receives. Boxes belong to one
+  polygon when they share a segment or area; boxes that meet only in a point are different polygons
+  (KLayout's merge with `min_coherence = True`; the same rule in `POLY_*`, `CONNECT`, `EXTENTS`, `exec measure`
+  and the any-angle engine).
 * **Ordinal** (`POLYGON_NUMBER`) is the canonical index `1..N`: polygons sorted by their smallest box
   in `(x1,y1,x2,y2)` order, i.e. by left edge x, then the lowest y on that edge. It does not depend
   on box storage order, thread count or the CPU/GPU numbering path.
@@ -100,8 +102,8 @@ exec netinfo d1:met1
 
 * Operands are read as routing / cut / routing triples: odd positions are routing layers, even
   positions the cut layers between them (an odd number >= 3 of distinct layers, any db).
-* Within a layer a net element is a polygon (PNum component; touching boxes, corners included,
-  are one polygon). Across layers, a cut polygon connects the routing polygons below and above
+* Within a layer a net element is a polygon (PNum component: boxes that share a segment or area;
+  a common point does not join polygons, and so does not join nets). Across layers, a cut polygon connects the routing polygons below and above
   it that it **overlaps with positive area**; touching edges or corners do not connect, and two
   routing layers never connect without a cut.
 * Nets are global over the whole stack and numbered 1..N by first appearance over (stack
@@ -114,6 +116,57 @@ exec netinfo d1:met1
 * Members must share one database grid (coordinates are compared as integers).
 * Scale (SKY130 SDT_16, li1/mcon/met1, 1.6 M polygons, 64 threads): 4.5 s, 281,929 nets,
   identical to an independent KLayout positive-overlap union (every met1 polygon in the same net).
+
+### Hierarchical `CONNECT` (`db/hier_connect.cpp`, `var connect`)
+
+When every member is a layer `L<l>_<d>` of one OASIS file, still as loaded and without any-angle
+geometry, and the execution is hierarchical (the default), `CONNECT` does not expand the members.
+It computes the polygons and the nets over the cells of the file:
+
+* Polygons and nets use one method. A polygon is a class of same-layer contact, a net a class of
+  same-layer contact and cut overlap, so a polygon is the net of a one-layer stack. Each cell has
+  one union-find per kind over its own boxes and over *references* `(placement element, class of
+  the child)`, made only where a contact reaches into a child. A polygon or net is identified by
+  the cell occurrence that holds its root and the node there; its number is
+  `offset(placement path) + node`.
+* A cell is evaluated once. The contacts between two placed children are cached under
+  `(cell 1, cell 2, relative transform)`, so the abutments of an array are found once.
+* The line reads `CONNECT #1: layers=11 polygons=... nets=... hierarchical cells=... placements=...
+  references=... wall=...`; the counts are those of the flat design. There is no `contacts=`: the
+  flat count is a number of box pairs and depends on how the layers are cut into boxes.
+* `NET_ID`, `exec netinfo`, `exec defcheck` and the net cross-check need the per-polygon tables.
+  The first of them expands the members and fills the tables from the plan (one pixel per
+  polygon), in the flat numbering, so every number is the one the flat computation gives. Guards:
+  every polygon is found in the plan, the polygons map one to one, and the polygon and net counts
+  agree; otherwise a `WARNING` is printed and the nets are computed flat.
+* `var connect flat|hier|check|auto` (or `MAGPARSER_CONNECT=flat|hier|check`): `check` computes
+  both and stops with an error unless every polygon has the same net number.
+* CLI: `db_hierconnect FILE L:D L:D L:D ... [--verify [MAXBOXES]] [--at K X Y]`.
+  `--verify` flattens, runs a flat union-find and compares counts and both partitions. One layer
+  alone gives its polygons. C API: `ldb_hierconnect`, `ldb_hiernet_at`, `ldb_hiernet_verify`.
+* Arrays (`net_fold_arrays`, `HIERNET_FOLD`, default 8 elements; 0 = off): an N x M array becomes
+  cells that hold blocks of 2^j columns as two blocks of 2^(j-1), and the rows likewise, so it costs
+  O(log N + log M) cells and the contacts along the seams. A pair with a cell that only places a few
+  others is taken by its elements (`HIERNET_SPLIT`), each pair class once: two interleaved arrays
+  cost their distinct relative positions, not the boxes under their common extent.
+* Measured (11-layer SKY130 stack unless stated):
+  * MW4x4 (16 dies, 634 M flat boxes): 15,531,232 nets, nothing expanded: 21 s and 3.2 GB peak on
+    rhel8-A (16 threads, busy machine), 7.9 s and 3.3 GB on the GB10 host (20 threads). The met1
+    polygons alone (14.7 M of 112 M boxes): 2.5 s there.
+  * One die (`MICROWATT.oas`): 970,702 nets, equal to the flat union-find on all 13.4 M polygons.
+  * mkALU (hardly shared): 233,430 nets, `check` equal on all 3.9 M polygons; same wall time as
+    the flat path (11 s for the run), 1.26 GB against 1.42 GB.
+  * A 16384 x 16384 memory-like array with strap cells (`mk_array_case.py`, 5 layers, 1.17 billion
+    polygons): 536,903,680 nets, the closed form, in 0.5 s and 72 MB. 2048 x 2048: 0.05 s and
+    13 MB folded, 11.5 s and 1.5 GB element by element.
+  * x86_64 (g++ 8) and aarch64 (g++ 13) hand out the same numbers (the unit test's checksum).
+* Tests: `db/test_hier_connect` (random DAGs against a flat union-find and a pixel oracle, three
+  mutations), `db/regressions/hierconnect/run_hierconnect_regression.sh` (KLayout writes and
+  flattens, numpy/scipy pixel reference, the three modes of MAGPARSER). Proof of the reference
+  step, of the single evaluation per cell and of the pair key: `lean/HierBoolean/NetHier.lean`.
+* Limits: 1 to 62 members, Manhattan members only (any-angle stacks keep the exact flat path),
+  `NET_ID` on a member still expands that stack.
+
 
 ## Built-in stacks: `var tech`, `CONNECT STACK` (`tech_stacks.f90`)
 
@@ -192,7 +245,7 @@ The summary ends with `DEFCHECK RESULT: opens=N shorts=N misses=N`. Results:
 
 * each polygon is one element: `RECTANGLE` (with the square form when w == h) or a Manhattan
   `POLYGON` (point-list type 2) traced from the healed boxes; holes are joined to the outer
-  contour by zero-width keyhole cuts, and corner-connected parts form one self-touching outline;
+  contour by zero-width keyhole cuts; a polygon that touches itself in a point has an outline that visits the point twice;
 * after each element, one `PROPERTY` record per defined property, the name by `PROPNAME`
   reference: INT -> signed integer (type 9), FLOAT -> IEEE double (type 7), STRING -> `PROPSTRING`
   reference (type 13/14/15 by character class), STRUCT -> one property whose value list is
