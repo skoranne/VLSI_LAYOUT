@@ -1,5 +1,8 @@
 # P2 (compacttrap): compact trapezoid storage and exact banded any-angle Booleans
 
+> The banded Boolean described here (`AnyAngleBandedBoolean`, `MAGPARSER_AA_BAND_PAR`) was replaced by
+> `src/band_boolean.f90`; see [perf_memory_anyangle.md](perf_memory_anyangle.md).
+
 Agent P2, branch `perf/p2_compacttrap` (from `perf/engine-performance` @ 7962342), plan phase P5
 (plan section 6, "Compact layers, banding, memory").
 

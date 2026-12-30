@@ -22,7 +22,7 @@ module AnyAngleOpsModule
   use, intrinsic :: iso_c_binding
   use omp_lib
   use DesignModule
-  use GeometryModule, only: reset_to_infinity
+  use GeometryModule, only: reset_to_infinity, Box
   use CommonModule, only: GetPrecision
   use hash_mod, only: hash_create, hash_put
   use LayerMeasureModule, only: LayerMeasures
@@ -33,9 +33,9 @@ module AnyAngleOpsModule
   use TrapPNumModule
   use TrapTopoModule
   use TrapMorphModule
-  use TrapCompactModule, only: TrapColdDecode
-  use CompactTrapModule, only: CompactTrapCanonSort
-  use CompactLayerModule, only: CompactSortPairs
+  use TrapCompactModule
+  use OutlineStoreModule
+  use BandBooleanModule
   use TrapPredModule
   implicit none
   private
@@ -47,24 +47,20 @@ module AnyAngleOpsModule
   public :: AnyAnglePredCode, AnyAngleParsePredArgs, AnyAnglePredicate
   public :: AnyAngleLayerTraps, AnyAngleStoreTraps, AnyAngleLayerConnected
   public :: AnyAngleBoolean, AnyAngleMeasure, AnyAngleDigest, AnyAngleOpFromChar, AnyAngleOpFromName
-  public :: AnyAngleResetState, AnyAngleSetBand, AnyAngleBandedBoolean
+  public :: AnyAngleResetState, AnyAngleSetBand
 
   !> per-run state (AnyAngleResetState clears it between RPC jobs): the any-angle switch and
   !> the cached MAGPARSER_AA_PROFILE / MAGPARSER_AA_POLYCACHE environment toggles
   logical, save :: anyangle_on = .false., anyangle_env_read = .false.
   logical, save :: aa_prof_init = .false., aa_prof_on = .false.
   logical, save :: aa_pc_init = .false., aa_pc_on = .true.
-  !> exact banded execution (AnyAngleBandedBoolean): target edges per band, 0 = off (one pass).
-  !> `var anyangle_band N` sets it; MAGPARSER_AA_BAND_EDGES=N is read when no var was given.
-  integer(int64), save :: aa_band_edges = 0
+  !> Banded execution (BandBooleanModule; same result as one pass, bounded memory): edges per band,
+  !> 0 = always one pass, < 0 = automatic. `var anyangle_band N` or MAGPARSER_AA_BAND_EDGES=N.
+  integer(int64), save :: aa_band_edges = -1
   logical, save :: aa_band_set = .false., aa_band_env_read = .false.
-
-  !> statistics of the last AnyAngleBandedBoolean call
-  type, public :: AnyAngleBandStats
-     integer(int64) :: bands = 0, band_rows = 0, edges = 0, max_band_edges = 0, sum_band_edges = 0
-     integer(int64) :: max_band_traps = 0, stitched = 0, anomalies = 0
-     real(real64) :: t_select = 0, t_snap = 0, t_sweep = 0, t_stitch = 0
-  end type AnyAngleBandStats
+  integer(int64), parameter :: K_AUTO_MIN = 400000_int64      !< automatic: one pass below this many edges
+  integer(int64), parameter :: K_AUTO_LO = 16384_int64, K_AUTO_HI = 65536_int64   !< edges per band
+  integer(int64), parameter :: K_AUTO_ALL = 2097152_int64     !< edges in all bands at work
 
   interface
      function ldb_polys_load(path, nsel, layers, dts, err, errsz) result(h) bind(c, name='ldb_polys_load')
@@ -225,10 +221,10 @@ contains
     character(kind=c_char), allocatable :: cpath(:)
     integer(int64) :: npoly, nvert, ntrap, j, nslant
     integer(int64), allocatable :: poff(:), px(:), py(:)
-    type(Trapezoid), allocatable :: traps(:)
+    type(OutlineSet) :: src, none
     type(TrapMergeStats) :: st
     integer :: status
-    real(real64) :: t0
+    real(real64) :: t0, t1
     character(len=1024) :: nm
     if (.not. allocated(d%layers)) return
     allocate(lay(size(d%layers)), dt(size(d%layers)), idx(size(d%layers)))
@@ -311,20 +307,27 @@ contains
        end do
        !$omp end parallel do
        if (nslant > 0) then
+          t1 = omp_get_wtime()
+          call OutlineRelease(src)
+          call OutlineAppend(src, npoly, poff, px, py, status)
+          deallocate(poff, px, py)
+          allocate(poff(1), px(1), py(1))
           st = TrapMergeStats()
-          call TrapMergePolygons(npoly, poff, px, py, traps, ntrap, st, status)
+          if (status == 0) call bool_outlines(src, none, TOP_OR, d%layers(idx(i)), st, status, seams=.false.)
           if (status /= 0 .or. st%anomalies /= 0) then
              write(*, '(A,A,A,I0,A,I0)') 'ERROR: anyangle: merge of ', trim(d%layerNames(idx(i))), &
                   ' failed: status=', status, ' anomalies=', st%anomalies
              write(*, '(A,A,A,I0,A)') 'WARNING: anyangle: layer ', trim(d%layerNames(idx(i))), &
                   ' keeps the rectilinear strip approximation of ', nslant, ' slanted polygons (results are NOT exact)'
           else
-             call store_traps(d%layers(idx(i)), traps, ntrap)
-             call store_raw(d%layers(idx(i)), npoly, poff, px, py)
+             ntrap = d%layers(idx(i))%n_traps
+             if (ntrap > 0) then                     !> else demoted to boxes: nothing slanted left
+                call OutlineMove(src, d%layers(idx(i))%outl)
+                d%layers(idx(i))%outl_n = -1
+             end if
              write(*, '(A,A,A,I0,A,I0,A,I0,A,F0.3,A)') 'INFO: anyangle layer ', trim(d%layerNames(idx(i))), &
-                  ': polygons=', npoly, ' slanted=', nslant, ' trapezoids=', ntrap, ' (', st%t_total, ' s)'
+                  ': polygons=', npoly, ' slanted=', nslant, ' trapezoids=', ntrap, ' (', omp_get_wtime() - t1, ' s)'
           end if
-          if (allocated(traps)) deallocate(traps)
        end if
        deallocate(poff, px, py)
     end do
@@ -492,122 +495,195 @@ contains
     type(Layer), intent(inout), target :: A, B, out
     integer(int32), intent(in) :: op
     integer, intent(out) :: status
-    integer(int64) :: npA, npB
-    integer(int64), allocatable :: poA(:), xA(:), yA(:), poB(:), xB(:), yB(:)
-    type(TrapList) :: res(1)
+    type(OutlineSet), target :: ta, tb
+    type(OutlineSet), pointer :: sa, sb
     type(TrapMergeStats) :: st
-    integer(int32) :: ops(1)
-    real(real64) :: t0, tp, tb, ts
-    integer(int64) :: seam_g, band_rows
+    real(real64) :: t0, tp
+    integer(int64) :: seam_g, band_rows, n
     logical :: band_check
     t0 = omp_get_wtime()
-    status = 0
-    call layer_polys(A, npA, poA, xA, yA)
+    call layer_outlines(A, ta, sa)
     if (op == TOP_SELF2) then
-       npB = 0
-       allocate(poB(1), xB(1), yB(1)); poB(1) = 1
+       sb => tb
     else
-       call layer_polys(B, npB, poB, xB, yB)
+       call layer_outlines(B, tb, sb)
     end if
     tp = omp_get_wtime()
-    ops(1) = op
     st = TrapMergeStats()
+    call bool_outlines(sa, sb, op, out, st, status)
+    if (status /= 0) return
+    n = max(out%n_traps, out%n_used)
+    if (aa_profile()) write(*, '(A,11(A,F0.3))') 'PROFILE: anyangle bool', ' polys=', tp - t0, &
+         ' edges=', st%t_edges, ' grid=', st%t_grid, ' cross=', st%t_cross, ' hot=', st%t_hot, &
+         ' hits=', st%t_hits, ' frag=', st%t_frag, ' sweep=', st%t_sweep, ' stitch=', st%t_stitch, &
+         ' total=', omp_get_wtime() - t0
+    if (st%bands > 0 .and. st%crossings < 0) then
+       write(*, '(A,I0,A,I0,A,I0,A,I0,A,F0.3,A)') 'INFO: anyangle op=', op, ' polygons=', st%polygons, &
+            ' bands=', st%bands, ' trapezoids=', n, ' (', omp_get_wtime() - t0, ' s)'
+    else
+       write(*, '(A,I0,A,I0,A,I0,A,I0,A,I0,A,F0.3,A)') 'INFO: anyangle op=', op, ' polygons=', st%polygons, &
+            ' crossings=', st%crossings, ' inexact=', st%crossings_inexact, ' trapezoids=', n, &
+            ' (', omp_get_wtime() - t0, ' s)'
+    end if
+    !> seam rows change the snap-rounded geometry (band rows and thread counts do not): say so
+    !> next to every result computed with them, so differing digests are explained
     call aa_seam_cfg(seam_g, band_rows, band_check)
-    if (seam_g == 0 .and. aa_band_target() > 0) then
-       !> exact banding (no seam rows): identical to the one-pass result record for record
-       block
-         type(AnyAngleBandStats) :: bs
-         type(Trapezoid), allocatable :: tb(:)
-         integer(int64) :: nb
-         call AnyAngleBandedBoolean(npA, poA, xA, yA, npB, poB, xB, yB, op, aa_band_target(), tb, nb, bs, status)
-         st%polygons = npA + npB; st%anomalies = bs%anomalies; st%bands = bs%bands
-         if (status == 0 .and. aa_band_check()) then
-            block
-              type(TrapList) :: ref(1)
-              type(TrapMergeStats) :: st1
-              integer :: st_ref
-              integer(int64) :: i, ndiff
-              st1 = TrapMergeStats()
-              call TrapBooleanPolygons(npA, poA, xA, yA, npB, poB, xB, yB, 1, ops, ref, st1, st_ref)
-              ndiff = 0
-              if (ref(1)%n /= nb) then
-                 ndiff = 1
-              else
-                 do i = 1, nb
-                    if (.not. trap_same(tb(i), ref(1)%t(i))) ndiff = ndiff + 1
-                 end do
-              end if
-              if (ndiff == 0 .and. st_ref == 0) then
-                 write(*, '(A,I0,A,I0,A,I0)') 'AABANDCHECK PASS op=', op, ' traps=', nb, ' bands=', bs%bands
-              else
-                 write(*, '(A,I0,A,I0,A,I0,A,I0,A,I0)') 'AABANDCHECK FAIL op=', op, ' banded traps=', nb, &
-                      ' one-pass traps=', ref(1)%n, ' differing=', ndiff, ' bands=', bs%bands
-                 status = 4
-              end if
-            end block
-         end if
-         res(1)%op = op; res(1)%n = nb
-         call move_alloc(tb, res(1)%t)
-         if (aa_profile()) write(*, '(A,I0,A,I0,A,I0,A,I0,A,I0,4(A,F0.3))') 'PROFILE: anyangle band bands=', &
-              bs%bands, ' rows=', bs%band_rows, ' edges=', bs%edges, ' max_band_edges=', bs%max_band_edges, &
-              ' sum_band_edges=', bs%sum_band_edges, ' select=', bs%t_select, ' snap=', bs%t_snap, &
-              ' sweep=', bs%t_sweep, ' stitch=', bs%t_stitch
-       end block
-    else if (seam_g > 0 .and. band_rows > 0) then
+    if (seam_g > 0) write(*, '(A,I0,A,I0,A)') 'INFO: anyangle op uses MAGPARSER_TRAP_SEAM_GRID=', seam_g, &
+         ' (geometry differs from one-pass rounding; band_rows=', band_rows, ' does not change it)'
+  end subroutine AnyAngleBoolean
+
+  !> out = SA op SB. Large operations run in bands (BandBoolean), small ones in one pass; the result
+  !> is the same record for record. On failure out is empty and status is not 0. After a banded run
+  !> st%crossings is -1: edges near a cut are rounded in several bands, so a sum would mislead.
+  !> seams = .false.: never with the seam rows of MAGPARSER_TRAP_SEAM_GRID.
+  !> oriented = .true.: the polygons of SA keep their orientation (SB must be empty).
+  subroutine bool_outlines(SA, SB, op, out, st, status, seams, oriented)
+    type(OutlineSet), intent(in) :: SA, SB
+    integer(int32), intent(in) :: op
+    type(Layer), intent(inout), target :: out
+    type(TrapMergeStats), intent(inout) :: st
+    integer, intent(out) :: status
+    logical, intent(in), optional :: seams, oriented
+    logical :: ori
+    type(Trapezoid), allocatable :: t(:)
+    type(TrapCold) :: R
+    type(BandBooleanStats) :: bs
+    integer(int64) :: seam_g, band_rows, nb, n
+    logical :: band_check
+    call aa_seam_cfg(seam_g, band_rows, band_check)
+    if (present(seams)) then
+       if (.not. seams) seam_g = 0
+    end if
+    ori = .false.
+    if (present(oriented)) ori = oriented
+    nb = 1
+    if (seam_g == 0) nb = aa_band_plan(SA, SB)
+    if (nb > 1) then
+       call BandBoolean(SA, SB, op, nb, omp_get_max_threads(), R, bs, status, ori)
+       st%polygons = SA%np + SB%np
+       st%anomalies = bs%anomalies; st%bands = bs%bands; st%crossings = -1
+       if (aa_profile()) write(*, '(A,I0,A,I0,A,I0,A,I0,4(A,F0.3))') 'PROFILE: anyangle band bands=', &
+            bs%bands, ' edges=', bs%edges, ' max_band_edges=', bs%max_band_edges, &
+            ' sum_band_edges=', bs%sum_band_edges, ' thread-s: select=', bs%t_select, ' snap=', bs%t_snap, &
+            ' sweep=', bs%t_sweep, ' join=', bs%t_join
+       if (status == 0 .and. aa_band_check()) call check_bands(SA, SB, op, ori, R, bs%bands, status)
+       if (status == 0 .and. st%anomalies == 0) call store_cold(out, R, bs%boxes)
+    else
+       call bool_one_pass(SA, SB, op, ori, seam_g, band_rows, band_check, t, n, st, status)
+       if (status == 0 .and. st%anomalies == 0) call store_move(out, t, n)
+    end if
+    if (status /= 0 .or. st%anomalies /= 0) then
+       write(*, '(A,I0,A,I0)') 'ERROR: anyangle Boolean failed: status=', status, ' anomalies=', st%anomalies
+       if (status == 0) status = 3
+       call ClearLayer(out)
+    end if
+    call aa_release_heap()
+  end subroutine bool_outlines
+
+  !> One snap rounding and one sweep over all edges (seam_g > 0: with seam rows, see aa_seam_cfg).
+  subroutine bool_one_pass(SA, SB, op, ori, seam_g, band_rows, band_check, t, n, st, status)
+    type(OutlineSet), intent(in) :: SA, SB
+    integer(int32), intent(in) :: op
+    logical, intent(in) :: ori
+    integer(int64), intent(in) :: seam_g, band_rows
+    logical, intent(in) :: band_check
+    type(Trapezoid), allocatable, intent(out) :: t(:)
+    integer(int64), intent(out) :: n
+    type(TrapMergeStats), intent(inout) :: st
+    integer, intent(out) :: status
+    integer(int64) :: npA, npB
+    integer(int64), allocatable :: poA(:), xA(:), yA(:), poB(:), xB(:), yB(:)
+    type(TrapList) :: res(1), ref(1)
+    type(TrapMergeStats) :: st1
+    integer(int32) :: ops(1)
+    integer :: s1
+    n = 0
+    call OutlineDecodeAll(SA, npA, poA, xA, yA, status)
+    if (status == 0 .and. ori) then
+       call TrapMergePolygons(npA, poA, xA, yA, t, n, st, status, oriented=.true., op=op)
+       return
+    end if
+    call OutlineDecodeAll(SB, npB, poB, xB, yB, s1)
+    status = max(status, s1)
+    if (status /= 0) return
+    ops(1) = op
+    if (seam_g > 0 .and. band_rows > 0) then
        call TrapBooleanBanded(npA, poA, xA, yA, npB, poB, xB, yB, 1, ops, res, st, status, seam_g, band_rows)
        if (band_check .and. status == 0) then
           !> one-pass seam reference: the banded result must be identical trapezoid by trapezoid
-          block
-            type(TrapList) :: ref(1)
-            type(TrapMergeStats) :: st1
-            integer :: st_ref
-            integer(int64) :: hs1, hs2, hx1, hx2, i
-            st1 = TrapMergeStats()
-            call TrapBooleanPolygons(npA, poA, xA, yA, npB, poB, xB, yB, 1, ops, ref, st1, st_ref, seam=seam_g)
-            hs1 = 0; hs2 = 0; hx1 = 0; hx2 = 0
-            do i = 1, res(1)%n
-               hs1 = hs1 + trap_hash(res(1)%t(i)); hx1 = ieor(hx1, trap_hash(res(1)%t(i)))
-            end do
-            do i = 1, ref(1)%n
-               hs2 = hs2 + trap_hash(ref(1)%t(i)); hx2 = ieor(hx2, trap_hash(ref(1)%t(i)))
-            end do
-            if (res(1)%n == ref(1)%n .and. hs1 == hs2 .and. hx1 == hx2) then
-               write(*, '(A,I0,A,I0,A,I0)') 'BANDCHECK PASS op=', op, ' traps=', res(1)%n, ' bands=', st%bands
-            else
-               write(*, '(A,I0,A,I0,A,I0,A,I0)') 'BANDCHECK FAIL op=', op, ' banded traps=', res(1)%n, &
-                    ' one-pass traps=', ref(1)%n, ' bands=', st%bands
-               status = 4                    !> a failed self-check fails the operation
-            end if
-          end block
+          st1 = TrapMergeStats()
+          call TrapBooleanPolygons(npA, poA, xA, yA, npB, poB, xB, yB, 1, ops, ref, st1, s1, seam=seam_g)
+          if (set_hash(res(1)) == set_hash(ref(1)) .and. res(1)%n == ref(1)%n) then
+             write(*, '(A,I0,A,I0,A,I0)') 'BANDCHECK PASS op=', op, ' traps=', res(1)%n, ' bands=', st%bands
+          else
+             write(*, '(A,I0,A,I0,A,I0,A,I0)') 'BANDCHECK FAIL op=', op, ' banded traps=', res(1)%n, &
+                  ' one-pass traps=', ref(1)%n, ' bands=', st%bands
+             status = 4                    !> a failed self-check fails the operation
+          end if
        end if
     else if (seam_g > 0) then
        call TrapBooleanPolygons(npA, poA, xA, yA, npB, poB, xB, yB, 1, ops, res, st, status, seam=seam_g)
     else
        call TrapBooleanPolygons(npA, poA, xA, yA, npB, poB, xB, yB, 1, ops, res, st, status)
     end if
-    tb = omp_get_wtime()
-    deallocate(poA, xA, yA, poB, xB, yB)
-    if (status /= 0 .or. st%anomalies /= 0) then
-       write(*, '(A,I0,A,I0)') 'ERROR: anyangle Boolean failed: status=', status, ' anomalies=', st%anomalies
-       if (status == 0) status = 3
-       call ClearLayer(out)
-       return
+    n = res(1)%n
+    call move_alloc(res(1)%t, t)
+  contains
+    integer(int64) function set_hash(r) result(h)
+      type(TrapList), intent(in) :: r
+      integer(int64) :: i, hs, hx
+      hs = 0; hx = 0
+      do i = 1, r%n
+         hs = hs + trap_hash(r%t(i)); hx = ieor(hx, trap_hash(r%t(i)))
+      end do
+      h = ieor(hs, ishftc(hx, 17))
+    end function set_hash
+  end subroutine bool_one_pass
+
+  !> MAGPARSER_AA_BAND_CHECK=1: the one-pass Boolean must give the trapezoids of R, in the same order.
+  subroutine check_bands(SA, SB, op, ori, R, bands, status)
+    type(OutlineSet), intent(in) :: SA, SB
+    integer(int32), intent(in) :: op
+    logical, intent(in) :: ori
+    type(TrapCold), intent(in) :: R
+    integer(int64), intent(in) :: bands
+    integer, intent(out) :: status
+    type(Trapezoid), allocatable :: t(:), u(:)
+    type(TrapMergeStats) :: st1
+    integer(int64) :: n, i, ndiff
+    st1 = TrapMergeStats()
+    call bool_one_pass(SA, SB, op, ori, 0_int64, 0_int64, .false., t, n, st1, status)
+    if (status == 0) call TrapColdDecode(R, u, status)
+    ndiff = merge(1_int64, 0_int64, n /= R%n .or. status /= 0)
+    if (ndiff == 0) then
+       do i = 1, n
+          if (.not. trap_same(t(i), u(i))) ndiff = ndiff + 1
+       end do
     end if
-    call store_traps(out, res(1)%t, res(1)%n)
-    call aa_release_heap()
-    ts = omp_get_wtime()
-    if (aa_profile()) write(*, '(A,11(A,F0.3))') 'PROFILE: anyangle bool', ' polys=', tp - t0, &
-         ' edges=', st%t_edges, ' grid=', st%t_grid, ' cross=', st%t_cross, ' hot=', st%t_hot, &
-         ' hits=', st%t_hits, ' frag=', st%t_frag, ' sweep=', st%t_sweep, ' stitch=', st%t_stitch, &
-         ' store=', ts - tb, ' total=', ts - t0
-    write(*, '(A,I0,A,I0,A,I0,A,I0,A,I0,A,F0.3,A)') 'INFO: anyangle op=', op, ' polygons=', st%polygons, &
-         ' crossings=', st%crossings, ' inexact=', st%crossings_inexact, ' trapezoids=', res(1)%n, &
-         ' (', omp_get_wtime() - t0, ' s)'
-    !> seam rows change the snap-rounded geometry (band rows and thread counts do not): say so
-    !> next to every result computed with them, so differing digests are explained
-    if (seam_g > 0) write(*, '(A,I0,A,I0,A)') 'INFO: anyangle op uses MAGPARSER_TRAP_SEAM_GRID=', seam_g, &
-         ' (geometry differs from one-pass rounding; band_rows=', band_rows, ' does not change it)'
-  end subroutine AnyAngleBoolean
+    if (ndiff == 0) then
+       write(*, '(A,I0,A,I0,A,I0)') 'AABANDCHECK PASS op=', op, ' traps=', n, ' bands=', bands
+    else
+       write(*, '(A,I0,A,I0,A,I0,A,I0,A,I0)') 'AABANDCHECK FAIL op=', op, ' banded traps=', R%n, &
+            ' one-pass traps=', n, ' differing=', ndiff, ' bands=', bands
+       status = 4
+    end if
+  end subroutine check_bands
+
+  !> Bands for one Boolean (1: one pass).
+  integer(int64) function aa_band_plan(SA, SB) result(nb)
+    type(OutlineSet), intent(in) :: SA, SB
+    integer(int64) :: tot, target, nt
+    nb = 1
+    tot = SA%nv + SB%nv
+    target = aa_band_target()
+    if (target == 0 .or. tot == 0) return
+    if (target < 0) then
+       if (tot < K_AUTO_MIN) return
+       nt = omp_get_max_threads()
+       target = min(K_AUTO_HI, max(K_AUTO_LO, min(tot/(3*nt), K_AUTO_ALL/nt)))
+    end if
+    nb = BandPlanCount(SA, SB, target)
+  end function aa_band_plan
 
   !> After an any-angle operation: drop the sweep arenas and return free heap pages to the OS
   !> (glibc keeps freed blocks of the per-thread arenas; on a shared machine the resident set
@@ -617,7 +693,7 @@ contains
   !> the cached environment toggles, and the trapezoid sweep arenas.
   subroutine AnyAngleResetState()
     anyangle_on = .false.; anyangle_env_read = .false.
-    aa_band_edges = 0; aa_band_set = .false.; aa_band_env_read = .false.
+    aa_band_edges = -1; aa_band_set = .false.; aa_band_env_read = .false.
     aa_prof_init = .false.; aa_prof_on = .false.
     aa_pc_init = .false.; aa_pc_on = .true.
     call TrapReleaseArenas()
@@ -660,10 +736,10 @@ contains
     g = max(0_int64, g); m = max(0_int64, m)
   end subroutine aa_seam_cfg
 
-  !> `var anyangle_band N`: exact banded any-angle Booleans with about N edges per band (0 = off).
+  !> `var anyangle_band N`: any-angle Booleans in bands of about N edges (0: one pass, -1: automatic).
   subroutine AnyAngleSetBand(n)
     integer(int64), intent(in) :: n
-    aa_band_edges = max(0_int64, n); aa_band_set = .true.
+    aa_band_edges = max(-1_int64, n); aa_band_set = .true.
   end subroutine AnyAngleSetBand
 
   integer(int64) function aa_band_target()
@@ -675,7 +751,7 @@ contains
        call get_environment_variable('MAGPARSER_AA_BAND_EDGES', v, ln, ist)
        if (ist == 0 .and. ln > 0) then
           read(v, *, iostat=ist) n
-          if (ist == 0) aa_band_edges = max(0_int64, n)
+          if (ist == 0) aa_band_edges = max(-1_int64, n)
        end if
     end if
     aa_band_target = aa_band_edges
@@ -695,341 +771,6 @@ contains
                 a%l%dx == b%l%dx .and. a%l%dy == b%l%dy .and. a%r%ax == b%r%ax .and. a%r%k == b%r%k .and. &
                 a%r%dx == b%r%dx .and. a%r%dy == b%r%dy
   end function trap_same
-
-  !> Exact banded A op B (plan P5): the same canonical trapezoids, in the same order, as the
-  !> one-pass TrapBooleanPolygons (classic snap rounding, no seam rows), computed band by band
-  !> so the snap-rounding / sweep working set is one band's polygons.
-  !>
-  !> Why a 1-dbu halo is not enough: Hobby snap rounding replaces an edge by the polyline
-  !> through the centres of the hot pixels it meets, so the part of an edge inside a band
-  !> depends on the nearest hot pixels on that edge *outside* the band, which can be anywhere
-  !> along the edge (a crossing far below the band moves the edge's last segment before the
-  !> band). Exactness needs every hot pixel of every edge that reaches the band:
-  !>   S  = polygons whose rows [y1, y2] meet the band rows [lo, hi]; W = hull of their rows;
-  !>   L  = polygons whose rows meet [W.lo - 1, W.hi + 1]   (whole polygons of A and B).
-  !> Every hot pixel of an edge e of S lies on rows within e's rows (+-1/2) and is a vertex or
-  !> crossing of edges whose rows reach it, so all of them are edges of L: snap rounding L gives
-  !> every edge of S exactly its global snapped path (extra edges only add hot pixels that are
-  !> global hot pixels too). A snapped path stays inside its edge's rows, so inside [lo, hi] the
-  !> fragments are exactly the global ones, and so is the swept region. L is a set of whole
-  !> polygons, so its windings are consistent on every row and the sweep's checks hold.
-  !> The band's trapezoids are clipped to [lo, hi] (trap_clip_y re-anchors k, no rounding);
-  !> bands are joined across the band rows (multiples of the band height) by TrapStitchSeams,
-  !> and the result is put in canonical order (CompactTrapCanonSort).
-  !> Cost: polygons taller than a band are processed by every band they reach (sum_band_polys).
-  subroutine AnyAngleBandedBoolean(npA, poA, xA, yA, npB, poB, xB, yB, op, target, t, nt, bs, status)
-    integer(int64), intent(in) :: npA, poA(:), xA(:), yA(:), npB, poB(:), xB(:), yB(:)
-    integer(int32), intent(in) :: op
-    integer(int64), intent(in) :: target
-    type(Trapezoid), allocatable, intent(out) :: t(:)
-    integer(int64), intent(out) :: nt
-    type(AnyAngleBandStats), intent(out) :: bs
-    integer, intent(out) :: status
-    type(Trapezoid), allocatable :: grow(:)
-    integer(int64), allocatable :: ys(:), py1(:), py2(:)
-    integer(int32), allocatable :: perm(:)
-    integer(int64) :: np, ymin, ymax, maxspan, H, lo0, nbt, b, lo, hi, ip
-    integer(int64) :: nedge, mb, nbe, anom
-    integer :: cst, kpar
-    real(real64) :: tq, ts1, ts2, ts3
-    type(Trapezoid), allocatable :: bl(:)
-    type(TrapList), allocatable :: bt(:)
-    integer(int64), allocatable :: bn(:), bne(:), ban(:)
-    integer, allocatable :: bst(:)
-    real(real64), allocatable :: bts(:,:)
-    bs = AnyAngleBandStats()
-    nt = 0; status = 0
-    allocate(t(1024))
-    np = npA + npB
-    if (np == 0) return
-    tq = omp_get_wtime()
-    ! polygon rows (index ip <= npA: A, else B)
-    allocate(py1(np), py2(np))
-    !$omp parallel do
-    do ip = 1, np
-       if (ip <= npA) then
-          py1(ip) = minval(yA(poA(ip):poA(ip + 1) - 1)); py2(ip) = maxval(yA(poA(ip):poA(ip + 1) - 1))
-       else
-          py1(ip) = minval(yB(poB(ip - npA):poB(ip - npA + 1) - 1))
-          py2(ip) = maxval(yB(poB(ip - npA):poB(ip - npA + 1) - 1))
-       end if
-    end do
-    !$omp end parallel do
-    nedge = (poA(npA + 1) - 1) + (poB(npB + 1) - 1)
-    bs%edges = nedge
-    ymin = minval(py1); ymax = maxval(py2); maxspan = maxval(py2 - py1)
-    if (np >= int(huge(1_int32), int64)) then
-       write(*, '(A,I0,A)') 'ERROR: AnyAngleBandedBoolean: ', np, ' polygons exceed int32 index limit'
-       status = 2; return
-    end if
-    allocate(ys(np), perm(np))
-    !$omp parallel do
-    do ip = 1, np
-       ys(ip) = py1(ip) + 2147483648_int64; perm(ip) = int(ip, int32)
-    end do
-    !$omp end parallel do
-    call CompactSortPairs(ys, perm, np)
-    !$omp parallel do
-    do ip = 1, np
-       ys(ip) = ys(ip) - 2147483648_int64
-    end do
-    !$omp end parallel do
-    nbt = max(1_int64, (nedge + max(1_int64, target) - 1) / max(1_int64, target))
-    H = max(1_int64, (ymax - ymin + nbt - 1) / nbt)
-    lo0 = ymin - modulo(ymin, H)
-    nbt = max(1_int64, (ymax - lo0 + H - 1) / H)
-    bs%band_rows = H
-    bs%t_select = bs%t_select + (omp_get_wtime() - tq)
-    kpar = aa_band_par()
-    if (kpar <= 1) then
-       do b = 0, nbt - 1
-          lo = lo0 + b * H; hi = lo + H
-          call aa_band_one(lo, hi, np, npA, poA, xA, yA, npB, poB, xB, yB, ys, perm, py1, py2, maxspan, &
-                           op, bl, mb, nbe, anom, cst, ts1, ts2, ts3)
-          call band_account()
-          if (cst /= 0) then
-             status = cst; exit
-          end if
-          if (nt + mb > size(t, kind=int64)) then
-             allocate(grow(max(2 * size(t, kind=int64), nt + mb)))
-             grow(1:nt) = t(1:nt)
-             call move_alloc(grow, t)
-          end if
-          if (mb > 0) t(nt + 1:nt + mb) = bl(1:mb)
-          nt = nt + mb
-          if (allocated(bl)) deallocate(bl)
-       end do
-    else
-       !> kpar bands at a time (one thread each; the engine's inner regions run serially)
-       allocate(bt(0:nbt - 1), bn(0:nbt - 1), bne(0:nbt - 1), ban(0:nbt - 1), bst(0:nbt - 1), &
-                bts(3, 0:nbt - 1))
-       !$omp parallel do num_threads(kpar) schedule(dynamic, 1) private(lo, hi)
-       do b = 0, nbt - 1
-          lo = lo0 + b * H; hi = lo + H
-          call aa_band_one(lo, hi, np, npA, poA, xA, yA, npB, poB, xB, yB, ys, perm, py1, py2, maxspan, &
-                           op, bt(b)%t, bn(b), bne(b), ban(b), bst(b), bts(1, b), bts(2, b), bts(3, b))
-       end do
-       !$omp end parallel do
-       do b = 0, nbt - 1
-          mb = bn(b); nbe = bne(b); anom = ban(b); ts1 = bts(1, b); ts2 = bts(2, b); ts3 = bts(3, b)
-          call band_account()
-          if (bst(b) /= 0) status = bst(b)
-       end do
-       nt = sum(bn)
-       if (nt > size(t, kind=int64)) then
-          deallocate(t); allocate(t(nt))
-       end if
-       nt = 0
-       do b = 0, nbt - 1
-          if (bn(b) > 0) t(nt + 1:nt + bn(b)) = bt(b)%t(1:bn(b))
-          nt = nt + bn(b)
-          if (allocated(bt(b)%t)) deallocate(bt(b)%t)
-       end do
-    end if
-    deallocate(ys, perm, py1, py2)
-    tq = omp_get_wtime()
-    mb = nt
-    if (nbt > 1) call TrapStitchSeams(t, nt, H)
-    bs%stitched = mb - nt
-    call CompactTrapCanonSort(t, nt)
-    bs%t_stitch = omp_get_wtime() - tq
-    if (status == 0 .and. bs%anomalies /= 0) status = 3
-  contains
-    subroutine band_account()
-      if (nbe > 0) then
-         bs%bands = bs%bands + 1
-         bs%max_band_edges = max(bs%max_band_edges, nbe); bs%sum_band_edges = bs%sum_band_edges + nbe
-      end if
-      bs%max_band_traps = max(bs%max_band_traps, mb)
-      bs%anomalies = bs%anomalies + anom
-      bs%t_select = bs%t_select + ts1; bs%t_snap = bs%t_snap + ts2; bs%t_sweep = bs%t_sweep + ts3
-    end subroutine band_account
-  end subroutine AnyAngleBandedBoolean
-
-  !> MAGPARSER_AA_BAND_PAR=K: K bands at a time, one thread each (default min(8, threads)).
-  !> K = 1 runs one band at a time with all threads inside the engine: the smallest working set
-  !> (one band), but the engine's many short parallel regions make small bands slow; K > 1 holds
-  !> K bands' working sets at once. The result does not depend on K.
-  integer function aa_band_par() result(k)
-    character(len=16) :: v
-    integer :: ln, ist
-    k = min(8, omp_get_max_threads())
-    call get_environment_variable('MAGPARSER_AA_BAND_PAR', v, ln, ist)
-    if (ist == 0 .and. ln > 0) read(v, *, iostat=ist) k
-    if (ist /= 0) k = min(8, omp_get_max_threads())
-    k = max(1, min(k, omp_get_max_threads()))
-  end function aa_band_par
-
-  !> One band [lo, hi] of AnyAngleBandedBoolean: select the closure polygons, run the one-pass
-  !> Boolean on them, return its trapezoids clipped to the band rows in tb(1:nout).
-  !> nedges = vertices of the selected polygons (0: empty band); anom = anomalies; ts* = select,
-  !> snap and sweep seconds. All array arguments are read only (safe in a parallel loop).
-  subroutine aa_band_one(lo, hi, np, npA, poA, xA, yA, npB, poB, xB, yB, ys, perm, py1, py2, maxspan, &
-                         op, tb, nout, nedges, anom, status, tsel, tsnap, tsweep)
-    integer(int64), intent(in) :: lo, hi, np, npA, poA(:), xA(:), yA(:), npB, poB(:), xB(:), yB(:)
-    integer(int64), intent(in) :: ys(:), py1(:), py2(:), maxspan
-    integer(int32), intent(in) :: perm(:), op
-    type(Trapezoid), allocatable, intent(inout) :: tb(:)
-    integer(int64), intent(out) :: nout, nedges, anom
-    integer, intent(out) :: status
-    real(real64), intent(out) :: tsel, tsnap, tsweep
-    type(TrapList) :: res(1)
-    type(TrapMergeStats) :: sk
-    type(Trapezoid) :: c
-    integer(int64), allocatable :: sel(:), oa(:), xa2(:), ya2(:), ob(:), xb2(:), yb2(:)
-    integer(int64) :: j, j1, j2, ip, wlo, whi, nsel, na, nb2, nva, nvb, i, mb
-    integer(int32) :: ops(1)
-    integer :: cst
-    real(real64) :: tq
-    nout = 0; nedges = 0; anom = 0; status = 0; tsel = 0; tsnap = 0; tsweep = 0
-    if (allocated(tb)) deallocate(tb)
-    tq = omp_get_wtime()
-    ! S: polygons with y1 <= hi and y2 >= lo; W = hull of their rows
-    j1 = first_ge(ys, np, lo - maxspan); j2 = last_le(ys, np, hi)
-    wlo = huge(wlo); whi = -huge(whi); nsel = 0
-    do j = j1, j2
-       ip = perm(j)
-       if (py2(ip) >= lo) then
-          nsel = nsel + 1
-          wlo = min(wlo, py1(ip)); whi = max(whi, py2(ip))
-       end if
-    end do
-    if (nsel == 0) then
-       allocate(tb(1)); tsel = omp_get_wtime() - tq; return
-    end if
-    ! L: polygons whose rows meet [wlo - 1, whi + 1], in input order per operand
-    j1 = first_ge(ys, np, wlo - 1 - maxspan); j2 = last_le(ys, np, whi + 1)
-    allocate(sel(max(1_int64, j2 - j1 + 1)))
-    nsel = 0
-    do j = j1, j2
-       ip = perm(j)
-       if (py2(ip) >= wlo - 1) then
-          nsel = nsel + 1; sel(nsel) = ip
-       end if
-    end do
-    call sort_i64(sel, nsel)
-    na = 0; nva = 0; nvb = 0
-    do j = 1, nsel
-       ip = sel(j)
-       if (ip <= npA) then
-          na = na + 1; nva = nva + poA(ip + 1) - poA(ip)
-       else
-          nvb = nvb + poB(ip - npA + 1) - poB(ip - npA)
-       end if
-    end do
-    nb2 = nsel - na
-    allocate(oa(na + 1), xa2(max(nva, 1_int64)), ya2(max(nva, 1_int64)), &
-             ob(nb2 + 1), xb2(max(nvb, 1_int64)), yb2(max(nvb, 1_int64)))
-    call gather(sel(1:na), poA, xA, yA, 0_int64, oa, xa2, ya2)
-    call gather(sel(na + 1:nsel), poB, xB, yB, npA, ob, xb2, yb2)
-    deallocate(sel)
-    nedges = nva + nvb
-    tsel = omp_get_wtime() - tq
-    sk = TrapMergeStats()
-    ops(1) = op
-    call TrapBooleanPolygons(na, oa, xa2, ya2, nb2, ob, xb2, yb2, 1, ops, res, sk, status)
-    deallocate(oa, xa2, ya2, ob, xb2, yb2)
-    anom = sk%anomalies
-    tsnap = sk%t_total - sk%t_sweep - sk%t_stitch
-    tsweep = sk%t_sweep + sk%t_stitch
-    if (aa_profile_level() >= 2) write(*, '(A,I0,A,I0,9(A,F0.3))') 'PROFILE: band lo=', lo, ' edges=', nedges, &
-         ' edges_t=', sk%t_edges, ' grid=', sk%t_grid, ' cross=', sk%t_cross, ' hot=', sk%t_hot, &
-         ' hits=', sk%t_hits, ' frag=', sk%t_frag, ' sweep=', sk%t_sweep, ' stitch=', sk%t_stitch, ' total=', sk%t_total
-    mb = res(1)%n
-    allocate(tb(max(1_int64, mb)))
-    if (status /= 0) return
-    ! clip to the band rows (exact re-anchoring of k, no rounding)
-    do i = 1, mb
-       associate (z => res(1)%t(i))
-         if (z%y2 <= lo .or. z%y1 >= hi) cycle
-         if (z%y1 >= lo .and. z%y2 <= hi) then
-            nout = nout + 1; tb(nout) = z
-         else
-            call trap_clip_y(z, lo, hi, c, cst)
-            if (cst == K_TRAP_OK) then
-               nout = nout + 1; tb(nout) = c
-            else if (cst /= K_TRAP_EMPTY) then
-               anom = anom + 1
-            end if
-         end if
-       end associate
-    end do
-    deallocate(res(1)%t)
-  end subroutine aa_band_one
-
-  !> polygons ids(:) (global ids, operand offset `base`) of (po, px, py) -> (o, x, y)
-  subroutine gather(ids, po, px, py, base, o, x, y)
-    integer(int64), intent(in) :: ids(:), po(:), px(:), py(:), base
-    integer(int64), intent(out) :: o(:), x(:), y(:)
-    integer(int64) :: k, p, v, m
-    o(1) = 1
-    do k = 1, size(ids, kind=int64)
-       p = ids(k) - base
-       m = po(p + 1) - po(p)
-       do v = 0, m - 1
-          x(o(k) + v) = px(po(p) + v); y(o(k) + v) = py(po(p) + v)
-       end do
-       o(k + 1) = o(k) + m
-    end do
-  end subroutine gather
-
-  !> ascending sort of a(1:n) (polygon ids; keeps the input order of the operands)
-  subroutine sort_i64(a, n)
-    integer(int64), intent(inout) :: a(:)
-    integer(int64), intent(in) :: n
-    integer(int32), allocatable :: iv(:)
-    integer(int64), allocatable :: k(:)
-    integer(int64) :: q
-    if (n < 2) return
-    allocate(iv(n), k(n))
-    do q = 1, n
-       k(q) = a(q); iv(q) = int(q, int32)
-    end do
-    call CompactSortPairs(k, iv, n)
-    a(1:n) = k(1:n)
-  end subroutine sort_i64
-
-  !> first j with a(j) >= v (n + 1 if none)
-  pure integer(int64) function first_ge(a, n, v) result(r)
-    integer(int64), intent(in) :: a(:), n, v
-    integer(int64) :: l, h2, md
-    l = 1; h2 = n + 1
-    do while (l < h2)
-       md = (l + h2) / 2
-       if (a(md) >= v) then
-          h2 = md
-       else
-          l = md + 1
-       end if
-    end do
-    r = l
-  end function first_ge
-
-  !> last j with a(j) <= v (0 if none)
-  pure integer(int64) function last_le(a, n, v) result(r)
-    integer(int64), intent(in) :: a(:), n, v
-    integer(int64) :: l, h2, md
-    l = 0; h2 = n
-    do while (l < h2)
-       md = (l + h2 + 1) / 2
-       if (a(md) <= v) then
-          l = md
-       else
-          h2 = md - 1
-       end if
-    end do
-    r = l
-  end function last_le
-
-  !> MAGPARSER_AA_PROFILE level (2: also one line per band of a banded Boolean)
-  integer function aa_profile_level()
-    character(len=8) :: v
-    integer :: ln, ist
-    aa_profile_level = 0
-    call get_environment_variable('MAGPARSER_AA_PROFILE', v, ln, ist)
-    if (ist == 0 .and. ln > 0) read(v, *, iostat=ist) aa_profile_level
-    if (ist /= 0) aa_profile_level = 1
-  end function aa_profile_level
 
   logical function aa_profile()
     character(len=8) :: v
@@ -1075,96 +816,249 @@ contains
     L%layerState = LAYER_STATE_NONE
   end subroutine store_traps
 
-  subroutine store_raw(L, np, poff, px, py)
-    type(Layer), intent(inout) :: L
-    integer(int64), intent(in) :: np, poff(:), px(:), py(:)
-    integer(int64) :: nv, j
-    if (L%n_traps == 0) return                   !> demoted to boxes: nothing slanted left
-    nv = poff(np + 1) - 1
-    allocate(L%raw_off(np + 1), L%raw_x(max(nv, 1_int64)), L%raw_y(max(nv, 1_int64)))
-    L%raw_off(1:np + 1) = poff(1:np + 1)
-    !$omp parallel do
-    do j = 1, nv
-       L%raw_x(j) = int(px(j), int32); L%raw_y(j) = int(py(j), int32)
+  !> store_traps that takes over t.
+  subroutine store_move(L, t, n)
+    type(Layer), intent(inout), target :: L
+    type(Trapezoid), allocatable, intent(inout) :: t(:)
+    integer(int64), intent(in) :: n
+    integer(int64) :: i, nbox
+    nbox = 0
+    !$omp parallel do reduction(+:nbox)
+    do i = 1, n
+       if (trap_is_box(t(i))) nbox = nbox + 1
     end do
     !$omp end parallel do
-    L%raw_np = np
-  end subroutine store_raw
+    if (nbox == n .or. n < size(t, kind=int64)) then
+       call store_traps(L, t, n)
+       deallocate(t)
+       return
+    end if
+    call ClearLayer(L)
+    call move_alloc(t, L%traps)
+    L%n_traps = n
+    L%layerState = LAYER_STATE_NONE
+  end subroutine store_move
+
+  !> Store the packed canonical set R (nbox of its trapezoids are boxes) in L. R is taken over.
+  subroutine store_cold(L, R, nbox)
+    type(Layer), intent(inout), target :: L
+    type(TrapCold), intent(inout) :: R
+    integer(int64), intent(in) :: nbox
+    type(Trapezoid), allocatable :: t(:)
+    integer(int64) :: j, n
+    integer :: s1, st
+    n = R%n
+    if (n < K_TC_LAYER_CHUNK) then
+       call TrapColdDecode(R, t, st)
+       if (st /= 0) error stop 'store_cold: decode failed'
+       call store_traps(L, t, n)
+       call TrapColdRelease(R)
+       return
+    end if
+    call ClearLayer(L)
+    if (nbox == n) then
+       allocate(L%layer_boxes(n))
+       st = 0
+       !$omp parallel do schedule(dynamic, 1) private(s1) reduction(max:st)
+       do j = 1, R%nch
+          call unpack_boxes(R, j, L%layer_boxes, s1)
+          st = max(st, s1)
+       end do
+       !$omp end parallel do
+       if (st /= 0) error stop 'store_cold: decode failed'
+       L%n_used = n; L%n_alloc = n
+       call TrapColdRelease(R)
+    else
+       call TrapColdMove(R, L%tcold)
+       L%is_tcold = .true.; L%n_traps = n
+    end if
+    L%layerState = LAYER_STATE_NONE
+  end subroutine store_cold
+
+  !> Chunk j of R, all boxes, to its place in b.
+  subroutine unpack_boxes(R, j, b, status)
+    type(TrapCold), intent(in) :: R
+    integer(int64), intent(in) :: j
+    type(Box), intent(inout) :: b(:)
+    integer, intent(out) :: status
+    type(Trapezoid), allocatable :: t(:)
+    integer(int64) :: c0, m, i
+    call TrapColdChunkRange(R, j, c0, m)
+    call TrapColdChunkGet(R, j, t, m, status)
+    if (status /= 0) return
+    do i = 1, m
+       b(c0 + i)%x1 = int(t(i)%l%ax, kind(b(1)%x1)); b(c0 + i)%x2 = int(t(i)%r%ax, kind(b(1)%x2))
+       b(c0 + i)%y1 = int(t(i)%y1, kind(b(1)%y1)); b(c0 + i)%y2 = int(t(i)%y2, kind(b(1)%y2))
+    end do
+  end subroutine unpack_boxes
 
   !> Exact hole-free lattice polygons of a layer (boxes and trapezoids), e.g. for OASIS output.
   subroutine AnyAngleLayerPolys(L, np, poff, px, py)
     type(Layer), intent(inout), target :: L
     integer(int64), intent(out) :: np
     integer(int64), allocatable, intent(out) :: poff(:), px(:), py(:)
-    call layer_polys(L, np, poff, px, py)
+    type(OutlineSet), target :: tmp
+    type(OutlineSet), pointer :: S
+    integer :: st
+    call layer_outlines(L, tmp, S)
+    call OutlineDecodeAll(S, np, poff, px, py, st)
+    if (st /= 0) error stop 'AnyAngleLayerPolys: decode failed'
   end subroutine AnyAngleLayerPolys
 
-  !> Exact polygons of a layer: boxes as rectangles, trapezoids as their lattice polygons.
-  subroutine layer_polys(L, np, poff, px, py)
+  !> Exact polygons of a layer: boxes as rectangles, trapezoids as their lattice polygons. S points
+  !> to the set kept in the layer, or to tmp.
+  subroutine layer_outlines(L, tmp, S)
     type(Layer), intent(inout), target :: L
-    integer(int64), intent(out) :: np
-    integer(int64), allocatable, intent(out) :: poff(:), px(:), py(:)
-    integer(int64) :: nb, nt, ntv, i, b0, v0
-    integer(int64), allocatable :: tpo(:), tx(:), ty(:)
-    integer(c_int64_t) :: st(8)
-    type(c_ptr) :: h
-    if (L%raw_np > 0 .and. L%raw_cache_n >= 0 .and. L%raw_cache_n /= L%n_traps) then
-       deallocate(L%raw_off, L%raw_x, L%raw_y)   !> stale outline cache
-       L%raw_np = 0; L%raw_cache_n = -1
+    type(OutlineSet), intent(inout), target :: tmp
+    type(OutlineSet), pointer, intent(out) :: S
+    integer(int64), parameter :: K_BLK = 1048576_int64
+    integer(int64), allocatable :: poff(:), px(:), py(:)
+    integer(int64) :: b, m
+    integer :: st
+    if (L%outl_n >= 0 .and. L%outl_n /= L%n_traps) then
+       call OutlineRelease(L%outl)                  !> outlines of an earlier content
+       L%outl_n = -1
     end if
-    if (L%raw_np > 0) then                       !> loaded any-angle layer (source polygons) or cached outlines
-       np = L%raw_np
-       ntv = L%raw_off(np + 1) - 1
-       allocate(poff(np + 1), px(max(ntv, 1_int64)), py(max(ntv, 1_int64)))
-       poff(1:np + 1) = L%raw_off(1:np + 1)
-       !$omp parallel do
-       do i = 1, ntv
-          px(i) = L%raw_x(i); py(i) = L%raw_y(i)
-       end do
-       !$omp end parallel do
-       return
+    if (L%outl%np > 0) then
+       S => L%outl; return
     end if
     call LayerExpand(L)
-    nb = L%n_used
-    nt = 0; ntv = 0
-    if (L%n_traps > 0) then
-       call TrapLayerWarm(L)
-       st = 0
-       h = ldb_trapset_polys(L%n_traps, L%traps, st)
-       if (st(7) /= 0) write(*, '(A,I0)') 'ERROR: anyangle: polygon export anomalies=', st(7)
-       nt = ldb_trapset_polys_count(h, ntv)
-       allocate(tpo(nt + 1), tx(max(ntv, 1_int64)), ty(max(ntv, 1_int64)))
-       call ldb_trapset_polys_get(h, tpo, tx, ty)
-       call ldb_trapset_polys_free(h)
+    if (L%n_traps > 0 .and. L%n_used == 0 .and. aa_polycache()) then
+       call trap_outlines(L, L%outl)
+       L%outl_n = L%n_traps
+       S => L%outl; return
     end if
-    np = nb + nt
-    allocate(poff(np + 1), px(max(4*nb + ntv, 1_int64)), py(max(4*nb + ntv, 1_int64)))
-    !$omp parallel do private(b0)
-    do i = 1, nb
-       b0 = 4*(i - 1)
-       poff(i) = b0 + 1
-       px(b0 + 1) = L%layer_boxes(i)%x1; py(b0 + 1) = L%layer_boxes(i)%y1
-       px(b0 + 2) = L%layer_boxes(i)%x2; py(b0 + 2) = L%layer_boxes(i)%y1
-       px(b0 + 3) = L%layer_boxes(i)%x2; py(b0 + 3) = L%layer_boxes(i)%y2
-       px(b0 + 4) = L%layer_boxes(i)%x1; py(b0 + 4) = L%layer_boxes(i)%y2
+    S => tmp
+    call OutlineRelease(tmp)
+    allocate(poff(min(K_BLK, L%n_used) + 1), px(max(1_int64, 4*min(K_BLK, L%n_used))), &
+             py(max(1_int64, 4*min(K_BLK, L%n_used))))
+    do b = 0, L%n_used - 1, K_BLK
+       m = min(K_BLK, L%n_used - b)
+       call box_polys(L, b, m, poff, px, py)
+       call OutlineAppend(tmp, m, poff, px, py, st)
+       if (st /= 0) error stop 'layer_outlines: box layer cannot be encoded'
+    end do
+    deallocate(poff, px, py)
+    if (L%n_traps > 0) call trap_outlines(L, tmp)
+  end subroutine layer_outlines
+
+  !> Append the lattice polygons of the trapezoids of L to S. The trapezoids are taken in parts, one per
+  !> thread. A polygon is a group of trapezoids joined at corners that are not lattice points; the
+  !> groups that leave their part are left over, and are done together at the end.
+  subroutine trap_outlines(L, S)
+    type(Layer), intent(in) :: L
+    type(OutlineSet), intent(inout) :: S
+    type :: Part
+       type(OutlineSet) :: s
+       integer(int64) :: nr = 0
+       type(Trapezoid), allocatable :: rest(:)
+    end type Part
+    type(Part), allocatable :: P(:)
+    type(Trapezoid), allocatable :: all(:), t(:), rest(:)
+    integer(int64) :: np, j, m, c0, nr, anom
+    integer :: st, s1
+    logical :: packed
+    packed = L%is_tcold .and. .not. L%is_tcompact
+    if (L%is_tcompact) call TrapLayerDecodeCopy(L, all)
+    if (packed) then
+       np = L%tcold%nch
+    else
+       np = (L%n_traps + K_TC_LAYER_CHUNK - 1)/K_TC_LAYER_CHUNK
+    end if
+    allocate(P(np))
+    st = 0; anom = 0
+    !$omp parallel do schedule(dynamic, 1) private(m, c0, s1) reduction(max:st) reduction(+:anom)
+    do j = 1, np
+       s1 = 0
+       if (packed) then
+          call packed_polys(L%tcold, j, P(j)%s, P(j)%nr, P(j)%rest, anom, s1)
+       else
+          c0 = (j - 1)*K_TC_LAYER_CHUNK; m = min(K_TC_LAYER_CHUNK, L%n_traps - c0)
+          if (allocated(all)) then
+             call part_polys(m, all(c0 + 1:c0 + m), np == 1, P(j)%s, P(j)%nr, P(j)%rest, anom, s1)
+          else
+             call part_polys(m, L%traps(c0 + 1:c0 + m), np == 1, P(j)%s, P(j)%nr, P(j)%rest, anom, s1)
+          end if
+       end if
+       st = max(st, s1)
     end do
     !$omp end parallel do
-    v0 = 4*nb
-    do i = 1, nt
-       poff(nb + i) = v0 + tpo(i)
+    nr = 0
+    do j = 1, np
+       call OutlineJoin(S, P(j)%s)
+       nr = nr + P(j)%nr
     end do
-    poff(np + 1) = v0 + ntv + 1
-    if (nt > 0) then
-       px(v0 + 1:v0 + ntv) = tx(1:ntv); py(v0 + 1:v0 + ntv) = ty(1:ntv)
-       deallocate(tpo, tx, ty)
-       !> a result layer is usually an operand of several later operations (memoised CTR
-       !> sub-terms): keep its outlines so the trapezoid -> polygon export runs once
-       if (nb == 0 .and. aa_polycache()) then
-          call store_raw(L, np, poff, px, py)
-          L%raw_cache_n = L%n_traps
-       end if
+    if (nr > 0) then
+       allocate(rest(nr))
+       nr = 0
+       do j = 1, np
+          if (P(j)%nr > 0) rest(nr + 1:nr + P(j)%nr) = P(j)%rest(1:P(j)%nr)
+          nr = nr + P(j)%nr
+       end do
+       deallocate(P)
+       call part_polys(nr, rest, .true., S, m, t, anom, s1)
+       st = max(st, s1)
     end if
-  end subroutine layer_polys
+    if (anom /= 0) write(*, '(A,I0)') 'ERROR: anyangle: polygon export anomalies=', anom
+    if (st /= 0) error stop 'trap_outlines: the outlines cannot be encoded'
+  end subroutine trap_outlines
+
+  !> part_polys of chunk j of C.
+  subroutine packed_polys(C, j, S, nr, rest, anom, status)
+    type(TrapCold), intent(in) :: C
+    integer(int64), intent(in) :: j
+    type(OutlineSet), intent(inout) :: S
+    integer(int64), intent(out) :: nr
+    type(Trapezoid), allocatable, intent(inout) :: rest(:)
+    integer(int64), intent(inout) :: anom
+    integer, intent(out) :: status
+    type(Trapezoid), allocatable :: t(:)
+    integer(int64) :: m
+    nr = 0
+    call TrapColdChunkGet(C, j, t, m, status)
+    if (status == 0) call part_polys(m, t, C%nch == 1, S, nr, rest, anom, status)
+  end subroutine packed_polys
+
+  !> Polygons of t(1:n) -> S. last = .false.: t is a part of a set, the trapezoids of polygons that
+  !> leave it are returned in rest(1:nr).
+  subroutine part_polys(n, t, last, S, nr, rest, anom, status)
+    integer(int64), intent(in) :: n
+    type(Trapezoid), intent(in), contiguous :: t(:)
+    logical, intent(in) :: last
+    type(OutlineSet), intent(inout) :: S
+    integer(int64), intent(out) :: nr
+    type(Trapezoid), allocatable, intent(inout) :: rest(:)
+    integer(int64), intent(inout) :: anom
+    integer, intent(out) :: status
+    integer(c_int64_t) :: st(8)
+    integer(c_int8_t), allocatable :: open(:)
+    integer(int64), allocatable :: po(:), x(:), y(:)
+    integer(int64) :: np, nv, i
+    type(c_ptr) :: h
+    st = 0; nr = 0
+    if (last) then
+       h = ldb_trapset_polys(n, t, st)
+    else
+       allocate(open(n))
+       h = ldb_trapset_polys_part(n, t, st, 1_c_int, open)
+       nr = count(open /= 0, kind=int64)
+       if (nr > 0) then
+          allocate(rest(nr))
+          nr = 0
+          do i = 1, n
+             if (open(i) == 0) cycle
+             nr = nr + 1; rest(nr) = t(i)
+          end do
+       end if
+       deallocate(open)
+    end if
+    anom = anom + st(7)
+    np = ldb_trapset_polys_count(h, nv)
+    allocate(po(np + 1), x(max(nv, 1_int64)), y(max(nv, 1_int64)))
+    call ldb_trapset_polys_get(h, po, x, y)
+    call ldb_trapset_polys_free(h)
+    call OutlineAppend(S, np, po, x, y, status)
+  end subroutine part_polys
 
   logical function aa_polycache()
     character(len=8) :: v
@@ -1229,7 +1123,7 @@ contains
        write(*, '(A,I0)') 'ERROR: anyangle topological select anomalies=', st%anomalies
        status = 3
     end if
-    call store_traps(out, sel, nsel)
+    call store_move(out, sel, nsel)
     write(*, '(A,I0,A,I0,A,I0,A,I0,A,I0,4(A,F0.3))') 'INFO: anyangle topo op=', code, ' polygons A=', st%polys_a, &
          ' B=', st%polys_b, ' selected=', st%selected, ' pairs=', st%pairs, ' t_pnum=', st%t_pnum, &
          ' t_pairs=', st%t_pairs, ' t_cover=', st%t_cover, ' t_total=', st%t_total
@@ -1245,20 +1139,261 @@ contains
     integer(int64) :: nA, nres
     type(TrapMorphStats) :: st
     status = 0
-    call layer_traps(A, tA, nA, status); if (status /= 0) return
-    call TrapMorph(tA, nA, dE, dN, dW, dS, is_shrink, res, nres, st, status)
+    if (morph_in_parts(A) .and. max(dE, dN, dW, dS) > 0 .and. min(dE, dN, dW, dS) >= 0) then
+       call morph_parts(A, dE, dN, dW, dS, is_shrink, 1_int64, .false., out, st, status)
+       nres = max(out%n_traps, out%n_used)
+    else
+       call layer_traps(A, tA, nA, status); if (status /= 0) return
+       call TrapMorph(tA, nA, dE, dN, dW, dS, is_shrink, res, nres, st, status)
+    end if
     if (status /= 0 .or. st%anomalies /= 0) then
        write(*, '(A,I0,A,I0)') 'ERROR: anyangle morph failed: status=', status, ' anomalies=', st%anomalies
        if (status == 0) status = 3
        call ClearLayer(out)
        return
     end if
-    call store_traps(out, res, nres)
+    if (allocated(res)) call store_move(out, res, nres)
     write(*, '(A,L1,4(A,I0),3(A,I0),4(A,F0.3))') 'INFO: anyangle morph shrink=', is_shrink, &
          ' E=', dE, ' N=', dN, ' W=', dW, ' S=', dS, ' loops=', st%loops, ' collar=', st%collar_polys, &
          ' traps=', nres, ' t_loops=', st%t_loops, ' t_collar=', st%t_collar, &
          ' t_bool=', st%t_bool, ' t_total=', st%t_total
   end subroutine AnyAngleMorph
+
+  !> Large layers: the collar is made in parts and the Boolean runs in bands (morph_parts).
+  logical function morph_in_parts(A)
+    type(Layer), intent(in) :: A
+    integer(int64) :: t
+    t = aa_band_target()
+    morph_in_parts = A%n_traps > 0 .and. A%n_used == 0 .and. (t > 0 .or. (t < 0 .and. A%n_traps >= K_AUTO_MIN/4))
+  end function morph_in_parts
+
+  !> TrapMorph for a trapezoid layer of any size: the same result, stored in out. The trapezoids are read
+  !> in canonical order in parts. The polygons that cannot reach the next part (all their trapezoids end
+  !> below its first row) are finished: their collar goes to the compressed operand C. The others wait
+  !> for the next part. ks, kinks: see TrapMorph.
+  subroutine morph_parts(A, dE, dN, dW, dS, is_shrink, ks, kinks, out, st, status)
+    type(Layer), intent(inout), target :: A, out
+    integer(int64), intent(in) :: dE, dN, dW, dS, ks
+    logical, intent(in) :: is_shrink, kinks
+    type(TrapMorphStats), intent(out) :: st
+    integer, intent(out) :: status
+    integer(int64) :: part                               ! trapezoids per part
+    type(OutlineSet), target :: tmp, big
+    type(OutlineSet), pointer :: SA
+    type(OutlineSet) :: C, none
+    type(TrapMergeStats) :: bst
+    type(Trapezoid), allocatable :: w(:), nxt(:)
+    integer(int64) :: j, nw, mn, wait
+    real(real64) :: t0, t1
+    integer(int32) :: op
+    st = TrapMorphStats()
+    status = 0
+    t0 = omp_get_wtime()
+    part = 524288
+    if (aa_band_target() > 0) part = min(part, aa_band_target())
+    allocate(w(1)); nw = 0; j = 0
+    call next_traps(A, part, j, nxt, mn, status)
+    do while ((mn > 0 .or. nw > 0) .and. status == 0)
+       wait = nw                                         ! read at least as much as is waiting: linear in all
+       do while (mn > 0 .and. nw - wait < max(part, wait) .and. status == 0)
+          call push_traps(w, nw, nxt, mn)
+          call next_traps(A, part, j, nxt, mn, status)
+       end do
+       if (status /= 0) exit
+       if (mn > 0) then
+          call finished_collars(w, nw, int(nxt(1)%y1, int64), dE, dN, dW, dS, is_shrink, ks, kinks, C, st, status)
+       else
+          call finished_collars(w, nw, huge(1_int64), dE, dN, dW, dS, is_shrink, ks, kinks, C, st, status)
+       end if
+    end do
+    if (allocated(nxt)) deallocate(nxt)
+    deallocate(w)
+    t1 = omp_get_wtime(); st%t_loops = t1 - t0 - st%t_collar
+    if (status /= 0 .or. st%anomalies /= 0) return
+    bst = TrapMergeStats()
+    if (morph_contour(dE, dN, dW, dS)) then
+       call bool_outlines(C, none, TOP_POSITIVE, out, bst, status, seams=.false., oriented=.true.)
+    else
+       op = merge(TOP_NOT, TOP_OR, is_shrink)
+       ! the lattice polygons of A, as in TrapMorph: a loaded layer keeps the polygons of its file, which
+       ! have the same region but other vertices
+       if (A%outl_n >= 0) then
+          call layer_outlines(A, tmp, SA)
+       else
+          call trap_outlines(A, tmp); SA => tmp
+       end if
+       if (ks > 1) then
+          call OutlineTransform(SA, ks, 1_int64, big, status)
+          SA => big
+       end if
+       if (status == 0) call bool_outlines(SA, C, op, out, bst, status, seams=.false.)
+    end if
+    st%anomalies = st%anomalies + bst%anomalies
+    st%out_traps = max(out%n_traps, out%n_used)
+    st%t_bool = omp_get_wtime() - t1; st%t_total = omp_get_wtime() - t0
+  end subroutine morph_parts
+
+  !> The next trapezoids of L in t(1:m); m = 0 after the last one. j counts the calls (0 at first). A
+  !> layer that is not packed gives at most `part` at a time.
+  subroutine next_traps(L, part, j, t, m, status)
+    type(Layer), intent(in) :: L
+    integer(int64), intent(in) :: part
+    integer(int64), intent(inout) :: j
+    type(Trapezoid), allocatable, intent(inout) :: t(:)
+    integer(int64), intent(out) :: m
+    integer, intent(out) :: status
+    integer(int64) :: c0, step
+    status = 0; m = 0
+    if (L%is_tcompact) then
+       if (j > 0) return
+       if (allocated(t)) deallocate(t)
+       call TrapLayerDecodeCopy(L, t); m = L%n_traps
+    else if (L%is_tcold) then
+       if (j >= L%tcold%nch) return
+       call TrapColdChunkGet(L%tcold, j + 1, t, m, status)
+    else
+       step = min(K_TC_LAYER_CHUNK, part)
+       c0 = j*step
+       if (c0 >= L%n_traps) return
+       m = min(step, L%n_traps - c0)
+       if (allocated(t)) deallocate(t)
+       allocate(t(m)); t(1:m) = L%traps(c0 + 1:c0 + m)
+    end if
+    j = j + 1
+  end subroutine next_traps
+
+  subroutine push_traps(w, n, t, m)
+    type(Trapezoid), allocatable, intent(inout) :: w(:)
+    integer(int64), intent(inout) :: n
+    type(Trapezoid), intent(in) :: t(:)
+    integer(int64), intent(in) :: m
+    type(Trapezoid), allocatable :: g(:)
+    if (n + m > size(w, kind=int64)) then
+       allocate(g(max(n + m, n + n/2)))
+       g(1:n) = w(1:n)
+       call move_alloc(g, w)
+    end if
+    w(n + 1:n + m) = t(1:m)
+    n = n + m
+  end subroutine push_traps
+
+  !> Append to C the collars of the polygons of w(1:n) that end below row ynext; keep the others in w.
+  subroutine finished_collars(w, n, ynext, dE, dN, dW, dS, is_shrink, ks, kinks, C, st, status)
+    type(Trapezoid), intent(inout) :: w(:)
+    integer(int64), intent(inout) :: n
+    integer(int64), intent(in) :: ynext, dE, dN, dW, dS, ks
+    logical, intent(in) :: is_shrink, kinks
+    type(OutlineSet), intent(inout) :: C
+    type(TrapMorphStats), intent(inout) :: st
+    integer, intent(out) :: status
+    type(TrapPolys) :: P
+    type(Trapezoid), allocatable :: f(:)
+    integer(int64), allocatable :: id(:), lab(:), loff(:), lx(:), ly(:), po(:), x(:), y(:)
+    integer(int64) :: i, np, nf, k, nloop, nv
+    integer(c_int64_t) :: cs(8)
+    type(c_ptr) :: h
+    real(real64) :: t0
+    status = 0
+    call TrapPNum(w, n, P)
+    ! Its check (an integer area) holds for whole polygons only. The finished ones are checked by the
+    ! loops: every vertex must be a lattice point.
+    if (ynext == huge(1_int64)) st%anomalies = st%anomalies + P%anomalies
+    allocate(id(max(1_int64, P%np)), lab(n))
+    id = 1
+    do i = 1, n
+       if (int(w(i)%y2, int64) >= ynext) id(P%lab(i)) = 0
+    end do
+    np = 0
+    do i = 1, P%np
+       if (id(i) == 0) cycle
+       np = np + 1; id(i) = np
+    end do
+    nf = 0
+    do i = 1, n
+       if (id(P%lab(i)) > 0) nf = nf + 1
+    end do
+    allocate(f(max(1_int64, nf)))
+    nf = 0; k = 0
+    do i = 1, n
+       if (id(P%lab(i)) > 0) then
+          nf = nf + 1; f(nf) = w(i); lab(nf) = id(P%lab(i))
+       else
+          k = k + 1; w(k) = w(i)
+       end if
+    end do
+    n = k
+    deallocate(id, P%lab)
+    if (nf == 0) return
+    cs = 0
+    h = ldb_trapset_loops(nf, f, lab, np, cs)
+    st%anomalies = st%anomalies + cs(1)
+    deallocate(f, lab)
+    nloop = ldb_trapset_polys_count(h, nv)
+    allocate(loff(nloop + 1), lx(max(nv, 1_int64)), ly(max(nv, 1_int64)))
+    call ldb_trapset_polys_get(h, loff, lx, ly)
+    call ldb_trapset_polys_free(h)
+    t0 = omp_get_wtime()
+    call TrapMorphCollar(nloop, loff, lx, ly, dE, dN, dW, dS, is_shrink, ks, kinks, np, po, x, y)
+    call OutlineAppend(C, np, po, x, y, status)
+    st%loops = st%loops + nloop; st%collar_polys = st%collar_polys + np
+    st%t_collar = st%t_collar + (omp_get_wtime() - t0)
+  end subroutine finished_collars
+
+  !> TrapMorphPair for a trapezoid layer of any size (see there), result in out.
+  subroutine morph_pair_parts(A, d, shrink_first, k, out, st, status)
+    type(Layer), intent(inout), target :: A, out
+    integer(int64), intent(in) :: d, k
+    logical, intent(in) :: shrink_first
+    type(TrapMorphStats), intent(out) :: st
+    integer, intent(out) :: status
+    type(Layer), target :: m1, m2
+    type(TrapMorphStats) :: s1, s2
+    type(OutlineSet), target :: tmp, r
+    type(OutlineSet), pointer :: S
+    type(OutlineSet) :: none
+    type(TrapMergeStats) :: bst
+    real(real64) :: t0
+    st = TrapMorphStats()
+    t0 = omp_get_wtime()
+    call morph_step(A, shrink_first, k, .false., m1, s1)
+    if (status == 0) call morph_step(m1, .not. shrink_first, 1_int64, .true., m2, s2)
+    call ClearLayer(m1)
+    st%loops = s1%loops + s2%loops; st%collar_polys = s1%collar_polys + s2%collar_polys
+    st%anomalies = s1%anomalies + s2%anomalies
+    st%t_loops = s1%t_loops + s2%t_loops; st%t_collar = s1%t_collar + s2%t_collar; st%t_bool = s1%t_bool + s2%t_bool
+    if (status /= 0) return
+    if (k == 1) then                                     ! nothing to round back
+       call LayerMoveInto(out, m2)
+       st%out_traps = max(out%n_traps, out%n_used); st%t_total = omp_get_wtime() - t0
+       return
+    end if
+    call layer_outlines(m2, tmp, S)
+    call OutlineTransform(S, 1_int64, k, r, status)
+    call ClearLayer(m2); call OutlineRelease(tmp)
+    if (status /= 0) return
+    bst = TrapMergeStats()
+    call bool_outlines(r, none, TOP_OR, out, bst, status, seams=.false.)
+    st%anomalies = st%anomalies + bst%anomalies
+    st%out_traps = max(out%n_traps, out%n_used)
+    st%t_total = omp_get_wtime() - t0
+  contains
+    !> The intermediate can be small, empty or all boxes: then in one piece.
+    subroutine morph_step(X, shrink, ks, kinks, Y, sx)
+      type(Layer), intent(inout), target :: X, Y
+      logical, intent(in) :: shrink, kinks
+      integer(int64), intent(in) :: ks
+      type(TrapMorphStats), intent(out) :: sx
+      type(Trapezoid), allocatable :: t(:), u(:)
+      integer(int64) :: nt, nu
+      if (morph_in_parts(X)) then
+         call morph_parts(X, d*k, d*k, d*k, d*k, shrink, ks, kinks, Y, sx, status)
+      else
+         call layer_traps(X, t, nt, status)
+         if (status == 0) call TrapMorph(t, nt, d*k, d*k, d*k, d*k, shrink, u, nu, sx, status, scale=ks, drop_kinks=kinks)
+         if (status == 0) call store_move(Y, u, nu)
+      end if
+    end subroutine morph_step
+  end subroutine morph_pair_parts
 
   !> out = OVERUNDER (shrink_first = .false.) or UNDEROVER (.true.) of A at distance d >= 0, fused
   !> with a k-times finer intermediate (TrapMorphPair). k is the largest power of two up to
@@ -1282,20 +1417,41 @@ contains
        if (ios /= 0 .or. kmax < 1) kmax = 1024
        write(*, '(A,I0,A)') 'INFO: MAGPARSER_MORPH_FUSE_K=', kmax, ' (changes the fused GROW/SHRINK result)'
     end if
-    call layer_traps(A, tA, nA, status); if (status /= 0) return
-    k = TrapMorphPairScale(tA, nA, d, kmax)
-    call TrapMorphPair(tA, nA, d, shrink_first, k, res, nres, st, status)
+    if (morph_in_parts(A) .and. d > 0) then
+       k = pair_scale(A, d, kmax, status)
+       if (status == 0) call morph_pair_parts(A, d, shrink_first, k, out, st, status)
+       nres = max(out%n_traps, out%n_used)
+    else
+       call layer_traps(A, tA, nA, status); if (status /= 0) return
+       k = TrapMorphPairScale(tA, nA, d, kmax)
+       call TrapMorphPair(tA, nA, d, shrink_first, k, res, nres, st, status)
+    end if
     if (status /= 0 .or. st%anomalies /= 0) then
        write(*, '(A,I0,A,I0)') 'ERROR: anyangle fused morph failed: status=', status, ' anomalies=', st%anomalies
        if (status == 0) status = 3
        call ClearLayer(out)
        return
     end if
-    call store_traps(out, res, nres)
+    if (allocated(res)) call store_move(out, res, nres)
     write(*, '(A,A,3(A,I0),4(A,F0.3))') 'INFO: anyangle fused ', merge('UNDEROVER', 'OVERUNDER', shrink_first), &
          ' d=', d, ' k=', k, ' traps=', nres, ' t_loops=', st%t_loops, ' t_collar=', st%t_collar, &
          ' t_bool=', st%t_bool, ' t_total=', st%t_total
   end subroutine AnyAngleMorphPair
+
+  !> TrapMorphPairScale of a trapezoid layer: the smallest over its parts.
+  integer(int64) function pair_scale(L, d, kmax, status) result(k)
+    type(Layer), intent(in) :: L
+    integer(int64), intent(in) :: d, kmax
+    integer, intent(out) :: status
+    type(Trapezoid), allocatable :: t(:)
+    integer(int64) :: j, m
+    k = kmax; j = 0
+    do
+       call next_traps(L, K_TC_LAYER_CHUNK, j, t, m, status)
+       if (m == 0 .or. status /= 0) exit
+       k = min(k, TrapMorphPairScale(t, m, d, kmax))
+    end do
+  end function pair_scale
 
   ! ------------------------------------------------------------------ polygon predicates
 
@@ -1496,7 +1652,7 @@ contains
        write(*, '(A,I0)') 'ERROR: anyangle predicate anomalies=', st%anomalies
        status = 3
     end if
-    call store_traps(out, sel, nsel)
+    call store_move(out, sel, nsel)
     write(*, '(A,I0,A,I0,A,I0,A,I0,A,I0,3(A,F0.3))') 'INFO: poly pred=', pred, ' cmp=', cmp, &
          ' polys=', st%polys, ' selected=', st%selected, ' traps=', nsel, &
          ' t_pnum=', st%t_pnum, ' t_loops=', st%t_loops, ' t_total=', st%t_total
@@ -1550,10 +1706,13 @@ contains
     integer(int64), allocatable :: poff(:), px(:), py(:)
     type(TrapMergeStats) :: st
     status = 0
-    call TrapLayerWarm(L)
     if (L%n_traps > 0) then
        n = L%n_traps
-       allocate(t(n)); t(1:n) = L%traps(1:n)
+       if (L%is_tcold) then
+          call TrapLayerDecodeCopy(L, t)
+       else
+          allocate(t(n)); t(1:n) = L%traps(1:n)
+       end if
        return
     end if
     if (L%n_used == 0 .and. .not. L%is_compact) then
@@ -1562,7 +1721,7 @@ contains
     call LayerExpand(L)
     np = L%n_used
     allocate(poff(np + 1), px(max(4*np, 1_int64)), py(max(4*np, 1_int64)))
-    call box_polys(L, np, poff, px, py)
+    call box_polys(L, 0_int64, np, poff, px, py)
     st = TrapMergeStats()
     call TrapMergePolygons(np, poff, px, py, t, n, st, status)
     if (status /= 0 .or. st%anomalies /= 0) then
@@ -1571,19 +1730,20 @@ contains
     end if
   end subroutine layer_traps
 
-  subroutine box_polys(L, nb, poff, px, py)
+  !> Boxes b0+1 .. b0+nb of L as rectangles.
+  subroutine box_polys(L, b0, nb, poff, px, py)
     type(Layer), intent(in) :: L
-    integer(int64), intent(in) :: nb
+    integer(int64), intent(in) :: b0, nb
     integer(int64), intent(inout) :: poff(:), px(:), py(:)
-    integer(int64) :: i, b0
-    !$omp parallel do private(b0)
+    integer(int64) :: i, v
+    !$omp parallel do private(v)
     do i = 1, nb
-       b0 = 4*(i - 1)
-       poff(i) = b0 + 1
-       px(b0 + 1) = L%layer_boxes(i)%x1; py(b0 + 1) = L%layer_boxes(i)%y1
-       px(b0 + 2) = L%layer_boxes(i)%x2; py(b0 + 2) = L%layer_boxes(i)%y1
-       px(b0 + 3) = L%layer_boxes(i)%x2; py(b0 + 3) = L%layer_boxes(i)%y2
-       px(b0 + 4) = L%layer_boxes(i)%x1; py(b0 + 4) = L%layer_boxes(i)%y2
+       v = 4*(i - 1)
+       poff(i) = v + 1
+       px(v + 1) = L%layer_boxes(b0 + i)%x1; py(v + 1) = L%layer_boxes(b0 + i)%y1
+       px(v + 2) = L%layer_boxes(b0 + i)%x2; py(v + 2) = L%layer_boxes(b0 + i)%y1
+       px(v + 3) = L%layer_boxes(b0 + i)%x2; py(v + 3) = L%layer_boxes(b0 + i)%y2
+       px(v + 4) = L%layer_boxes(b0 + i)%x1; py(v + 4) = L%layer_boxes(b0 + i)%y2
     end do
     !$omp end parallel do
     poff(nb + 1) = 4*nb + 1
@@ -1631,27 +1791,32 @@ contains
   !> Order-independent content hash of the trapezoid set (canonical, so equal regions hash equal).
   integer(int64) function AnyAngleDigest(L) result(h)
     type(Layer), intent(in) :: L
-    integer(int64) :: i
+    integer(int64) :: i, j, m
     type(Trapezoid), allocatable :: tw(:)
-    integer :: st
+    integer :: st, s1
     h = 0
-    if (L%is_tcold) then                         !> digest of a cold layer: decode a private copy
-       st = 0
-       if (L%is_tcompact) then
-          call TrapLayerDecodeCopy(L, tw)
-       else
-          call TrapColdDecode(L%tcold, tw, st)
-       end if
-       if (st /= 0) then                         !> never hash a partially decoded set
-          write(*, '(A,I0)') 'ERROR: anyangle digest: cold layer decode failed, status=', st
-          h = -1
-          return
-       end if
+    if (L%is_tcompact) then
+       call TrapLayerDecodeCopy(L, tw)
        !$omp parallel do reduction(+:h)
        do i = 1, L%n_traps
           h = h + trap_hash(tw(i))
        end do
        !$omp end parallel do
+       return
+    end if
+    if (L%is_tcold) then
+       st = 0
+       !$omp parallel do schedule(dynamic, 1) private(m, s1) reduction(+:h) reduction(max:st)
+       do j = 1, L%tcold%nch
+          call chunk_hash(L%tcold, j, m, s1)
+          h = h + m
+          st = max(st, s1)
+       end do
+       !$omp end parallel do
+       if (st /= 0) then                         !> never report the hash of a part of the set
+          write(*, '(A,I0)') 'ERROR: anyangle digest: cold layer decode failed, status=', st
+          h = -1
+       end if
        return
     end if
     !$omp parallel do reduction(+:h)
@@ -1660,5 +1825,20 @@ contains
     end do
     !$omp end parallel do
   end function AnyAngleDigest
+
+  subroutine chunk_hash(C, j, h, status)
+    type(TrapCold), intent(in) :: C
+    integer(int64), intent(in) :: j
+    integer(int64), intent(out) :: h
+    integer, intent(out) :: status
+    type(Trapezoid), allocatable :: t(:)
+    integer(int64) :: m, i
+    h = 0
+    call TrapColdChunkGet(C, j, t, m, status)
+    if (status /= 0) return
+    do i = 1, m
+       h = h + trap_hash(t(i))
+    end do
+  end subroutine chunk_hash
 
 end module AnyAngleOpsModule

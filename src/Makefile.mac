@@ -159,6 +159,8 @@ test_trap_dedup.exe: test_trap_dedup.o trap_dedup.o repl_trap.o $(LIBRARY) db/li
 BOOST_XOR_CHECKER.exe: boost_xor_checker.cpp
 	$(CXX) -O3 -funroll-loops -I$(BOOST_DIR) boost_xor_checker.cpp -o $@
 
+heap_policy.o: heap_policy.c
+	$(CC) -O2 -c heap_policy.c -o $@
 systeminfo_macos.o: systeminfo_macos.c
 	$(CC) -O3 -Wall -c systeminfo_macos.c -o $@
 

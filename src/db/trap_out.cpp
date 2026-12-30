@@ -709,7 +709,10 @@ struct PolySink : TrapSink {
     }
     void poly(const Pt* p, size_t n) override { for (size_t i = 0; i < n; ++i) push(p[i].x, p[i].y); close(); }
 };
-int trapset_run(int64_t n, const int32_t* rec, int64_t* stats, TrapSink& sink);
+// open (n flags, optional): rec is a part of a set. A trapezoid whose polygon goes on outside the part
+// (a rational corner without partner) is flagged and not written; it is not an anomaly then.
+// threads: 0 = OMP_NUM_THREADS or all.
+int trapset_run(int64_t n, const int32_t* rec, int64_t* stats, TrapSink& sink, int threads = 0, int8_t* open = nullptr);
 }
 
 extern "C" int ldb_ow_trapset(void* h, int layer, int dt, int64_t n, const int32_t* rec, int64_t* stats) {
@@ -723,7 +726,7 @@ extern "C" int ldb_ow_trapset(void* h, int layer, int dt, int64_t n, const int32
 extern "C" void* ldb_trapset_polys(int64_t n, const int32_t* rec, int64_t* stats);
 
 namespace {
-int trapset_run(int64_t n, const int32_t* rec, int64_t* stats, TrapSink& sink) {
+int trapset_run(int64_t n, const int32_t* rec, int64_t* stats, TrapSink& sink, int threads, int8_t* open) {
     using clk = std::chrono::steady_clock;
     const auto tA = clk::now();
     auto secs = [&](clk::time_point a) { return std::chrono::duration<double>(clk::now() - a).count(); };
@@ -731,9 +734,12 @@ int trapset_run(int64_t n, const int32_t* rec, int64_t* stats, TrapSink& sink) {
     Output out{ nullptr, 0, 0, {} };
     int nth = default_threads();
     if (const char* e = std::getenv("OMP_NUM_THREADS")) { int v = std::atoi(e); if (v > 0) nth = v; }
+    if (threads > 0) nth = threads;
     nth = std::max(1, nth);
+    if (open) std::memset(open, 0, (size_t)n);
     auto parallel_for = [&](int64_t cnt, const std::function<void(int64_t, int64_t)>& f, int64_t grain = 65536) {
         const int k = (int)std::max<int64_t>(1, std::min<int64_t>(nth, cnt / grain + 1));
+        if (k == 1) { f(0, cnt); return; }
         std::vector<std::thread> th;
         for (int t = 0; t < k; ++t) th.emplace_back([&, t]() { f(cnt * t / k, cnt * (t + 1) / k); });
         for (auto& x : th) x.join();
@@ -835,11 +841,17 @@ int trapset_run(int64_t n, const int32_t* rec, int64_t* stats, TrapSink& sink) {
                     if (E[(size_t)b].top || E[(size_t)b].right != E[(size_t)a].right || E[(size_t)b].id < 0) continue;
                     if (key_of(E[(size_t)b].id, 0, E[(size_t)b].right) == ka) { m = b; break; }
                 }
-                if (m < 0) { an++; continue; }
+                if (m < 0) {
+                    if (open) __atomic_store_n(&open[E[(size_t)a].id], (int8_t)1, __ATOMIC_RELAXED); else an++;
+                    continue;
+                }
                 mate[(size_t)a] = E[(size_t)m].id;
                 E[(size_t)m].id = -1 - E[(size_t)m].id;         // consumed
             }
-            for (int64_t b = p; b < q; ++b) if (!E[(size_t)b].top && E[(size_t)b].id >= 0) an++;
+            for (int64_t b = p; b < q; ++b) {
+                if (E[(size_t)b].top || E[(size_t)b].id < 0) continue;
+                if (open) __atomic_store_n(&open[E[(size_t)b].id], (int8_t)1, __ATOMIC_RELAXED); else an++;
+            }
             p = q;
         }
         pair_anom += an;
@@ -853,6 +865,10 @@ int trapset_run(int64_t n, const int32_t* rec, int64_t* stats, TrapSink& sink) {
     // groups
     std::vector<int64_t> root((size_t)n), cnt((size_t)n, 0);
     for (int64_t i = 0; i < n; ++i) { root[(size_t)i] = find(par, i); cnt[(size_t)root[(size_t)i]]++; }
+    if (open) {                                  // one open trapezoid leaves its whole group open
+        for (int64_t i = 0; i < n; ++i) if (open[i]) open[root[(size_t)i]] = 1;
+        for (int64_t i = 0; i < n; ++i) open[i] = open[root[(size_t)i]];
+    }
     std::vector<int64_t> start((size_t)n + 1, 0), order((size_t)n);
     for (int64_t i = 0; i < n; ++i) start[(size_t)root[(size_t)i] + 1]++;
     for (int64_t i = 0; i < n; ++i) start[(size_t)i + 1] += start[(size_t)i];
@@ -862,7 +878,7 @@ int trapset_run(int64_t n, const int32_t* rec, int64_t* stats, TrapSink& sink) {
     const auto tB = clk::now();
     // groups in order: singletons with lattice corners become records, the rest polygons
     std::vector<int64_t> gl;                     // group starts (non-empty)
-    for (int64_t g = 0; g < n; ++g) if (start[(size_t)g] != start[(size_t)g + 1]) gl.push_back(g);
+    for (int64_t g = 0; g < n; ++g) if (start[(size_t)g] != start[(size_t)g + 1] && !(open && open[g])) gl.push_back(g);
     const int64_t ng = (int64_t)gl.size(), CH = 2048;
     const int64_t nch = (ng + CH - 1) / CH;
     std::vector<ChunkOut> chunks((size_t)nch);
@@ -935,6 +951,14 @@ struct TrapPolySet { std::vector<int64_t> off, xs, ys, poly_off; };
 extern "C" void* ldb_trapset_polys(int64_t n, const int32_t* rec, int64_t* stats) {
     PolySink ps;
     trapset_run(n, rec, stats, ps);
+    auto* r = new TrapPolySet();
+    r->off.swap(ps.off); r->xs.swap(ps.xs); r->ys.swap(ps.ys);
+    return r;
+}
+// The polygons of a part of a set (see trapset_run); open[i] = 1 for the trapezoids left out.
+extern "C" void* ldb_trapset_polys_part(int64_t n, const int32_t* rec, int64_t* stats, int threads, int8_t* open) {
+    PolySink ps;
+    trapset_run(n, rec, stats, ps, threads, open);
     auto* r = new TrapPolySet();
     r->off.swap(ps.off); r->xs.swap(ps.xs); r->ys.swap(ps.ys);
     return r;

@@ -32,7 +32,7 @@ module TrapMorphModule
   private
 
   public :: TrapMorph, TrapMorphStats, TrapBoundaryLoops, TrapMorphPair, TrapMorphPairScale
-  public :: TrapMorphSetCorner, TrapMorphGetCorner
+  public :: TrapMorphSetCorner, TrapMorphGetCorner, TrapMorphCollar, morph_contour
 
   !> Corner policy of isotropic GROW/SHRINK at diverging corners (PIC extension):
   !>   0..5  KLayout Region.sized modes (see mode_f): miter up to the mode's threshold turn
@@ -114,24 +114,20 @@ contains
     integer(int64), intent(in), optional :: scale
     logical, intent(in), optional :: drop_kinks
     logical :: kinks
-    integer(int64) :: ks, nkt, it
-    integer(int64), allocatable :: ktx(:), kty(:)
+    logical :: contour
+    integer(int64) :: ks
 
     type(TrapPolys) :: P
     integer(c_int64_t) :: cstat(8)
     type(c_ptr) :: hloops, hpolys
-    integer(int64) :: nloop, nlvert, npA, nvA, npC, nvC, l
+    integer(int64) :: nloop, nlvert, npA, nvA, npC
     integer(int64), allocatable :: loff(:), lx(:), ly(:), poA(:), xA(:), yA(:)
-    integer(int64), allocatable :: cnt_p(:), cnt_v(:), off_p(:), off_v(:)
     integer(int64), allocatable :: poC(:), xC(:), yC(:)
-    logical :: iso
     integer(int32) :: ops(1)
     type(TrapList) :: res(1)
     type(TrapMergeStats) :: bst
     real(real64) :: t0, t1, t2
-    integer :: cmode, cnseg
 
-    cmode = morph_mode; cnseg = morph_nseg
     st = TrapMorphStats()
     status = 0
     out_n = 0
@@ -175,33 +171,108 @@ contains
     allocate(loff(nloop + 1), lx(max(nlvert, 1_int64)), ly(max(nlvert, 1_int64)))
     call ldb_trapset_polys_get(hloops, loff, lx, ly)
     call ldb_trapset_polys_free(hloops)
-    call drop_micro_ears(nloop, loff, lx, ly, kinks, nkt, ktx, kty)
-
-    cstat = 0
-    hpolys = ldb_trapset_polys(ntrap, traps, cstat)
-    st%anomalies = st%anomalies + cstat(7)
-    npA = ldb_trapset_polys_count(hpolys, nvA)
-    allocate(poA(npA + 1), xA(max(nvA, 1_int64)), yA(max(nvA, 1_int64)))
-    call ldb_trapset_polys_get(hpolys, poA, xA, yA)
-    call ldb_trapset_polys_free(hpolys)
-    if (ks > 1) then                               ! exact magnification onto the finer grid
-       lx = lx * ks; ly = ly * ks
-       xA = xA * ks; yA = yA * ks
-       ktx(1:3 * nkt) = ktx(1:3 * nkt) * ks; kty(1:3 * nkt) = kty(1:3 * nkt) * ks
+    contour = morph_contour(dE, dN, dW, dS)
+    if (.not. contour) then
+       cstat = 0
+       hpolys = ldb_trapset_polys(ntrap, traps, cstat)
+       st%anomalies = st%anomalies + cstat(7)
+       npA = ldb_trapset_polys_count(hpolys, nvA)
+       allocate(poA(npA + 1), xA(max(nvA, 1_int64)), yA(max(nvA, 1_int64)))
+       call ldb_trapset_polys_get(hpolys, poA, xA, yA)
+       call ldb_trapset_polys_free(hpolys)
+       xA = xA * ks; yA = yA * ks                  ! exact magnification onto the finer grid
     end if
     t1 = omp_get_wtime()
     st%t_loops = t1 - t0
     st%loops = nloop
 
-    ! 2. Build boundary collar polygons (2-pass count + parallel fill)
+    ! 2. Collar polygons (or offset contours)
+    call TrapMorphCollar(nloop, loff, lx, ly, dE, dN, dW, dS, is_shrink, ks, kinks, npC, poC, xC, yC)
+    t2 = omp_get_wtime()
+    st%t_collar = t2 - t1
+    st%collar_polys = npC
+    if (contour) then
+       bst = TrapMergeStats()
+       call TrapMergePolygons(npC, poC, xC, yC, res(1)%t, res(1)%n, bst, status, oriented=.true., op=TOP_POSITIVE)
+       deallocate(poC, xC, yC)
+       st%anomalies = st%anomalies + bst%anomalies
+       st%t_bool = omp_get_wtime() - t2
+       st%t_total = omp_get_wtime() - t0
+       if (status /= 0) then
+          allocate(out_traps(0)); out_n = 0
+          return
+       end if
+       out_n = res(1)%n
+       st%out_traps = out_n
+       if (out_n > 0) then
+          call move_alloc(res(1)%t, out_traps)
+       else
+          allocate(out_traps(0))
+       end if
+       return
+    end if
+
+    ! 3. Exact Boolean: GROW = A OR C, SHRINK = A NOT C
+    if (is_shrink) then
+       ops(1) = TOP_NOT
+    else
+       ops(1) = TOP_OR
+    end if
+    bst = TrapMergeStats()
+    call TrapBooleanPolygons(npA, poA, xA, yA, npC, poC, xC, yC, 1, ops, res, bst, status)
+    deallocate(poA, xA, yA, poC, xC, yC)
+    st%anomalies = st%anomalies + bst%anomalies
+    st%t_bool = omp_get_wtime() - t2
+    st%t_total = omp_get_wtime() - t0
+
+    if (status /= 0) then
+       allocate(out_traps(0))
+       out_n = 0
+       return
+    end if
+    out_n = res(1)%n
+    st%out_traps = out_n
+    if (out_n > 0) then
+       call move_alloc(res(1)%t, out_traps)
+    else
+       allocate(out_traps(0))
+    end if
+  end subroutine TrapMorph
+
+  !> Does this morph use offset contours (TrapMorphCollar)? Corner modes other than the default (KLayout
+  !> mode 2), and mode 2 with MAGPARSER_MORPH_CONTOUR=1, use the oriented offset-contour path (PIC
+  !> extension); mode 2 keeps the validated collar path.
+  logical function morph_contour(dE, dN, dW, dS)
+    integer(int64), intent(in) :: dE, dN, dW, dS
+    morph_contour = dE == dN .and. dN == dW .and. dW == dS
+    if (morph_contour) morph_contour = morph_mode /= 2 .or. use_contour()
+  end function morph_contour
+
+  !> The polygons C of GROW(A) = A OR C, SHRINK(A) = A NOT C, from the boundary loops of A (or of some of
+  !> its polygons: the collar of A is the collar of its polygons together). With morph_contour the polygons
+  !> are oriented offset contours, and the result is their region of positive winding, without A.
+  !> The loops are simplified (drop_micro_ears) and magnified by ks first, and are freed.
+  subroutine TrapMorphCollar(nloop, loff, lx, ly, dE, dN, dW, dS, is_shrink, ks, kinks, npC, poC, xC, yC)
+    integer(int64), intent(in) :: nloop, dE, dN, dW, dS, ks
+    integer(int64), allocatable, intent(inout) :: loff(:), lx(:), ly(:)
+    logical, intent(in) :: is_shrink, kinks
+    integer(int64), intent(out) :: npC
+    integer(int64), allocatable, intent(out) :: poC(:), xC(:), yC(:)
+    integer(int64), allocatable :: cnt_p(:), cnt_v(:), off_p(:), off_v(:), ktx(:), kty(:)
+    integer(int64) :: l, nvC, nkt, it
+    integer :: cmode, cnseg
+    logical :: iso
+    cmode = morph_mode; cnseg = morph_nseg
+    call drop_micro_ears(nloop, loff, lx, ly, kinks, nkt, ktx, kty)
+    if (ks > 1) then                               ! exact magnification onto the finer grid
+       lx = lx * ks; ly = ly * ks
+       ktx(1:3 * nkt) = ktx(1:3 * nkt) * ks; kty(1:3 * nkt) = kty(1:3 * nkt) * ks
+    end if
     iso = (dE == dN .and. dN == dW .and. dW == dS)
-    ! Corner modes other than the default (KLayout mode 2), and mode 2 with MAGPARSER_MORPH_CONTOUR=1,
-    ! use the oriented offset-contour path (PIC extension); mode 2 keeps the validated collar path.
-    if (iso .and. (cmode /= 2 .or. use_contour())) then
+    if (morph_contour(dE, dN, dW, dS)) then
        ! 2'. Isotropic offset as oriented offset contours (one per loop, joins per corner mode)
        !     resolved with the positive winding rule (KLayout-style sizing): no union of
        !     per-edge quads, so the offset edges carry no rounding zig-zags.
-       deallocate(poA, xA, yA)
        ! (the micro-ear / kink triangles of drop_micro_ears are within 1 unit; the contour path
        !  offsets the simplified loops only)
        allocate(cnt_v(max(nloop, 1_int64)), xC(1), yC(1))
@@ -244,26 +315,6 @@ contains
          poC(npC + 1) = w + 1
        end block
        deallocate(loff, lx, ly, cnt_v, off_v)
-       t2 = omp_get_wtime()
-       st%t_collar = t2 - t1
-       st%collar_polys = npC
-       bst = TrapMergeStats()
-       call TrapMergePolygons(npC, poC, xC, yC, res(1)%t, res(1)%n, bst, status, oriented=.true., op=TOP_POSITIVE)
-       deallocate(poC, xC, yC)
-       st%anomalies = st%anomalies + bst%anomalies
-       st%t_bool = omp_get_wtime() - t2
-       st%t_total = omp_get_wtime() - t0
-       if (status /= 0) then
-          allocate(out_traps(0)); out_n = 0
-          return
-       end if
-       out_n = res(1)%n
-       st%out_traps = out_n
-       if (out_n > 0) then
-          call move_alloc(res(1)%t, out_traps)
-       else
-          allocate(out_traps(0))
-       end if
        return
     end if
 
@@ -301,36 +352,7 @@ contains
     npC = npC + nkt; nvC = nvC + 3 * nkt
     poC(npC + 1) = nvC + 1
     deallocate(loff, lx, ly, cnt_p, cnt_v, off_p, off_v)
-    t2 = omp_get_wtime()
-    st%t_collar = t2 - t1
-    st%collar_polys = npC
-
-    ! 3. Exact Boolean: GROW = A OR C, SHRINK = A NOT C
-    if (is_shrink) then
-       ops(1) = TOP_NOT
-    else
-       ops(1) = TOP_OR
-    end if
-    bst = TrapMergeStats()
-    call TrapBooleanPolygons(npA, poA, xA, yA, npC, poC, xC, yC, 1, ops, res, bst, status)
-    deallocate(poA, xA, yA, poC, xC, yC)
-    st%anomalies = st%anomalies + bst%anomalies
-    st%t_bool = omp_get_wtime() - t2
-    st%t_total = omp_get_wtime() - t0
-
-    if (status /= 0) then
-       allocate(out_traps(0))
-       out_n = 0
-       return
-    end if
-    out_n = res(1)%n
-    st%out_traps = out_n
-    if (out_n > 0) then
-       call move_alloc(res(1)%t, out_traps)
-    else
-       allocate(out_traps(0))
-    end if
-  end subroutine TrapMorph
+  end subroutine TrapMorphCollar
 
   !> Remove "micro ears" from the boundary loops used to build the collar: a vertex whose two
   !> edges are both at most 2 dbu long, turn by more than 90 deg (a spike: e1.e2 < 0) and whose

@@ -1,4 +1,4 @@
-LIB_OBJS = commonmodule.o wide_int.o exact_predicates.o trapezoid.o trap_compact.o trap_arena.o region_split.o slab_pairs.o edge_cover.o trap_merge.o rict.o trap_band_stream.o trap_out_capi.o trap_pnum.o trap_topo.o trap_morph.o trap_pred.o region_capi.o nurbs_curve.o c2_nurbs.o nurbs_bool.o ps_curves.o hobby_curves.o ps_overlay.o nurbs_gpu.o device_registry.o geom_backend.o compact_layer.o compact_trap.o compact_entropy.o measure.o systeminfo.o systeminfo_macos.o hashtable.o geometry.o box_transform.o design.o band_exec.o anyangle_ops.o pic_ctr.o array_stmt.o \
+LIB_OBJS = commonmodule.o wide_int.o exact_predicates.o trapezoid.o trap_compact.o heap_policy.o trap_arena.o region_split.o slab_pairs.o edge_cover.o trap_merge.o rict.o trap_band_stream.o trap_out_capi.o trap_pnum.o trap_topo.o trap_morph.o trap_pred.o region_capi.o nurbs_curve.o c2_nurbs.o nurbs_bool.o ps_curves.o hobby_curves.o ps_overlay.o nurbs_gpu.o device_registry.o geom_backend.o compact_layer.o compact_trap.o outline_store.o band_boolean.o compact_entropy.o measure.o systeminfo.o systeminfo_macos.o hashtable.o geometry.o box_transform.o design.o band_exec.o anyangle_ops.o pic_ctr.o array_stmt.o \
            controlparser.o tsv_sim.o hdfdata.o datastructures.o \
            rtree.o pnum_cc.o pnum_cc_gpu.o box_not_native.o box_not_gpu.o kernel_dump.o pnummerge.o hier_topo_de9im.o magparser.o contour.o version_mod.o morton.o \
 	   polygon_fracture.o boxmerge.o kldata.o design_impl.o design_boolean_impl.o design_topo_impl.o design_device_impl.o gpu_morton_sort.o\
@@ -36,7 +36,7 @@ pnummerge.o: kernel_dump.o pnum_cc.o datastructures.o rtree.o geometry.o gpu_pnu
 hier_topo_de9im.o: datastructures.o geometry.o
 gpu_pnummerge.o: interaction.o device_registry.o
 polygon_fracture.o: commonmodule.o hdfdata.o
-design.o: trapezoid.o trap_compact.o compact_trap.o property_table.o compact_layer.o device_registry.o datastructures.o rtree.o pnummerge.o polygon_fracture.o morton.o gpu_morton_sort.o boost_polygon_apif.o profiler.o utilities.o
+design.o: trapezoid.o trap_compact.o outline_store.o compact_trap.o property_table.o compact_layer.o device_registry.o datastructures.o rtree.o pnummerge.o polygon_fracture.o morton.o gpu_morton_sort.o boost_polygon_apif.o profiler.o utilities.o
 design_impl.o: box_transform.o commonmodule.o design.o geometry.o boost_polygon_apif.o diskdesign_impl.o
 design_boolean_impl.o: kernel_dump.o box_not_native.o pnum_cc.o commonmodule.o design.o geometry.o rtree.o interaction.o polygon_fracture.o profiler.o
 design_topo_impl.o: edge_cover.o commonmodule.o design.o geometry.o rtree.o interaction.o
@@ -45,7 +45,7 @@ device_registry.o: gpu_morton.o
 diskdesign_impl.o: design.o serialization.o box_codec.o snappy_apif.o utilities.o
 magparser.o: prop_oasis.o polygon_fracture.o design.o morton.o kldata.o diskdesign_impl.o
 mainmagparser.o: magparser.o controlparser.o rpc_server.o
-controlparser.o: layoutdb_f_api.o box_transform.o compact_layer.o compact_entropy.o magparser.o anyangle_ops.o pic_ctr.o trap_morph.o array_stmt.o fascl.o prop_oasis.o design.o band_exec.o layoutdb_loader.o trs_optimizer.o fascl_connect.o tech_stacks.o measure.o tsv_sim.o wafer_warp.o antenna_pid.o drc_sky130.o ebeam_pec.o hier_topo_de9im.o datastructures.o
+controlparser.o: outline_store.o layoutdb_f_api.o box_transform.o compact_layer.o compact_entropy.o magparser.o anyangle_ops.o pic_ctr.o trap_morph.o array_stmt.o fascl.o prop_oasis.o design.o band_exec.o layoutdb_loader.o trs_optimizer.o fascl_connect.o tech_stacks.o measure.o tsv_sim.o wafer_warp.o antenna_pid.o drc_sky130.o ebeam_pec.o hier_topo_de9im.o datastructures.o
 compressed_spatial_index.o: commonmodule.o geometry.o morton.o box_codec.o snappy_apif.o compact_layer.o
 layout_files.o: geometry.o layoutdb_f_api.o
 layoutdb_loader.o: layoutdb_f_api.o design.o geometry.o commonmodule.o hashtable.o compressed_spatial_index.o profiler.o
@@ -84,6 +84,7 @@ slab_pairs.o: wide_int.o exact_predicates.o
 trap_merge.o: region_split.o slab_pairs.o wide_int.o exact_predicates.o trapezoid.o compact_layer.o device_registry.o
 test_trapmerge.o: trap_merge.o trapezoid.o
 test_trapbool.o: trap_merge.o trapezoid.o trap_pnum.o
+test_band_boolean.o: band_boolean.o outline_store.o trap_compact.o trap_merge.o trapezoid.o design.o anyangle_ops.o
 test_trapscan.o: wide_int.o trapezoid.o trap_merge.o
 trap_pnum.o: slab_pairs.o trapezoid.o wide_int.o compact_layer.o trap_out_capi.o device_registry.o
 trap_out_capi.o: trapezoid.o
@@ -97,7 +98,7 @@ test_predicates.o: wide_int.o exact_predicates.o
 # Rotation-invariant layer measurements (exec measure)
 measure.o: geometry.o compact_layer.o
 test_measure.o: measure.o geometry.o
-anyangle_ops.o: commonmodule.o design.o geometry.o compact_trap.o compact_layer.o trap_compact.o hashtable.o measure.o trap_merge.o trap_pnum.o trap_topo.o trap_morph.o trap_pred.o trapezoid.o wide_int.o trap_out_capi.o
+anyangle_ops.o: outline_store.o band_boolean.o commonmodule.o design.o geometry.o compact_trap.o compact_layer.o trap_compact.o hashtable.o measure.o trap_merge.o trap_pnum.o trap_topo.o trap_morph.o trap_pred.o trapezoid.o wide_int.o trap_out_capi.o
 test_trapoverlap.o: trapezoid.o
 trap_arena.o: trapezoid.o
 trap_merge.o: wide_int.o exact_predicates.o trapezoid.o trap_arena.o compact_layer.o
@@ -132,6 +133,8 @@ test_nurbs_offset.o: trapezoid.o trap_merge.o trap_pnum.o trap_morph.o
 box_not_native.o: geometry.o rtree.o
 kernel_dump.o: geometry.o rtree.o
 trap_compact.o: trapezoid.o
+outline_store.o: trap_compact.o compact_layer.o
+band_boolean.o: trapezoid.o trap_merge.o trap_compact.o compact_trap.o outline_store.o
 rict.o: trap_merge.o trapezoid.o exact_predicates.o
 rictcmp_main.o: rict.o trap_merge.o trapezoid.o wide_int.o
 pnum_cc.o: device_registry.o

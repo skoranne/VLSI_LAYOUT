@@ -31,7 +31,9 @@ module DesignModule
   use CompactLayerModule
   use PropertyTableModule, only: PropertyTable
   use TrapezoidModule, only: Trapezoid
-  use TrapCompactModule, only: TrapCold, TrapColdEncode, TrapColdDecode, TrapColdRelease, TrapColdBytes
+  use TrapCompactModule, only: TrapCold, TrapColdEncode, TrapColdDecode, TrapColdRelease, TrapColdBytes, &
+       TrapColdMove, K_TC_LAYER_CHUNK
+  use OutlineStoreModule, only: OutlineSet, OutlineRelease, OutlineMove
   use CompactTrapModule, only: CompactTrap, CompactTrapEncode, CompactTrapDecode, CompactTrapRelease, &
        CompactTrapBytes, CompactTrapMove
   use, intrinsic :: iso_c_binding
@@ -156,16 +158,13 @@ module DesignModule
      !> `var anyangle_compact 1` / MAGPARSER_AA_COMPACT) instead of the zstd TrapCold
      logical :: is_tcompact = .false.
      type(CompactTrap) :: tcomp
-     !> Source polygons of an any-angle layer read from a file (raw_off 1-based, n+1 entries;
-     !> int32 lattice coordinates). Booleans on loaded layers snap these, unmerged, jointly
-     !> (one rounding of the input, and self-overlap AND sees the input overlaps). Results and
-     !> copies of results have raw_np = 0 and are fed back as their exact trapezoid outlines.
-     integer(kind=int64) :: raw_np = 0
-     !> -1: raw_* are loaded source polygons; >= 0: raw_* cache the exact outlines of
-     !> traps(1:raw_cache_n) (anyangle_ops layer_polys), valid while n_traps == raw_cache_n
-     integer(kind=int64) :: raw_cache_n = -1
-     integer(kind=int64), allocatable :: raw_off(:)
-     integer(kind=int32), allocatable :: raw_x(:), raw_y(:)
+     !> Outlines of an any-angle layer, compressed (outline_store.f90; empty: none).
+     !> outl_n < 0: the source polygons read from a file. Booleans on loaded layers snap these,
+     !> unmerged, jointly (one rounding of the input, and self-overlap AND sees the input overlaps).
+     !> outl_n >= 0: the exact outlines of traps(1:outl_n), kept because a result is usually an
+     !> operand of several operations (anyangle_ops layer_outlines); valid while n_traps == outl_n.
+     type(OutlineSet) :: outl
+     integer(kind=int64) :: outl_n = -1
   end type Layer
 
   !> A layer partitioned on a rows x cols grid. This *has* layers, it is
@@ -528,10 +527,8 @@ contains
     if( input_layer_A%is_tcompact ) call CompactTrapRelease( input_layer_A%tcomp )
     input_layer_A%is_tcold = .false.
     input_layer_A%is_tcompact = .false.
-    if( allocated( input_layer_A%raw_off ) ) deallocate( input_layer_A%raw_off )
-    if( allocated( input_layer_A%raw_x ) ) deallocate( input_layer_A%raw_x, input_layer_A%raw_y )
-    input_layer_A%raw_np = 0
-    input_layer_A%raw_cache_n = -1
+    call OutlineRelease( input_layer_A%outl )
+    input_layer_A%outl_n = -1
     call drop_rtree( input_layer_A )
     input_layer_A%n_used = 0
     input_layer_A%n_alloc = 0
@@ -558,18 +555,18 @@ contains
     n = input_layer_A%n_used
     if( input_layer_A%n_traps > 0 ) then          !> any-angle layer: the trapezoids are the geometry
        call ClearLayer( output_layer )
-       if( input_layer_A%is_tcold ) then
+       if( input_layer_A%is_tcold .and. .not. input_layer_A%is_tcompact ) then
+          output_layer%tcold = input_layer_A%tcold
+          output_layer%is_tcold = .true.
+       else if( input_layer_A%is_tcold ) then
           call TrapLayerDecodeCopy( input_layer_A, output_layer%traps )
        else
           allocate( output_layer%traps, source=input_layer_A%traps(1:input_layer_A%n_traps) )
        end if
        output_layer%n_traps = input_layer_A%n_traps
-       if( input_layer_A%raw_np > 0 ) then
-          allocate( output_layer%raw_off, source=input_layer_A%raw_off )
-          allocate( output_layer%raw_x, source=input_layer_A%raw_x )
-          allocate( output_layer%raw_y, source=input_layer_A%raw_y )
-          output_layer%raw_np = input_layer_A%raw_np
-          output_layer%raw_cache_n = input_layer_A%raw_cache_n
+       if( input_layer_A%outl%np > 0 ) then
+          output_layer%outl = input_layer_A%outl
+          output_layer%outl_n = input_layer_A%outl_n
        end if
        output_layer%layerState = LAYER_STATE_NONE
        if( allocated( input_layer_A%props ) ) allocate( output_layer%props, source=input_layer_A%props )
@@ -663,28 +660,25 @@ contains
 
     block
       type(Trapezoid), allocatable :: temp_traps(:)
-      integer(kind=int64), allocatable :: t_off(:)
-      integer(kind=int32), allocatable :: t_c(:)
-      integer(kind=int8), allocatable :: tc_buf(:)
       type(CompactTrap) :: tmp_tcomp
+      type(TrapCold) :: tmp_tcold
+      type(OutlineSet) :: tmp_outl
       call swap_int64( a%n_traps, b%n_traps )
       call move_alloc(a%traps, temp_traps)
       call move_alloc(b%traps, a%traps)
       call move_alloc(temp_traps, b%traps)
       call swap_logical( a%is_tcold, b%is_tcold )
       call swap_logical( a%is_tcompact, b%is_tcompact )
-      call swap_int64( a%tcold%n, b%tcold%n )
-      call swap_int64( a%tcold%nch, b%tcold%nch )
-      call move_alloc(a%tcold%off, t_off); call move_alloc(b%tcold%off, a%tcold%off); call move_alloc(t_off, b%tcold%off)
-      call move_alloc(a%tcold%buf, tc_buf); call move_alloc(b%tcold%buf, a%tcold%buf); call move_alloc(tc_buf, b%tcold%buf)
+      call TrapColdMove(a%tcold, tmp_tcold)
+      call TrapColdMove(b%tcold, a%tcold)
+      call TrapColdMove(tmp_tcold, b%tcold)
       call CompactTrapMove(a%tcomp, tmp_tcomp)
       call CompactTrapMove(b%tcomp, a%tcomp)
       call CompactTrapMove(tmp_tcomp, b%tcomp)
-      call swap_int64( a%raw_np, b%raw_np )
-      call swap_int64( a%raw_cache_n, b%raw_cache_n )
-      call move_alloc(a%raw_off, t_off); call move_alloc(b%raw_off, a%raw_off); call move_alloc(t_off, b%raw_off)
-      call move_alloc(a%raw_x, t_c); call move_alloc(b%raw_x, a%raw_x); call move_alloc(t_c, b%raw_x)
-      call move_alloc(a%raw_y, t_c); call move_alloc(b%raw_y, a%raw_y); call move_alloc(t_c, b%raw_y)
+      call OutlineMove(a%outl, tmp_outl)
+      call OutlineMove(b%outl, a%outl)
+      call OutlineMove(tmp_outl, b%outl)
+      call swap_int64( a%outl_n, b%outl_n )
     end block
 
     if( filename_as_well ) then
@@ -1297,17 +1291,14 @@ contains
     if( allocated( L%pnumtable%arr ) ) nb = nb + 8_int64 * size( L%pnumtable%arr, kind=int64 )
   end function LayerExpandedBytes
 
-  !> Bytes held by the expanded trapezoid form (trapezoids + cached outline polygons).
+  !> Bytes held by the expanded trapezoid form.
   integer(kind=int64) function TrapLayerExpandedBytes( L ) result(nb)
     type(Layer), intent(in) :: L
     nb = 0
     if( allocated( L%traps ) ) nb = nb + 40_int64 * size( L%traps, kind=int64 )
-    if( L%raw_cache_n >= 0 .and. allocated( L%raw_x ) ) nb = nb + 8_int64 * size( L%raw_x, kind=int64 ) &
-         + 8_int64 * size( L%raw_off, kind=int64 )
   end function TrapLayerExpandedBytes
 
-  !> Trapezoid layer -> cold zstd form (lossless); drops the outline-polygon cache. Loaded
-  !> source polygons (raw_cache_n < 0) are kept: they are the operand of the joint snap.
+  !> Trapezoid layer -> cold zstd form (lossless). The outlines are compressed already and stay.
   !> Cold-form choice for TrapLayerCold: 0 zstd TrapCold (default), 1 CompactTrap (block
   !> indexed, Morton keys; zstd when the layer is not in canonical order or not encodable),
   !> 2 the smaller of the two. `var anyangle_compact N` or MAGPARSER_AA_COMPACT=N.
@@ -1389,7 +1380,7 @@ contains
        if( .not. use_ct ) call CompactTrapRelease( L%tcomp )
     end if
     if( form /= 1 .or. .not. use_ct ) then
-       call TrapColdEncode( L%traps, L%n_traps, L%tcold, st )
+       call TrapColdEncode( L%traps, L%n_traps, L%tcold, st, chunk=K_TC_LAYER_CHUNK )
        if( st /= 0 ) then
           call TrapColdRelease( L%tcold )
           if( .not. use_ct ) then
@@ -1415,10 +1406,6 @@ contains
          'INFO: trapezoid layer cold (', merge('compact', 'zstd   ', use_ct), '): ', L%n_traps, ' traps, ', &
          TrapLayerColdBytes( L ), ' bytes (', real(TrapLayerColdBytes( L ), real64) / real(L%n_traps, real64), ' B/trap)'
     deallocate( L%traps )
-    if( L%raw_cache_n >= 0 .and. allocated( L%raw_off ) ) then
-       deallocate( L%raw_off, L%raw_x, L%raw_y )
-       L%raw_np = 0; L%raw_cache_n = -1
-    end if
     call PhaseEnd('tcold.encode', tp, L%n_traps)
   end subroutine TrapLayerCold
 

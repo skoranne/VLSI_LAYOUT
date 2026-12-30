@@ -51,6 +51,7 @@ module ControlModule
   use HierTopoDE9IMModule
   use DataStructuresModule, only: UnionFind
   use TrapCompactModule, only: TrapColdBytes
+  use OutlineStoreModule, only: OutlineBytes
   use CompactLayerModule, only: CompactLayer, CompactDecodeBlocks, CompactDecodeColdInto, CompactBytes, K_CL_BLOCK
   use CompactEntropyModule, only: CompactFreeze, CompactThaw, CompactPayloadBytes
   use GeometryModule, only: Box
@@ -1864,7 +1865,7 @@ contains
     logical :: units_fixed                       !> by a design, `var precision` or distances already used
     integer :: unit, ios, pos, line_number, db_count, i
     logical :: compact_on, dag_gc_on, dag_has_flush, dag_has_tech
-    integer(kind=int64) :: compact_budget, entropy_budget
+    integer(kind=int64) :: compact_budget, entropy_budget, trap_budget
     integer :: lhs_db_index, rhs1_db_index, rhs2_db_index
     integer :: lhs_layer_index, rhs1_layer_index, rhs2_layer_index    
     character(len=256) :: lhs_ctr_key, rhs1_ctr_key, rhs2_ctr_key
@@ -1903,6 +1904,7 @@ contains
     lhs_aliased = .false.
     compact_on = CompactLayersEnabled()
     compact_budget = compact_budget_bytes()
+    trap_budget = trap_budget_bytes()
     entropy_budget = entropy_budget_bytes()
     dag_gc_on = dag_gc_enabled()
     dag_has_flush = .false.
@@ -1954,6 +1956,7 @@ contains
        if (len_trim(line) == 0) cycle
        call ResetPeakMemory()   !> the HWM printed by this line's StopMarkTime is its true peak
        if( compact_on ) call enforce_compact_budget( design_dbs, db_count, compact_budget, line_number-1 )
+       if( compact_on ) call enforce_trap_budget( design_dbs, db_count, trap_budget, line_number-1 )
        if( compact_on ) call enforce_entropy_budget( design_dbs, db_count, entropy_budget, line_number-1, &
             line_reads_untracked( line ) )
        line = adjustl(line)       ! Remove leading whitespace
@@ -2178,7 +2181,7 @@ contains
          if( var_integer( name, value, n ) ) call AnyAngleSetEnabled( n /= 0 )
       case( 'anyangle_compact' ) !> cold form of idle trapezoid layers: 0 zstd, 1 CompactTrap, 2 the smaller
          if( var_integer( name, value, n ) ) call TrapColdFormSet( int(n) )
-      case( 'anyangle_band' )    !> about n edges per band; 0 = one pass (same result)
+      case( 'anyangle_band' )    !> about n edges per band; 0 one pass, -1 automatic (same result)
          if( var_integer( name, value, n ) ) call AnyAngleSetBand( n )
       case( 'grow_mode' )        !> m [nseg]: KLayout Region.sized corner modes 0..5; 6 = round joins
          call TrapMorphGetCorner( old_mode, nseg )
@@ -5160,6 +5163,49 @@ contains
     end do
   end subroutine enforce_compact_budget
 
+  !> Warm trapezoids of any-angle layers kept between two lines: MAGPARSER_TRAP_BUDGET_GB (default 0.25).
+  !> Unlike the box layers above, the cold form gives back the same trapezoids in the same order, and
+  !> the Booleans read the (compressed) outlines, so a small budget changes no result and costs little.
+  integer(kind=int64) function trap_budget_bytes() result(nb)
+    character(len=32) :: ev
+    integer :: evlen, evstat, ios
+    real(kind=8) :: gb
+    gb = 0.25d0
+    call get_environment_variable( 'MAGPARSER_TRAP_BUDGET_GB', ev, evlen, evstat )
+    if( evstat == 0 .and. evlen > 0 ) then
+       read(ev, *, iostat=ios) gb
+       if( ios /= 0 ) gb = 0.25d0
+    end if
+    nb = int( max( 0.0d0, gb ) * 1073741824.0d0, int64 )
+  end function trap_budget_bytes
+
+  !> Encode warm trapezoid layers, the one with the farthest next use first, until they fit the budget.
+  subroutine enforce_trap_budget( dbs, ndb, budget, cur_line )
+    type(Design), intent(inout), target :: dbs(:)
+    integer, intent(in) :: ndb, cur_line
+    integer(kind=int64), intent(in) :: budget
+    integer(kind=int64) :: total
+    integer :: d, l, bd, bl, nu, far
+    do
+       total = 0; bd = 0; bl = 0; far = -1
+       do d = 1, min( ndb, size(dbs) )
+          if( .not. allocated( dbs(d)%layers ) ) cycle
+          do l = 1, size( dbs(d)%layers )
+             if( dbs(d)%layers(l)%n_traps == 0 .or. dbs(d)%layers(l)%is_tcold ) cycle
+             total = total + TrapLayerExpandedBytes( dbs(d)%layers(l) )
+             if( dbs(d)%layers(l)%n_traps < 65536_int64 ) cycle            !> stays warm (TrapLayerCold)
+             nu = dag_next_use( dbs(d), l, cur_line )
+             if( nu > far ) then
+                far = nu; bd = d; bl = l
+             end if
+          end do
+       end do
+       if( total <= budget .or. bd == 0 ) exit
+       call TrapLayerCold( dbs(bd)%layers(bl) )
+       if( .not. dbs(bd)%layers(bl)%is_tcold ) exit                        !> cannot be encoded
+    end do
+  end subroutine enforce_trap_budget
+
   !> At-rest entropy budget (MAGPARSER_ENTROPY_BUDGET_GB): FOR payload bytes of compact layers
   !> allowed to stay in the computable form; < 0 disables the entropy tier.
   integer(kind=int64) function entropy_budget_bytes() result(nb)
@@ -5362,7 +5408,7 @@ contains
           associate( L_ => dbs(d)%layers(l) )
             if( allocated( L_%traps ) ) tw = tw + 40_int64 * size( L_%traps, kind=int64 )
             if( L_%is_tcold ) tc = tc + TrapLayerColdBytes( L_ )
-            if( allocated( L_%raw_x ) ) rw = rw + 8_int64 * size( L_%raw_x, kind=int64 )
+            rw = rw + OutlineBytes( L_%outl )
             bx = bx + LayerExpandedBytes( L_ )
             if( L_%is_compact .or. L_%compact_shadow ) cb = cb + CompactBytes( L_%compact )
             if( allocated( L_%cextra ) ) then
@@ -5376,7 +5422,7 @@ contains
     end do
     call ReadProcessMemoryUsage( vm, rss )
     write(*,'(A,I0,A,7(F0.2,A))') 'MEMREPORT layers=', nl, ' traps_warm=', tw/1.0d9, ' GB cold=', tc/1.0d9, &
-         ' GB raw=', rw/1.0d9, ' GB boxes=', bx/1.0d9, ' GB compact=', cb/1.0d9, ' GB counted=', budget_total/1.0d9, &
+         ' GB outlines=', rw/1.0d9, ' GB boxes=', bx/1.0d9, ' GB compact=', cb/1.0d9, ' GB counted=', budget_total/1.0d9, &
          ' GB rss=', rss*1024.0d0/1.0d9, ' GB'
   end subroutine mem_report
 

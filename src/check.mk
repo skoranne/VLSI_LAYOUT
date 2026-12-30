@@ -17,7 +17,7 @@ CHECK_UNIT ?= test_size.exe test_hash_table.exe test_datastructures.exe test_box
               test_alloc_issue.exe test_memoryallocator.exe test_rectboolean.exe test_omp1.exe \
               test_bitonic.exe test_qsortgpu.exe test_qsortgpu2.exe test_viewer_index.exe \
               test_compact_layer.exe test_geom_backend.exe test_wide_int.exe \
-              test_predicates.exe test_measure.exe test_trapmerge.exe test_trapbool.exe test_trapoverlap.exe \
+              test_predicates.exe test_measure.exe test_trapmerge.exe test_trapbool.exe test_trapoverlap.exe test_band_boolean.exe \
               test_compact_trap.exe test_trapezoid.exe test_placement_lambda.exe test_review_fixes.exe $(CHECK_UNIT_EXTRA)
 # CHECK_UNIT_SKIP: tests a compiler cannot build (set by the including makefile)
 CHECK_RUN = $(filter-out $(CHECK_UNIT_SKIP),$(CHECK_UNIT))

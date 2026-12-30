@@ -92,7 +92,7 @@ module TrapMergeModule
      integer(int64) :: traps_raw = 0, boxes = 0, anomalies = 0
   end type TrapList
 
-  type :: CellGrid
+  type, public :: CellGrid
      integer(int64) :: s = 1, gx0 = 0, gy0 = 0, ncx = 1, ncy = 1
   end type CellGrid
 
@@ -218,7 +218,7 @@ module TrapMergeModule
   public :: TrapMergePolygons, TrapBuildEdges, TrapSnapRound, TrapSweepUnion, TrapSweepMulti
   public :: TrapBooleanPolygons, TrapReleaseArenas, TrapBooleanBanded, TrapStitchSeams, TrapBooleanBand
   public :: TrapMergeStatsLine, TrapConcatEdges, TrapInside, wpack, wunpack, free_set
-  public :: TrapCanonicalize, TrapIdentReps
+  public :: TrapCanonicalize, TrapIdentReps, edge_cells
 
 
 contains
@@ -3328,12 +3328,14 @@ contains
   !> Sweep of several region predicates at once (multi-op sweep): one treap walk over the
   !> fragments, per-op boundary flags and outputs; res(q) gets the canonical trapezoids of
   !> ops(q) (identical to separate TrapSweepUnion calls). nops <= MAXOPS.
-  subroutine TrapSweepMulti(F, nbands_req, nops, ops, res, st)
+  !> rows (optional): sweep only rows(1) <= y <= rows(2), as one band; trapezoids are cut there.
+  subroutine TrapSweepMulti(F, nbands_req, nops, ops, res, st, rows)
     type(FragSet), intent(in) :: F
     integer, intent(in) :: nbands_req, nops
     integer(int32), intent(in) :: ops(:)
     type(TrapList), intent(inout) :: res(:)
     type(TrapMergeStats), intent(inout) :: st
+    integer(int64), intent(in), optional :: rows(2)
     integer(int64), parameter :: NBIN = 65536
     integer(int64) :: ymin, ymax, i, nnh, tot, acc, b, nb, b0, b1, j, span
     integer(int64), allocatable :: hist(:), ybnd(:), bcnt(:), boff(:), bids(:), bpos(:)
@@ -3350,6 +3352,9 @@ contains
     ymin = huge(ymin); ymax = -huge(ymax)
     do i = 1, F%n
        if (F%y1(i) == F%y2(i)) cycle
+       if (present(rows)) then
+          if (F%y2(i) <= rows(1) .or. F%y1(i) >= rows(2)) cycle
+       end if
        nnh = nnh + 1
        ymin = min(ymin, F%y1(i)); ymax = max(ymax, F%y2(i))
     end do
@@ -3372,28 +3377,13 @@ contains
           nbw = 8*nt
        end if
     end if
-    span = ymax - ymin
-    ! band rows from an event histogram (equal event counts per band)
-    allocate(hist(0:NBIN - 1))
-    hist = 0
-    do i = 1, F%n
-       if (F%y1(i) == F%y2(i)) cycle
-       j = ((F%y1(i) - ymin)*NBIN) / (span + 1); hist(j) = hist(j) + 1
-       j = ((F%y2(i) - ymin)*NBIN) / (span + 1); hist(j) = hist(j) + 1
-    end do
-    allocate(ybnd(0:nbw))
-    nb = 0; ybnd(0) = ymin
-    acc = 0; tot = 2*nnh
-    do j = 0, NBIN - 1
-       acc = acc + hist(j)
-       if (acc*nbw >= (nb + 1)*tot .and. nb + 1 < nbw) then
-          i = ymin + ((j + 1)*(span + 1) + NBIN - 1) / NBIN        ! first row of the next bin
-          if (i > ybnd(nb) .and. i < ymax) then
-             nb = nb + 1; ybnd(nb) = i
-          end if
-       end if
-    end do
-    nb = nb + 1; ybnd(nb) = ymax
+    if (present(rows)) then
+       nb = 1
+       allocate(ybnd(0:1))
+       ybnd = rows
+    else
+       call band_rows()
+    end if
     st%bands = nb
     ! fragments per band
     allocate(bcnt(0:nb - 1), boff(0:nb))
@@ -3402,7 +3392,7 @@ contains
        if (F%y1(i) == F%y2(i)) then
           b0 = band_of(ybnd, nb, F%y1(i))
           if (F%y1(i) > ybnd(b0) .and. F%y1(i) < ybnd(b0 + 1)) bcnt(b0) = bcnt(b0) + 1
-       else
+       else if (F%y2(i) > ybnd(0) .and. F%y1(i) < ybnd(nb)) then
           b0 = band_of(ybnd, nb, F%y1(i)); b1 = band_of(ybnd, nb, F%y2(i) - 1)
           bcnt(b0:b1) = bcnt(b0:b1) + 1
        end if
@@ -3419,7 +3409,7 @@ contains
           if (F%y1(i) > ybnd(b0) .and. F%y1(i) < ybnd(b0 + 1)) then
              bpos(b0) = bpos(b0) + 1; bids(bpos(b0)) = i
           end if
-       else
+       else if (F%y2(i) > ybnd(0) .and. F%y1(i) < ybnd(nb)) then
           b0 = band_of(ybnd, nb, F%y1(i)); b1 = band_of(ybnd, nb, F%y2(i) - 1)
           do b = b0, b1
              bpos(b) = bpos(b) + 1; bids(bpos(b)) = i
@@ -3443,6 +3433,31 @@ contains
        end if
        call sweep_bands(F, nb, ybnd, bids, boff, bcnt, nops, ops, res, st, nt, g_sw, t0)
     end if
+  contains
+    !> ybnd(0:nb): rows with about the same number of events between them
+    subroutine band_rows()
+      span = ymax - ymin
+      allocate(hist(0:NBIN - 1))
+      hist = 0
+      do i = 1, F%n
+         if (F%y1(i) == F%y2(i)) cycle
+         j = ((F%y1(i) - ymin)*NBIN) / (span + 1); hist(j) = hist(j) + 1
+         j = ((F%y2(i) - ymin)*NBIN) / (span + 1); hist(j) = hist(j) + 1
+      end do
+      allocate(ybnd(0:nbw))
+      nb = 0; ybnd(0) = ymin
+      acc = 0; tot = 2*nnh
+      do j = 0, NBIN - 1
+         acc = acc + hist(j)
+         if (acc*nbw >= (nb + 1)*tot .and. nb + 1 < nbw) then
+            i = ymin + ((j + 1)*(span + 1) + NBIN - 1) / NBIN        ! first row of the next bin
+            if (i > ybnd(nb) .and. i < ymax) then
+               nb = nb + 1; ybnd(nb) = i
+            end if
+         end if
+      end do
+      nb = nb + 1; ybnd(nb) = ymax
+    end subroutine band_rows
   end subroutine TrapSweepMulti
 
   !> The band sweeps of TrapSweepMulti with the per-thread arenas SW(0:nt-1), then the gather

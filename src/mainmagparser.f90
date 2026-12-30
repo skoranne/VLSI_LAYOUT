@@ -69,6 +69,11 @@ program mag_parser
   character(len=256)            :: arg_string    ! temporary buffer for the 2nd argument
   character(len=*), parameter   :: default_file = "INV.mag"
   integer,          parameter   :: default_max  = 10
+  interface
+     subroutine magparser_heap_policy() bind(c, name='magparser_heap_policy')   !> heap_policy.c
+     end subroutine magparser_heap_policy
+  end interface
+  call magparser_heap_policy()
   write(*,*) 'MAGPARSER.exe by Sandeep Koranne (C) All rights reserved.'
   write(*,*) 'Released under MIT License. See the README and LICENSE '
   write(*,*) 'https://github.com/skoranne/VLSI_LAYOUT/'

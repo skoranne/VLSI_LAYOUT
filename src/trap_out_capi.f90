@@ -7,10 +7,11 @@
 !          (Before this module, trap_morph, trap_pred, trap_pnum and anyangle_ops each declared
 !          their own copies, with two different types for the record argument.)
 module TrapOutCapiModule
-  use, intrinsic :: iso_c_binding, only: c_ptr, c_int, c_int64_t, c_double
+  use, intrinsic :: iso_c_binding, only: c_ptr, c_int, c_int8_t, c_int64_t, c_double
   use TrapezoidModule, only: Trapezoid
   implicit none
   private
+  public :: ldb_trapset_polys_part
   public :: ldb_trapset_polys, ldb_trapset_polys_count, ldb_trapset_polys_get, ldb_trapset_polys_free
   public :: ldb_trapset_loops, ldb_trapset_loops_poly_off, ldb_trapset_measure
 
@@ -24,6 +25,17 @@ module TrapOutCapiModule
        integer(c_int64_t), intent(out) :: stats(*)
        type(c_ptr) :: h
      end function ldb_trapset_polys
+     !> The polygons of a part of a set; open(i) = 1 for the trapezoids of polygons that go on
+     !> outside the part, which are left out. threads: 0 = all.
+     function ldb_trapset_polys_part(n, rec, stats, threads, open) result(h) bind(c, name='ldb_trapset_polys_part')
+       import :: c_ptr, c_int, c_int8_t, c_int64_t, Trapezoid
+       integer(c_int64_t), value :: n
+       type(Trapezoid), intent(in) :: rec(*)
+       integer(c_int64_t), intent(out) :: stats(*)
+       integer(c_int), value :: threads
+       integer(c_int8_t), intent(out) :: open(*)
+       type(c_ptr) :: h
+     end function ldb_trapset_polys_part
      !> Unbridged oriented boundary loops (outer CCW, holes CW) of the PNUM polygons lab(1:n).
      function ldb_trapset_loops(n, rec, lab, np, stats) result(h) bind(c, name='ldb_trapset_loops')
        import :: c_ptr, c_int64_t, Trapezoid

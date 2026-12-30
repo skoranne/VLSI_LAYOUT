@@ -32,8 +32,8 @@ Integration changes made on this branch:
 |---|---|---|
 | `MAGPARSER_TRAP_GPU_MIN` | 500000 | Edge count from which snap rounding runs on the GPU |
 | `MAGPARSER_TRAP_GPU_IDENT=0` | on | Keep the identical-edge merge on the host |
-| `var anyangle_band N` / `MAGPARSER_AA_BAND_EDGES` | 0 (off) | Banded any-angle Booleans with about N edges per band |
-| `MAGPARSER_AA_BAND_PAR` | min(8, threads) | Number of bands processed at once (1 gives the lowest memory) |
+| `var anyangle_band N` / `MAGPARSER_AA_BAND_EDGES` | -1 (automatic) | Any-angle Booleans, load merges and morphology in bands of about N edges, one per thread; 0: always one pass. The result does not depend on it (see [perf_memory_anyangle.md](perf_memory_anyangle.md)) |
+| `MAGPARSER_TRAP_BUDGET_GB` | 0.25 | Trapezoid layers kept expanded between two CTR lines; above it the ones used least recently are packed |
 | `MAGPARSER_AA_BAND_CHECK=1` | off | Also run one pass and compare, record for record |
 | `var anyangle_compact 0/1/2` / `MAGPARSER_AA_COMPACT` | 0 | Cold form of idle trapezoid layers: 0 zstd, 1 CompactTrap, 2 the smaller of the two |
 | `MAGPARSER_SORT_INPLACE=0` | on | Go back to the old out-of-place sorts |
@@ -41,9 +41,6 @@ Integration changes made on this branch:
 ## Still open
 - **The any-angle CPU sweep** (`TrapSweepMulti`) is now 60–75% of any-angle Boolean time. The
   next steps are a row-windowed sweep and moving the sweep to the GPU.
-- **Banding.** Inputs are still whole-layer polygon arrays, so loading dominates peak RSS on
-  SDT16S-class designs. Banding would need per-band extraction. Very tall polygons pull into
-  every band.
 - **Loader.**
   - It compacts layers one after another; compacting several at once is still to do.
   - The OASIS parse is serial (2–2.7 s on MW/NVDLA).
