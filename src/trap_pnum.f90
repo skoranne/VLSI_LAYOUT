@@ -2,9 +2,9 @@
 ! Author : Sandeep Koranne (C) 2026. All rights reserved.
 ! Purpose: Polygon numbering (PNUM) of a canonical trapezoid set (TrapMergeModule output: interior-
 !          disjoint maximal horizontal trapezoids with lattice-line sides, all region vertices on
-!          lattice points). The PNUM polygons are the connected components of the closed region:
-!          pieces that share an edge or only a corner belong to the same polygon (the box-PNUM rule,
-!          and KLayout's merged() with min_coherence off).
+!          lattice points). The PNUM polygons are the components of the pieces under "share a segment
+!          of positive length": pieces that meet only in a point are different polygons (the box-PNUM
+!          rule, and KLayout's merged() with min_coherence on).
 !
 ! Contacts. Two distinct canonical trapezoids never share a side segment (the sweep would have made
 ! them one interval), and if they meet at a point strictly inside both y-ranges their two sides
@@ -14,6 +14,9 @@
 ! tested exactly (rationals with denominators dy < 2**31, compared in i128). Union-find over the
 ! contacts gives the components.
 !
+! Two polygons that meet only in a point can share that vertex as their key (two wedges that open
+! upwards from one point): such polygons are ordered by the left side of their piece that starts at
+! the key vertex, the leftmost first (order_shared_keys), which again does not depend on the cut.
 ! Canonical numbering. A polygon's key is its lowest, then leftmost, vertex (a lattice point: the
 ! left end of a bottom edge on its lowest row). Distinct components cannot share it, so ordinals
 ! 1..np in key order do not depend on how the region was cut into pieces, the band count or threads.
@@ -100,13 +103,33 @@ contains
 
   pure logical function traps_touch(a, b, y) result(touch)
     !$omp declare target
-    ! closed x-extents of a and b at row y intersect: la <= rb and lb <= ra
+    ! the x-extents of a and b at row y share a segment of positive length: max(la, lb) < min(ra, rb).
+    ! A common point only (two ends, or an apex on an edge) is no contact. Interior-disjoint pieces
+    ! share such a segment only on a row that is the bottom of one and the top of the other.
+    type(Trapezoid), intent(in) :: a, b
+    integer(int64), intent(in) :: y
+    integer(int64) :: ya, yb
+    integer(int64) :: lo, hi
+    ya = a%y1; yb = b%y1
+    touch = side_x_cmp(a%l, ya, b%r, yb, y) < 0 .and. side_x_cmp(b%l, yb, a%r, ya, y) < 0 .and. &
+            side_x_cmp(a%l, ya, a%r, ya, y) < 0 .and. side_x_cmp(b%l, yb, b%r, yb, y) < 0
+    if (touch) return
+    ! input that is not canonical (boxes side by side): a side of a on a side of b over rows lo < hi
+    lo = max(a%y1, b%y1); hi = min(a%y2, b%y2)
+    if (lo >= hi) return
+    touch = (side_x_cmp(a%r, ya, b%l, yb, lo) == 0 .and. side_x_cmp(a%r, ya, b%l, yb, hi) == 0) .or. &
+            (side_x_cmp(b%r, yb, a%l, ya, lo) == 0 .and. side_x_cmp(b%r, yb, a%l, ya, hi) == 0)
+  end function traps_touch
+
+  pure logical function traps_meet(a, b, y) result(meet)
+    !$omp declare target
+    ! closed x-extents of a and b at row y intersect (la <= rb and lb <= ra): the candidates of traps_touch
     type(Trapezoid), intent(in) :: a, b
     integer(int64), intent(in) :: y
     integer(int64) :: ya, yb
     ya = a%y1; yb = b%y1
-    touch = side_x_cmp(a%l, ya, b%r, yb, y) <= 0 .and. side_x_cmp(b%l, yb, a%r, ya, y) <= 0
-  end function traps_touch
+    meet = side_x_cmp(a%l, ya, b%r, yb, y) <= 0 .and. side_x_cmp(b%l, yb, a%r, ya, y) <= 0
+  end function traps_meet
 
   subroutine TrapPNum(t, n, P)
     type(Trapezoid), intent(in) :: t(:)
@@ -264,6 +287,7 @@ contains
        end if
     end do
     if (m > 1) call CompactSortPairs(roots, ridx, m)
+    if (m > 1) call order_shared_keys(t, n, par, ckey, roots, ridx, m)
     do j = 1, m
        ord_of_root(ridx(j)) = j
     end do
@@ -533,7 +557,7 @@ contains
     integer(int64), intent(in) :: list(:), n, a, b
     type(PairBuf), intent(inout) :: pb
     integer(int64), allocatable :: span(:), rest(:), sub(:), ends(:), dum(:)
-    integer(int64) :: ns, nr, ne, m, p, q, i, j, k, y, top
+    integer(int64) :: ns, nr, ne, m, p, q, i, j, k, y, top, tops(2)
     integer :: e
     if (n < 2 .or. b <= a) return
     if (n <= 24) then
@@ -581,8 +605,8 @@ contains
              end if
           end do
           do j = p + 1, ns
-             if (.not. traps_touch(t(i), t(span(j)), y)) exit
-             call pb_push(pb, i, span(j))
+             if (.not. traps_meet(t(i), t(span(j)), y)) exit
+             if (traps_touch(t(i), t(span(j)), y)) call pb_push(pb, i, span(j))
           end do
        end do
     end do
@@ -608,11 +632,25 @@ contains
        call contacts_slab(t, sub, p, m, b, pb)
     else                                          ! one row, on which every piece has an end
        call sort_pieces(t, rest, nr, b)
-       top = rest(1)                              ! the piece that reaches furthest right so far
+       ! A shared segment on row b is between a piece that ends on it and one that begins on it; such
+       ! a partner among the earlier pieces is the one that reaches furthest right (top). A shared side
+       ! (input that is not canonical) is with the earlier piece on the same side of the row that
+       ! reaches furthest right (tops(1): pieces that begin on b, tops(2): the others).
+       top = rest(1); tops = 0
+       tops(merge(1, 2, t(top)%y1 == b)) = top
        do k = 2, nr
           i = rest(k)
+          e = merge(1, 2, t(i)%y1 == b)
           if (traps_touch(t(top), t(i), b)) call pb_push(pb, top, i)
+          if (tops(e) /= 0 .and. tops(e) /= top) then
+             if (traps_touch(t(tops(e)), t(i), b)) call pb_push(pb, tops(e), i)
+          end if
           if (side_x_cmp(t(i)%r, int(t(i)%y1, int64), t(top)%r, int(t(top)%y1, int64), b) > 0) top = i
+          if (tops(e) == 0) then
+             tops(e) = i
+          else if (side_x_cmp(t(i)%r, int(t(i)%y1, int64), t(tops(e))%r, int(t(tops(e))%y1, int64), b) > 0) then
+             tops(e) = i
+          end if
        end do
     end if
   end subroutine contacts_slab
@@ -684,6 +722,66 @@ contains
        par(ra) = rb
     end if
   end subroutine uf_union
+
+  !> Polygons with the same key vertex (roots(1:m) sorted, ridx = their root pieces): every run of
+  !> equal keys is put in the order of the left sides, one row above the key vertex, of the pieces
+  !> that start at it (of several such pieces of one polygon, the leftmost). Runs are rare and short.
+  subroutine order_shared_keys(t, n, par, ckey, roots, ridx, m)
+    type(Trapezoid), intent(in) :: t(:)
+    integer(int64), intent(in) :: n, par(:), ckey(:), roots(:), m
+    integer(int32), intent(inout) :: ridx(:)
+    integer(int64), allocatable :: kp(:)
+    integer(int64) :: i, j, k, r, y, a, b
+    integer(int32) :: tmp
+    logical :: any_tie
+    any_tie = .false.
+    do j = 2, m
+       if (roots(j) == roots(j - 1)) then
+          any_tie = .true.; exit
+       end if
+    end do
+    if (.not. any_tie) return
+    allocate(kp(n))                                   ! per root in a run: its piece at the key vertex
+    kp = -1
+    do j = 1, m
+       any_tie = .false.
+       if (j > 1) any_tie = roots(j) == roots(j - 1)
+       if (j < m) any_tie = any_tie .or. roots(j) == roots(j + 1)
+       if (any_tie) kp(ridx(j)) = 0
+    end do
+    do i = 1, n
+       r = par(i)
+       if (kp(r) < 0) cycle
+       if ((int(t(i)%y1, int64) + KB)*K31 + (side_x_floor(t(i)%l, int(t(i)%y1, int64), int(t(i)%y1, int64)) + KB) &
+           /= ckey(r)) cycle
+       if (kp(r) == 0) then
+          kp(r) = i
+       else
+          y = int(t(i)%y1, int64) + 1
+          if (side_x_cmp(t(i)%l, int(t(i)%y1, int64), t(kp(r))%l, int(t(kp(r))%y1, int64), y) < 0) kp(r) = i
+       end if
+    end do
+    j = 1
+    do while (j < m)
+       k = j
+       do while (k < m)
+          if (roots(k + 1) /= roots(j)) exit
+          k = k + 1
+       end do
+       do a = j + 1, k                                ! insertion sort of the run j..k
+          b = a
+          do while (b > j)
+             y = int(t(kp(ridx(b)))%y1, int64) + 1
+             if (side_x_cmp(t(kp(ridx(b)))%l, int(t(kp(ridx(b)))%y1, int64), &
+                            t(kp(ridx(b - 1)))%l, int(t(kp(ridx(b - 1)))%y1, int64), y) >= 0) exit
+             tmp = ridx(b); ridx(b) = ridx(b - 1); ridx(b - 1) = tmp
+             b = b - 1
+          end do
+       end do
+       j = k + 1
+    end do
+    deallocate(kp)
+  end subroutine order_shared_keys
 
   !> Start of every run of equal keys in a sorted array: ukey(1:nu), start(1:nu+1).
   subroutine run_starts(key, n, ukey, start, nu)
@@ -772,6 +870,7 @@ contains
     type(Trapezoid), intent(in), target :: t(n)
     type(TrapPolys), intent(inout) :: P
     integer, intent(out) :: rc
+    integer(int64) :: nshared
 
     integer(int64), allocatable, target :: bx1(:), bx2(:), nreg(:), roff(:), rkey(:), ukey(:), cstart(:)
     integer(int64), allocatable, target :: cnt(:), coff(:), par(:), ckey(:), is_root(:), rpos(:)
@@ -1087,6 +1186,17 @@ contains
        !$omp end target data
        if (crc /= 0_c_int32_t) then
           rc = 6; goto 900
+       end if
+       ! polygons that share their key vertex (they meet only in that point) need the order of
+       ! order_shared_keys: rare, left to the CPU path
+       nshared = 0_int64
+       !$omp target teams distribute parallel do reduction(+:nshared)
+       do j = 2, np
+          if (roots(j) == roots(j - 1_int64)) nshared = nshared + 1_int64
+       end do
+       !$omp end target teams distribute parallel do
+       if (nshared > 0_int64) then
+          rc = 9; goto 900
        end if
     end if
 

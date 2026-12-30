@@ -7,7 +7,8 @@
 !
 ! Odd positions are routing layers, even positions the cut layers between them. A cut polygon
 ! connects the routing polygons below and above it that it overlaps with positive area
-! (touching edges or corners do not connect); within a layer, a polygon is a PNum component.
+! (touching edges or corners do not connect); within a layer, a polygon is a PNum component:
+! boxes that share a segment or area. Boxes that meet only in a point are separate polygons and nets.
 ! Nets are global over the whole stack and numbered canonically 1..N in order of first
 ! appearance over (stack position, polygon ordinal): net 1 holds polygon #1 of the first layer.
 ! The result lives in each member layer's property table (props%net, props%net_rec); a layer
@@ -20,7 +21,7 @@ module FASCLConnectModule
   use FASCLModule, only: LayerEnsureProperties
   use TechStackModule, only: TechDefNames, current_tech
   use CommonModule, only: GetPrecision
-  use iso_c_binding, only: c_char, c_int32_t, c_int64_t, c_null_char, c_double
+  use iso_c_binding, only: c_char, c_int, c_int32_t, c_int64_t, c_size_t, c_null_char, c_double, c_ptr, c_null_ptr, c_associated
   use TrapezoidModule, only: Trapezoid, trap_from_box_coords, trap_mbr, trap_overlap_positive
   implicit none
   private
@@ -32,6 +33,10 @@ module FASCLConnectModule
      integer(int64), allocatable :: ord(:), x1(:), y1(:), x2(:), y2(:)
   end type PieceSet
 
+  type :: I8Arr
+     integer(int64), allocatable :: v(:)
+  end type I8Arr
+
   type, public :: LayerPtr
      type(Layer), pointer :: p => null()
   end type LayerPtr
@@ -42,6 +47,12 @@ module FASCLConnectModule
      integer(int64) :: n_nets = 0, n_contacts = 0, n_polygons = 0
      character(len=16) :: tech = ''                    !> built-in stack (CONNECT STACK / var tech)
      type(PropString), allocatable :: defn(:)          !> DEF layer name per member
+     !> Hierarchical nets (db/hier_connect.cpp): the plan over the file's cells.  While `pending`
+     !> the members have not been expanded and carry no net tables; the first reader of net
+     !> numbers has them filled in from the plan (ConnectFromHier), in the flat numbering.
+     type(c_ptr) :: hnet = c_null_ptr
+     logical :: pending = .false.
+     integer, allocatable :: mdb(:), mly(:)            !> (db, layer index) per member
   end type ConnectRecord
 
   type(ConnectRecord), allocatable, public, save :: connect_records(:)
@@ -50,6 +61,7 @@ module FASCLConnectModule
   integer, parameter :: K_STACK = 512
 
   public :: ConnectNew, ConnectCompute, NetInfoPrint, ConnectValidate, DefCheck
+  public :: ConnectHier, ConnectFromHier, ConnectHierDrop, ConnectSupersedePending, ConnectMaterialize
   public :: Def2OasisInfo, NetXCheckFile, NetXCheckAfterConnect
 
   !> var netxcheck 0|1|strict: after a CONNECT on layers of a DEF2OASIS file (db_def2oasis),
@@ -116,6 +128,29 @@ module FASCLConnectModule
        integer(c_int32_t), value :: buflen
        character(kind=c_char), intent(out) :: buf(*)
      end function fdef_error
+     integer(c_int) function ldb_hierconnect_c( in_path, layers, datatypes, n, res, stats, errbuf, errbuf_sz ) &
+          bind(C, name='ldb_hierconnect')
+       import :: c_char, c_int, c_int64_t, c_size_t, c_ptr
+       character(kind=c_char), intent(in) :: in_path(*)
+       integer(c_int), intent(in) :: layers(*), datatypes(*)
+       integer(c_int), value :: n
+       type(c_ptr), intent(out) :: res
+       integer(c_int64_t), intent(out) :: stats(*)
+       character(kind=c_char) :: errbuf(*)
+       integer(c_size_t), value :: errbuf_sz
+     end function ldb_hierconnect_c
+     integer(c_int) function ldb_hiernet_at_c( h, k, xy, n, out ) bind(C, name='ldb_hiernet_at')
+       import :: c_int, c_int64_t, c_ptr
+       type(c_ptr), value :: h
+       integer(c_int), value :: k
+       integer(c_int64_t), intent(in) :: xy(*)
+       integer(c_int64_t), value :: n
+       integer(c_int64_t), intent(out) :: out(*)
+     end function ldb_hiernet_at_c
+     subroutine ldb_hiernet_free_c( h ) bind(C, name='ldb_hiernet_free')
+       import :: c_ptr
+       type(c_ptr), value :: h
+     end subroutine ldb_hiernet_free_c
      subroutine fdef_close( h ) bind(C, name='fdef_close')
        import :: c_int32_t
        integer(c_int32_t), value :: h
@@ -129,6 +164,9 @@ contains
     type(ConnectRecord), intent(inout) :: b
     b%live = a%live; b%n_nets = a%n_nets; b%n_contacts = a%n_contacts
     b%n_polygons = a%n_polygons; b%tech = a%tech
+    b%hnet = a%hnet; b%pending = a%pending       ! the record moves: one owner of the plan
+    if( allocated( a%mdb ) ) b%mdb = a%mdb
+    if( allocated( a%mly ) ) b%mly = a%mly
     if( allocated( a%specs ) ) call PropStringsAssign( b%specs, a%specs )
     if( allocated( a%defn ) )  call PropStringsAssign( b%defn, a%defn )
   end subroutine copy_record
@@ -160,13 +198,19 @@ contains
   end subroutine ConnectValidate
 
   !> New CONNECT record over the given layers; computes its nets.
-  subroutine ConnectNew( specs, Ls, rec, status, msg )
+  !> mode (with hfile, hlayer, hdt: the members are layers of that file, as loaded):
+  !> 1 = hierarchical, the members are not expanded and the nets are filled in when read;
+  !> 2 = check, flat and hierarchical, every net number compared; else flat.
+  subroutine ConnectNew( specs, Ls, rec, status, msg, mdb, mly, mode, hfile, hlayer, hdt )
     type(PropString), intent(in) :: specs(:)
     type(LayerPtr), intent(inout) :: Ls(:)
     integer, intent(out) :: rec, status
     character(len=:), allocatable, intent(out) :: msg
+    integer, intent(in), optional :: mdb(:), mly(:), mode, hlayer(:), hdt(:)
+    character(len=*), intent(in), optional :: hfile
     type(ConnectRecord), allocatable :: tmp(:)
-    integer :: i, old
+    integer :: i, old, md, hst
+    character(len=:), allocatable :: hmsg
     rec = 0
     call ConnectValidate( specs, Ls, status, msg )
     if( status /= 0 ) return
@@ -193,8 +237,331 @@ contains
           end if
        end if
     end do
+    if( present(mdb) .and. present(mly) ) then
+       connect_records(rec)%mdb = mdb
+       connect_records(rec)%mly = mly
+       call ConnectSupersedePending( rec )
+    end if
+    md = 0
+    if( present(mode) .and. present(hfile) .and. present(hlayer) .and. present(hdt) ) md = mode
+    if( md == 1 ) then
+       call ConnectHier( rec, hfile, hlayer, hdt, hst, hmsg )
+       if( hst == 0 ) then
+          connect_records(rec)%pending = .true.
+          return
+       end if
+       write(*,'(A,I0,A,A)') 'INFO: CONNECT #', rec, ': flat (', hmsg//')'
+    end if
     call ConnectCompute( rec, Ls, status, msg )
+    if( md == 2 .and. status == 0 ) then
+       block
+         type(I8Arr), allocatable :: flat(:)
+         integer(int64) :: nn, cc
+         allocate( flat(size(Ls)) )
+         do i = 1, size(Ls)
+            flat(i)%v = Ls(i)%p%props%net
+         end do
+         nn = connect_records(rec)%n_nets; cc = connect_records(rec)%n_contacts
+         call ConnectHier( rec, hfile, hlayer, hdt, hst, hmsg )
+         if( hst /= 0 ) then
+            write(*,'(A,I0,A,A)') 'INFO: CONNECT #', rec, ': check skipped (', hmsg//')'
+            return
+         end if
+         call ConnectFromHier( rec, Ls, hst, hmsg )
+         if( hst /= 0 ) then
+            status = 1; msg = 'CONNECT check: '//hmsg; return
+         end if
+         do i = 1, size(Ls)
+            if( size(flat(i)%v) /= size(Ls(i)%p%props%net) ) then
+               status = 1; msg = 'CONNECT check: polygon count differs on '//specs(i)%s; return
+            end if
+            if( any( flat(i)%v /= Ls(i)%p%props%net ) ) then
+               status = 1; msg = 'CONNECT check: hierarchical and flat net numbers differ on '//specs(i)%s; return
+            end if
+         end do
+         connect_records(rec)%n_contacts = cc
+         if( nn /= connect_records(rec)%n_nets ) then
+            status = 1; msg = 'CONNECT check: net count differs'; return
+         end if
+         write(*,'(A,I0,A,I0,A)') 'CONNECT #', rec, ': check PASS, hierarchical == flat on every polygon (', nn, ' nets)'
+       end block
+    end if
   end subroutine ConnectNew
+
+  !> The net tables of a record that has only its hierarchical plan: from the plan, and flat
+  !> when a guard of ConnectFromHier does not hold.  The plan is released.
+  subroutine ConnectMaterialize( rec, Ls, status, msg )
+    integer, intent(in) :: rec
+    type(LayerPtr), intent(inout) :: Ls(:)
+    integer, intent(out) :: status
+    character(len=:), allocatable, intent(out) :: msg
+    integer :: hst
+    character(len=:), allocatable :: hmsg
+    status = 0; msg = ''
+    if( .not. connect_records(rec)%pending ) return
+    call ConnectFromHier( rec, Ls, hst, hmsg )
+    if( hst /= 0 ) then
+       write(*,'(A,I0,A,A,A)') 'WARNING: CONNECT #', rec, ': hierarchical nets not taken (', hmsg, '), computing flat'
+       call ConnectCompute( rec, Ls, status, msg )
+    end if
+    call ConnectHierDrop( rec )
+  end subroutine ConnectMaterialize
+
+  !> An earlier record whose nets have not been read yet and that shares a member with `rec`.
+  subroutine ConnectSupersedePending( rec )
+    integer, intent(in) :: rec
+    integer :: o, i, j
+    logical :: hit
+    if( .not. allocated( connect_records(rec)%mdb ) ) return
+    do o = 1, n_connect_records
+       if( o == rec .or. .not. connect_records(o)%live .or. .not. connect_records(o)%pending ) cycle
+       if( .not. allocated( connect_records(o)%mdb ) ) cycle
+       hit = .false.
+       do i = 1, size( connect_records(o)%mdb )
+          do j = 1, size( connect_records(rec)%mdb )
+             if( connect_records(o)%mdb(i) == connect_records(rec)%mdb(j) .and. &
+                 connect_records(o)%mly(i) == connect_records(rec)%mly(j) ) hit = .true.
+          end do
+       end do
+       if( .not. hit ) cycle
+       connect_records(o)%live = .false.
+       call ConnectHierDrop( o )
+       write(*,'(A,I0,A,I0,A)') 'WARNING: CONNECT #', o, ' superseded (a member re-connected in CONNECT #', rec, ')'
+    end do
+  end subroutine ConnectSupersedePending
+
+  subroutine ConnectHierDrop( rec )
+    integer, intent(in) :: rec
+    if( c_associated( connect_records(rec)%hnet ) ) call ldb_hiernet_free_c( connect_records(rec)%hnet )
+    connect_records(rec)%hnet = c_null_ptr
+    connect_records(rec)%pending = .false.
+  end subroutine ConnectHierDrop
+
+  !> Polygons and nets of the record's stack over the cells of `fn`, nothing flattened
+  !> (db/hier_connect.cpp).  The counts are those of the flat design.  status /= 0: not for this
+  !> file (msg says why); the caller computes flat.
+  subroutine ConnectHier( rec, fn, lyr, dty, status, msg )
+    integer, intent(in) :: rec
+    character(len=*), intent(in) :: fn
+    integer, intent(in) :: lyr(:), dty(:)
+    integer, intent(out) :: status
+    character(len=:), allocatable, intent(out) :: msg
+    integer(c_int64_t), allocatable :: st(:)
+    character(kind=c_char, len=512) :: eb
+    integer(c_int) :: rc
+    integer :: n, i
+    integer(int64) :: c0, c1, cr
+    status = 0; msg = ''
+    n = size(lyr)
+    call ConnectHierDrop( rec )
+    allocate( st(8 + 2*n) )
+    st = 0
+    eb = c_null_char
+    call system_clock( c0, cr )
+    rc = ldb_hierconnect_c( trim(fn)//c_null_char, int(lyr, c_int), int(dty, c_int), int(n, c_int), &
+                            connect_records(rec)%hnet, st, eb, int(len(eb), c_size_t) )
+    call system_clock( c1 )
+    if( rc /= 0 ) then
+       connect_records(rec)%hnet = c_null_ptr
+       i = index( eb, c_null_char )
+       if( i == 0 ) i = len(eb) + 1
+       status = int(rc)
+       msg = 'hierarchical nets not used: '//eb(1:i-1)
+       return
+    end if
+    call PropNetNamesDrop( rec )
+    connect_records(rec)%n_nets = st(1)
+    connect_records(rec)%n_polygons = st(2)
+    connect_records(rec)%n_contacts = 0
+    write(*,'(A,I0,A,I0,A,I0,A,I0,A,I0,A,I0,A,I0,A,F10.3,A)') 'CONNECT #', rec, ': layers=', n, ' polygons=', st(2), &
+         ' nets=', st(1), ' hierarchical cells=', st(3), ' placements=', st(4), ' references=', st(5), &
+         ' wall=', real(c1 - c0, real64) / real(max(cr, 1_int64), real64), ' s'
+  end subroutine ConnectHier
+
+  !> The net tables of the members from the hierarchical plan: every polygon of a member asks
+  !> the plan for the polygon and net at one of its pixels, and the nets are numbered as the
+  !> flat computation numbers them (first appearance over (stack position, polygon ordinal)).
+  !> Guards: every pixel is covered, polygons of a member map one to one, and the polygon and
+  !> net counts equal the plan's.  status /= 0: the caller computes flat.
+  subroutine ConnectFromHier( rec, Ls, status, msg )
+    integer, intent(in) :: rec
+    type(LayerPtr), intent(inout) :: Ls(:)
+    integer, intent(out) :: status
+    character(len=:), allocatable, intent(out) :: msg
+    integer :: n, k
+    integer(int64) :: i, ord, np, total, next, nd
+    integer(c_int64_t), allocatable :: xy(:), out(:), key(:)
+    integer(int64), allocatable :: idx(:), lab(:)
+    type(I8Arr), allocatable :: hn(:)
+    real(real64) :: t0, t1
+    integer(c_int) :: rc
+
+    status = 0; msg = ''
+    n = size(Ls)
+    if( .not. c_associated( connect_records(rec)%hnet ) ) then
+       status = 1; msg = 'no hierarchical plan'; return
+    end if
+    call cpu_time( t0 )
+    do k = 1, n
+       if( LayerIsAnyAngle( Ls(k)%p ) ) then
+          status = 1; msg = 'any-angle member '//connect_records(rec)%specs(k)%s; return
+       end if
+       call LayerEnsureProperties( Ls(k)%p, connect_records(rec)%specs(k)%s )
+       if( size( Ls(k)%p%props%box_ord, kind=int64 ) /= Ls(k)%p%n_used ) then
+          status = 1; msg = 'polygon index out of date for '//connect_records(rec)%specs(k)%s; return
+       end if
+    end do
+    allocate( hn(n) )
+    total = 0
+    do k = 1, n
+       associate( L => Ls(k)%p )
+         np = L%props%n_poly
+         total = total + np
+         allocate( xy(2*max(np,1_int64)), out(2*max(np,1_int64)) )
+         xy = huge(1_c_int64_t)
+         do i = 1, L%n_used                       ! one pixel of every polygon: its first box
+            ord = L%props%box_ord(i)
+            if( ord < 1 .or. ord > np ) cycle
+            if( xy(2*ord-1) /= huge(1_c_int64_t) ) cycle
+            xy(2*ord-1) = int( L%layer_boxes(i)%x1, c_int64_t )
+            xy(2*ord)   = int( L%layer_boxes(i)%y1, c_int64_t )
+         end do
+         if( np > 0 ) then
+            if( any( xy(1:2*np) == huge(1_c_int64_t) ) ) then
+               status = 1; msg = 'a polygon without boxes on '//connect_records(rec)%specs(k)%s; return
+            end if
+            rc = ldb_hiernet_at_c( connect_records(rec)%hnet, int(k-1, c_int), xy, int(np, c_int64_t), out )
+            if( rc /= 0 ) then
+               status = 1; msg = 'the plan could not be read'; return
+            end if
+            if( any( out(1:2*np) < 0 ) ) then
+               status = 1; msg = 'a polygon of '//connect_records(rec)%specs(k)%s//' is not in the plan'; return
+            end if
+            !> one to one: no two flat polygons in one polygon of the plan
+            key = out(1:2*np-1:2)
+            call sort_i8( key )
+            nd = 1
+            do i = 2, np
+               if( key(i) /= key(i-1) ) nd = nd + 1
+            end do
+            if( nd /= np ) then
+               status = 1; msg = 'polygons of '//connect_records(rec)%specs(k)%s//' differ from the plan'; return
+            end if
+            deallocate( key )
+         end if
+         allocate( hn(k)%v(np) )
+         do ord = 1, np
+            hn(k)%v(ord) = out(2*ord)
+         end do
+         deallocate( xy, out )
+       end associate
+    end do
+    if( total /= connect_records(rec)%n_polygons ) then
+       status = 1; msg = 'polygon count differs from the plan'; return
+    end if
+    !> plan numbers -> 1..nets in the order of first appearance
+    allocate( key(total), idx(total), lab(total) )
+    i = 0
+    do k = 1, n
+       do ord = 1, size( hn(k)%v, kind=int64 )
+          i = i + 1
+          key(i) = hn(k)%v(ord)
+          idx(i) = i
+       end do
+    end do
+    call sort_pair_i8( key, idx )
+    lab = 0                                  ! lab(first position of a net) = its number
+    next = 0
+    block
+      integer(int64), allocatable :: first(:)
+      integer(int64) :: j, j0
+      allocate( first(total) )               ! first(i): smallest position with the same plan number
+      j0 = 1
+      do j = 1, total
+         if( j > 1 ) then
+            if( key(j) /= key(j-1) ) j0 = j
+         end if
+         if( j == j0 ) then
+            first(idx(j)) = idx(j)
+         else
+            first(idx(j)) = idx(j0)          ! equal keys are in ascending position (stable by idx)
+         end if
+      end do
+      i = 0
+      do k = 1, n
+         associate( t => Ls(k)%p%props )
+           call PropDropNets( t )
+           allocate( t%net( t%n_poly ) )
+           do ord = 1, t%n_poly
+              i = i + 1
+              if( first(i) == i ) then
+                 next = next + 1
+                 lab(i) = next
+              end if
+              t%net(ord) = lab(first(i))
+           end do
+           t%net_rec = rec
+         end associate
+      end do
+    end block
+    if( next /= connect_records(rec)%n_nets ) then
+       do k = 1, n
+          call PropDropNets( Ls(k)%p%props )
+       end do
+       status = 1; msg = 'net count differs from the plan'; return
+    end if
+    do k = 1, n
+       Ls(k)%p%props%n_nets = next
+    end do
+    connect_records(rec)%pending = .false.
+    call cpu_time( t1 )
+    write(*,'(A,I0,A,I0,A,I0,A,F10.3,A)') 'CONNECT #', rec, ': net tables from the hierarchical plan, polygons=', total, &
+         ' nets=', next, ' cpu=', t1 - t0, ' s'
+  end subroutine ConnectFromHier
+
+  !> ascending; equal keys keep ascending idx
+  subroutine sort_pair_i8( key, idx )
+    integer(int64), intent(inout) :: key(:), idx(:)
+    integer(int64), allocatable :: tk(:), ti(:)
+    integer(int64) :: n, w, lo, mid, hi, a, b, o
+    logical :: take_a
+    n = size( key, kind=int64 )
+    if( n < 2 ) return
+    allocate( tk(n), ti(n) )
+    w = 1
+    do while( w < n )
+       !$omp parallel do private(mid, hi, a, b, o, take_a) schedule(dynamic, 1) if( n > 100000 )
+       do lo = 1, n, 2*w
+          mid = min( lo + w, n + 1 ); hi = min( lo + 2*w, n + 1 )
+          a = lo; b = mid
+          do o = lo, hi - 1
+             if( a >= mid ) then
+                take_a = .false.
+             else if( b >= hi ) then
+                take_a = .true.
+             else
+                take_a = key(a) <= key(b)
+             end if
+             if( take_a ) then
+                tk(o) = key(a); ti(o) = idx(a); a = a + 1
+             else
+                tk(o) = key(b); ti(o) = idx(b); b = b + 1
+             end if
+          end do
+       end do
+       !$omp end parallel do
+       key = tk; idx = ti
+       w = 2*w
+    end do
+  end subroutine sort_pair_i8
+
+  subroutine sort_i8( key )
+    integer(int64), intent(inout) :: key(:)
+    integer(int64), allocatable :: idx(:)
+    allocate( idx( size(key) ) )
+    idx = 0
+    call sort_pair_i8( key, idx )
+  end subroutine sort_i8
 
   !> (Re)compute the nets of record `rec` over its layers Ls (same order as its specs).
   subroutine ConnectCompute( rec, Ls, status, msg )
@@ -212,6 +579,7 @@ contains
     status = 0; msg = ''
     call cpu_time( t0 )
     n = size(Ls)
+    call ConnectHierDrop( rec )             !> a flat computation: the plan is not used
     call PropNetNamesDrop( rec )            !> net numbers change: DEF names are stale
     !> Every member: healed, PNum'd, indexed, with an R-tree that matches the box order.
     !> Any member any-angle: every member goes through the exact trapezoid path (boxes become

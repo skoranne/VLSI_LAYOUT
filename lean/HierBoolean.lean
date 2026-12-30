@@ -12,3 +12,4 @@ import HierBoolean.MinimalHier
 import HierBoolean.MinimalDim
 import HierBoolean.CosetQuant
 import HierBoolean.GroupRebuild
+import HierBoolean.NetHier

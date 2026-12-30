@@ -346,11 +346,12 @@ module DesignModule
        logical :: aliased
      end function LayersAliased
 
-     module subroutine CreateGrid( input_layer, output_layer, rows, cols, GridOverlap )
+     module subroutine CreateGrid( input_layer, output_layer, rows, cols, GridOverlap, aligned )
        type(Layer),      intent(in)    :: input_layer
        type(Layer),      intent(inout) :: output_layer
        integer,          intent(in)    :: rows, cols   ! must be >0
        integer,     intent(in)    :: GridOverlap
+       logical,     intent(in), optional :: aligned   ! frame grids: tile lines placed by the layer's copies
      end subroutine CreateGrid
 
      module subroutine CreateEXTENT( input_layer, output_layer )

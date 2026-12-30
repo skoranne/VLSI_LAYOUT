@@ -67,6 +67,10 @@ module ControlModule
   !> path otherwise.  FLAT is opt-in: MAGPARSER.exe ... --flat, MAGPARSER_EXECUTION=flat,
   !> or in the CTR `var execution flat` / `var hier_bool_run 0`.
   integer, save :: hier_bool_run = 1
+  !> CONNECT over layers of one hierarchical file, as loaded: -1 = hierarchical when the execution
+  !> is (default), 0 = flat, 1 = hierarchical, 2 = check (both, every net number compared).
+  !> `var connect flat|hier|check`, MAGPARSER_CONNECT.
+  integer, save :: connect_mode = -1
   character(len=128), allocatable, save :: dag_use_key(:)
   integer, allocatable, save :: dag_use_line(:)
   !> per design: last use of each layer index over all of its names (see dag_build_eff)
@@ -1877,6 +1881,7 @@ contains
     integer(kind=K_COORDINATE_KIND):: ivar(16)
     integer(kind=K_COORDINATE_KIND) :: used_precision
     logical :: banded_done, aa_any
+    integer :: orbit_op
     integer(int32) :: aa_op, aa_cmp
     real(real64) :: aa_v1, aa_v2
     integer :: aa_status
@@ -2192,6 +2197,16 @@ contains
             netxcheck_mode = merge( 1, 0, n /= 0 )
          end if
          write(*,*) 'INFO: VAR changing netxcheck = ', netxcheck_mode
+      case( 'connect' )
+         select case( lower_f( trim(value) ) )
+         case( 'flat' );                 connect_mode = 0
+         case( 'hier', 'hierarchical' ); connect_mode = 1
+         case( 'check' );                connect_mode = 2
+         case( 'auto' );                 connect_mode = -1
+         case default
+            write(*,*) 'WARNING: var connect takes flat|hier|check|auto, line: ', line_number-1
+         end select
+         write(*,*) 'INFO: VAR connect = ', connect_mode
       case( 'execution' )
          select case( lower_f( trim(value) ) )
          case( 'flat' );                 hier_bool_run = 0
@@ -3149,6 +3164,23 @@ contains
             banded_done = .true.
          end if
       end if
+      !> Booleans on arrayed data (copies apart from each other): one copy, replicated (OrbitSelect)
+      if( .not. banded_done .and. .not. aa_any .and. index('+*@~!^', operator_char) > 0 ) then
+         if( OrbitEnabled() ) then
+            if( LayerIsHealed( rhs1_layer ) .and. LayerIsHealed( rhs2_layer ) ) then
+               call touch_layers( lhs_layer, rhs1_layer, rhs2_layer )
+               select case (operator_char)
+               case('+'); orbit_op = K_BAND_OR
+               case('*'); orbit_op = K_BAND_AND
+               case('@'); orbit_op = K_BAND_NOT
+               case('~'); orbit_op = K_BAND_FRAMENOT
+               case('!'); orbit_op = K_BAND_BOOSTNOT
+               case default; orbit_op = K_BAND_XOR
+               end select
+               call OrbitSelect( rhs1_layer, rhs2_layer, lhs_layer, 0_int64, banded_done, band_op=orbit_op )
+            end if
+         end if
+      end if
       if( .not. banded_done .and. index('+*@~!^', operator_char) > 0 ) then
          if( BandedEligible( rhs1_layer, rhs2_layer ) ) then
             !> large compact inputs: run band by band, never expanding whole layers
@@ -3686,17 +3718,22 @@ contains
                 dx=nint(rvar(1)*used_precision, int64), dy=nint(rvar(2)*used_precision, int64) ) )
          end block
       case ('EXTENTS','EXTENT_PER_OBJECT')
-         !> d1:poly EXTENTS nothing  (per-object bbox; boxes are already AABBs => per-box extent)
+         !> d1:poly EXTENTS nothing: the bounding box of every polygon (KLayout extents). A polygon
+         !> is a set of boxes joined by shared segments or area, as in the property table (a common point does not join).
          if( .not. is_nothing_ref( rhs2_source_name ) ) &
               error stop "EXTENTS must use nothing as second layer"
+         call PolygonExtentsLayer( rhs1_layer, lhs_layer, trim(rhs1_ctr_key) )
+      case ('SNAP','SNAPPED')
+         !> d1:poly SNAP nothing gx [gy]: every coordinate to the nearest multiple of the grid
+         !> (ties upwards, as KLayout snapped); boxes that become empty are dropped
+         if( .not. is_nothing_ref( rhs2_source_name ) ) &
+              error stop "SNAP must use nothing as second layer"
          block
-           integer(kind=int64) :: bi
-           call ClearLayer(lhs_layer)
-           do bi=1, rhs1_layer%n_used
-              call push_box(rhs1_layer%layer_boxes(bi), lhs_layer)
-           end do
-           lhs_layer%layerState = iand( rhs1_layer%layerState, LAYER_STATE_HEAL )
-           lhs_layer%overlap_merged = rhs1_layer%overlap_merged
+           integer(int64) :: gx, gy
+           gx = nint( rvar(1)*used_precision, int64 ); gy = gx
+           if( run_nargs >= 2 ) gy = nint( rvar(2)*used_precision, int64 )
+           if( gx < 1 .or. gy < 1 ) call ctr_syntax_error( line_number-1, 'exec run: SNAP grid must be at least 1 dbu' )
+           call SnapBoxLayer( rhs1_layer, lhs_layer, gx, gy, line_number-1 )
          end block
       case ('WORMHOLE')
          write(*,*) 'Found PRIMARY_OPERATOR = WORMHOLE'
@@ -4293,7 +4330,29 @@ contains
           if( status /= 0 ) exit
        end do
     end if
-    if( status == 0 ) call ConnectNew( specs, Ls, rec, status, msg )
+    if( status == 0 ) then
+       block
+         integer, allocatable :: mdb(:), mly(:), hl(:), hd(:)
+         character(len=:), allocatable :: hfn
+         integer :: md
+         call ConnectMembers( specs, ht, dbs, mdb, mly )
+         md = ConnectHierMode( dbs, mdb, mly, hfn, hl, hd )
+         call ConnectNew( specs, Ls, rec, status, msg, mdb, mly, md, hfn, hl, hd )
+         !> a data lake is cross-checked right away: that reads the net tables
+         if( status == 0 ) then
+            if( connect_records(rec)%pending .and. netxcheck_mode /= 0 ) then
+               if( allocated( dbs(mdb(1))%fileName ) ) then
+                  block
+                    character(len=512) :: dn, wr
+                    integer :: sc
+                    if( Def2OasisInfo( DeclaredFile(dbs(mdb(1))%fileName), dn, sc, wr ) ) &
+                         call ConnectMaterialize( rec, Ls, status, msg )
+                  end block
+               end if
+            end if
+         end if
+       end block
+    end if
     if( status == 0 .and. len_trim(stack_tech) > 0 ) then
        connect_records(rec)%tech = stack_tech
        allocate( connect_records(rec)%defn(n) )
@@ -4338,6 +4397,8 @@ contains
     logical :: member, stale
     status = 0
     msg = ''
+    call PendingNetsFor( L, ht, dbs, status, msg )
+    if( status /= 0 ) return
     if( .not. allocated( L%props ) ) return
     rec = L%props%net_rec
     if( rec <= 0 .or. rec > n_connect_records ) return
@@ -4368,6 +4429,112 @@ contains
        call ConnectCompute( rec, Ls, status, msg )
     end if
   end subroutine EnsureNetsFresh
+
+  !> (db, layer index) of every member of a CONNECT (0, 0: not resolved)
+  subroutine ConnectMembers( specs, ht, dbs, mdb, mly )
+    type(PropString), intent(in) :: specs(:)
+    type(hash_type), intent(in) :: ht
+    type(Design), intent(inout), target :: dbs(:)
+    integer, allocatable, intent(out) :: mdb(:), mly(:)
+    integer :: k, p, idb, il
+    logical :: found
+    allocate( mdb(size(specs)), mly(size(specs)) )
+    mdb = 0; mly = 0
+    do k = 1, size(specs)
+       p = index( specs(k)%s, ':' )
+       if( p <= 1 ) cycle
+       call hash_get( ht, specs(k)%s(1:p-1), idb, found )
+       if( .not. found ) cycle
+       call hash_get( dbs(idb)%ht, trim(specs(k)%s(p+1:)), il, found )
+       if( .not. found ) cycle
+       mdb(k) = idb; mly(k) = il
+    end do
+  end subroutine ConnectMembers
+
+  !> How a CONNECT over these members runs: 1 hierarchical or 2 check when every member is a
+  !> layer L<l>_D<d> of one OASIS file, still as loaded and without any-angle geometry (then fn,
+  !> hl, hd name them); else 0 (flat).
+  integer function ConnectHierMode( dbs, mdb, mly, fn, hl, hd ) result(md)
+    type(Design), intent(inout), target :: dbs(:)
+    integer, intent(in) :: mdb(:), mly(:)
+    character(len=:), allocatable, intent(out) :: fn
+    integer, allocatable, intent(out) :: hl(:), hd(:)
+    character(len=:), allocatable :: ext
+    character(len=32) :: key, ev
+    integer :: k, d, dv, dpos, ln, st, want
+    logical :: hit
+    md = 0; fn = ''
+    allocate( hl(size(mdb)), hd(size(mdb)) )
+    hl = 0; hd = 0
+    want = connect_mode
+    call get_environment_variable( 'MAGPARSER_CONNECT', ev, ln, st )
+    if( st == 0 .and. ln > 0 ) then
+       select case( lower_f( ev(1:ln) ) )
+       case( 'flat' );  want = 0
+       case( 'hier' );  want = 1
+       case( 'check' ); want = 2
+       end select
+    end if
+    if( want < 0 ) want = merge( 1, 0, hier_bool_run == 1 )
+    if( want == 0 .or. size(mdb) < 3 ) return
+    d = mdb(1)
+    if( d <= 0 .or. any( mdb /= d ) .or. any( mly <= 0 ) ) return
+    if( .not. allocated( dbs(d)%fileName ) ) return
+    fn = trim( dbs(d)%fileName )
+    dpos = index( fn, '.', back=.true. )
+    if( dpos == 0 ) return
+    ext = lower_f( fn(dpos+1:) )
+    if( ext /= 'oas' .and. ext /= 'oasis' ) return
+    write(key,'(I0,A)') d, ':*'
+    call hash_get( hier_dirty, trim(key), dv, hit )
+    if( hit ) return
+    do k = 1, size(mly)
+       if( mly(k) > size( dbs(d)%layers ) ) return
+       write(key,'(I0,A,I0)') d, ':', mly(k)
+       call hash_get( hier_dirty, trim(key), dv, hit )
+       if( hit ) return
+       if( dbs(d)%layers(mly(k))%n_traps > 0 ) return
+       if( .not. parse_ld_name( dbs(d)%layerNames(mly(k)), hl(k), hd(k) ) ) return
+       if( any( hl(1:k-1) == hl(k) .and. hd(1:k-1) == hd(k) ) ) return
+    end do
+    md = want
+  end function ConnectHierMode
+
+  !> A CONNECT that has only its hierarchical plan and L as a member: its net tables are
+  !> filled in now (from the plan; flat when a member is no longer the geometry of the file).
+  subroutine PendingNetsFor( L, ht, dbs, status, msg )
+    type(Layer), pointer, intent(in) :: L
+    type(hash_type), intent(in) :: ht
+    type(Design), intent(inout), target :: dbs(:)
+    integer, intent(out) :: status
+    character(len=:), allocatable, intent(out) :: msg
+    type(LayerPtr), allocatable :: Ls(:)
+    integer, allocatable :: hl(:), hd(:)
+    character(len=:), allocatable :: fn
+    integer :: rec, k, n
+    logical :: member
+    status = 0; msg = ''
+    do rec = 1, n_connect_records
+       if( .not. connect_records(rec)%live .or. .not. connect_records(rec)%pending ) cycle
+       n = size( connect_records(rec)%specs )
+       if( allocated( Ls ) ) deallocate( Ls )
+       allocate( Ls(n) )
+       member = .false.
+       do k = 1, n
+          call ResolveLayerSpec( connect_records(rec)%specs(k)%s, ht, dbs, Ls(k)%p, status, msg )
+          if( status /= 0 ) return
+          if( associated( Ls(k)%p, L ) ) member = .true.
+       end do
+       if( .not. member ) cycle
+       if( ConnectHierMode( dbs, connect_records(rec)%mdb, connect_records(rec)%mly, fn, hl, hd ) == 0 ) then
+          write(*,'(A,I0,A)') 'INFO: CONNECT #', rec, ': members no longer as loaded, computing nets flat'
+          call ConnectCompute( rec, Ls, status, msg )
+       else
+          call ConnectMaterialize( rec, Ls, status, msg )
+       end if
+       if( status /= 0 ) return
+    end do
+  end subroutine PendingNetsFor
 
   !> Add the layer names of technology `tech` (met1, M3, BV0 ...) as aliases of the
   !> L<layer>_<datatype> layers present in design D.
@@ -5862,6 +6029,8 @@ contains
        nmin = 0; nmax = 2
     case( 'MOVE', 'MOVED', 'TRANSLATE' )
        nmin = 2; nmax = 2                          !> dx dy (user units)
+    case( 'SNAP', 'SNAPPED' )
+       nmin = 1; nmax = 2                          !> gx [gy] (user units)
     case( 'SCALE', 'SCALED' )
        nmin = 1; nmax = 2                          !> fx [fy]
     case( 'ROTATE', 'ROTATED', 'MIRROR', 'MIRRORED' )
@@ -6103,6 +6272,67 @@ contains
     dst%n_alloc = src%n_used
   end subroutine TransformBoxLayer
 
+  !> dst = the bounding box of every polygon of src (boxes of different polygons may overlap)
+  subroutine PolygonExtentsLayer( src, dst, name )
+    type(Layer), intent(inout) :: src, dst
+    character(len=*), intent(in) :: name
+    integer(int64) :: i, o, np
+    type(Box), allocatable :: bb(:)
+    if( src%n_used == 0 ) then
+       call ResetResultLayer( dst )
+       return
+    end if
+    call LayerEnsureProperties( src, name )
+    np = src%props%n_poly
+    if( size( src%props%box_ord, kind=int64 ) /= src%n_used ) error stop "EXTENTS: polygon index out of date"
+    allocate( bb(np) )
+    do o = 1, np
+       bb(o)%x1 = huge(bb(o)%x1); bb(o)%y1 = huge(bb(o)%y1)
+       bb(o)%x2 = -huge(bb(o)%x2); bb(o)%y2 = -huge(bb(o)%y2)
+    end do
+    do i = 1, src%n_used
+       o = src%props%box_ord(i)
+       bb(o)%x1 = min( bb(o)%x1, src%layer_boxes(i)%x1 ); bb(o)%y1 = min( bb(o)%y1, src%layer_boxes(i)%y1 )
+       bb(o)%x2 = max( bb(o)%x2, src%layer_boxes(i)%x2 ); bb(o)%y2 = max( bb(o)%y2, src%layer_boxes(i)%y2 )
+    end do
+    call ResetResultLayer( dst )
+    allocate( dst%layer_boxes(np) )
+    dst%layer_boxes(1:np) = bb(1:np)
+    dst%n_used = np
+    dst%n_alloc = np
+  end subroutine PolygonExtentsLayer
+
+  !> dst = src with every coordinate on the grid (gx, gy) dbu: c -> g * floor( (c + g/2) / g )
+  subroutine SnapBoxLayer( src, dst, gx, gy, line_no )
+    type(Layer), intent(in)    :: src
+    type(Layer), intent(inout) :: dst
+    integer(int64), intent(in) :: gx, gy
+    integer, intent(in)        :: line_no
+    integer(int64) :: i, k, c(4), lim
+    call ResetResultLayer( dst )
+    if( src%n_used == 0 ) return
+    allocate( dst%layer_boxes(src%n_used) )
+    lim = int( huge( dst%layer_boxes(1)%x1 ), int64 )
+    k = 0
+    do i = 1, src%n_used
+       c(1) = snap1( int( src%layer_boxes(i)%x1, int64 ), gx ); c(2) = snap1( int( src%layer_boxes(i)%y1, int64 ), gy )
+       c(3) = snap1( int( src%layer_boxes(i)%x2, int64 ), gx ); c(4) = snap1( int( src%layer_boxes(i)%y2, int64 ), gy )
+       if( any( abs(c) > lim ) ) call ctr_syntax_error( line_no, 'snapped boxes leave the int32 coordinate range' )
+       if( c(3) <= c(1) .or. c(4) <= c(2) ) cycle
+       k = k + 1
+       dst%layer_boxes(k) = Box( int(c(1), K_COORDINATE_KIND), int(c(2), K_COORDINATE_KIND), &
+                                 int(c(3), K_COORDINATE_KIND), int(c(4), K_COORDINATE_KIND) )
+    end do
+    dst%n_used = k
+    dst%n_alloc = src%n_used
+  contains
+    pure integer(int64) function snap1( v, g ) result(r)
+      integer(int64), intent(in) :: v, g
+      r = v + g/2
+      r = r - modulo( r, g )
+    end function snap1
+  end subroutine SnapBoxLayer
+
   subroutine ForgetSpill( D, L )
     type(Design), intent(in) :: D
     type(Layer), intent(inout) :: L
@@ -6121,6 +6351,13 @@ contains
     debug_verbosity = 0
     temporary_layers = K_TEMPORARY_LAYER_MEMORY
     netxcheck_mode = 1
+    connect_mode = -1
+    block
+      integer :: r
+      do r = 1, n_connect_records           ! hierarchical plans of an earlier run
+         call ConnectHierDrop( r )
+      end do
+    end block
     n_dag_uses = 0
     if( allocated( dag_eff ) ) deallocate( dag_eff )
     call BandResetState()     !> band_override and the heal-once cache (band_exec.f90)

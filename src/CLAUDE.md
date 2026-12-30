@@ -28,7 +28,7 @@ make -C db all            # liblayoutdb.a/.so and the db_* CLIs (plain g++, no i
   are **submodules** of the module in `design.f90`/`geometry.f90`. Interfaces are declared in the parent;
   changing a signature means editing both.
 - `src/MAGPARSER.exe` on this machine is kept as a DEBUG build on purpose. To test changes without
-  replacing it, use the out-of-tree A/B recipe in the auto-memory (`out-of-tree-build-and-ab-test`).
+  replacing it, use the out-of-tree build in `../CLAUDE.md` ("Building").
 
 ## Running
 
@@ -68,15 +68,16 @@ There is no single test runner. Choose by the area you touched:
 
 ## Architecture (the big picture)
 
-**Pipeline:** `mainmagparser.f90` → `ParseControlFile` (`controlparser.f90`, ~5.7k lines, the interpreter). The
+**Pipeline:** `mainmagparser.f90` → `ParseControlFile` (`controlparser.f90`, the interpreter). The
 CTR is first expanded with m4 if it is a template, then rewritten by the TRS optimizer, then run line by
 line in immediate mode:
 - `var` sets runtime knobs.
-- `decl design|output|memory NAME = file` loads `.mag`/`.gds`/`.oas` (through `layoutdb_loader.f90` →
-  `layoutdb_f_api.f90` → C API `db/layoutdb.h`) or creates scratch databases.
+- `decl design|hierdesign|celldesign|isodesign|output|memory NAME = file` loads `.mag`/`.gds`/`.oas` (through
+  `layoutdb_loader.f90` → `layoutdb_f_api.f90` → C API `db/layoutdb.h`) or creates scratch databases.
 - `exec run dst = a OP b` runs an operation. Layers are named `db:layer`.
-- `exec oasout|propdump|propinfo|netinfo|defcheck|tech` are special commands, as are `PROPERTY:` statements
-  (FASCL).
+- `exec oasout|propdump|propinfo|netinfo|defcheck|tech|area|count|measure|density|drc|antenna|metalfill|...`
+  are special commands (one `select case` on the command name, next to `'oasout', 'propdump'`), as are
+  `PROPERTY:` statements (FASCL).
 - `flush` writes the outputs.
 
 **Operators:**

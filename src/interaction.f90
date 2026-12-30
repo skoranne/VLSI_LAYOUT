@@ -1184,7 +1184,9 @@ contains
                    if (J <= I) cycle
                    TargetBox = SortedBoxes(J)
                    if (QBox%X1 <= TargetBox%X2 .and. QBox%X2 >= TargetBox%X1 .and. &
-                       QBox%Y1 <= TargetBox%Y2 .and. QBox%Y2 >= TargetBox%Y1) then
+                       QBox%Y1 <= TargetBox%Y2 .and. QBox%Y2 >= TargetBox%Y1 .and. &
+                       (max(QBox%X1, TargetBox%X1) < min(QBox%X2, TargetBox%X2) .or. &
+                        max(QBox%Y1, TargetBox%Y1) < min(QBox%Y2, TargetBox%Y2))) then   ! point contact is no edge
                       LocalCount = LocalCount + 1_int64
                       ix1 = max(QBox%X1, TargetBox%X1)
                       iy1 = max(QBox%Y1, TargetBox%Y1)
@@ -1257,7 +1259,9 @@ contains
                          if (J <= I) cycle
                          TargetBox = SortedBoxes(J)
                          if (QBox%X1 <= TargetBox%X2 .and. QBox%X2 >= TargetBox%X1 .and. &
-                             QBox%Y1 <= TargetBox%Y2 .and. QBox%Y2 >= TargetBox%Y1) then
+                             QBox%Y1 <= TargetBox%Y2 .and. QBox%Y2 >= TargetBox%Y1 .and. &
+                             (max(QBox%X1, TargetBox%X1) < min(QBox%X2, TargetBox%X2) .or. &
+                              max(QBox%Y1, TargetBox%Y1) < min(QBox%Y2, TargetBox%Y2))) then   ! point contact is no edge
                             WriteIdx = WriteIdx + 1_int64
                             if (WriteIdx <= OutCount) then
                                OutEdges(1, WriteIdx) = I

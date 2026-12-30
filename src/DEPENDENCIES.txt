@@ -61,7 +61,7 @@ compact_entropy.o: compact_layer.o geom_backend.o profiler.o
 test_compact_layer.o: compact_layer.o kldata.o geometry.o
 test_geom_backend.o: geom_backend.o compact_layer.o compact_entropy.o kldata.o geometry.o
 test_viewer_index.o: compressed_spatial_index.o layoutdb_loader.o geometry.o commonmodule.o
-band_exec.o: design.o compact_layer.o geometry.o commonmodule.o profiler.o
+band_exec.o: design.o compact_layer.o geometry.o commonmodule.o profiler.o slab_pairs.o
 
 # cluster RPC server (cluster/mp)
 compact_wire.o: compact_layer.o geom_backend.o geometry.o commonmodule.o

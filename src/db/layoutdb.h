@@ -252,6 +252,23 @@ int ldb_hier_result_disjoint(const ldb_hier_result_t* r);
 int64_t ldb_hier_result_count(const ldb_hier_result_t* r);
 int ldb_hier_result_fill(ldb_hier_result_t* r, int32_t* xyxy, int64_t cap);   /* once */
 void ldb_hier_result_free(ldb_hier_result_t* r);
+/* Polygons and nets of a layer stack of a file, hierarchical (hier_connect.hpp): members 0, 2, ...
+   are routing layers, 1, 3, ... the cut layers between them; a cut joins the routing polygons under
+   and over it that it overlaps with positive area.  Boxes of one layer are one polygon when they
+   share a segment or an area; boxes that meet only in a point are not (PNUM, POLY_*).
+   stats (8 + 2 n numbers): nets, polygons, cells, placement elements, references, pair classes,
+   pair uses, unions, then per member its flat polygons, then per member its flat boxes.
+   rc 0; 3: not for this file (accuracy guard, undefined cells); 5: engine error. */
+typedef struct ldb_hiernet ldb_hiernet_t;
+int ldb_hierconnect(const char* in_path, const int* layers, const int* datatypes, int n,
+                    ldb_hiernet_t** res, int64_t* stats, char* errbuf, size_t errbuf_sz);
+/* out[2i], out[2i+1]: polygon and net number of the shape of member k that covers the pixel
+   (xy[2i], xy[2i+1]) .. +1 of the flattened design; -1: none.  Equal numbers, equal polygon / net;
+   a number is offset(placement path of the holder cell) + node of that cell. */
+int ldb_hiernet_at(const ldb_hiernet_t* h, int k, const int64_t* xy, int64_t n, int64_t* out);
+/* 0: counts and partitions equal those of a flat union-find; 1: not; 2: more than max_boxes */
+int ldb_hiernet_verify(const ldb_hiernet_t* h, int64_t max_boxes, char* errbuf, size_t errbuf_sz);
+void ldb_hiernet_free(ldb_hiernet_t* h);
 int ldb_poly_pred_flat(const char* op, const int64_t* a, int64_t na, int64_t lo, int64_t hi,
                        ldb_box_cb cb, void* ud, int64_t* npoly);
 /* 1 if op names a polygon / edge topological selector, else 0. */

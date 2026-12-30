@@ -7,6 +7,7 @@
 #include "hier_topo.hpp"
 #include "hier_prune.hpp"
 #include "hier_flat.hpp"
+#include "hier_connect.hpp"
 #include "flat_kernel.hpp"
 #include "gpu_flat_kernel.hpp"
 #include "box_select.hpp"
@@ -34,6 +35,7 @@
 #include <set>
 #include <string>
 #include <tuple>
+#include <unordered_map>
 #include <vector>
 #include <sys/stat.h>
 #include <strings.h>
@@ -2013,3 +2015,142 @@ extern "C" int ldb_hierbool_file(const char* in, const char* outp, const char* o
                                  char* errbuf, size_t errbuf_sz){
     return ldb_hierop_file(in,outp,op_s,la,da,lb,db,outl,outd,0,errbuf,errbuf_sz);
 }
+// ---------------------------------------------------------------------------------------------
+// Polygons and nets of a layer stack, hierarchical (hier_connect.hpp)
+// ---------------------------------------------------------------------------------------------
+struct ldb_hiernet { hb::NetResult R; std::shared_ptr<hb::NetDag> g; int root = 0; };
+namespace {
+// The stack members of every cell from the file's parts.  Several top cells are flattened together
+// by the loader, so they stand under one root here.
+static std::string build_netdag(const LdbFile& f,const FileParts& P,const int* ls,const int* ds,int n, hb::NetDag& g){
+    g.nl=n; g.cells.clear(); g.roots.clear();
+    std::vector<int> kk((size_t)n);
+    for(int k=0;k<n;++k){
+        if(f.approx_layers.count({ls[k],ds[k]}))
+            return "stack layer "+std::to_string(ls[k])+":"+std::to_string(ds[k])+" has any-angle or round shapes that the box view approximates (accuracy guard)";
+        for(int j=0;j<k;++j) if(ls[j]==ls[k] && ds[j]==ds[k]) return "stack layer "+std::to_string(ls[k])+":"+std::to_string(ds[k])+" is listed twice";
+        kk[(size_t)k]=P.boxes->find(ls[k],ds[k]);
+    }
+    if(!f.cells_consumed) for(auto& c:f.cells) for(auto& p:c.polys){     // as build_dag
+        bool on=false; for(int k=0;k<n;++k) on = on || (p.layer==ls[k] && p.datatype==ds[k]);
+        if(!on) continue;
+        bool exact = p.pts.size()>=2;
+        for(size_t k=0; exact && k<p.pts.size(); ++k){
+            size_t k1=k+1;
+            if(k1==p.pts.size()){ if(p.kind==1) break; k1=0; }
+            exact = p.pts[k].x==p.pts[k1].x || p.pts[k].y==p.pts[k1].y;
+        }
+        if(p.kind==1 && p.pathtype==1) exact=false;
+        if(!exact) return "any-angle polygon/path on a stack layer in cell '"+c.name+"' (accuracy guard)";
+    }
+    const size_t nc=P.pl.size(); g.cells.resize(nc);
+    hb::detail::par_for(nc,true,1,[&](size_t i){
+        hb::NetCell& h=g.cells[i]; h.name=P.name[i]; h.L.assign((size_t)n,{});
+        for(auto& o:P.boxes->own[i]) for(int k=0;k<n;++k){
+            if(o.k!=kk[(size_t)k]) continue;
+            auto& v=h.L[(size_t)k]; v.reserve(o.e-o.b); const auto& b=*P.boxes->box[(size_t)o.k];
+            for(uint64_t q=o.b;q<o.e;++q) v.push_back(hb::Box{b[q].x1,b[q].y1,b[q].x2,b[q].y2});
+        }
+    });
+    std::vector<int> has(nc,-1);
+    std::function<bool(int)> geo=[&](int c)->bool{ if(has[(size_t)c]>=0) return has[(size_t)c]; has[(size_t)c]=0; bool r=false; for(auto& v:g.cells[(size_t)c].L) r = r || !v.empty();
+        int last=-1; for(auto& p:P.pl[(size_t)c]){ if(r) break; if(p.child!=last){ last=p.child; r=geo(last); } } has[(size_t)c]=r; return r; };
+    for(size_t i=0;i<nc;++i) geo((int)i);
+    for(int c:P.bad) if(has[(size_t)c]) return "non-orthogonal or non-integer-magnification placement of '"+P.name[(size_t)c]+"' carries stack geometry (accuracy guard)";
+    hb::detail::par_for(nc,true,1,[&](size_t i){ auto& v=g.cells[i].pl; for(size_t k=0;k<P.pl[i].size();++k) if(has[(size_t)P.pl[i][k].child]) v.push_back(P.place(i,k)); });
+    std::vector<int> tops; for(int r:P.roots) if(has[(size_t)r]) tops.push_back(r);
+    if(tops.size()==1) g.roots=tops;
+    else {
+        hb::NetCell t; t.name="$TOPS"; t.L.assign((size_t)n,{});
+        for(int r:tops){ hb::Place p; p.child=r; t.pl.push_back(p); }
+        g.cells.push_back(std::move(t)); g.roots={ (int)nc };
+    }
+    return "";
+}
+}  // namespace
+
+/* stats: nets, polygons, cells, elements, references, pair classes, pair uses, unions, then per
+   member its flat polygons and its flat boxes (8 + 2 n numbers). */
+extern "C" int ldb_hierconnect(const char* in, const int* layers, const int* datatypes, int n,
+                               ldb_hiernet_t** res, int64_t* stats, char* errbuf, size_t errbuf_sz){ LDB_API_TRY
+    if(errbuf && errbuf_sz) errbuf[0]='\0';
+    if(!res || !in || !layers || !datatypes || n<1) return -2;
+    *res=nullptr;
+    ldb_open_opts_t oo{0}; oo.flags=hier_open_flags(in);
+    ldb_file_t* fh=hier_file_open(in,&oo,errbuf,errbuf_sz); if(!fh) return -1;
+    struct Close { ldb_file_t* f; ~Close(){ if(f) hier_file_close(f); } } close_{fh};
+    const auto t0=std::chrono::steady_clock::now(); auto lap=[&]{ return std::chrono::duration<double>(std::chrono::steady_clock::now()-t0).count(); };
+    const auto P=file_parts((LdbFile*)fh);
+    if(!P->ok){ if(errbuf) snprintf(errbuf,errbuf_sz,"undefined cells, a cell below itself or coordinates beyond 32 bits"); return 3; }
+    std::unique_ptr<ldb_hiernet> H(new ldb_hiernet);
+    H->g=std::make_shared<hb::NetDag>();
+    const std::string e=build_netdag(*(LdbFile*)fh,*P,layers,datatypes,n,*H->g);
+    if(!e.empty()){ if(errbuf) snprintf(errbuf,errbuf_sz,"%s",e.c_str()); return 3; }
+    {   // arrays as halves (hier_connect.hpp); HIERNET_FOLD = least number of elements, 0 = off
+        long long fm=8; if(const char* s=getenv("HIERNET_FOLD")) fm=atoll(s);
+        if(fm>0) hb::net_fold_arrays(*H->g,(int64_t)fm);
+    }
+    const double t_dag=lap();
+    hb::NetOpts o;
+    if(const char* s=getenv("HIERNET_SHARE")) o.share_pairs = atoi(s)!=0;
+    if(const char* s=getenv("HIERNET_SPLIT")) o.split_pairs = atoi(s);
+    if(const char* s=getenv("HIERNET_VERBOSE")) o.verbose = atoi(s)>1;
+    H->R=hb::hier_connect(H->g,o);
+    if(!H->R.error.empty()){ if(errbuf) snprintf(errbuf,errbuf_sz,"hier connect: %s",H->R.error.c_str()); return 5; }
+    const hb::NetStats& s=H->R.st;
+    if(stats){
+        stats[0]=(int64_t)s.nets; stats[1]=(int64_t)s.polygons; stats[2]=(int64_t)s.cells; stats[3]=(int64_t)s.elements;
+        stats[4]=(int64_t)s.refs; stats[5]=(int64_t)s.pair_classes; stats[6]=(int64_t)s.pair_uses; stats[7]=(int64_t)s.unions;
+        for(int k=0;k<n;++k){ stats[8+k]=(int64_t)s.layer_polygons[(size_t)k]; stats[8+n+k]=(int64_t)s.layer_boxes[(size_t)k]; }
+    }
+    if(getenv("HIERBOOL_KERNEL_VERBOSE") || getenv("HIERNET_VERBOSE"))
+        fprintf(stderr,"[hierconnect] layers=%d cells=%llu elements=%llu nets=%llu polygons=%llu refs=%llu pair classes=%llu for %llu pairs, windows=%llu (%llu boxes), unions=%llu, t=%.3fs [dag %.3f contacts %.3f numbers %.3f]\n",
+                n,(unsigned long long)s.cells,(unsigned long long)s.elements,(unsigned long long)s.nets,(unsigned long long)s.polygons,(unsigned long long)s.refs,
+                (unsigned long long)s.pair_classes,(unsigned long long)s.pair_uses,(unsigned long long)s.gathers,(unsigned long long)s.gathered,(unsigned long long)s.unions,
+                lap(),t_dag,s.t_contacts,s.t_number);
+    *res=H.release();
+    return 0;
+ LDB_API_CATCH_EB(-1, errbuf, errbuf_sz) }
+/* out[2i], out[2i+1]: polygon and net number of the shape of member k over the pixel
+   (xy[2i], xy[2i+1]) .. +1; -1: no shape there */
+extern "C" int ldb_hiernet_at(const ldb_hiernet_t* h, int k, const int64_t* xy, int64_t n, int64_t* out){ LDB_API_TRY
+    if(!h || !xy || !out || n<0) return -2;
+    hb::net_at_many(h->R,h->root,k,xy,n,out);
+    return 0;
+ LDB_API_CATCH(-1) }
+extern "C" void ldb_hiernet_free(ldb_hiernet_t* h){ delete h; }
+/* Check against the flat reference: the stack flattened (at most max_boxes boxes, else rc 2),
+   flat union-find, and the polygon / net number of every flat box looked up through the hierarchy.
+   0: counts and both partitions agree; 1: they differ (errbuf says where). */
+extern "C" int ldb_hiernet_verify(const ldb_hiernet_t* h, int64_t max_boxes, char* errbuf, size_t errbuf_sz){ LDB_API_TRY
+    if(errbuf && errbuf_sz) errbuf[0]='\0';
+    if(!h || !h->R.plan) return -2;
+    std::vector<std::vector<hb::Box>> L;
+    if(!hb::net_flatten(*h->g,h->root,(size_t)std::max<int64_t>(0,max_boxes),L)){ if(errbuf) snprintf(errbuf,errbuf_sz,"more than %lld flat boxes",(long long)max_boxes); return 2; }
+    const hb::FlatNets F=hb::flat_connect(std::move(L));
+    const hb::NetStats& s=h->R.st;
+    if(F.nets!=s.nets || F.polygons!=s.polygons || F.layer_polygons!=s.layer_polygons){
+        if(errbuf) snprintf(errbuf,errbuf_sz,"counts: hierarchical nets=%llu polygons=%llu, flat nets=%llu polygons=%llu",
+                            (unsigned long long)s.nets,(unsigned long long)s.polygons,(unsigned long long)F.nets,(unsigned long long)F.polygons);
+        return 1; }
+    uint64_t idsum=0xcbf29ce484222325ULL;
+    for(int kind=0;kind<2;++kind){
+        std::unordered_map<int64_t,uint32_t> hf; std::vector<int64_t> fh(kind? F.nets : F.polygons, -2);
+        for(size_t k=0;k<F.L.size();++k){
+            const auto& v=F.L[k]; std::vector<int64_t> xy(2*v.size()), out(2*v.size());
+            for(size_t i=0;i<v.size();++i){ xy[2*i]=v[i].x1; xy[2*i+1]=v[i].y1; }
+            hb::net_at_many(h->R,h->root,(int)k,xy.data(),(int64_t)v.size(),out.data());
+            for(size_t i=0;i<v.size();++i){
+                const int64_t a=out[2*i+kind]; const uint32_t b= kind? F.net[k][i] : F.poly[k][i];
+                idsum=(idsum^(uint64_t)a)*0x100000001b3ULL;
+                bool ok = a>=0;
+                if(ok){ auto it=hf.emplace(a,b); ok = it.first->second==b; }
+                if(ok){ if(fh[b]==-2) fh[b]=a; ok = fh[b]==a; }
+                if(!ok){ if(errbuf) snprintf(errbuf,errbuf_sz,"%s partition differs at member %zu box (%lld,%lld)-(%lld,%lld)",kind?"net":"polygon",k,
+                                             (long long)v[i].x1,(long long)v[i].y1,(long long)v[i].x2,(long long)v[i].y2); return 1; }
+            }
+        }
+    }
+    if(errbuf) snprintf(errbuf,errbuf_sz,"ids %016llx",(unsigned long long)idsum);   // every number: the same for any thread count
+    return 0;
+ LDB_API_CATCH_EB(-1, errbuf, errbuf_sz) }

@@ -47,7 +47,10 @@ top = ly.top_cell()
 polys, off = [], [0]
 for (nm, gl, gd, kd) in S:
     li = ly.find_layer(gl, gd)
-    P = list(pya.Region(top.begin_shapes_rec(li)).merged().each()) if li is not None else []
+    P = []
+    if li is not None:
+        rg = pya.Region(top.begin_shapes_rec(li)); rg.min_coherence = True     # a common point does not join (PNUM)
+        P = list(rg.merged().each())
     polys.append(P)
     off.append(off[-1] + len(P))
 par = list(range(off[-1]))

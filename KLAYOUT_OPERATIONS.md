@@ -15,7 +15,7 @@
 | `+`, `\|`, `or`, `join` | Boolean OR/join | `+`, `OR2`, `K_BOOST_CONTROL_OR` |
 | `-`, `not`, `andnot` | Boolean NOT/difference | `@`, `!`, `NOT`, `FRAMENOT`, `BOOSTNOT`, `K_BOOST_CONTROL_NOT` |
 | `^`, `xor` | Boolean XOR | `^`, `XOR`, `K_BOOST_CONTROL_XOR` |
-| `merge`, `merged` | Merge polygons | Partial: `K_BOOST_CONTROL_MERGE` exists in `CommonModule`; no direct CTR keyword dispatch found |
+| `merge`, `merged` | Merge polygons | `MERGE` (`A MERGE nothing`) |
 | `merge_props`, `merged_props` | Merge with properties | Missing |
 
 ### Topological selectors / DRC checks
@@ -28,19 +28,19 @@
 | `overlapping`, `select_overlapping` | Overlap select | `OVERLAPS`/`NOT_OVERLAPS` (topological); KLayout `overlapping` semantics need mapping check |
 | `covering`, `select_covering`, `enclosing`, `enclosed` | Cover/enclose | `COVERS`, `COVEREDBY`, `CONTAINS` present; KLayout naming/alias gap |
 | `touch`, `cut`, `meet`, `disjoint`, `equal`, `covers`, `coveredby`, `contains` | Explicit relations | Present as `TOUCH/CUT/MEET/DISJOINT/EQUAL/COVERS/COVEREDBY/CONTAINS` and NOT variants |
-| `separation`/`sep`, `space`, `width`, `overlap`, `notch`, `isolated`/`iso`, `enclosing` DRC | Edge-pair DRC checks | Missing as CTR DRC-check ops (MAGPARSER has topological selects, not edge-pair DRC rule output) |
+| `separation`/`sep`, `space`, `width`, `overlap`, `notch`, `isolated`/`iso`, `enclosing` DRC | Edge-pair DRC checks | `DIM_WIDTH`, `DIM_SPACE`, `DIM_ENCLOSURE` (hierarchical), `exec widthcheck/spacecheck/sepcheck`, `exec drc`; `overlap`, `notch`, `isolated` as separate checks missing |
 
 ### Geometry transforms / shape ops
 | KLayout op | Meaning | MAGPARSER CTR status |
 |---|---|---|
 | `size`, `sized` | Polygon sizing | `SIZE` (single value), `K_BOOST_CONTROL_SIZE` |
-| `move`, `moved` | Translation | Missing |
-| `rotate`, `rotated` | Rotation | Missing |
-| `scale`, `scaled` | Scaling | Missing |
-| `transform`, `transformed` | General transform | Missing |
-| `snap`, `snapped` | Grid snap | Missing |
-| `extents` | BBox per object | Partial: `EXTENT` gives overall extent; per-object extents missing |
-| `bbox` | Overall bbox | Partial via `EXTENT` |
+| `move`, `moved` | Translation | `MOVE`/`MOVED`/`TRANSLATE dx dy` |
+| `rotate`, `rotated` | Rotation | `ROTATE`/`ROTATED deg` (multiples of 90), `MIRROR`/`MIRRORED axis` |
+| `scale`, `scaled` | Scaling | `SCALE`/`SCALED fx [fy]` |
+| `transform`, `transformed` | General transform | `TRANSFORM`/`TRANSFORMED dx dy deg mirror_x` (D4 and a translation) |
+| `snap`, `snapped` | Grid snap | `SNAP`/`SNAPPED gx [gy]` (ties upwards, as KLayout; `regress/ctr_ops`) |
+| `extents` | BBox per object | `EXTENTS`/`EXTENT_PER_OBJECT`: the bounding box of every polygon (shapes that meet only in a point are different polygons, KLayout `min_coherence = True`; `regress/ctr_ops`). Until 2026-12-29 it copied the boxes, which was wrong for any polygon that is not a rectangle |
+| `bbox` | Overall bbox | `EXTENT`/`BBOX` |
 | `flatten` | Flatten hierarchy | `decl hierdesign` + load flatten path; no layer-op `FLATTEN` keyword |
 | `smooth`/`smoothed`, `rounded_corners` | Contour smoothing | Missing |
 | `holes`, `hulls` | Polygon holes/hulls | Missing |
@@ -49,17 +49,17 @@
 ### Filters / metrics / selection
 | KLayout op | Meaning | MAGPARSER CTR status |
 |---|---|---|
-| `area`, `perimeter` | Metrics | Missing as layer filter/metric op |
-| `with_area`, `without_area`, `with_perimeter`, ... | Property/bbox filters | Missing |
-| `with_density`, `without_density` | Density tiles | Missing |
-| `rectangles`, `squares`, `rectilinear`, `non_*` | Shape class filters | Missing |
+| `area`, `perimeter` | Metrics | `exec area`, `exec measure`, `exec count` |
+| `with_area`, `without_area`, `with_perimeter`, ... | Property/bbox filters | `POLY_AREA`, `POLY_PERIMETER`, `POLY_BBOX_MIN`, `POLY_BBOX_MAX`, `POLY_EDGE_LENGTH lo [hi]` and their `POLY_NOT_` forms (hierarchical) |
+| `with_density`, `without_density` | Density tiles | `exec density` (report); no layer result |
+| `rectangles`, `squares`, `rectilinear`, `non_*` | Shape class filters | `POLY_RECT`, `POLY_NOT_RECT`; `squares` missing; every box layer is rectilinear |
 | `texts`, `polygons`, `edges`, `edge_pairs` | Object-type layers | Missing (MAGPARSER is box/polygon-layer oriented) |
-| `select`, `select_if`, `evaluate` | Expression-driven selection | Missing |
+| `select`, `select_if`, `evaluate` | Expression-driven selection | Per-polygon expressions: FASCL properties (`src/FASCL.md`); selection of polygons by an expression missing |
 
 ### Net/advanced
 | KLayout op | Meaning | MAGPARSER CTR status |
 |---|---|---|
-| `nets` | Net extraction | Missing |
+| `nets` | Net extraction | `CONNECT`, `CONNECT STACK`, `NET_ID`, `exec netinfo`, hierarchical over the cells of one file (`src/FASCL.md`) |
 | `drc` | Generic DRC expression | Missing |
 | `insert`, `collect*`, `pull_*`, `split_*` | Layer/dataflow utilities | Missing |
 
@@ -133,6 +133,13 @@ result is rounded, so a sub-dbu gap or a short intermediate edge is not amplifie
 - MAGPARSER in-run checks: `ASSERT_ZERO` op, `abort_on_xor`, `MAGPARSER_LAYER_DIGEST` env (order-independent digest for cross-run comparison), `band_boxes`/banded paths.
 
 ## Gap Analysis
+
+Status 2026-12-29, checked against the keyword dispatch of `src/controlparser.f90`: items 2 to 5, 7 and
+10 below exist (see the tables above), item 8 in part (`DIM_*`), item 16 as `CONNECT`. Still missing:
+`holes`/`hulls`, `squares`, `smooth`/`rounded_corners`, `merge_props`, selection by expression,
+edge / edge-pair / text layers, `overlap`/`notch`/`isolated` as separate checks, a layer result of
+`with_density`, and a hierarchical path for the transforms.
+
 
 ### High-priority (KLayout DRC/core parity)
 1. **Aliases/normalization**: accept `OR/AND/NOT/XOR/JOIN/MERGE/MINUS` text aliases mapping to existing ops.

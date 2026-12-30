@@ -146,7 +146,8 @@ contains
                    overlapx = ix1 <= ix2
                    overlapy = iy1 <= iy2
 
-                   if (overlapx .and. overlapy) then
+                   !> boxes that meet only in a point are not connected (the rule is stated in geometry.f90)
+                   if (overlapx .and. overlapy .and. (ix1 < ix2 .or. iy1 < iy2)) then
                       call push_edge(eb, i, k)
 
                       dx = int(ix2, int64) - int(ix1, int64)
@@ -216,7 +217,8 @@ contains
                    overlapx = ix1 <= ix2
                    overlapy = iy1 <= iy2
 
-                   if (overlapx .and. overlapy) then
+                   !> boxes that meet only in a point are not connected (the rule is stated in geometry.f90)
+                   if (overlapx .and. overlapy .and. (ix1 < ix2 .or. iy1 < iy2)) then
                       call push_edge(eb, i, k)
 
                       dx = int(ix2, int64) - int(ix1, int64)
@@ -516,7 +518,7 @@ contains
 
     num_boxes = size(sorted_boxes, kind=int64)
     allocate(is_singleton(num_boxes))
-    !> a box is a singleton when no other box meets it (closed test: touching counts)
+    !> a box is a singleton when no other box shares a segment or area with it (point contact does not count)
     is_singleton = .true.
     num_singletons = 0
     any_ovf = .false.
@@ -534,7 +536,9 @@ contains
              if (j == i) cycle
              targetbox = sorted_boxes(j)
              if (max(targetbox%x1, qbox%x1) <= min(targetbox%x2, qbox%x2) .and. &
-                 max(targetbox%y1, qbox%y1) <= min(targetbox%y2, qbox%y2)) then
+                 max(targetbox%y1, qbox%y1) <= min(targetbox%y2, qbox%y2) .and. &
+                 (max(targetbox%x1, qbox%x1) < min(targetbox%x2, qbox%x2) .or. &
+                  max(targetbox%y1, qbox%y1) < min(targetbox%y2, qbox%y2))) then
                 is_singleton(i) = .false.
                 exit search_tree
              end if
