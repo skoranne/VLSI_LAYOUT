@@ -166,7 +166,11 @@ program mag_parser
   !-----------------------------------------------------------------
   if (ctr_errors > 0) then
      write (*, '(A,I0,A)') 'MAGPARSER: ', ctr_errors, ' error(s), see the ERROR lines above'
+     flush(6)
      stop 1
   end if
+  !> stdout first: the runtime's own STOP text goes to stderr, and with both in one file it landed
+  !> inside a buffered stdout line (a regression that reads "ASSERT_ZERO fail ... Line: n" lost it)
+  flush(6)
   stop
 end program mag_parser
