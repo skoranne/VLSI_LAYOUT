@@ -53,6 +53,8 @@ AGENTS.md describes the Linux `Makefile.ifx`/`Makefile.nvf` builds. `src/` has t
 - On macOS, `MAGVIEWER.exe` links without `-L` to the Intel Python env: that env's older libc++
   crashes the ImGui/json code. It uses rpaths instead of `DYLD_LIBRARY_PATH`. GLFW comes from
   Homebrew (`brew install glfw`) or from `GLFW_PREFIX`.
+- PostScript/EPS curves (`ps_overlay.f90`, `ps_curves.f90`) open stand-alone (`MAGVIEWER.exe curves.ps`) or over a
+  layout (`--ps FILE [--ps-offset D]`). `--headless` and `--info` run without a window. Test: `test_ps_offset.exe`.
 - The design write-up, including the macOS/Radeon port, is in `docs/magviewer/ch_magviewer.tex`.
 
 ## Reference checks on macOS
@@ -68,6 +70,15 @@ sample `.oas`/`.gds` files are Git LFS pointers, not real layouts.
   (`DEBUG=1` for a debug build). This overwrites `src/MAGPARSER.exe`, which on rhel8-A is deliberately a DEBUG
   build, so build out of tree there. `all` does not build MAGVIEWER; ask for `MAGVIEWER.exe` explicitly.
   On the aarch64 DGX/GB10 host use `make -f Makefile.nvf all` with the NVIDIA HPC SDK on PATH.
+- Out-of-tree build (rhel8-A, or an A/B run against HEAD): the makefiles build in place, so build a copy of the
+  tracked sources. Working tree: `git ls-files src | rsync -a --files-from=- . <dir>/`; baseline:
+  `git archive HEAD src | tar -x -C <base>/`. In `<dir>/src` repeat `make -k -j24 -f Makefile.ifx MAGPARSER.exe` a
+  few times, then run it once serially. Outside a git checkout the version string is `unknown`.
+  - `regress.py --bin-dir <dir>/src` selects the executable of the `ctr`, `exe` and `oasis` cases only. The `cmd`
+    cases run scripts with their defaults (`src/MAGPARSER.exe`, `src/TRAPFIG.exe`, `src/db/db_*`). Add
+    `--env MAGPARSER_EXE=<dir>/src/MAGPARSER.exe` for `multigon`, `dxf_engine`, `persian_*` and `wafer_ilt`, and
+    run `run_hier_union.py` and `run_stream_load.py` yourself with the executable as argument.
+  - Do not run two `regress.py` runs at the same time: `db_xor_quick` writes into shared files in `src/`.
 - C++ layout DB library and tools (`src/db`, its own `Makefile`, g++ C++17 + zlib, nvCOMP auto-detected, `NVCOMP=0`
   disables): `make -C src/db` builds `liblayoutdb.{a,so}` plus the `db_*` tools and `MPW_MERGE`. The Fortran
   makefiles link against these objects, so rebuild `src/db` after changing its sources.
@@ -84,6 +95,10 @@ sample `.oas`/`.gds` files are Git LFS pointers, not real layouts.
   - `check-review`: every `regress/review/*/run.sh` with `./MAGPARSER.exe`.
 
   `check-nodata` is the subset that needs neither design data nor a GPU (deps, hotpath, unit, db).
+- These targets compile in `src/` with the flags of that `make` call, and `check`/`check-review` link
+  `MAGPARSER.exe` again every time (its `db/liblayoutdb.a` prerequisite is FORCE). On rhel8-A pass `DEBUG=1` or
+  use an out-of-tree copy. One review suite: `bash regress/review/w9/run.sh /path/to/MAGPARSER.exe` (exit status =
+  failures).
 - A new self-checking unit test goes into `CHECK_UNIT` in `check.mk` (`CHECK_UNIT_EXTRA` for GPU-only ones).
 - CI is `.github/workflows/ci.yml`, manual dispatch only: gfortran build, `check-nodata`, then the review
   regressions. `bash src/tools/ci_local.sh [WORKDIR]` runs the same steps on a Linux host; its exit status is
@@ -98,6 +113,10 @@ sample `.oas`/`.gds` files are Git LFS pointers, not real layouts.
   Write self-checking regressions as `exec run t1:nothing = <layer> ASSERT_ZERO t1:nothing` with
   `var abort_on_assert_zero 2`. Level 1 only prints the failure and the run continues. For `^` results,
   `var abort_on_xor 1` does abort.
+- Beyond `exec run`, the CTR language has `decl design|hierdesign|celldesign|isodesign|output|memory` and
+  some 25 more `exec` commands (`oasout`, `area`, `count`, `measure`, `density`, `drc`, `antenna`, `metalfill`,
+  `ebeampec`, `waferwarp`, `xsect`, ...). The `exec` dispatch is one `select case` in `controlparser.f90`
+  (search for `'oasout', 'propdump'`); `user_guide.md` documents most of them.
 - Main regression harness: `src/regress/regress.py run [--tier quick|full|large] [--only SUBSTR] [--modes gpu,cpu,check]`
   and `regress.py compare BASE.json NEW.json`. It sets `MAGPARSER_LAYER_DIGEST=1`, which prints an order-independent
   digest `(n, area, hsum, hxor)` per output layer. GPU and CPU modes must agree. The exit status is the number of
@@ -107,8 +126,10 @@ sample `.oas`/`.gds` files are Git LFS pointers, not real layouts.
   `python3 src/regress/stress/stress_suite.py run --tier quick --only NAME` (`list` shows the names).
 - Topic-specific regressions each have their own README with run instructions:
   - `Regressions/`: Boolean ops on nvf.
-  - `src/db/regressions/`: `xor_regression.sh --quick` for DB R/W/R + KLayout XOR, plus OASIS/GDS frontend CTRs,
-    `hier_load/`, `nvdla_seq/`, `fascl/` and `defcheck/`.
+  - `src/db/regressions/` (its `README.md` is the index): `xor_regression.sh --quick` for DB R/W/R + KLayout XOR,
+    plus OASIS/GDS frontend CTRs, `hier_load/`, `nvdla_seq/`, `fascl/`, `defcheck/`, `hierbool/`, `hiertopo/`,
+    `defpdn/`, `multibeam/` (the multibeam writer; KLayout, numpy, scipy), `lvs_loop/` (DEF -> OASIS -> DEF ->
+    Verilog netlist loop) and `build_switch/` (`make -C db` compiles again after a configuration change).
   - `src/regress/anyangle/`: `TRAPMERGE.exe` any-angle merge checked against KLayout.
   - `src/regress/rotation/`.
   - `src/regress/dxf/run_dxf_regression.sh` (DXF reader, `--no-klayout` to skip KLayout) and
@@ -116,8 +137,17 @@ sample `.oas`/`.gds` files are Git LFS pointers, not real layouts.
   - `src/db/regressions/nurbs/run_nurbs_regression.sh [exe] [workdir]`: NURBS/curvilinear primitives.
   - `src/regress/waferwarp/run_waferwarp.py`: `exec waferwarp` against closed forms; needs a NASTRAN MODERN
     executable (`--nastran`) and takes about 10 minutes.
+  - Self-contained scripts taking `[MAGPARSER.exe]`: `src/regress/hier_union/run_hier_union.py` (hierarchical vs
+    `--flat` vs pixel count) and `src/regress/stream_load/run_stream_load.py` (streamed OASIS load routes). Run them
+    after changing hierarchical results or the OASIS loader.
+  - Curvilinear: `src/regress/multigon/` (OASIS MULTIGON record 35), `src/regress/morph_band_xor/` (GROW/SHRINK
+    band identity; keeps TRS off on purpose), `src/regress/wafer_ilt/` (`decl isodesign` / `exec isoout`).
+  - `src/regress/metalfill/run_metalfill_regression.sh [exe] [workdir]`: `exec metalfill`.
+  - Benchmarks, not pass/fail gates: `src/regress/davinci_cmp/`, `src/regress/beol_reticle_800mm2/`.
   - The other `src/regress/<area>/` directories (`antenna`, `drc`, `ebeampec`, `ebeam_*`, `metalens_fdtd`,
     `pic`, `tsv_hbm`, `keyhole`, `cmp_density`, `dxf_lake`) each hold a `run_*` script, most with a README.
+    `perf/p2` and `perf/p3` are the regressions of the performance passes (`run.sh`); `perf/p5`, `gpu_study/`,
+    `viewer/` and `sky130/` hold benchmark scripts and decks, not gates.
 - Validation means KLayout ground truth: XOR = 0 and matching area against the KLayout Python scripts that sit
   next to each regression.
 
@@ -127,6 +157,9 @@ sample `.oas`/`.gds` files are Git LFS pointers, not real layouts.
 - `src/FASCL.md`: per-polygon properties.
 - `src/db/README.md`: the DB library and its tools.
 - `trs/README.md`: term rewriting.
+- `MAGPARSER_USER_GUIDE.tex` and `ANYANGLE_ENGINE_GUIDE.tex` (repo root, PDFs committed) only `\input` chapters:
+  `docs/userguide/`, `docs/anyangle/`, `docs/magviewer/`, `docs/datalake/`. Edit the chapters, and run LaTeX from
+  the repo root, since the `\input` paths are relative to it.
 - `ANYANGLE_ENGINE_GUIDE.tex`: the any-angle engine; its chapter `docs/datalake/ch_def_oasis_datalake.tex`
   covers the LEF/DEF data lake and the net cross-check (`db_netxcheck`, `CONNECT`, `MAGVIEWER --errors`).
 - `src/db/DEF_OASIS_SCHEMA.md`: the DEF2OASIS data-lake schema.
@@ -139,7 +172,21 @@ sample `.oas`/`.gds` files are Git LFS pointers, not real layouts.
 - `docs/perf/README.md`, `src/MEMORY_PERFORMANCE_IMPROVEMENT.txt`: performance passes and the scanline
   event-memory scaling issue.
 - `docs/REVIEW_2026-12.md`: the December 2026 engine review, with per-item resolutions in `docs/review/`. Its
-  regressions are `src/regress/review/w1` to `w5`; `w6` and `w7` were added later.
+  regressions are `src/regress/review/w1` to `w5`; `w6` to `w9` were added later.
+- `docs/rc_extraction/` (RC extraction plan and status), `docs/pic/` (photonics flow and router),
+  `docs/metalens/`, `docs/antenna/`: design notes of those flows.
 - `cluster/mp/README.md`: running CTRs across machines (Julia coordinator, `MAGPARSER.exe --rpc-serve` workers,
   `CLW1` wire format). `src/compact_wire.f90` and `cluster/mp/CompactWire.jl` must stay bit-identical.
   The rest of `cluster/` is the earlier dummy-worker prototype.
+
+## Projects outside `src/`
+
+- `components/`: Fortran 2018 modules (sparse/Krylov, FEM, electrostatics, 2D FDTD, exact polygon predicates) that
+  do not depend on MAGPARSER. From `components/`: `make FC=gfortran check` (`FC=ifx`, `DEBUG=1`, `OMP=0`). Its
+  `README.md` has the rules a module must follow (no printing or stopping in library code, status codes,
+  `class(...)` only at the operator level, tests against closed forms).
+- `julia/`: `MagPhotonics` (photonic PCells, GDS/OASIS output through `src/db/pic_api.h`) and `MagFDTD`. From
+  `julia/`: `julia --project=. -e 'using Pkg; Pkg.test("MagPhotonics"); Pkg.test("MagFDTD")'`. The C library it
+  loads is `src/libmagpic.so` (`make -f Makefile.nvf libmagpic.so`), else `src/db/liblayoutdb.so`; see
+  `julia/README.md`.
+- `lean/`, `trs/` and `cluster/` are described in `AGENTS.md` and above.
