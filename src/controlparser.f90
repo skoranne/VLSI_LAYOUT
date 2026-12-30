@@ -1881,6 +1881,7 @@ contains
     integer(kind=K_COORDINATE_KIND):: ivar(16)
     integer(kind=K_COORDINATE_KIND) :: used_precision
     logical :: banded_done, aa_any
+    integer :: orbit_op
     integer(int32) :: aa_op, aa_cmp
     real(real64) :: aa_v1, aa_v2
     integer :: aa_status
@@ -3161,6 +3162,23 @@ contains
          if( hier_applied ) then
             call touch_layers( lhs_layer, rhs1_layer, rhs2_layer )
             banded_done = .true.
+         end if
+      end if
+      !> Booleans on arrayed data (copies apart from each other): one copy, replicated (OrbitSelect)
+      if( .not. banded_done .and. .not. aa_any .and. index('+*@~!^', operator_char) > 0 ) then
+         if( OrbitEnabled() ) then
+            if( LayerIsHealed( rhs1_layer ) .and. LayerIsHealed( rhs2_layer ) ) then
+               call touch_layers( lhs_layer, rhs1_layer, rhs2_layer )
+               select case (operator_char)
+               case('+'); orbit_op = K_BAND_OR
+               case('*'); orbit_op = K_BAND_AND
+               case('@'); orbit_op = K_BAND_NOT
+               case('~'); orbit_op = K_BAND_FRAMENOT
+               case('!'); orbit_op = K_BAND_BOOSTNOT
+               case default; orbit_op = K_BAND_XOR
+               end select
+               call OrbitSelect( rhs1_layer, rhs2_layer, lhs_layer, 0_int64, banded_done, band_op=orbit_op )
+            end if
          end if
       end if
       if( .not. banded_done .and. index('+*@~!^', operator_char) > 0 ) then

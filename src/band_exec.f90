@@ -35,9 +35,10 @@ module BandExecModule
   use DesignModule
   use CompactLayerModule
   use ProfilerModule, only: PhaseBegin, PhaseEnd
+  use SlabPairsModule, only: sort_by_key
   implicit none
   private
-  public :: BandedEligible, BandedRun, LayerBoxCount, BandSetTarget, BandResetState, BandedSelect, OrbitSelect
+  public :: BandedEligible, BandedRun, LayerBoxCount, BandSetTarget, BandResetState, BandedSelect, OrbitSelect, OrbitEnabled
   public :: TilePlan, TileExtract, TileApply, TileClip, TileCommit, TileOpCode
   public :: K_BAND_OR, K_BAND_AND, K_BAND_NOT, K_BAND_FRAMENOT, K_BAND_BOOSTNOT, K_BAND_XOR, &
        K_BAND_GROW, K_BAND_SIZE, K_BAND_INTERACT, K_BAND_SHRINK, LayerIsHealed
@@ -1067,10 +1068,21 @@ contains
   !> 4. C_1 is computed by the unchanged CalculateTopologicalSelect; each translate C_1 + t_c is
   !>    encoded as one compact part. Copies cannot share an output box (cells are apart).
   !> Anything else (one cell, unequal cells, duplicates) returns ok = .false. with C untouched.
-  subroutine OrbitSelect(A, B, C, topo_op, ok)
+  !>
+  !> band_op present (K_BAND_OR / AND / NOT / FRAMENOT / BOOSTNOT / XOR): the Boolean C = A op B by
+  !> the same steps. A Boolean is decided point by point, so the cells of A u B need only be apart;
+  !> the kernel is TileApply on cell 1, as a band would run it, and C is left unhealed like a
+  !> banded result (the kernels are called without their output pass). Both operands must be healed
+  !> by the caller: the proof compares box sets without duplicates.
+  subroutine OrbitSelect(A, B, C, topo_op, ok, band_op)
     type(Layer), intent(inout), target :: A, B, C
     integer(int64), intent(in) :: topo_op
     logical, intent(out) :: ok
+    integer, intent(in), optional :: band_op
+    integer :: kop, verdict
+    logical :: ran, direct
+    character(len=7) :: what
+    type(Box), allocatable :: out(:)
     integer(int64), parameter :: NBIN = 4194304_int64, PAD = 2
     integer(int64) :: xlo, xhi, ylo, yhi, x2lo, x2hi, y2lo, y2hi, wx, wy, nsum, i
     integer(int64), allocatable :: covx(:), covy(:), cutx(:), cuty(:)
@@ -1087,6 +1099,10 @@ contains
     if (LayerBoxCount(A) == 0 .or. LayerBoxCount(B) == 0) return
     tp = PhaseBegin('orbit.select')
     why = ''
+    kop = K_BAND_INTERACT; what = 'select'
+    if (present(band_op)) then
+       kop = band_op; what = 'boolean'
+    end if
     call layer_bounds(A, xlo, xhi, ylo, yhi)
     call layer_bounds(B, x2lo, x2hi, y2lo, y2hi)
     xlo = min(xlo, x2lo) - PAD; xhi = max(xhi, x2hi) + PAD
@@ -1113,6 +1129,20 @@ contains
        goto 900
     end if
     tx = mnx - mnx(1); ty = mny - mny(1)
+    ! expanded operands: one pass over each layer, the cells compared as sorted box lists
+    direct = .not. (A%is_compact .or. B%is_compact)
+    if (direct) then
+       call orbit_prove(A, cutx, cuty, cntA(1), tx, ty, tA, verdict)
+       if (verdict == 1) why = 'A cells are not translates'
+       if (verdict == 0) then
+          call orbit_prove(B, cutx, cuty, cntB(1), tx, ty, tB, verdict)
+          if (verdict == 1) why = 'B cells are not translates'
+       end if
+       if (verdict == 1) goto 800
+       if (verdict == 0) goto 700
+       direct = .false.                                 ! two boxes with one lower left corner: by codes
+       call ClearLayer(tA); call ClearLayer(tB)
+    end if
     ! cell 1 operands and their codes
     call extract_cell(A, cutx, cuty, 1, 0_int64, 0_int64, tA)
     call extract_cell(B, cutx, cuty, 1, 0_int64, 0_int64, tB)
@@ -1143,9 +1173,32 @@ contains
        end if
     end do
     call CompactRelease(enc); call CompactRelease(refA); call CompactRelease(refB)
+700 continue
     ! one copy of the work
-    call CalculateTopologicalSelect(tA, tB, tC, topo_op)
+    if (present(band_op)) then
+       ran = TileApply(kop, tA, tB, tC, .true.)
+       if (.not. ran) call ClearLayer(tC)
+    else
+       call CalculateTopologicalSelect(tA, tB, tC, topo_op)
+    end if
     call ClearLayer(tA); call ClearLayer(tB)
+    if (direct) then                                    ! expanded operands: an expanded result
+       nsum = tC%n_used
+       allocate(out(max(1_int64, nsum * ncell)))
+       !$omp parallel do collapse(2) schedule(static) private(i)
+       do ic = 1, ncell
+          do i = 1, nsum
+             out((ic - 1) * nsum + i) = shifted(tC%layer_boxes(i), -tx(ic), -ty(ic))
+          end do
+       end do
+       call ClearLayer(tC); call ClearLayer(C)
+       call move_alloc(out, C%layer_boxes)
+       C%n_used = nsum * ncell; C%n_alloc = size(C%layer_boxes, kind=int64)
+       C%layerState = LAYER_STATE_NONE
+       if (.not. present(band_op) .or. nsum == 0) call LayerMark(C, LAYER_STATE_HEAL)
+       nparts_out = 1
+       goto 750
+    end if
     allocate(parts(ncell))
     np = 0; nsum = 0
     if (tC%n_used > 0) then
@@ -1174,7 +1227,7 @@ contains
        call ClearLayer(tT)
     end if
     call ClearLayer(tC)
-    nparts_out = TileCommit(parts, np, tOut, K_BAND_INTERACT, .true.)
+    nparts_out = TileCommit(parts, np, tOut, kop, .true.)
     if (np > 0 .and. LayerBoxCount(tOut) /= nsum) then
        call ClearLayer(tOut)
        why = 'output has duplicates'
@@ -1186,13 +1239,15 @@ contains
        if (allocated(tOut%cextra)) call move_parts(tOut, C)
        C%is_compact = .true.
        C%compact_state = LAYER_STATE_HEAL       ! as CalculateTopologicalSelect marks its output
+       if (present(band_op)) C%compact_state = LAYER_STATE_NONE   ! as a banded Boolean: healed downstream
        C%layerState = LAYER_STATE_NONE
        tOut%is_compact = .false.
     else
        call LayerMark(C, LAYER_STATE_HEAL)
     end if
+750 continue
     ok = .true.
-    write(*,'(A,I0,A,I0,A,I0,A,I0,A,I0,A,I0)') 'INFO: orbit select cells=', ncx, 'x', ncy, &
+    write(*,'(A,I0,A,I0,A,I0,A,I0,A,I0,A,I0)') 'INFO: orbit '//trim(what)//' cells=', ncx, 'x', ncy, &
          ' boxes_per_cell A=', cntA(1), ' B=', cntB(1), ' parts=', nparts_out, ' output_boxes=', LayerBoxCount(C)
     call PhaseEnd('orbit.select', tp, LayerBoxCount(C))
     return
@@ -1200,9 +1255,14 @@ contains
     call CompactRelease(enc); call CompactRelease(refA); call CompactRelease(refB)
     call ClearLayer(tA); call ClearLayer(tB)
 900 continue
-    write(*,'(A,A)') 'INFO: orbit select not applicable: ', trim(why)
+    write(*,'(A,A)') 'INFO: orbit '//trim(what)//' not applicable: ', trim(why)
     call PhaseEnd('orbit.select', tp, 0_int64)
   end subroutine OrbitSelect
+
+  !> MAGPARSER_ORBIT=1: orbit execution is tried (callers skip their own set-up otherwise)
+  logical function OrbitEnabled()
+    OrbitEnabled = orbit_enabled()
+  end function OrbitEnabled
 
   logical function orbit_enabled()
     character(len=8) :: v
@@ -1426,6 +1486,117 @@ contains
     deallocate(lx, ly, lc)
     !$omp end parallel
   end subroutine orbit_stats
+
+  !> Orbit proof of an expanded layer in one pass: its boxes go to their cells, every cell is moved
+  !> by -(tx, ty) and sorted by lower left corner, and is compared box by box with cell 1. Every
+  !> cell holds nc boxes (checked by the caller). verdict 0: all cells are translates of cell 1,
+  !> which is in T; 1: not; 2: a cell has two boxes with one lower left corner (overlapping or
+  !> duplicate boxes, never in a healed layer), the order is not unique and nothing is decided.
+  subroutine orbit_prove(L, cutx, cuty, nc, tx, ty, T, verdict)
+    type(Layer), intent(in) :: L
+    integer(int64), intent(in) :: cutx(:), cuty(:), nc, tx(:), ty(:)
+    type(Layer), intent(inout) :: T
+    integer, intent(out) :: verdict
+    type(Box), allocatable :: cb(:), ref(:)
+    integer(int64), allocatable :: key(:), idx(:), pos(:, :)
+    integer(int64) :: i, m, lo, hi, s
+    integer :: c, ncell, th, nth, k
+    type(Box) :: b, r
+    logical :: tie, diff
+    call ClearLayer(T)
+    verdict = 0
+    ncell = size(tx)
+    allocate(T%layer_boxes(max(1_int64, nc)))
+    T%n_used = 0; T%n_alloc = size(T%layer_boxes, kind=int64); T%layerState = LAYER_STATE_NONE
+    if (nc == 0) return
+    nth = omp_get_max_threads()
+    allocate(cb(nc * ncell), pos(ncell, 0:nth))
+    pos = 0
+    !$omp parallel num_threads(nth) private(th, lo, hi, i, c, m)
+    th = omp_get_thread_num()
+    lo = L%n_used * th / omp_get_num_threads() + 1; hi = L%n_used * (th + 1) / omp_get_num_threads()
+    do i = lo, hi
+       c = cell_of(L%layer_boxes(i), cutx, cuty)
+       pos(c, th + 1) = pos(c, th + 1) + 1
+    end do
+    !$omp barrier
+    !$omp single
+    do c = 1, ncell
+       pos(c, 0) = (c - 1) * nc
+       do k = 1, nth
+          pos(c, k) = pos(c, k) + pos(c, k - 1)
+       end do
+    end do
+    !$omp end single
+    do i = lo, hi
+       c = cell_of(L%layer_boxes(i), cutx, cuty)
+       m = pos(c, th) + 1; pos(c, th) = m
+       cb(m) = shifted(L%layer_boxes(i), tx(c), ty(c))
+    end do
+    !$omp end parallel
+    deallocate(pos)
+    allocate(ref(nc))
+    tie = .false.; diff = .false.
+    call sorted_cell(1, ref, tie)
+    if (.not. tie) then
+       !$omp parallel private(key, idx, i, m, s, b, r) reduction(.or.:tie, diff)
+       allocate(key(nc), idx(nc))
+       !$omp do schedule(dynamic, 1)
+       do c = 2, ncell
+          s = (c - 1) * nc
+          do i = 1, nc
+             key(i) = orbit_key(cb(s + i))
+             idx(i) = i
+          end do
+          call sort_by_key(key, idx, nc)
+          do i = 1, nc
+             if (i > 1) then
+                if (key(i) == key(i - 1)) tie = .true.
+             end if
+             b = cb(s + idx(i)); r = ref(i)
+             if (b%x1 /= r%x1 .or. b%y1 /= r%y1 .or. b%x2 /= r%x2 .or. b%y2 /= r%y2) diff = .true.
+          end do
+       end do
+       !$omp end do
+       deallocate(key, idx)
+       !$omp end parallel
+    end if
+    if (tie) then
+       verdict = 2
+    else if (diff) then
+       verdict = 1
+    end if
+    if (verdict /= 0) return
+    T%layer_boxes(1:nc) = ref
+    T%n_used = nc
+    if (LayerHas(L, LAYER_STATE_HEAL)) T%layerState = ior(T%layerState, LAYER_STATE_HEAL)
+  contains
+    subroutine sorted_cell(cell, v, has_tie)
+      integer, intent(in) :: cell
+      type(Box), intent(out) :: v(:)
+      logical, intent(inout) :: has_tie
+      integer(int64), allocatable :: ky(:), ix(:)
+      integer(int64) :: q, o
+      allocate(ky(nc), ix(nc))
+      o = (cell - 1) * nc
+      do q = 1, nc
+         ky(q) = orbit_key(cb(o + q)); ix(q) = q
+      end do
+      call sort_by_key(ky, ix, nc)
+      do q = 1, nc
+         if (q > 1) then
+            if (ky(q) == ky(q - 1)) has_tie = .true.
+         end if
+         v(q) = cb(o + ix(q))
+      end do
+    end subroutine sorted_cell
+  end subroutine orbit_prove
+
+  !> (y1, x1) of a box as one ordered 64-bit key: y1 in the high half (signed), x1 + 2**31 in the low
+  pure integer(int64) function orbit_key(b)
+    type(Box), intent(in) :: b
+    orbit_key = ior(shiftl(int(b%y1, int64), 32), int(b%x1, int64) + 2147483648_int64)
+  end function orbit_key
 
   !> Boxes of L in cell c, translated by (-dx, -dy), into T (HEAL carried from L).
   subroutine extract_cell(L, cutx, cuty, c, dx, dy, T)

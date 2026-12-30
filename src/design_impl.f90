@@ -218,11 +218,136 @@ contains
    !     & the next GRID bottom left should be (10,10), NOT (11&
    !     &,11).
    !!=================================================================
-   module subroutine CreateGrid( input_layer, output_layer, rows, cols, GridOverlap )
+   !> Interior tile lines of one axis of a frame grid, placed by the copies of the layer (lattice
+   !> aligned cuts). The projection of the boxes on the axis, each padded by 2 units, leaves gaps;
+   !> the long ones (at least half of the longest) separate CELLS, e.g. the dies of a stepped array.
+   !>   * at least as many cells as tiles: the lines are gap middles, so no box is cut;
+   !>   * fewer: every cell is cut at its own lowest coordinate + j * W, with one W for all cells.
+   !> Either way two cells that are translates of each other are cut at the same places, which a
+   !> grid laid over the bounding box of the layer does not give (the orbit proof of band_exec.f90
+   !> compares box sets). found = .false.: no gap, the caller keeps the even split. At most
+   !> ntile - 1 lines come back. Any set of lines is a correct partition: only the boxes of the
+   !> result depend on it, never the region.
+   subroutine aligned_axis( boxes, n, axis, a0, a1, ntile, lines, found )
+      type(Box), intent(in) :: boxes(:)
+      integer(kind=int64), intent(in) :: n, a0, a1
+      integer, intent(in) :: axis, ntile
+      integer(kind=int64), allocatable, intent(out) :: lines(:)
+      logical, intent(out) :: found
+      integer(kind=int64), parameter :: PAD = 2
+      integer(kind=int64) :: nbin, w, k, b0, b1, lo, hi, run0, rmax, pass, nc, nl, tot, step, c, j, l
+      integer(kind=int64), allocatable :: cov(:), cuts(:), mn(:), mx(:)
+      found = .false.
+      allocate( lines(0) )
+      if( ntile < 2 .or. n < 2 .or. a1 - a0 < 8 ) return
+      nbin = min( 4194304_int64, max( 4096_int64, 4*n ) )
+      w = (a1 - a0 + 2*PAD) / nbin + 1
+      allocate( cov(0:nbin+1) )
+      cov = 0
+      do k = 1, n
+         if( axis == 1 ) then
+            lo = boxes(k)%x1; hi = boxes(k)%x2
+         else
+            lo = boxes(k)%y1; hi = boxes(k)%y2
+         end if
+         b0 = (lo - a0) / w; b1 = (hi - a0 + 2*PAD) / w
+         cov(b0) = cov(b0) + 1; cov(b1+1) = cov(b1+1) - 1
+      end do
+      do k = 1, nbin + 1
+         cov(k) = cov(k) + cov(k-1)
+      end do
+      !> two passes over the runs of empty bins: the longest interior run, then the cuts
+      rmax = 0; nc = 0
+      do pass = 1, 2
+         if( pass == 2 ) then
+            if( rmax < 2 ) return                      !> no gap two bins long: one cell
+            allocate( cuts(nc) ); nc = 0
+         end if
+         run0 = -1
+         do k = 0, nbin + 1
+            if( cov(k) == 0 .and. k <= nbin ) then
+               if( run0 < 0 ) run0 = k
+            else if( run0 >= 0 ) then
+               if( run0 > 0 .and. k <= nbin ) then     !> an interior run [run0, k-1]
+                  if( pass == 1 ) then
+                     rmax = max( rmax, k - run0 )
+                     nc = nc + 1                       !> an upper bound of the number of cuts
+                  else if( 2*(k - run0) >= rmax ) then
+                     nc = nc + 1
+                     cuts(nc) = a0 - PAD + ((run0 + k) * w) / 2
+                  end if
+               end if
+               run0 = -1
+            end if
+         end do
+      end do
+      deallocate( cov )
+      if( nc < 1 ) return
+      !> a cut must lie strictly inside the layer and in no box: check, then drop the lot if not
+      if( cuts(1) <= a0 .or. cuts(nc) >= a1 ) return
+      found = .true.
+      deallocate( lines )
+      if( nc + 1 >= ntile ) then                        !> whole cells per tile: lines in gaps only
+         allocate( lines(ntile - 1) )
+         do k = 1, ntile - 1
+            lines(k) = cuts( (k * (nc + 1)) / ntile )
+         end do
+         return
+      end if
+      allocate( mn(nc + 1), mx(nc + 1) )
+      mn = huge(0_int64); mx = -huge(0_int64)
+      !$omp parallel do schedule(static) private(k, lo, hi, c, b0, b1) reduction(min:mn) reduction(max:mx) if(n > 1000000)
+      do k = 1, n
+         if( axis == 1 ) then
+            lo = boxes(k)%x1; hi = boxes(k)%x2
+         else
+            lo = boxes(k)%y1; hi = boxes(k)%y2
+         end if
+         b0 = 1; b1 = nc + 1                           !> the cell of lo: cuts(c-1) < lo < cuts(c)
+         do while( b0 < b1 )
+            c = (b0 + b1) / 2
+            if( cuts(c) < lo ) then
+               b0 = c + 1
+            else
+               b1 = c
+            end if
+         end do
+         mn(b0) = min( mn(b0), lo ); mx(b0) = max( mx(b0), hi )
+      end do
+      !$omp end parallel do
+      tot = 0
+      do c = 1, nc + 1
+         if( mx(c) > mn(c) ) tot = tot + (mx(c) - mn(c))
+      end do
+      step = max( 1_int64, (tot + (ntile - nc - 1) - 1) / (ntile - nc - 1) )
+      allocate( lines(ntile) )
+      nl = 0
+      do c = 1, nc + 1
+         if( mx(c) > mn(c) ) then
+            j = 1
+            do
+               l = mn(c) + j*step
+               if( l >= mx(c) ) exit
+               nl = nl + 1; lines(nl) = l
+               j = j + 1
+            end do
+         end if
+         if( c <= nc ) then
+            nl = nl + 1; lines(nl) = cuts(c)
+         end if
+      end do
+      lines = lines(1:nl)
+   end subroutine aligned_axis
+
+   module subroutine CreateGrid( input_layer, output_layer, rows, cols, GridOverlap, aligned )
       type(Layer), intent(in)    :: input_layer
       type(Layer), intent(inout) :: output_layer
       integer,     intent(in)    :: rows, cols
       integer,     intent(in)    :: GridOverlap
+      logical,     intent(in), optional :: aligned
+      integer(kind=int64), allocatable :: lx(:), ly(:)
+      logical :: fx, fy
+      integer :: ncol, nrow
       real(kind=real64)           :: t_start
 
       type(Box)           :: input_box
@@ -254,21 +379,42 @@ contains
       !> tiles. A grid finer than the layer has zero-width tiles; they are left out.
       x0 = input_box%x1; w = int(input_box%x2, int64) - x0
       y0 = input_box%y1; h = int(input_box%y2, int64) - y0
-      allocate( xs(0:cols), ys(0:rows) )
-      xs = [( x0 + i*(w/cols) + min( i, mod(w, int(cols,int64)) ), i = 0, cols )]
-      ys = [( y0 + i*(h/rows) + min( i, mod(h, int(rows,int64)) ), i = 0, rows )]
+      ncol = cols; nrow = rows
+      fx = .false.; fy = .false.
+      if( present(aligned) ) then
+         if( aligned .and. GridOverlap == 0 .and. .not. grid_unaligned() ) then
+            !> lines placed by the copies of the layer; an axis without gaps keeps the even split
+            call aligned_axis( input_layer%layer_boxes, input_layer%n_used, 1, x0, x0 + w, cols, lx, fx )
+            call aligned_axis( input_layer%layer_boxes, input_layer%n_used, 2, y0, y0 + h, rows, ly, fy )
+            if( fx ) ncol = size(lx) + 1
+            if( fy ) nrow = size(ly) + 1
+         end if
+      end if
+      allocate( xs(0:ncol), ys(0:nrow) )
+      if( fx ) then
+         xs(0) = x0; xs(ncol) = x0 + w
+         if( ncol > 1 ) xs(1:ncol-1) = lx
+      else
+         xs = [( x0 + i*(w/cols) + min( i, mod(w, int(cols,int64)) ), i = 0, cols )]
+      end if
+      if( fy ) then
+         ys(0) = y0; ys(nrow) = y0 + h
+         if( nrow > 1 ) ys(1:nrow-1) = ly
+      else
+         ys = [( y0 + i*(h/rows) + min( i, mod(h, int(rows,int64)) ), i = 0, rows )]
+      end if
       padl = GridOverlap / 2
       padr = GridOverlap - padl
 
       call ClearLayer( output_layer )              !> input_box is known: the output may alias the input
-      idx = count( xs(1:) > xs(:cols-1), kind=int64 ) * count( ys(1:) > ys(:rows-1), kind=int64 )
+      idx = count( xs(1:) > xs(:ncol-1), kind=int64 ) * count( ys(1:) > ys(:nrow-1), kind=int64 )
       allocate( output_layer%layer_boxes( idx ) )
       output_layer%n_alloc = idx
       output_layer%n_used  = idx
       idx = 0
-      do i = 1, rows
+      do i = 1, nrow
          if( ys(i) == ys(i-1) ) cycle
-         do j = 1, cols
+         do j = 1, ncol
             if( xs(j) == xs(j-1) ) cycle
             idx = idx + 1
             associate( tile => output_layer%layer_boxes(idx) )
@@ -284,6 +430,15 @@ contains
       call PreprocessLayer( output_layer )
        if (profiling_enabled) call RecordTime("CreateGrid", get_cpu_time() - t_start)
    end subroutine CreateGrid
+
+   !> MAGPARSER_GRID_ALIGN=0: frame grids over the bounding box, as before 2026-12-29
+   logical function grid_unaligned()
+      character(len=8) :: v
+      integer :: l, st
+      grid_unaligned = .false.
+      call get_environment_variable( 'MAGPARSER_GRID_ALIGN', v, length=l, status=st )
+      if( st == 0 .and. l > 0 ) grid_unaligned = v(1:1) == '0'
+   end function grid_unaligned
 
    module subroutine CreateEXTENT( input_layer, output_layer )
       type(Layer),      intent(in)    :: input_layer
@@ -888,7 +1043,7 @@ contains
       allocate( end_tick(K_GRID,K_GRID) )
       allocate( grid_layer_counts(K_GRID, K_GRID, OUTPUT_LAYER_GRID) )
       call PreprocessLayer( input_layer_A )      !> heals (with the tree the frame merge needs), sorts, indexes
-      call CreateGrid( input_layer_A, gridA, K_GRID, K_GRID,0) !> create overlapping GRID
+      call CreateGrid( input_layer_A, gridA, K_GRID, K_GRID, 0, aligned=.true. )   !> a partition into tiles
 
       call PreprocessLayer( input_layer_B )
       call system_clock(count_rate=clock_rate)
@@ -1102,7 +1257,7 @@ contains
       allocate( start_tick(K_GRID,K_GRID) )
       allocate( end_tick(K_GRID,K_GRID) )
       allocate( grid_layer_counts(K_GRID, K_GRID, OUTPUT_LAYER_GRID) )
-      call CreateGrid( input_layer_A, gridA, K_GRID, K_GRID,0) !> create overlapping GRID
+      call CreateGrid( input_layer_A, gridA, K_GRID, K_GRID, 0, aligned=.true. )   !> a partition into tiles
 
       call system_clock(count_rate=clock_rate)
 

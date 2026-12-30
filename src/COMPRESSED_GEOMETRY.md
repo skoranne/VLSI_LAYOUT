@@ -40,7 +40,7 @@ Three exactness classes:
 | `+ * @ ~ ! ^`, `OR2`, `AND2` (inputs > 2 bands) | `BandedRun`: decode band (+halo) of each operand, run the unchanged kernel, clip, re-encode the band part, merge parts | E2 | before |
 | `GROW`, `SHRINK`, `SIZE` (> 2 bands) | `BandedRun` with halo = amount | E2 | before |
 | `INTERACT` (A healed) | `BandedRun`, whole A boxes, de-duplicated at merge | E1 | before |
-| every selector, when A and B are unions of translated copies (arrayed dies, repeated macros) | `OrbitSelect`: cells cut at empty gaps, copies proven to be exact translates, the kernel runs on one copy, the result is replicated | E1 | this branch |
+| every selector and `+ * @ ~ ! ^`, when A and B are unions of translated copies (arrayed dies, repeated macros; `MAGPARSER_ORBIT=1`) | `OrbitSelect`: cells cut at empty gaps, copies proven to be exact translates, the kernel runs on one copy, the result is replicated | E1 | this branch |
 | every other selector: `NOT_INTERACT CUT NOT_CUT TOUCH NOT_TOUCH INSIDE NOT_INSIDE OUTSIDE NOT_OUTSIDE EQUAL NOT_EQUAL DISJOINT NOT_DISJOINT MEET NOT_MEET OVERLAPS NOT_OVERLAPS COVERS NOT_COVERS COVEREDBY NOT_COVEREDBY CONTAINS NOT_CONTAINS` | `BandedSelect`: A boxes partitioned by owner band (band holding y1), each decided once against the B boxes within 2 units | E1 | this branch |
 | the 8 edge selectors `INSIDE_EDGE ... NOT_COINCIDENT_OUTSIDE_EDGE` | `BandedSelect`, multiset parts: the shared edge of two abutting boxes is emitted once per box, so the output is a multiset; each band's output is split by multiplicity (`CompactEncodeLevels`: one key computation and one sort, the r-th member of each run of equal keys goes to level r) and every level stays a separate compact part of the layer (`Layer%cextra`), never merged. `MAGPARSER_SELECT_MULTISET=0` restores the `Box`-array output | E1 | `fix/low-memory-2` |
 | `ASSERT_ZERO` | box count of the code | E3 | this branch |
@@ -108,7 +108,7 @@ digest change, and is a prerequisite for budgets below the working set.
 1. **Done (this branch):** no op on MW4x4's large layers expands a whole layer; the selectors
    and edge selectors run band by band with exact results; the budget evicts by next use and
    is lossless; load and flush hold one layer at a time; digests work on the code.
-2. **Orbit execution (selectors done, Booleans planned).** `OrbitSelect` (band_exec.f90) is the
+2. **Orbit execution (selectors and Booleans; `MAGPARSER_ORBIT=1`).** `OrbitSelect` (band_exec.f90) is the
    first operator that computes on the group quotient: it finds the cells (gaps in the padded
    x / y coverage of A u B), proves `A_c = A_1 + t_c` and `B_c = B_1 + t_c` exactly by comparing
    compact codes, runs the unchanged kernel once on `(A_1, B_1)` and emits `C_1 + t_c` per cell.
@@ -119,9 +119,22 @@ digest change, and is a prerequisite for budgets below the working set.
    (`CalculateFrameFunction1/2`, the load-time heal of large layers) cut boxes at grid lines placed
    relative to the layer's bounding box, and banded ops cut at count quantiles, so the copies of
    such an output are equal as regions but not as box sets, and the orbit proof (correctly) fails.
-   Making those cuts lattice-aligned (grid lines at multiples of a fixed pitch from the origin)
-   would make every op equivariant, at the price of a one-time change of decompositions
-   (digests) that this branch was not allowed to make.
+   Since 2026-12-29 the frame grids follow the copies (`CreateGrid(..., aligned=.true.)`,
+   `aligned_axis` in `design_impl.f90`): the long gaps in the layer's x and y projections separate
+   cells; with at least as many cells as tiles the tile lines are gap middles (no box is cut), with
+   fewer every cell is cut at its own lowest coordinate + j * W. Translated copies are then cut at the
+   same places, so the load-time heal keeps them equal as box sets and the proof holds. A layer
+   without gaps keeps the grid over its bounding box. The box digests (n, hsum, hxor) of layers
+   with gaps changed once; areas did not. `MAGPARSER_GRID_ALIGN=0` gives the earlier grid.
+   Booleans (`+ * @ ~ ! ^` on two healed box layers) run through the same routine
+   (`OrbitSelect(..., band_op=)`): `TileApply` on cell 1, the result replicated and left unhealed
+   like a banded result. Expanded operands are proved in one pass (`orbit_prove`: boxes to cells, each
+   cell sorted and compared with cell 1) and give an expanded result; compact ones go cell by cell
+   through the codes, which rescans the blocks per cell. Measured on rhel8-A, 16 threads, 8 x 8 copies,
+   4.8 M boxes: OR, NOT and XOR together 1.35 s against 2.91 s without orbits. Still cut without regard to the copies: band edges (`TilePlan`, count
+   quantiles) of layers above two bands. Regression: `regress/orbit/run_orbit_regression.sh`
+   (4 x 3 flat array with shuffled shapes: every Boolean on one copy of 12, results == KLayout;
+   one odd copy: no orbit taken).
    Original plan text, still the route for Booleans: If the operands are unions of the same orbits
    `A = U_t (A0 + t)`, `B = U_t (B0 + t)` and the copies are farther apart than the op's halo,
    then `op(A, B) = U_t (op(A0, B0) + t)` exactly, decomposition included for E1 ops: compute
