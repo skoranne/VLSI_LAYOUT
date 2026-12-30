@@ -40,8 +40,8 @@ box(m1, 1500, 10500, 3000, 12000)
 poly(m1, [(5000, 10000), (8000, 10000), (8000, 13000), (5000, 13000)],
      [[(5500, 10500), (7500, 10500), (7500, 12500), (5500, 12500)]])                       # ring with
 box(m1, 6000, 11000, 7000, 12000)                   # an island inside its hole
-box(m1, 20000, 20000, 21000, 21000)                 # boxes touching only at corners: MAGPARSER
-box(m1, 21000, 21000, 22000, 22000)                 # numbers them as one polygon
+box(m1, 20000, 20000, 21000, 21000)                 # boxes touching only at corners: three
+box(m1, 21000, 21000, 22000, 22000)                 # polygons (a common point does not join)
 box(m1, 22000, 20000, 23000, 21000)
 poly(m1, [(25000, 20000), (29000, 20000), (29000, 24000), (25000, 24000)],              # ring whose
      [[(26000, 21000), (27000, 21000), (27000, 22000), (28000, 22000), (28000, 23000),   # hole is two

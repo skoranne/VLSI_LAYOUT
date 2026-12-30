@@ -241,9 +241,11 @@ struct GroupPoly {
         }
     }
 
-    // Measures of the closed region of M (one PNUM polygon): vertices (direction changes, per
-    // boundary visit), holes = 1 - chi with chi = sum of loop orientations - sum over points of
-    // (boundary visits - 1) (gluing m loop points into one lowers chi by m - 1), perimeter.
+    // Measures of M (one PNUM polygon: pieces joined by shared segments, never by a point alone):
+    // vertices (direction changes, per boundary visit), holes = its clockwise boundary loops, perimeter.
+    // The loops of build() separate at a point the boundary visits twice, so a part of the
+    // complement that reaches the outside only through such a point is no hole (KLayout's merge
+    // with min_coherence on gives the same polygon: one hull that passes the point twice).
     void measure(const int64_t* M, int64_t nm, int64_t& nvert, int64_t& holes, double& perim, int64_t& loops, Stats& st) {
         build(M, nm, st);
         const int ns = (int)seg.size();
@@ -277,11 +279,12 @@ struct GroupPoly {
                 const Seg& a = seg[(size_t)ls[(k + L - 1) % L]]; const Seg& b = seg[(size_t)ls[k]];
                 if (!(a.dx == b.dx && a.dy == b.dy)) nvert++;
             }
-            chi += loop_orient(seg, ls);
+            const auto lo = loop_orient(seg, ls);
+            chi += lo;
+            if (lo < 0) holes++;
             loops++;
         }
         (void)chi;
-        holes = count_holes(st);
     }
 
     // Unbridged oriented boundary loops of M (outer CCW, holes CW), collinear vertices dropped.

@@ -101,12 +101,13 @@ contains
                    if (j <= i) cycle 
 
                    targetbox = sorted_boxes(j)
-                   !> closed test (touching boxes are connected), the same as production PNUM
-                   !> (PerformMerge / ComputeMergeEdgesGPU); this routine is only used by tests
+                   !> boxes that share a segment or area are connected, point contact is not: the same
+                   !> as production PNUM (PerformMerge / ComputeMergeEdgesGPU); only used by tests
                    overlapx = max(targetbox%X1, qbox%X1) <= min(targetbox%X2, qbox%X2)
                    overlapy = max(targetbox%Y1, qbox%Y1) <= min(targetbox%Y2, qbox%Y2)
 
-                   if (overlapx .and. overlapy) then
+                   if (overlapx .and. overlapy .and. (max(targetbox%X1, qbox%X1) < min(targetbox%X2, qbox%X2) .or. &
+                        max(targetbox%Y1, qbox%Y1) < min(targetbox%Y2, qbox%Y2))) then
                       tempBox%X1 = max(qbox%X1, targetbox%X1)
                       tempBox%Y1 = max(qbox%Y1, targetbox%Y1)
                       tempBox%X2 = min(qbox%X2, targetbox%X2)
@@ -258,8 +259,10 @@ contains
 
                    ! Direct evaluation for final intersection check
                    if (max(targetbox%x1, qbox%x1) <= min(targetbox%x2, qbox%x2)) then
-                      if (max(targetbox%y1, qbox%y1) <= min(targetbox%y2, qbox%y2)) then
-                         ! Interaction found!
+                      if (max(targetbox%y1, qbox%y1) <= min(targetbox%y2, qbox%y2) .and. &
+                          (max(targetbox%x1, qbox%x1) < min(targetbox%x2, qbox%x2) .or. &
+                           max(targetbox%y1, qbox%y1) < min(targetbox%y2, qbox%y2))) then
+                         ! Interaction found (a shared segment or area; point contact does not count)
                          sing_flag(i) = 0_int8
 
                          ! Safely kill both loops without using named exits

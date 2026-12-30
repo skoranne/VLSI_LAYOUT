@@ -3,8 +3,8 @@
 ! row runs, column runs: many T and 4-way junctions). The reference counts on the pixels:
 !   area       filled pixels
 !   perimeter  pixel edges between a filled and an empty pixel
-!   polygons   8-connected components of the filled pixels (closed set: corner contact joins)
-!   holes      4-connected components of the empty pixels not reaching the border
+!   polygons   4-connected components of the filled pixels (a common corner does not join)
+!   holes      8-connected components of the empty pixels not reaching the border
 !   vertices   lattice points with 1 or 3 filled pixels around them, 2 for a diagonal pair
 program test_measure
   use iso_fortran_env, only: int32, int64
@@ -41,12 +41,12 @@ program test_measure
         end if
      end do
   end do
-  ! a ring closed only through corner contacts: one polygon with one hole
+  ! four pixels around an empty one, in contact only at corners: four polygons, no hole
   px = .false.
   px(2,1) = .true.; px(1,2) = .true.; px(3,2) = .true.; px(2,3) = .true.
   call reference(); call decompose(1); call MeasureDisjointBoxes(bx, nb, m)
   ntrial = ntrial + 1
-  if (m%polygons /= 1 .or. m%holes /= 1 .or. r_holes /= 1 .or. m%vertices /= r_vert) then
+  if (m%polygons /= 4 .or. m%holes /= 0 .or. r_poly /= 4 .or. r_holes /= 0 .or. m%vertices /= r_vert) then
      nfail = nfail + 1
      write(*,'(A,3I6)') 'MISMATCH corner ring: polygons holes vertices ', m%polygons, m%holes, m%vertices
   end if
@@ -136,23 +136,23 @@ contains
           if (px(i,j) .neqv. px(i,j+1)) r_per = r_per + 1
        end do
     end do
-    ! filled components, 8-connected
+    ! filled components, 4-connected
     lab = 0; r_poly = 0
     do j = 1, G
        do i = 1, G
           if (px(i,j) .and. lab(i,j) == 0) then
              r_poly = r_poly + 1
-             call flood(i, j, .true., 8, int(r_poly), lab, border)
+             call flood(i, j, .true., 4, int(r_poly), lab, border)
           end if
        end do
     end do
-    ! empty components, 4-connected, not touching the border ring
+    ! empty components, 8-connected, not touching the border ring
     lab = 0; r_holes = 0; n = 0
     do j = 0, G+1
        do i = 0, G+1
           if (.not. px(i,j) .and. lab(i,j) == 0) then
              n = n + 1
-             call flood(i, j, .false., 4, n, lab, border)
+             call flood(i, j, .false., 8, n, lab, border)
              if (.not. border) r_holes = r_holes + 1
           end if
        end do

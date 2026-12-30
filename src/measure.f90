@@ -3,23 +3,23 @@
 ! Purpose: rotation-invariant measurements of a merged (healed) layer: polygon count, holes,
 !          vertices, exact area and perimeter. CTR: `exec measure d1:LAYER [d1:LAYER ...]`.
 !
-! Input: pairwise interior-disjoint boxes (a healed layer). The region R is their union taken
-! as a closed set, so shapes touching at a corner belong to one polygon, the KLayout merge
-! convention (min_coherence = false).
+! Input: pairwise interior-disjoint boxes (a healed layer). The region R is their union; shapes
+! that touch only in a point are different polygons (PNUM; KLayout's merge with min_coherence = true).
 !
 !   area       sum of box areas (exact, int64)
 !   perimeter  sum of box perimeters minus twice the length shared by two boxes; shared length
 !              is found per vertical (horizontal) line by overlapping the edges of boxes on
 !              either side of it (exact, int64 dbu)
-!   polygons   connected components: union-find over boxes whose closed edges overlap on a
-!              common line (edge or corner contact)
+!   polygons   components: union-find over boxes whose edges share a segment of positive length on a
+!              common line (a common point is no contact)
 !   vertices   every boundary vertex is a box corner. At a corner point p the four quadrants
 !              NE NW SW SE are covered by the boxes having p as a corner or holding p in the
 !              open interior of one of their edges (T junctions; found on the same line sweeps).
 !              One or three covered quadrants: one vertex (convex/reflex). Two opposite
 !              quadrants: the boundary passes p twice, two vertices.
-!   holes      polygons - chi, with the Euler characteristic chi = (convex - reflex - 2*diagonal)/4
-!              of the closed region (a diagonal point joins its two quadrants).
+!   holes      polygons - chi, with the Euler characteristic chi = (convex - reflex + 2*diagonal)/4
+!              of the region with 4-connected polygons (a diagonal point separates its two quadrants:
+!              two convex vertices).
 !
 ! All work is sorts of 64-bit keys (CompactSortPairs: Thrust or std::sort) and linear sweeps:
 ! O(n log n) time, about 60 B per box of scratch.
@@ -120,7 +120,7 @@ contains
           vert = vert + 1; c4 = c4 - 1
        case( 2 )
           if( mk == ior(Q_NE, Q_SW) .or. mk == ior(Q_NW, Q_SE) ) then
-             vert = vert + 2; c4 = c4 - 2
+             vert = vert + 2; c4 = c4 + 2
           end if
        end select
        i = j
@@ -253,7 +253,7 @@ contains
           !> shared length and contacts
           k = 1; l = 1
           do while( k <= np_ .and. l <= nm_ )
-             if( max(plo(k), mlo(l)) <= min(phi(k), mhi(l)) ) then
+             if( max(plo(k), mlo(l)) < min(phi(k), mhi(l)) ) then
                 st%shared = st%shared + max( 0_int64, min(phi(k), mhi(l)) - max(plo(k), mlo(l)) )
                 call unite( st, pid(k), mid(l) )
              end if

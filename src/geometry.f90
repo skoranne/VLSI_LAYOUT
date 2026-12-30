@@ -98,9 +98,9 @@ contains
   !>                      (point) contact does NOT interact
   !>   box_not_interact : exactly .not. box_interact (so a corner contact is "not interacting")
   !>   box_not_overlap  : exactly .not. box_overlap
-  !> PNUM connectivity (PerformMerge, ComputeMergeEdgesGPU, FindSingletons*) is closed on both
-  !> axes (<=): boxes that meet only at a corner ARE the same polygon there, as in KLayout's
-  !> merged-polygon semantics for touching corners of a single layer (min-coherence off).
+  !> PNUM connectivity (PerformMerge, ComputeMergeEdgesGPU, FindSingletons*) is box_interact: boxes
+  !> that share a segment or area are one polygon, boxes that meet only in a point are NOT (KLayout's
+  !> merged polygons with min_coherence on; the rule of the POLY_* selectors, hier_topo and CONNECT).
   pure elemental function box_not_interact(this, other) result(retval)
     type(Box), intent(in) :: this, other
     logical :: retval

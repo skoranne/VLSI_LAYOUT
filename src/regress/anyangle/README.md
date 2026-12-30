@@ -24,6 +24,7 @@ exact union.
 | script | what |
 |--------|------|
 | `run_synth.sh` | rotated rings with holes and islands (`mk_ring.py`); 45-degree shapes and bent paths (`mk_45.py`, which must produce RECTANGLE/CTRAPEZOID records only). Must match KLayout exactly: XOR 0 and identical 2A |
+| `run_touch.sh` | shapes that meet only in points (vertex on vertex, apex on an edge, two wedges with one lowest vertex, a band closed at a point): polygons, holes and vertices of `TRAPBOOL -pnum` and `exec measure` against KLayout with `min_coherence = True` |
 | `run_merge.sh TAG ["ANGLES"]` | the rotated designs of `../rotation` (SkyWater 130 layers poly, diff, li1, met1, met2), each checked by `kl_merge_check.py` |
 | `summarize.py out/TAG [--perf]` | pass/fail table, rotation invariance (dA) and the time breakdown |
 

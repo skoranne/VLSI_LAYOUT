@@ -2,8 +2,8 @@
 # merged region's polygon count, holes, vertices (hull + hole points), area and perimeter.
 #   klayout -b -r kl_measure.py -rd f=FILE.oas [-rd layers=68/20,67/20]
 # Prints  KLMEASURE file=F layer=L/D polygons= holes= vertices= area= perimeter= time=
-# Merged semantics as MAGPARSER `exec measure`: closed set, corner contact joins
-# (Region.merged(min_coherence=False)).
+# Merged semantics as MAGPARSER `exec measure`: shapes that touch only in a point are different
+# polygons (Region.merged(min_coherence=True)).
 import pya, time, os
 
 ly = pya.Layout()
@@ -41,7 +41,7 @@ for li in ly.layer_indexes():
     if r.is_empty():
         continue
     r.merged_semantics = True
-    emit("%d/%d" % (info.layer, info.datatype), r.merged(False, 0), t1)
+    emit("%d/%d" % (info.layer, info.datatype), r.merged(True, 0), t1)
 
 # derived layers of rot_ops.ctr.in (-rd derived=1); same names as the CTR. Sizes in dbu.
 if globals().get("derived", "0") == "1":
@@ -59,7 +59,7 @@ if globals().get("derived", "0") == "1":
     R["xor"] = A ^ B
     R["xor_named"] = R["xor"]
     R["m1m2"] = M1 & M2
-    R["selfand"] = Craw.merged(False, 1)            # covered by two or more input shapes
+    R["selfand"] = Craw.merged(True, 1)            # covered by two or more input shapes
     R["grow"] = M1.sized(g)
     R["shrink"] = M1.sized(-d_shrink)
     R["size_p"] = R["grow"]
@@ -78,4 +78,4 @@ if globals().get("derived", "0") == "1":
     for name, reg in R.items():
         t1 = time.time()
         reg.merged_semantics = True
-        emit(name, reg.merged(False, 0), t1)
+        emit(name, reg.merged(True, 0), t1)

@@ -33,7 +33,8 @@ def polys(ly, l, d):
     if li is not None:
         for top in ly.top_cells():
             r += pya.Region(top.begin_shapes_rec(li))
-    return [p for p in r.merged().each()]        # corner-touching boxes join (min_coherence off)
+    r.min_coherence = True                       # boxes that touch only in a point are different polygons (PNUM)
+    return [p for p in r.merged().each()]
 
 def key(p):
     b = p.bbox()
@@ -189,14 +190,16 @@ if r and (r["LED"], r["LEW"], r["LEL"], r["NV"], r["PERIM"]) != ("W", "200", "10
 r = row_at(g71, 20000, 60000)
 if r and (r["LED"], r["LEW"]) != ("", "0"):
     fail("square pad must have no line end: %s" % dict(r))
-r = row_at(g71, 30000, 60000)
-if r and (r["NV"], r["LED"]) != ("8", ""):
-    fail("corner-touching pair: %s" % dict(r))
+# two squares that meet only in a point are two polygons (PNUM: a common point does not join)
+for cx, cy in ((30000, 60000), (30500, 60500)):
+    r = row_at(g71, cx, cy)
+    if not r or (r["NV"], r["LED"], r["area"]) != ("4", "", "250000"):
+        fail("corner-touching pair, square at (%d, %d): %s" % (cx, cy, dict(r) if r else None))
 
 stack = [(71, 20), (72, 20), (73, 20)]
 n1 = check_nets(refnet, stack, [opt("net71"), opt("net72"), opt("net73")], "NET")
-if n1 != 16:
-    fail("expected 16 nets in the m1/via/m2 stack, got %d" % n1)
+if n1 != 17:      # the two squares that meet in a point are two nets
+    fail("expected 17 nets in the m1/via/m2 stack, got %d" % n1)
 n71 = rows_by_key(read_csv(opt("net71")))
 n72 = rows_by_key(read_csv(opt("net72")))
 n73 = rows_by_key(read_csv(opt("net73")))

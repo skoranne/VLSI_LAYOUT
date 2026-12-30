@@ -96,6 +96,7 @@ for (l, d) in layers:
     x = rin ^ rout
     if not x.is_empty():
         fail("%s: XOR not empty (%d polygons, area %d)" % (tag, x.count(), x.area()))
+    rin.min_coherence = True                     # a common point does not join polygons (PNUM)
     merged = list(rin.merged().each())
     if len(out_polys) != len(merged):
         fail("%s: %d output shapes vs %d input polygons" % (tag, len(out_polys), len(merged)))
