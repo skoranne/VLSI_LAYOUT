@@ -99,7 +99,7 @@ parallel region. Loop bodies that allocate are therefore procedures with local v
 | Run | Before | After |
 |---|---|---|
 | `q_arr1x2_r015_aa`, 1/16 of the area, ifx, 16 threads: peak memory | 1.86 GB | 0.45 GB; 0.34 GB with `MAGPARSER_COLD_RAM_GB=0` |
-| `q_arr1x2_r015_aa`, whole, nvfortran on a GB10: peak memory | 37 GB, not finished | 11.0 GB, 124 of 124 checks pass |
+| `q_arr1x2_r015_aa`, whole, nvfortran on a GB10: peak memory | 37 GB, not finished | 5.5 GB with `MAGPARSER_COLD_RAM_GB=1` (11.0 GB before the disk store), all 124 checks as expected (120 pass, 4 negative controls fail) |
 
 Flat masks of ILT contours (162 vertices each, in random order), ifx, loaded and merged:
 
