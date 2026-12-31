@@ -13,6 +13,10 @@
  *     only recovered at the owner's next allocation. The definitions below resolve the references of
  *     the Fortran runtime to malloc / free. libiomp5's own data is not affected (it uses
  *     ___kmp_allocate).
+ *   - nvfortran links libnvmalloc, a jemalloc. It keeps freed pages of an arena until a thread of that
+ *     arena allocates again, and gives them back with MADV_FREE, which leaves them resident until the
+ *     system is short of memory. malloc_conf makes it return them at once (MALLOC_CONF in the
+ *     environment wins).
  *
  * mainmagparser.f90 calls magparser_heap_policy(), which also makes the linker take this object from
  * the library. MALLOC_MMAP_THRESHOLD_ in the environment wins over the value set here. */
@@ -20,6 +24,9 @@
 #if defined(__GLIBC__)
 #include <malloc.h>
 #endif
+
+/* read by jemalloc when it starts; unused by other allocators */
+const char *malloc_conf = "dirty_decay_ms:0,muzzy_decay_ms:0";
 
 void magparser_heap_policy(void)
 {

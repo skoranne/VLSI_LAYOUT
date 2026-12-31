@@ -87,6 +87,8 @@ rpc_socket.o: rpc_socket.c
 	$(CC) -O2 -Wall -c rpc_socket.c -o $@
 heap_policy.o: heap_policy.c
 	$(CC) -O2 -c heap_policy.c -o $@
+cold_file.o: cold_file.c
+	$(CC) -O2 -c cold_file.c -o $@
 systeminfo_macos.o: systeminfo_macos.c
 	$(CC) -O3 -Wall -c systeminfo_macos.c -o $@
 snappy_api.o: snappy_api.cpp

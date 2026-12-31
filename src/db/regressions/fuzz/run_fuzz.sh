@@ -6,6 +6,7 @@
 # 1. Builds fuzz_harness.cpp twice from the core sources (no nvCOMP): with AddressSanitizer +
 #    UndefinedBehaviorSanitizer, and plain -O2 (for the memory measurements, which ASan's shadow
 #    memory would distort).
+#    The first also runs ../../test_stream_codecs.cpp (streamed shapes, coders, damaged bytes).
 # 2. Crafted bombs (mk_bombs.py: repetition bomb, CBLOCK size bomb, deep and cyclic hierarchy,
 #    int64 overflow, out-of-range layer, lying point-list count, duplicate cells, DAG explosion):
 #    each must end with the expected outcome (clean error message / load / callback cap), within
@@ -52,6 +53,12 @@ fi
 # detect_stack_use_after_return=0: the fake stack makes deep hierarchy walks ~300x slower
 export ASAN_OPTIONS="hard_rss_limit_mb=1500:detect_leaks=0:allocator_may_return_null=1:detect_stack_use_after_return=0"
 export UBSAN_OPTIONS="print_stacktrace=1:halt_on_error=0"
+
+# ---------------------------------------------------------------- streamed shapes, coders of the disk blocks
+$CXX -g -O1 -fno-omit-frame-pointer -fsanitize=address,undefined -fno-sanitize=alignment -std=c++17 -DLAYOUTDB_USE_ZLIB -I"$DB" \
+    "$DB/test_stream_codecs.cpp" $(for s in $SRCS; do echo "$WORK/obj_asan/${s%.cpp}.o"; done) -o "$WORK/test_stream_codecs" -lz -pthread \
+    && (cd "$WORK" && timeout 300 ./test_stream_codecs 11 12 > stream_codecs.log 2>&1) && ! grep -qE "runtime error|AddressSanitizer" "$WORK/stream_codecs.log" \
+    && pass "streamed shapes and block coders ($(tail -1 "$WORK/stream_codecs.log"))" || { fail "test_stream_codecs"; tail -5 "$WORK/stream_codecs.log"; }
 
 # ---------------------------------------------------------------- bombs
 python3 "$HERE/mk_bombs.py" "$WORK/bombs" > "$WORK/bombs.list" || { fail "mk_bombs.py"; exit 1; }

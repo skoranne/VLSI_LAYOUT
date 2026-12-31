@@ -927,7 +927,7 @@ contains
     end do
   end subroutine PrintLayoutViewInfo
 
-  subroutine LoadLayoutDBFile(load_design, MAX_LAYERS, compact, part_boxes, view_cell, info, placements, filter_ht, filter_prefix)
+  subroutine LoadLayoutDBFile(load_design, MAX_LAYERS, compact, part_boxes, view_cell, info, placements, filter_ht, filter_prefix, exact)
     type(Design), intent(inout), target :: load_design
     integer, intent(in)                 :: MAX_LAYERS
     logical, intent(in), optional       :: compact   !> override MAGPARSER_COMPACT_LAYERS
@@ -940,6 +940,15 @@ contains
     !> layers the CTR does not use are left out while a flat OASIS file streams
     type(hash_type), intent(in), optional, target :: filter_ht
     character(len=*), intent(in), optional :: filter_prefix
+    !> The caller reads the layers with slanted shapes again (LoadAnyAngleLayers): of a flat OASIS file
+    !> these come as a few bounding boxes only, not as the strips that approximate the shapes.
+    logical, intent(in), optional :: exact
+    interface
+       subroutine ldb_stream_exact(on) bind(c, name='ldb_stream_exact')
+         import :: c_int
+         integer(c_int), value :: on
+       end subroutine ldb_stream_exact
+    end interface
     type(c_ptr)               :: fh
     type(ldb_load_ctx), target :: ctx
     type(c_funptr)            :: cb
@@ -947,6 +956,8 @@ contains
     integer                   :: i
     logical                   :: view_hier
 
+    call ldb_stream_exact(0_c_int)
+    if (present(exact)) call ldb_stream_exact(merge(1_c_int, 0_c_int, exact))
     cb = c_funloc(box_callback)
     ! Flat OASIS: stream boxes straight from the parser (no 48 B/box C++ copy of the geometry).
     if (stream_enabled() .and. allocated(load_design%fileName)) then

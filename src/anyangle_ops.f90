@@ -42,6 +42,7 @@ module AnyAngleOpsModule
 
   public :: DxfUnitsPerMicron
   public :: AnyAngleEnabled, AnyAngleForce, AnyAngleSetEnabled, LoadAnyAngleLayers, LoadDxfDesign, AnyAngleLayerPolys
+  public :: AnyAngleLayerOutlines
   public :: TOP_OR, TOP_AND, TOP_NOT, TOP_XOR, TOP_BNOTA, TOP_SELF2
   public :: AnyAngleTopo, AnyAngleTopoCode, AnyAngleMorph, AnyAngleMorphPair
   public :: AnyAnglePredCode, AnyAngleParsePredArgs, AnyAnglePredicate
@@ -62,7 +63,32 @@ module AnyAngleOpsModule
   integer(int64), parameter :: K_AUTO_LO = 16384_int64, K_AUTO_HI = 65536_int64   !< edges per band
   integer(int64), parameter :: K_AUTO_ALL = 2097152_int64     !< edges in all bands at work
 
+  !> What shape_callback fills: the outlines of each selected layer, its polygons and the slanted ones.
+  type :: ShapeCtx
+     type(OutlineSet), allocatable :: s(:)
+     integer(int64), allocatable :: np(:), nslant(:)
+     integer :: status = 0
+  end type ShapeCtx
+
   interface
+     function ldb_stream_shapes(path, cell, nsel, layers, dts, cb, ud, nshapes, err, errsz) result(rc) &
+          bind(c, name='ldb_stream_shapes')
+       import :: c_ptr, c_funptr, c_char, c_int, c_int64_t, c_size_t
+       character(kind=c_char), intent(in) :: path(*), cell(*)
+       integer(c_int), value :: nsel
+       integer(c_int), intent(in) :: layers(*), dts(*)
+       type(c_funptr), value :: cb
+       type(c_ptr), value :: ud
+       integer(c_int64_t), intent(out) :: nshapes
+       character(kind=c_char), intent(inout) :: err(*)
+       integer(c_size_t), value :: errsz
+       integer(c_int) :: rc
+     end function ldb_stream_shapes
+     function ldb_stream_slanted(layer, dt) result(r) bind(c, name='ldb_stream_slanted')
+       import :: c_int
+       integer(c_int), value :: layer, dt
+       integer(c_int) :: r
+     end function ldb_stream_slanted
      function ldb_polys_load(path, nsel, layers, dts, err, errsz) result(h) bind(c, name='ldb_polys_load')
        import :: c_ptr, c_char, c_int, c_size_t
        character(kind=c_char), intent(in) :: path(*)
@@ -219,13 +245,13 @@ contains
     type(c_ptr) :: h
     character(kind=c_char) :: err(1024)
     character(kind=c_char), allocatable :: cpath(:)
-    integer(int64) :: npoly, nvert, ntrap, j, nslant
+    integer(int64) :: npoly, nvert, j, nslant
     integer(int64), allocatable :: poff(:), px(:), py(:)
-    type(OutlineSet) :: src, none
-    type(TrapMergeStats) :: st
+    type(OutlineSet) :: src
     integer :: status
     real(real64) :: t0, t1
     character(len=1024) :: nm
+    logical :: done
     if (.not. allocated(d%layers)) return
     allocate(lay(size(d%layers)), dt(size(d%layers)), idx(size(d%layers)))
     nsel = 0
@@ -272,6 +298,14 @@ contains
        end do
        ccell(len_trim(cell) + 1) = c_null_char
     end if
+    npoly_total = 0
+    if (nl == 0 .and. stream_shapes_on()) then
+       call load_streamed(d, path, cpath, ccell, nsel, idx, lay, dt, npoly_total, done)
+       if (done) then
+          write(*, '(A,F0.3,A)') 'INFO: anyangle load done (', omp_get_wtime() - t0, ' s)'
+          return
+       end if
+    end if
     if (nl > 0 .or. size(ccell) > 1) then
        allocate(libbuf(max(1, sum([(len_trim(lib_files(q)) + 1, q = 1, nl)]))), libp(max(nl, 1)))
        off = 0
@@ -294,7 +328,6 @@ contains
             ' layers keep the rectilinear strip approximation (results are NOT exact)'
        return
     end if
-    npoly_total = 0
     do i = 1, nsel
        npoly = ldb_polys_count(h, int(i - 1, c_int), nvert)
        npoly_total = npoly_total + npoly
@@ -312,22 +345,9 @@ contains
           call OutlineAppend(src, npoly, poff, px, py, status)
           deallocate(poff, px, py)
           allocate(poff(1), px(1), py(1))
-          st = TrapMergeStats()
-          if (status == 0) call bool_outlines(src, none, TOP_OR, d%layers(idx(i)), st, status, seams=.false.)
-          if (status /= 0 .or. st%anomalies /= 0) then
-             write(*, '(A,A,A,I0,A,I0)') 'ERROR: anyangle: merge of ', trim(d%layerNames(idx(i))), &
-                  ' failed: status=', status, ' anomalies=', st%anomalies
-             write(*, '(A,A,A,I0,A)') 'WARNING: anyangle: layer ', trim(d%layerNames(idx(i))), &
-                  ' keeps the rectilinear strip approximation of ', nslant, ' slanted polygons (results are NOT exact)'
-          else
-             ntrap = d%layers(idx(i))%n_traps
-             if (ntrap > 0) then                     !> else demoted to boxes: nothing slanted left
-                call OutlineMove(src, d%layers(idx(i))%outl)
-                d%layers(idx(i))%outl_n = -1
-             end if
-             write(*, '(A,A,A,I0,A,I0,A,I0,A,F0.3,A)') 'INFO: anyangle layer ', trim(d%layerNames(idx(i))), &
-                  ': polygons=', npoly, ' slanted=', nslant, ' trapezoids=', ntrap, ' (', omp_get_wtime() - t1, ' s)'
-          end if
+          if (status == 0) call merge_loaded(d, idx(i), src, npoly, nslant, t1)
+          if (status /= 0) write(*, '(A,A,A,I0,A)') 'ERROR: anyangle: layer ', trim(d%layerNames(idx(i))), &
+               ' keeps the rectilinear strip approximation of ', nslant, ' slanted polygons (results are NOT exact)'
        end if
        deallocate(poff, px, py)
     end do
@@ -342,6 +362,183 @@ contains
     end if
     write(*, '(A,F0.3,A)') 'INFO: anyangle load done (', omp_get_wtime() - t0, ' s)'
   end subroutine LoadAnyAngleLayers
+
+  !> MAGPARSER_OASIS_STREAM=0: every design through the full reader, the exact shapes too.
+  logical function stream_shapes_on()
+    character(len=8) :: v
+    integer :: ln, st
+    call get_environment_variable('MAGPARSER_OASIS_STREAM', v, ln, st)
+    stream_shapes_on = .not. (st == 0 .and. ln > 0 .and. v(1:1) == '0')
+  end function stream_shapes_on
+
+  !> The layer d%layers(l) becomes the merged polygons of src (npoly, of which nslant are slanted). A failure
+  !> ends the run: the layer is lost, and its approximation would not be an exact result.
+  subroutine merge_loaded(d, l, src, npoly, nslant, t1)
+    type(Design), intent(inout), target :: d
+    integer, intent(in) :: l
+    type(OutlineSet), intent(inout) :: src
+    integer(int64), intent(in) :: npoly, nslant
+    real(real64), intent(in) :: t1
+    type(OutlineSet) :: none
+    type(TrapMergeStats) :: st
+    integer(int64) :: ntrap
+    integer :: status
+    call prepare_outlines(src)
+    call bool_outlines(src, none, TOP_OR, d%layers(l), st, status, seams=.false.)
+    if (status /= 0 .or. st%anomalies /= 0) then
+       write(*, '(A,A,A,I0,A,I0)') 'ERROR: anyangle: merge of ', trim(d%layerNames(l)), &
+            ' failed: status=', status, ' anomalies=', st%anomalies
+       error stop 'anyangle: merge of a loaded layer failed'
+    end if
+    ntrap = d%layers(l)%n_traps
+    if (ntrap > 0) then                     !> else demoted to boxes: nothing slanted left
+       call OutlineMove(src, d%layers(l)%outl)
+       d%layers(l)%outl_n = -1
+    end if
+    write(*, '(A,A,A,I0,A,I0,A,I0,A,F0.3,A)') 'INFO: anyangle layer ', trim(d%layerNames(l)), &
+         ': polygons=', npoly, ' slanted=', nslant, ' trapezoids=', ntrap, ' (', omp_get_wtime() - t1, ' s)'
+  end subroutine merge_loaded
+
+  !> The exact shapes of an OASIS file in batches, packed as they come: memory does not grow with the file
+  !> once the packed sets go to disk (cold_file.c). done = .false.: not such a file, nothing changed.
+  subroutine load_streamed(d, path, cpath, ccell, nsel, idx, lay, dt, npoly_total, done)
+    type(Design), intent(inout), target :: d
+    character(len=*), intent(in) :: path
+    character(kind=c_char), intent(in) :: cpath(*), ccell(*)
+    integer, intent(in) :: nsel, idx(:)
+    integer(c_int), intent(in) :: lay(:), dt(:)
+    integer(int64), intent(out) :: npoly_total
+    logical, intent(out) :: done
+    integer(int64), parameter :: K_SORT_VERT = 16777216_int64  !< vertices sorted in memory at once
+    real(real64), parameter :: K_REACH = 2.0_real64            !< decodes per chunk before the set is sorted anew
+    type(ShapeCtx), target :: ctx
+    integer(c_int), allocatable :: l2(:), d2(:)
+    integer, allocatable :: at(:)
+    logical, allocatable :: must(:)
+    integer(int64) :: band
+    character(kind=c_char) :: err(1024)
+    integer(c_int64_t) :: ns
+    integer(c_int) :: rc, sl
+    integer :: i, n, k, st
+    real(real64) :: t1
+    integer(int64) :: c
+    done = .false.; npoly_total = 0
+    allocate(l2(nsel), d2(nsel), at(nsel), must(nsel))
+    n = 0
+    do i = 1, nsel
+       sl = ldb_stream_slanted(lay(i), dt(i))
+       if (sl == 0) cycle                                      ! its boxes are exact
+       n = n + 1
+       l2(n) = lay(i); d2(n) = dt(i); at(n) = idx(i); must(n) = sl == 1
+    end do
+    if (n == 0) then
+       done = .true.; return
+    end if
+    t1 = omp_get_wtime()
+    allocate(ctx%s(n), ctx%np(n), ctx%nslant(n))
+    ctx%np = 0; ctx%nslant = 0
+    err = c_null_char
+    rc = ldb_stream_shapes(cpath, ccell, int(n, c_int), l2, d2, c_funloc(shape_callback), c_loc(ctx), ns, &
+         err, int(size(err), c_size_t))
+    if (rc /= 0 .or. ctx%status /= 0) then
+       do i = 1, n
+          call OutlineRelease(ctx%s(i))
+       end do
+       if (any(must(1:n))) then
+          write(*, '(A,A,A,I0,A,I0,1X,200A)') 'ERROR: anyangle: cannot read the shapes of ', trim(path), ': rc=', rc, &
+               ' status=', ctx%status, (err(k), k = 1, min(200, first_null(err) - 1))
+          error stop 'anyangle: exact shapes not readable'
+       end if
+       return
+    end if
+    npoly_total = ns
+    if (npoly_total == 0 .and. .not. any(must(1:n))) return    ! the full reader reports it
+    write(*, '(A,I0,A,F0.3,A)') 'INFO: anyangle shapes streamed: polygons=', sum(ctx%np), ' (', omp_get_wtime() - t1, ' s)'
+    do i = 1, n
+       if (ctx%nslant(i) == 0 .and. .not. must(i)) then
+          call OutlineRelease(ctx%s(i))
+          cycle
+       end if
+       if (ctx%np(i) == 0) then                                ! slanted shapes without area
+          call ClearLayer(d%layers(at(i)))
+          cycle
+       end if
+       t1 = omp_get_wtime()
+       do c = 1, ctx%s(i)%nch
+          associate (h => ctx%s(i)%ch(c))
+            d%DESIGN_EXTENT%x1 = min(d%DESIGN_EXTENT%x1, int(h%x1, kind(d%DESIGN_EXTENT%x1)))
+            d%DESIGN_EXTENT%y1 = min(d%DESIGN_EXTENT%y1, int(h%y1, kind(d%DESIGN_EXTENT%y1)))
+            d%DESIGN_EXTENT%x2 = max(d%DESIGN_EXTENT%x2, int(h%x2, kind(d%DESIGN_EXTENT%x2)))
+            d%DESIGN_EXTENT%y2 = max(d%DESIGN_EXTENT%y2, int(h%y2, kind(d%DESIGN_EXTENT%y2)))
+          end associate
+       end do
+       band = aa_band_target()
+       if (band < 0) band = K_AUTO_HI
+       if (band > 0 .and. OutlineReach(ctx%s(i), max(1_int64, band)) > K_REACH) then
+          call OutlineRegroup(ctx%s(i), K_SORT_VERT, st)
+          write(*, '(A,A,A,F0.3,A)') 'INFO: anyangle layer ', trim(d%layerNames(at(i))), &
+               ': outlines sorted by rows (', omp_get_wtime() - t1, ' s)'
+       else
+          call OutlineRecode(ctx%s(i), st)
+       end if
+       if (st /= 0) error stop 'anyangle: outlines not readable'
+       call merge_loaded(d, at(i), ctx%s(i), ctx%np(i), ctx%nslant(i), t1)
+       call OutlineRelease(ctx%s(i))
+    end do
+    done = .true.
+  contains
+    integer function first_null(e) result(j)
+      character(kind=c_char), intent(in) :: e(:)
+      do j = 1, size(e)
+         if (e(j) == c_null_char) return
+      end do
+    end function first_null
+  end subroutine load_streamed
+
+  !> np polygons of selection k (from 0), n(i) vertices each; k < 0: what came so far does not count.
+  integer(c_int) function shape_callback(ud, k, np, n, nv, xy) result(stop_now) bind(c)
+    type(c_ptr), value :: ud, n, xy
+    integer(c_int), value :: k
+    integer(c_int64_t), value :: np, nv
+    type(ShapeCtx), pointer :: ctx
+    integer(c_int32_t), pointer :: cn(:), v(:,:)
+    integer(int64), allocatable :: poff(:), px(:), py(:)
+    integer(int64) :: i, ns
+    integer :: j
+    stop_now = 0
+    call c_f_pointer(ud, ctx)
+    if (k < 0) then
+       do j = 1, size(ctx%s)
+          call OutlineRelease(ctx%s(j))
+       end do
+       ctx%np = 0; ctx%nslant = 0
+       return
+    end if
+    if (np <= 0) return
+    call c_f_pointer(n, cn, [np]); call c_f_pointer(xy, v, [2_int64, int(nv, int64)])
+    allocate(poff(np + 1), px(nv), py(nv))
+    poff(1) = 1
+    do i = 1, np
+       poff(i + 1) = poff(i) + cn(i)
+    end do
+    ns = 0
+    !$omp parallel
+    !$omp do schedule(static)
+    do i = 1, nv
+       px(i) = v(1, i); py(i) = v(2, i)
+    end do
+    !$omp end do
+    !$omp do reduction(+:ns) schedule(dynamic, 4096)
+    do i = 1, np
+       if (poly_is_slanted(px, py, poff(i), poff(i + 1) - 1)) ns = ns + 1
+    end do
+    !$omp end do
+    !$omp end parallel
+    j = int(k) + 1
+    ctx%np(j) = ctx%np(j) + np; ctx%nslant(j) = ctx%nslant(j) + ns
+    call OutlineAppend(ctx%s(j), int(np, int64), poff, px, py, ctx%status, quick=.true.)
+    if (ctx%status /= 0) stop_now = 1
+  end function shape_callback
 
   !> Database units per micron a DXF drawing is converted to: MAGPARSER_DXF_DBU (um), else the unit of the run.
   real(real64) function DxfUnitsPerMicron() result(u)
@@ -510,6 +707,7 @@ contains
     end if
     tp = omp_get_wtime()
     st = TrapMergeStats()
+    call prepare_outlines(sa); call prepare_outlines(sb)
     call bool_outlines(sa, sb, op, out, st, status)
     if (status /= 0) return
     n = max(out%n_traps, out%n_used)
@@ -531,6 +729,13 @@ contains
     if (seam_g > 0) write(*, '(A,I0,A,I0,A)') 'INFO: anyangle op uses MAGPARSER_TRAP_SEAM_GRID=', seam_g, &
          ' (geometry differs from one-pass rounding; band_rows=', band_rows, ' does not change it)'
   end subroutine AnyAngleBoolean
+
+  !> For the sets large enough to be computed in bands. A chunk that cannot be read is reported by the operation.
+  subroutine prepare_outlines(S)
+    type(OutlineSet), intent(inout) :: S
+    integer :: st
+    if (S%nv >= K_AUTO_MIN .and. aa_band_target() /= 0) call BandPrepare(S, st)
+  end subroutine prepare_outlines
 
   !> out = SA op SB. Large operations run in bands (BandBoolean), small ones in one pass; the result
   !> is the same record for record. On failure out is empty and status is not 0. After a banded run
@@ -905,6 +1110,14 @@ contains
     if (st /= 0) error stop 'AnyAngleLayerPolys: decode failed'
   end subroutine AnyAngleLayerPolys
 
+  !> The same polygons packed (the set kept in the layer, or tmp), to be decoded chunk by chunk.
+  subroutine AnyAngleLayerOutlines(L, tmp, S)
+    type(Layer), intent(inout), target :: L
+    type(OutlineSet), intent(inout), target :: tmp
+    type(OutlineSet), pointer, intent(out) :: S
+    call layer_outlines(L, tmp, S)
+  end subroutine AnyAngleLayerOutlines
+
   !> Exact polygons of a layer: boxes as rectangles, trapezoids as their lattice polygons. S points
   !> to the set kept in the layer, or to tmp.
   subroutine layer_outlines(L, tmp, S)
@@ -1226,7 +1439,10 @@ contains
           call OutlineTransform(SA, ks, 1_int64, big, status)
           SA => big
        end if
-       if (status == 0) call bool_outlines(SA, C, op, out, bst, status, seams=.false.)
+       if (status == 0) then
+          call prepare_outlines(SA); call prepare_outlines(C)
+          call bool_outlines(SA, C, op, out, bst, status, seams=.false.)
+       end if
     end if
     st%anomalies = st%anomalies + bst%anomalies
     st%out_traps = max(out%n_traps, out%n_used)
@@ -1372,6 +1588,7 @@ contains
     call ClearLayer(m2); call OutlineRelease(tmp)
     if (status /= 0) return
     bst = TrapMergeStats()
+    call prepare_outlines(r)
     call bool_outlines(r, none, TOP_OR, out, bst, status, seams=.false.)
     st%anomalies = st%anomalies + bst%anomalies
     st%out_traps = max(out%n_traps, out%n_used)

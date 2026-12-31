@@ -12,7 +12,9 @@ module PropOasisModule
   use DesignModule
   use PropertyTableModule
   use FASCLModule, only: LayerEnsureProperties
-  use AnyAngleOpsModule, only: AnyAngleLayerPolys
+  use AnyAngleOpsModule, only: AnyAngleLayerOutlines
+  use OutlineStoreModule, only: OutlineSet, OutlineChunkDecode, OutlineRelease
+  use omp_lib, only: omp_get_max_threads
   use TrapMorphModule, only: TrapBoundaryLoops
   use CommonModule, only: GetPrecision
   implicit none
@@ -182,19 +184,42 @@ contains
     if( LayerIsAnyAngle( L ) ) then
        !> exact hole-free lattice polygons (OASIS g-delta point lists); properties are not carried
        block
-         integer(int64) :: npa
-         integer(int64), allocatable :: poff(:), px(:), py(:)
+         type :: Decoded
+            integer(int64), allocatable :: poff(:), px(:), py(:)
+            integer :: st = 0
+         end type Decoded
+         type(OutlineSet), target :: tmp
+         type(OutlineSet), pointer :: S
+         type(Decoded), allocatable :: D(:)
+         integer(int64) :: npa, c0
+         integer :: q, nq
          if( oas_loops_export() .and. L%n_traps > 0 .and. L%n_used == 0 .and. .not. L%is_compact ) then
             call write_loops( status ); if( status /= 0 ) return
             return
          end if
-         call AnyAngleLayerPolys( L, npa, poff, px, py )
-         errbuf = ''
-         status = fpo_write_polygons( w%h, int(layer_no, c_int64_t), int(datatype, c_int64_t), &
-              int(npa, c_int64_t), poff, px, py, errbuf, int( len(errbuf), c_int32_t ) )
-         if( status /= 0 ) then
-            msg = 'OASIS writer: ' // c_trim( errbuf ); return
-         end if
+         call AnyAngleLayerOutlines( L, tmp, S )
+         npa = S%np
+         nq = max( 1, min( 32, omp_get_max_threads() ) )
+         allocate( D(nq) )
+         do c0 = 0_int64, S%nch - 1_int64, int( nq, int64 )      !> a few chunks at a time, never the whole layer
+            !$omp parallel do schedule(dynamic, 1)
+            do q = 1, int( min( int( nq, int64 ), S%nch - c0 ) )
+               call OutlineChunkDecode( S%ch(c0 + q), D(q)%poff, D(q)%px, D(q)%py, D(q)%st )
+            end do
+            !$omp end parallel do
+            do q = 1, int( min( int( nq, int64 ), S%nch - c0 ) )
+               if( D(q)%st /= 0 ) then
+                  status = 1; msg = 'cannot decode the outlines of layer ' // trim( lname ); return
+               end if
+               errbuf = ''
+               status = fpo_write_polygons( w%h, int(layer_no, c_int64_t), int(datatype, c_int64_t), &
+                    int(S%ch(c0 + q)%np, c_int64_t), D(q)%poff, D(q)%px, D(q)%py, errbuf, int( len(errbuf), c_int32_t ) )
+               if( status /= 0 ) then
+                  msg = 'OASIS writer: ' // c_trim( errbuf ); return
+               end if
+            end do
+         end do
+         call OutlineRelease( tmp )
          clname = cstr(lname)
          status = fpo_finish_rect_layer( w%h, clname, int(layer_no, c_int64_t), int(datatype, c_int64_t) )
          write(*,'(A,A,A,I0,A,I0,A,I0,A)') 'INFO: OASIS layer ', trim(lname), ' -> ', layer_no, '/', &

@@ -16,3 +16,4 @@ db_dxf2oas
 db_multigon
 .build_config
 test_hier_oasout
+test_stream_codecs

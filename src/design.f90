@@ -32,8 +32,8 @@ module DesignModule
   use PropertyTableModule, only: PropertyTable
   use TrapezoidModule, only: Trapezoid
   use TrapCompactModule, only: TrapCold, TrapColdEncode, TrapColdDecode, TrapColdRelease, TrapColdBytes, &
-       TrapColdMove, K_TC_LAYER_CHUNK
-  use OutlineStoreModule, only: OutlineSet, OutlineRelease, OutlineMove
+       TrapColdMove, TrapColdShare, K_TC_LAYER_CHUNK
+  use OutlineStoreModule, only: OutlineSet, OutlineRelease, OutlineMove, OutlineShare
   use CompactTrapModule, only: CompactTrap, CompactTrapEncode, CompactTrapDecode, CompactTrapRelease, &
        CompactTrapBytes, CompactTrapMove
   use, intrinsic :: iso_c_binding
@@ -556,7 +556,7 @@ contains
     if( input_layer_A%n_traps > 0 ) then          !> any-angle layer: the trapezoids are the geometry
        call ClearLayer( output_layer )
        if( input_layer_A%is_tcold .and. .not. input_layer_A%is_tcompact ) then
-          output_layer%tcold = input_layer_A%tcold
+          output_layer%tcold = input_layer_A%tcold; call TrapColdShare( output_layer%tcold )
           output_layer%is_tcold = .true.
        else if( input_layer_A%is_tcold ) then
           call TrapLayerDecodeCopy( input_layer_A, output_layer%traps )
@@ -565,7 +565,7 @@ contains
        end if
        output_layer%n_traps = input_layer_A%n_traps
        if( input_layer_A%outl%np > 0 ) then
-          output_layer%outl = input_layer_A%outl
+          output_layer%outl = input_layer_A%outl; call OutlineShare( output_layer%outl )
           output_layer%outl_n = input_layer_A%outl_n
        end if
        output_layer%layerState = LAYER_STATE_NONE
@@ -1380,7 +1380,7 @@ contains
        if( .not. use_ct ) call CompactTrapRelease( L%tcomp )
     end if
     if( form /= 1 .or. .not. use_ct ) then
-       call TrapColdEncode( L%traps, L%n_traps, L%tcold, st, chunk=K_TC_LAYER_CHUNK )
+       call TrapColdEncode( L%traps, L%n_traps, L%tcold, st, chunk=K_TC_LAYER_CHUNK, disk=.true. )
        if( st /= 0 ) then
           call TrapColdRelease( L%tcold )
           if( .not. use_ct ) then

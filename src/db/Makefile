@@ -21,12 +21,12 @@ include $(dir $(lastword $(MAKEFILE_LIST)))cuda_geom.mk
 CXXFLAGS += $(NVCOMP_CXXFLAGS) $(CUDA_GEOM_CXXFLAGS)
 LDFLAGS += $(NVCOMP_LDLIBS) $(NVCOMP_CUDART) $(CUDA_GEOM_CUDART) -pthread
 
-CORE_SRCS = layoutdb.cpp layoutdb_hier.cpp layoutdb_flatplan.cpp anyangle_capi.cpp array_synth.cpp iso_cells.cpp trap_out.cpp gdsii.cpp oasis.cpp oasis_writer.cpp multigon.cpp oasis_model_writer.cpp db_stats.cpp nvcomp_support.cpp lefdef_export.cpp oasis_tables.cpp oasis_sidecar.cpp prop_oasis_writer.cpp def_probe.cpp net_xcheck.cpp hier_engine.cpp hier_topo.cpp hier_min.cpp hier_connect.cpp hier_group_rebuild.cpp hier_flat.cpp flat_kernel.cpp box_select.cpp hierbool_lib.cpp dxf_reader.cpp keyhole.cpp dxf_model.cpp pic_geom.cpp pic_route.cpp drc_engine.cpp drc_checks.cpp metal_fill.cpp
+CORE_SRCS = layoutdb.cpp layoutdb_hier.cpp layoutdb_flatplan.cpp anyangle_capi.cpp array_synth.cpp iso_cells.cpp trap_out.cpp gdsii.cpp oasis.cpp oasis_writer.cpp multigon.cpp contour_codec.cpp trap_codec.cpp oasis_model_writer.cpp db_stats.cpp nvcomp_support.cpp lefdef_export.cpp oasis_tables.cpp oasis_sidecar.cpp prop_oasis_writer.cpp def_probe.cpp net_xcheck.cpp hier_engine.cpp hier_topo.cpp hier_min.cpp hier_connect.cpp hier_group_rebuild.cpp hier_flat.cpp flat_kernel.cpp box_select.cpp hierbool_lib.cpp dxf_reader.cpp keyhole.cpp dxf_model.cpp pic_geom.cpp pic_route.cpp drc_engine.cpp drc_checks.cpp metal_fill.cpp
 CORE_CPP_OBJS = $(CORE_SRCS:.cpp=.o)
 GPU_FLAT_OBJ = $(if $(filter 1,$(CUDA_GEOM_ENABLED)),gpu_flat_kernel_cu.o,gpu_flat_kernel_stub.o)
 CORE_OBJS = $(CORE_CPP_OBJS) $(GPU_FLAT_OBJ)
 
-TESTS = MPW_MERGE db_extent db_extent_by_cell_layer db_hierarchy db_propnames db_roundtrip db_oasis2lefdef db_hier_extent bin2oas db_oasinfo db_oas_stats db_mvi db_defcheck db_def2oas db_oasis_selftest db_rotcheck db_def2oasis db_oasis2def db_netxcheck db_hierbool db_hierconnect test_hier_engine test_hier_connect test_hier_topo test_hier_dim test_hier_min test_hier_group_rebuild test_hier_flat test_flat_plan test_hier_oasout db_dxf2oas db_multigon db_keyhole_test db_dxf2oasis db_oasis2dxf db_picroute db_drc db_multibeam_writer db_metalfill db_defpdn db_oascheck
+TESTS = MPW_MERGE db_extent db_extent_by_cell_layer db_hierarchy db_propnames db_roundtrip db_oasis2lefdef db_hier_extent bin2oas db_oasinfo db_oas_stats db_mvi db_defcheck db_def2oas db_oasis_selftest db_rotcheck db_def2oasis db_oasis2def db_netxcheck db_hierbool db_hierconnect test_hier_engine test_hier_connect test_hier_topo test_hier_dim test_hier_min test_hier_group_rebuild test_hier_flat test_flat_plan test_stream_codecs test_hier_oasout db_dxf2oas db_multigon db_keyhole_test db_dxf2oasis db_oasis2dxf db_picroute db_drc db_multibeam_writer db_metalfill db_defpdn db_oascheck
 
 all: $(TESTS) liblayoutdb.a liblayoutdb.so
 
@@ -134,6 +134,10 @@ test_gpu_flat_kernel: test_gpu_flat_kernel.cpp hier_group_rebuild.o hier_topo.o 
 # every CUDA check of the flat GPU kernels made to fail, one at a time: the CPU answer each time
 test_gpu_flat_fault: test_gpu_flat_fault.cpp hier_group_rebuild.o hier_topo.o hier_min.o hier_flat.o flat_kernel.o $(GPU_FLAT_OBJ) box_select.o hier_engine.o gpu_flat_kernel.hpp
 	$(CXX) $(CXXFLAGS) test_gpu_flat_fault.cpp hier_group_rebuild.o hier_topo.o hier_min.o hier_flat.o flat_kernel.o $(GPU_FLAT_OBJ) box_select.o hier_engine.o -o $@ $(CUDA_GEOM_LDLIBS) -lpthread
+
+# exact shapes streamed == the model's, and the coders of the disk blocks: ./test_stream_codecs [seed] [files]
+test_stream_codecs: test_stream_codecs.cpp liblayoutdb.a
+	$(CXX) $(CXXFLAGS) $< liblayoutdb.a -o $@ $(LDFLAGS) -lpthread
 
 # the loader's flatten plan == the box iterator, on random files: ./test_flat_plan [seed]
 test_flat_plan: test_flat_plan.cpp liblayoutdb.a

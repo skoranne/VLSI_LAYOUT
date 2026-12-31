@@ -506,7 +506,10 @@ void encode_points(const std::vector<Pt>& v, bool polygon, std::vector<uint8_t>&
         const size_t cnt = polygon ? n - 1 : n - 1;
         E.uint_(manh ? 2 : 3); E.uint_(cnt);
         for (size_t i = 0; i < cnt; ++i) { if (manh) E.delta2(edx(i), edy(i)); else E.delta3(edx(i), edy(i)); }
-    } else {                                                     // types 4/5, whichever is shorter
+    } else {
+        // Types 4/5. Second differences are far shorter on smooth curves (ILT masks: 15 bits a vertex
+        // against 22, and 11 against 18 after DEFLATE). Where the gain is small the shape is no curve, and then
+        // the edges themselves repeat better, so DEFLATE does better on type 4.
         const size_t cnt = n - 1;
         Encoder A, B;
         A.uint_(4); A.uint_(cnt);
@@ -516,7 +519,7 @@ void encode_points(const std::vector<Pt>& v, bool polygon, std::vector<uint8_t>&
             A.gdelta(edx(i), edy(i));
             B.gdelta(edx(i) - px, edy(i) - py); px = edx(i); py = edy(i);
         }
-        E.b = (B.b.size() < A.b.size()) ? B.b : A.b;
+        E.b = (8 * B.b.size() < 7 * A.b.size()) ? B.b : A.b;
     }
     out.swap(E.b);
 }

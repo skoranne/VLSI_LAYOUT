@@ -14,10 +14,17 @@
 ! A set can also be put together from chunks of any size (TrapColdJoin): a banded Boolean encodes each
 ! band when it is done and never holds the whole result expanded. Readers that need one pass over
 ! the trapezoids take them chunk by chunk (TrapColdChunkRange, TrapColdChunkGet).
+!
+! Chunks of layers may be on disk (cold_file.c, disk=.true.): then id > 0 is their block there. A set
+! copied by assignment must be followed by TrapColdShare. Those chunks are coded by trap_codec.cpp, which
+! follows the outlines up through the set: 1.2 to 2.5 bytes per trapezoid against 10 for the planes, but
+! ten times slower, so the chunks in memory keep the planes (MAGPARSER_COLD_CODER=1: not these either).
 module TrapCompactModule
   use iso_fortran_env, only: int8, int32, int64, real64
   use iso_c_binding
-  use TrapezoidModule, only: Trapezoid
+  use TrapezoidModule, only: Trapezoid, trap_less
+  use ColdFileModule
+  use CompactLayerModule, only: CompactSortPairs
   implicit none
   private
 
@@ -31,15 +38,20 @@ module TrapCompactModule
      integer(int64), allocatable :: off(:)
      integer(int8), allocatable :: buf(:)
      integer(int64), allocatable :: cbeg(:)
+     integer(int64), allocatable :: id(:)                 !< when allocated: chunk c is block id(c) on disk (0: in buf)
+     logical, allocatable :: geo(:)                       !< when allocated: chunk c is coded by trap_codec
   end type TrapCold
 
   !> One encoded chunk on its own (n trapezoids).
   type, public :: TrapPack
      integer(int64) :: n = 0
+     integer(int64) :: id = 0                             !< > 0: the bytes are on disk, not in b
+     logical :: geo = .false.                             !< coded by trap_codec, else planes and zstd
      integer(int8), allocatable :: b(:)
   end type TrapPack
 
-  public :: TrapColdEncode, TrapColdDecode, TrapColdRelease, TrapColdBytes, TrapColdMove
+  public :: TrapColdEncode, TrapColdDecode, TrapColdRelease, TrapColdBytes, TrapColdMove, TrapColdShare
+  public :: TrapPackRelease, TrapPackMove
   public :: TrapPackEncode, TrapPackDecode, TrapColdJoin, TrapColdChunkRange, TrapColdChunkGet
   public :: PlanesPack, PlanesUnpack
 
@@ -84,26 +96,67 @@ contains
     unzz = ieor(ishft(u, -1), -iand(u, 1_int32))
   end function unzz
 
+  !> Packed bytes, on disk or not.
   integer(int64) function TrapColdBytes(C)
     type(TrapCold), intent(in) :: C
+    integer(int64) :: j
     TrapColdBytes = 0
-    if (allocated(C%buf)) TrapColdBytes = size(C%buf, kind=int64)
+    if (allocated(C%id)) then
+       do j = 1, C%nch
+          if (C%id(j) > 0) TrapColdBytes = TrapColdBytes + ColdSize(C%id(j))
+       end do
+    end if
+    if (allocated(C%buf)) TrapColdBytes = TrapColdBytes + size(C%buf, kind=int64)
   end function TrapColdBytes
 
   subroutine TrapColdRelease(C)
     type(TrapCold), intent(inout) :: C
+    integer(int64) :: j
+    if (allocated(C%id)) then
+       do j = 1, size(C%id, kind=int64)
+          call ColdDrop(C%id(j))
+       end do
+       deallocate(C%id)
+    end if
     if (allocated(C%off)) deallocate(C%off)
     if (allocated(C%buf)) deallocate(C%buf)
     if (allocated(C%cbeg)) deallocate(C%cbeg)
+    if (allocated(C%geo)) deallocate(C%geo)
     C%n = 0; C%nch = 0
   end subroutine TrapColdRelease
+
+  !> C was made by assignment: it owns the blocks on disk too.
+  subroutine TrapColdShare(C)
+    type(TrapCold), intent(in) :: C
+    integer(int64) :: j
+    if (.not. allocated(C%id)) return
+    do j = 1, size(C%id, kind=int64)
+       if (C%id(j) > 0) call ColdShare(C%id(j))
+    end do
+  end subroutine TrapColdShare
+
+  subroutine TrapPackRelease(p)
+    type(TrapPack), intent(inout) :: p
+    call ColdDrop(p%id)
+    if (allocated(p%b)) deallocate(p%b)
+    p%n = 0; p%geo = .false.
+  end subroutine TrapPackRelease
+
+  subroutine TrapPackMove(from, to)
+    type(TrapPack), intent(inout) :: from, to
+    call TrapPackRelease(to)
+    to%n = from%n; to%id = from%id; to%geo = from%geo
+    call move_alloc(from%b, to%b)
+    from%n = 0; from%id = 0
+  end subroutine TrapPackMove
 
   subroutine TrapColdMove(from, to)
     type(TrapCold), intent(inout) :: from, to
     call TrapColdRelease(to)
     to%n = from%n; to%nch = from%nch
     call move_alloc(from%off, to%off); call move_alloc(from%buf, to%buf)
-    call move_alloc(from%cbeg, to%cbeg)
+    call move_alloc(from%cbeg, to%cbeg); call move_alloc(from%id, to%id)
+    call move_alloc(from%geo, to%geo)
     from%n = 0; from%nch = 0
   end subroutine TrapColdMove
 
@@ -119,12 +172,14 @@ contains
   end function tc_level
 
   !> status: 0 ok, 1 zstd error (C released). chunk (optional): trapezoids per chunk.
-  subroutine TrapColdEncode(t, n, C, status, chunk)
+  !> disk (optional): chunks may go to disk (TrapPackEncode).
+  subroutine TrapColdEncode(t, n, C, status, chunk, disk)
     type(Trapezoid), intent(in) :: t(:)
     integer(int64), intent(in) :: n
     type(TrapCold), intent(inout) :: C
     integer, intent(out) :: status
     integer(int64), intent(in), optional :: chunk
+    logical, intent(in), optional :: disk
     type(TrapPack), allocatable :: out(:)
     integer(int64) :: nch, j, c0, sz
     integer :: st, s1
@@ -137,7 +192,7 @@ contains
     !$omp parallel do schedule(dynamic, 1) private(c0, s1) reduction(max:st)
     do j = 1, nch
        c0 = (j - 1) * sz
-       call TrapPackEncode(t(c0 + 1:min(n, c0 + sz)), min(sz, n - c0), out(j), s1)
+       call TrapPackEncode(t(c0 + 1:min(n, c0 + sz)), min(sz, n - c0), out(j), s1, disk)
        st = max(st, s1)
     end do
     !$omp end parallel do
@@ -161,13 +216,25 @@ contains
     do j = 1, np
        if (p(j)%n == 0) cycle
        m = m + 1; src(m) = j
-       C%off(m + 1) = C%off(m) + size(p(j)%b, kind=int64)
+       C%off(m + 1) = C%off(m)
+       if (p(j)%id == 0) C%off(m + 1) = C%off(m) + size(p(j)%b, kind=int64)
        C%cbeg(m + 1) = C%cbeg(m) + p(j)%n
     end do
     C%nch = m; C%n = C%cbeg(m + 1)
     allocate(C%buf(max(1_int64, C%off(m + 1))))
+    if (any(p(1:np)%geo)) then
+       allocate(C%geo(m))
+       C%geo = p(src(1:m))%geo
+    end if
+    if (any(p(1:np)%id > 0)) then
+       allocate(C%id(m))
+       do j = 1, m
+          C%id(j) = p(src(j))%id; p(src(j))%id = 0
+       end do
+    end if
     !$omp parallel do schedule(dynamic, 1)
     do j = 1, m
+       if (.not. allocated(p(src(j))%b)) cycle              ! on disk
        C%buf(C%off(j) + 1:C%off(j + 1)) = p(src(j))%b
        deallocate(p(src(j))%b)
     end do
@@ -181,13 +248,14 @@ contains
     integer, intent(out) :: status
     integer(int64) :: j, c0, m
     integer :: st, s1
+    status = 0
     if (allocated(t)) deallocate(t)
     allocate(t(max(1_int64, C%n)))
     st = 0
     !$omp parallel do schedule(dynamic, 1) private(c0, m, s1) reduction(max:st)
     do j = 1, C%nch
        call TrapColdChunkRange(C, j, c0, m)
-       call decode_bytes(C%buf(C%off(j) + 1:C%off(j + 1)), t(c0 + 1:c0 + m), m, s1)
+       call chunk_get(C, j, t(c0 + 1:c0 + m), m, s1)
        st = max(st, s1)
     end do
     !$omp end parallel do
@@ -216,8 +284,27 @@ contains
     integer(int64) :: c0
     call TrapColdChunkRange(C, j, c0, m)
     call fit(t, m)
-    call decode_bytes(C%buf(C%off(j) + 1:C%off(j + 1)), t, m, status)
+    call chunk_get(C, j, t, m, status)
   end subroutine TrapColdChunkGet
+
+  subroutine chunk_get(C, j, t, m, status)
+    type(TrapCold), intent(in) :: C
+    integer(int64), intent(in) :: j, m
+    type(Trapezoid), intent(inout), contiguous :: t(:)
+    integer, intent(out) :: status
+    integer(int8), allocatable :: b(:)
+    integer(int64) :: k
+    logical :: geo
+    k = 0; geo = .false.
+    if (allocated(C%id)) k = C%id(j)
+    if (allocated(C%geo)) geo = C%geo(j)
+    if (k > 0) then
+       call ColdGet(k, b, status)
+       if (status == 0) call decode_any(b, geo, t, m, status)
+    else
+       call decode_any(C%buf(C%off(j) + 1:C%off(j + 1)), geo, t, m, status)
+    end if
+  end subroutine chunk_get
 
   subroutine fit(t, m)
     type(Trapezoid), allocatable, intent(inout) :: t(:)
@@ -229,17 +316,30 @@ contains
     allocate(t(max(1_int64, m)))
   end subroutine fit
 
-  !> One chunk: t(1:n) -> p. status: 0 ok, 1 zstd error.
-  subroutine TrapPackEncode(t, n, p, status)
+  !> One chunk: t(1:n) -> p. status: 0 ok, 1 zstd error. disk (optional): it goes to disk when the
+  !> memory is over its budget.
+  subroutine TrapPackEncode(t, n, p, status, disk)
     type(Trapezoid), intent(in) :: t(:)
     integer(int64), intent(in) :: n
     type(TrapPack), intent(inout) :: p
     integer, intent(out) :: status
+    logical, intent(in), optional :: disk
     integer(int32), allocatable :: col(:)
     integer(int64) :: i, m
+    logical :: out
+    call TrapPackRelease(p)
     m = n; p%n = n
     status = 0
     if (n == 0) return
+    out = .false.
+    if (present(disk)) then
+       if (disk) out = ColdWanted()
+       if (disk .and. (out .or. ColdCoder())) call pack_geo(t, n, p)
+       if (p%geo) then
+          if (out) call ColdPut(p%b, p%id)
+          return
+       end if
+    end if
     allocate(col(m * K_TC_COLS))
     do i = 1, m
        if (i == 1) then
@@ -253,16 +353,136 @@ contains
        col(7*m + i) = t(i)%r%k; col(8*m + i) = t(i)%r%dx; col(9*m + i) = t(i)%r%dy
     end do
     call PlanesPack(col, m * K_TC_COLS, p%b, status)
+    if (status == 0 .and. out) call ColdPut(p%b, p%id)
   end subroutine TrapPackEncode
+
+  !> trap_codec, for a canonical set; else p%geo stays false.
+  subroutine pack_geo(t, n, p)
+    type(Trapezoid), intent(in) :: t(:)
+    integer(int64), intent(in) :: n
+    type(TrapPack), intent(inout) :: p
+    integer(int8), allocatable :: d(:)
+    integer(int64) :: i, nb
+    do i = 2, n
+       if (canon_after(t(i - 1), t(i))) return
+    end do
+    allocate(d(16*n + 1024))
+    nb = trap_encode(n, t, d, size(d, kind=int64))
+    if (nb <= 0) return
+    allocate(p%b(nb))
+    p%b(1:nb) = d(1:nb)
+    p%geo = .true.
+  end subroutine pack_geo
+
+  !> a comes after b in the canonical order of TrapMergeModule: row, hash of the left side, trap_less.
+  pure logical function canon_after(a, b)
+    type(Trapezoid), intent(in) :: a, b
+    integer(int64) :: ka, kb
+    ka = canon_key(a); kb = canon_key(b)
+    canon_after = ka > kb
+    if (ka == kb) canon_after = trap_less(b, a)
+  end function canon_after
+
+  pure integer(int64) function canon_key(t) result(k)
+    type(Trapezoid), intent(in) :: t
+    k = (int(t%y1, int64) + 1073741824_int64)*4294967296_int64 + iand(mix64(mix64(mix64(mix64( &
+         int(t%l%ax, int64)) + t%l%k) + t%l%dx) + t%l%dy), 4294967295_int64)
+  end function canon_key
+
+  pure integer(int64) function mix64(a) result(z)              !> of TrapMergeModule
+    integer(int64), intent(in) :: a
+    z = a + (-7046029254386353131_int64)
+    z = ieor(z, shiftr(z, 30)) * (-4658895280553007687_int64)
+    z = ieor(z, shiftr(z, 27)) * (-7723592293110705685_int64)
+    z = ieor(z, shiftr(z, 31))
+  end function mix64
+
+  !> t(1:m), sorted by rows, to the canonical order.
+  subroutine canon_rows(t, m)
+    type(Trapezoid), intent(inout) :: t(:)
+    integer(int64), intent(in) :: m
+    integer(int64), allocatable :: key(:)
+    integer(int32), allocatable :: idx(:)
+    type(Trapezoid), allocatable :: u(:)
+    integer(int64) :: i, j, k
+    integer(int32) :: v
+    allocate(key(m), idx(m), u(m))
+    do i = 1, m
+       u(i) = t(i); key(i) = canon_key(t(i)); idx(i) = int(i, int32)
+    end do
+    i = 1
+    do while (i <= m)
+       j = i
+       do while (j < m)
+          if (t(j + 1)%y1 /= t(i)%y1) exit
+          j = j + 1
+       end do
+       if (j - i > 64) then
+          call CompactSortPairs(key(i:j), idx(i:j), j - i + 1)
+       else
+          call insert_pairs(key(i:j), idx(i:j))
+       end if
+       i = j + 1
+    end do
+    do i = 2, m                                               ! equal keys are almost never met
+       if (key(i) /= key(i - 1)) cycle
+       v = idx(i); k = i - 1
+       do while (k >= 1)
+          if (key(k) /= key(i)) exit
+          if (.not. trap_less(u(v), u(idx(k)))) exit
+          idx(k + 1) = idx(k); k = k - 1
+       end do
+       idx(k + 1) = v
+    end do
+    do i = 1, m
+       t(i) = u(idx(i))
+    end do
+  end subroutine canon_rows
+
+  pure subroutine insert_pairs(a, v)
+    integer(int64), intent(inout) :: a(:)
+    integer(int32), intent(inout) :: v(:)
+    integer(int64) :: x, i, k
+    integer(int32) :: w
+    do i = 2, size(a, kind=int64)
+       x = a(i); w = v(i); k = i - 1
+       do while (k >= 1)
+          if (a(k) <= x) exit
+          a(k + 1) = a(k); v(k + 1) = v(k); k = k - 1
+       end do
+       a(k + 1) = x; v(k + 1) = w
+    end do
+  end subroutine insert_pairs
+
+  subroutine decode_any(b, geo, t, m, status)
+    integer(int8), intent(in), contiguous :: b(:)
+    logical, intent(in) :: geo
+    type(Trapezoid), intent(inout), contiguous :: t(:)
+    integer(int64), intent(in) :: m
+    integer, intent(out) :: status
+    if (.not. geo) then
+       call decode_bytes(b, t, m, status); return
+    end if
+    status = trap_decode(b, size(b, kind=int64), m, t)
+    if (status /= 0) return
+    call canon_rows(t, m)
+    status = trap_check(b, m, t)
+  end subroutine decode_any
 
   !> The trapezoids of p in t(1:p%n); t is grown when it is too small.
   subroutine TrapPackDecode(p, t, status)
     type(TrapPack), intent(in) :: p
     type(Trapezoid), allocatable, intent(inout) :: t(:)
     integer, intent(out) :: status
+    integer(int8), allocatable :: b(:)
     call fit(t, p%n)
     status = 0
-    if (p%n > 0) call decode_bytes(p%b, t, p%n, status)
+    if (p%id > 0) then
+       call ColdGet(p%id, b, status)
+       if (status == 0) call decode_any(b, p%geo, t, p%n, status)
+    else if (p%n > 0) then
+       call decode_any(p%b, p%geo, t, p%n, status)
+    end if
   end subroutine TrapPackDecode
 
   subroutine decode_bytes(b, t, m, status)

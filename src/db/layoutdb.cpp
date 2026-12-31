@@ -85,6 +85,7 @@ static int detect_format(const uint8_t* p, size_t n) {
 // Forward decl parsers
 bool parse_gdsii(LdbFile* f);
 int parse_oasis_stream(LdbFile* f, ldb_box_cb cb, void* ud, LdbBoxRuns* runs = nullptr);
+int parse_oasis_shapes(LdbFile* f, LdbShapeSink* sink);
 bool parse_oasis(LdbFile* f);
 
 static bool spill_compact_to_disk(LdbCell& c, size_t idx){
@@ -685,6 +686,12 @@ extern "C" int ldb_iterate_texts_flat(ldb_file_t* fh, ldb_text_cb cb, void* ud) 
 // ldb_stream_batches: the parser fills batches of one layer each, and the caller's thread takes them.
 // One call per box cost a third of a load of a billion boxes, and the parser stood still while the
 // caller packed a layer.
+// With ldb_stream_exact(1) the slanted shapes of a streamed file come as their bounding boxes, one batch at
+// most for each layer that has any: the caller reads those layers again, exactly (ldb_stream_shapes).
+static std::mutex g_exact_mu; static bool g_exact = false, g_exact_ok = false; static std::set<std::pair<int, int>> g_slanted;
+extern "C" void ldb_stream_exact(int on) { std::lock_guard<std::mutex> lk(g_exact_mu); g_exact = on != 0; g_exact_ok = false; g_slanted.clear(); }
+// 1: layer/datatype had a slanted shape in the last ldb_stream_batches; -1: that did not run, or not to its end
+extern "C" int ldb_stream_slanted(int layer, int datatype) { std::lock_guard<std::mutex> lk(g_exact_mu); return !g_exact_ok ? -1 : g_slanted.count({ layer, datatype }) != 0; }
 namespace {
 struct StreamBatch { int layer = 0, dt = 0; std::vector<int32_t> xyxy; };
 struct BatchStream : LdbBoxRuns {
@@ -697,11 +704,18 @@ struct BatchStream : LdbBoxRuns {
     std::mutex mu; std::condition_variable not_full, not_empty;
     std::deque<StreamBatch> queue; std::vector<std::vector<int32_t>> spare; std::set<std::pair<int, int>> reject; bool done = false, stop = false;
     struct Stopped {};
+    BatchStream() { std::lock_guard<std::mutex> lk(g_exact_mu); exact_slanted = g_exact; g_exact_ok = false; g_slanted.clear(); }
+    void slanted(int l, int d) override { std::lock_guard<std::mutex> lk(g_exact_mu); g_slanted.insert({ l, d }); }
+    int give(int l, int d, const std::vector<int32_t>& v) {
+        const int drop = cb(ud, l, d, v.data(), (int64_t)(v.size() / 4));
+        if (drop || !exact_slanted) return drop;
+        std::lock_guard<std::mutex> lk(g_exact_mu); return g_slanted.count({ l, d }) != 0;
+    }
 
     void flush(Open& o) {
         if (o.b.xyxy.empty()) return;
         o.seen = true;
-        if (!threaded) { if (cb(ud, o.b.layer, o.b.dt, o.b.xyxy.data(), (int64_t)(o.b.xyxy.size() / 4))) { o.dropped = true; std::lock_guard<std::mutex> lk(mu); reject.insert({ o.b.layer, o.b.dt }); } o.b.xyxy.clear(); return; }
+        if (!threaded) { if (give(o.b.layer, o.b.dt, o.b.xyxy)) { o.dropped = true; std::lock_guard<std::mutex> lk(mu); reject.insert({ o.b.layer, o.b.dt }); } o.b.xyxy.clear(); return; }
         StreamBatch full; full.layer = o.b.layer; full.dt = o.b.dt; full.xyxy.swap(o.b.xyxy);
         std::unique_lock<std::mutex> lk(mu);
         not_full.wait(lk, [&] { return queue.size() < kQueue || stop; });
@@ -757,7 +771,7 @@ struct BatchStream : LdbBoxRuns {
                 b = std::move(queue.front()); queue.pop_front();
             }
             not_full.notify_one();
-            const bool drop = cb(ud, b.layer, b.dt, b.xyxy.data(), (int64_t)(b.xyxy.size() / 4)) != 0;
+            const bool drop = give(b.layer, b.dt, b.xyxy) != 0;
             b.xyxy.clear();
             std::lock_guard<std::mutex> lk(mu);
             if (drop) reject.insert({ b.layer, b.dt });
@@ -791,7 +805,8 @@ template <class Run> int stream_file(const char* path, char* errbuf, size_t errb
 }  // namespace
 extern "C" int ldb_stream_batches(const char* path, ldb_batch_cb cb, void* ud, char* errbuf, size_t errbuf_sz) { LDB_API_TRY
     if (!cb) return -1;
-    return stream_file(path, errbuf, errbuf_sz, [&](LdbFile* f) { BatchStream s; s.cb = cb; s.ud = ud; return s.run(f); });
+    return stream_file(path, errbuf, errbuf_sz, [&](LdbFile* f) { BatchStream s; s.cb = cb; s.ud = ud; const int rc = s.run(f);
+        if (rc == 0 && s.exact_slanted) { std::lock_guard<std::mutex> lk(g_exact_mu); g_exact_ok = true; } return rc; });
  LDB_API_CATCH_EB(-1, errbuf, errbuf_sz) }
 
 // Flat streaming load: OASIS boxes go straight to cb while parsing, no in-memory copy of the
@@ -799,4 +814,94 @@ extern "C" int ldb_stream_batches(const char* path, ldb_batch_cb cb, void* ud, c
 // 3 format not supported for streaming (GDSII), -1 error (errbuf).
 extern "C" int ldb_stream_boxes(const char* path, ldb_box_cb cb, void* ud, char* errbuf, size_t errbuf_sz) { LDB_API_TRY
     return stream_file(path, errbuf, errbuf_sz, [&](LdbFile* f) { return parse_oasis_stream(f, cb, ud); });
+ LDB_API_CATCH_EB(-1, errbuf, errbuf_sz) }
+
+// ldb_stream_shapes: the exact flattened shapes of some layers of an OASIS file, straight from the parser.
+// Nothing of the size of the file is held in memory: the file is decoded a window of CBLOCKs at a time,
+// in threads, and the shapes go to the caller in batches. A file with a hierarchy is read twice, first for
+// its placements; then every cell's shapes are given for all its places when the cell comes by.
+namespace {
+struct Structure : LdbShapeSink {
+    const std::map<std::pair<int, int>, int>& sel; int64_t seen = 0; std::vector<char> has;   // has: cells with such shapes
+    explicit Structure(const std::map<std::pair<int, int>, int>& s) : sel(s) { placements = true; }
+    bool wanted(int l, int d) override { return sel.count({ l, d }) != 0; }
+    void run(LdbShapeRun&& r) override { seen += (int64_t)r.n.size(); if (has.size() <= (size_t)r.cell) has.resize((size_t)r.cell + 1, 0); has[(size_t)r.cell] = 1; }
+};
+struct ShapeStream : LdbShapeSink {
+    static constexpr size_t kVertices = 1u << 23;
+    struct Batch { std::vector<int32_t> n, xy; };
+    const std::map<std::pair<int, int>, int>& sel; std::vector<char> skip; std::vector<Batch> batch;
+    ldb_shape_cb cb; void* ud; int64_t given = 0;
+    const std::vector<std::vector<ldbflat::Affine>>* places = nullptr;       // by cell; null: one cell, as it is
+    struct Stopped {};
+    ShapeStream(const std::map<std::pair<int, int>, int>& s, size_t nsel, ldb_shape_cb c, void* u) : sel(s), skip(nsel, 0), batch(nsel), cb(c), ud(u) {}
+    bool wanted(int l, int d) override { auto it = sel.find({ l, d }); return it != sel.end() && !skip[(size_t)it->second]; }
+    void flush(size_t k) {
+        Batch& b = batch[k]; if (b.n.empty()) return;
+        given += (int64_t)b.n.size();
+        if (cb(ud, (int)k, (int64_t)b.n.size(), b.n.data(), (int64_t)(b.xy.size() / 2), b.xy.data())) throw Stopped{};
+        b.n.clear(); b.xy.clear();
+    }
+    void run(LdbShapeRun&& r) override {
+        const size_t k = (size_t)sel.at({ r.layer, r.dt }); Batch& b = batch[k];
+        auto full = [&] { if (b.xy.size() >= 2 * kVertices) flush(k); };
+        if (!places) {
+            if (b.n.empty()) { b.n.swap(r.n); b.xy.swap(r.xy); }
+            else { b.n.insert(b.n.end(), r.n.begin(), r.n.end()); b.xy.insert(b.xy.end(), r.xy.begin(), r.xy.end()); }
+            full(); return;
+        }
+        if ((size_t)r.cell >= places->size()) return;
+        for (const ldbflat::Affine& a : (*places)[(size_t)r.cell]) {
+            b.n.insert(b.n.end(), r.n.begin(), r.n.end());
+            const size_t at = b.xy.size(); b.xy.resize(at + r.xy.size());
+            for (size_t i = 0; i < r.xy.size(); i += 2) {
+                int64_t x, y; a.apply(r.xy[i], r.xy[i + 1], x, y);
+                if (x < -INT32_MAX || y < -INT32_MAX || x > INT32_MAX || y > INT32_MAX)
+                    throw std::overflow_error("layer " + std::to_string(r.layer) + "/" + std::to_string(r.dt) + ": shape outside the 32-bit coordinate range");
+                b.xy[at + i] = (int32_t)x; b.xy[at + i + 1] = (int32_t)y;
+            }
+            full();
+        }
+    }
+    void rest() { for (size_t k = 0; k < batch.size(); ++k) flush(k); }
+};
+}  // namespace
+extern "C" int ldb_stream_shapes(const char* path, const char* cell, int nsel, const int* layers, const int* dts,
+                                 ldb_shape_cb cb, void* ud, int64_t* nshapes, char* errbuf, size_t errbuf_sz) { LDB_API_TRY
+    if (!path || !cb || nsel < 1 || !nshapes) return -1;
+    std::map<std::pair<int, int>, int> sel; *nshapes = 0;
+    for (int i = 0; i < nsel; ++i) sel[{ layers[i], dts[i] }] = i;
+    auto pass = [&](ShapeStream& S) {
+        try { const int rc = stream_file(path, errbuf, errbuf_sz, [&](LdbFile* f) { return parse_oasis_shapes(f, &S); }); if (rc == 0) S.rest(); *nshapes = S.given; return rc; }
+        catch (const ShapeStream::Stopped&) { return 1; }
+    };
+    if (!cell || !*cell) {
+        ShapeStream S(sel, (size_t)nsel, cb, ud); S.flat_only = true;
+        const int rc = pass(S);
+        if (rc != 2) return rc;
+        if (S.given && cb(ud, -1, 0, nullptr, 0, nullptr)) return 1;         // forget what was given
+    }
+    std::vector<std::vector<ldbflat::Affine>> places; Structure T(sel); std::set<std::pair<int, int>> slanted; bool turned = false, missing = false;
+    int rc = stream_file(path, errbuf, errbuf_sz, [&](LdbFile* f) {
+        const int r = parse_oasis_shapes(f, &T); if (r) return r;
+        places.resize(f->cells.size()); slanted = f->approx_layers;
+        std::vector<std::string> roots;
+        if (cell && *cell) { if (!ldb_find_cell_with_libs(f, cell)) { missing = true; return 0; } roots.push_back(cell); }
+        else for (size_t k : ldb_flat_roots(f)) roots.push_back(f->cells[k].name);
+        for (auto& n : roots) ldb_check_flat_work(f, ldb_find_cell_with_libs(f, n), "ldb_stream_shapes");
+        LdbWalkStack st;
+        auto leaf = [&](LdbCell& c, const ldbflat::Affine& a) {
+            const size_t i = (size_t)(&c - f->cells.data()); if (i >= T.has.size() || !T.has[i]) return;
+            int64_t m[4], tx, ty; if (!a.orthogonal(m, tx, ty)) turned = true;
+            places[i].push_back(a);
+        };
+        for (auto& n : roots) ldb_flat_walk(f, n, ldbflat::Affine(), st, leaf);
+        return 0; });
+    if (rc) return rc;
+    if (missing) { if (errbuf && errbuf_sz) snprintf(errbuf, errbuf_sz, "no cell %s", cell); return -2; }
+    ShapeStream S(sel, (size_t)nsel, cb, ud); S.places = &places; bool any = turned;
+    if (!turned) for (auto& k : sel) { S.skip[(size_t)k.second] = !slanted.count(k.first); any = any || slanted.count(k.first); }
+    if (any) rc = pass(S);
+    *nshapes = std::max<int64_t>(*nshapes, T.seen);
+    return rc;
  LDB_API_CATCH_EB(-1, errbuf, errbuf_sz) }

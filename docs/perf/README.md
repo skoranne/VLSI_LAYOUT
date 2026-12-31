@@ -34,6 +34,9 @@ Integration changes made on this branch:
 | `MAGPARSER_TRAP_GPU_IDENT=0` | on | Keep the identical-edge merge on the host |
 | `var anyangle_band N` / `MAGPARSER_AA_BAND_EDGES` | -1 (automatic) | Any-angle Booleans, load merges and morphology in bands of about N edges, one per thread; 0: always one pass. The result does not depend on it (see [perf_memory_anyangle.md](perf_memory_anyangle.md)) |
 | `MAGPARSER_TRAP_BUDGET_GB` | 0.25 | Trapezoid layers kept expanded between two CTR lines; above it the ones used least recently are packed |
+| `MAGPARSER_COLD_RAM_GB` | half of the memory | Resident size above which new packed any-angle blocks go to disk (also when less than 10 % of the memory is available). 0: always, negative: never |
+| `MAGPARSER_COLD_DIR` | `var temp_folder` | Directory of the file they go to |
+| `MAGPARSER_COLD_CODER=1` | off | The coders of the disk blocks for blocks in memory too: smaller and slower |
 | `MAGPARSER_AA_BAND_CHECK=1` | off | Also run one pass and compare, record for record |
 | `var anyangle_compact 0/1/2` / `MAGPARSER_AA_COMPACT` | 0 | Cold form of idle trapezoid layers: 0 zstd, 1 CompactTrap, 2 the smaller of the two |
 | `MAGPARSER_SORT_INPLACE=0` | on | Go back to the old out-of-place sorts |

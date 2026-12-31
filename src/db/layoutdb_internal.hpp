@@ -196,9 +196,25 @@ void ldb_append_compact(LdbCell& c, LdbCell& more);
 
 // Takes the boxes of a streamed flat file in runs of one layer (ldb_stream_batches): x1 y1 x2 y2 each.
 struct LdbBoxRuns {
+    bool exact_slanted = false;              // a slanted shape gives its bounding box only, and slanted() is called
+    virtual void slanted(int, int) {}                                        // any thread
     virtual ~LdbBoxRuns() = default;
     virtual void run(int layer, int dt, std::vector<int32_t>&& xyxy) = 0;   // in file order, the parser's thread
     virtual bool dropped(int layer, int dt) = 0;                             // any thread: nobody wants this layer
+};
+
+// Takes the exact shapes of an OASIS file as they are decoded (ldb_stream_shapes): polygons, rectangles
+// and path outlines, repetitions expanded, in the coordinates of their cell.
+struct LdbShapeRun {
+    long cell = 0; int layer = 0, dt = 0;    // cell: number in file order
+    std::vector<int32_t> n, xy;              // vertices of each shape; x and y of all in turn
+};
+struct LdbShapeSink {
+    virtual ~LdbShapeSink() = default;
+    virtual void run(LdbShapeRun&& r) = 0;                                   // in file order, the parser's thread
+    virtual bool wanted(int layer, int dt) = 0;                              // any thread
+    bool placements = false;                 // the placements are kept (else they are passed over)
+    bool flat_only = false;                  // stop at a placement or a second cell
 };
 
 // Throws LdbLimitError when the flat expansion below `top` (placements + shapes, saturating,

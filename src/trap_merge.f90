@@ -218,7 +218,7 @@ module TrapMergeModule
   public :: TrapMergePolygons, TrapBuildEdges, TrapSnapRound, TrapSweepUnion, TrapSweepMulti
   public :: TrapBooleanPolygons, TrapReleaseArenas, TrapBooleanBanded, TrapStitchSeams, TrapBooleanBand
   public :: TrapMergeStatsLine, TrapConcatEdges, TrapInside, wpack, wunpack, free_set
-  public :: TrapCanonicalize, TrapIdentReps, edge_cells
+  public :: TrapCanonicalize, TrapIdentReps, edge_cells, TrapPolygonPlain
 
 
 contains
@@ -775,11 +775,12 @@ contains
   !> resolved boundary: the snapped fragments with winding ind(W_right /= 0) - ind(W_left /= 0),
   !> which add exactly 1 inside the nonzero region and 0 elsewhere. Such a polygon is rounded twice
   !> (alone, then with the others), so its vertices move by up to 2 x sqrt(2)/2 dbu instead of one.
-  subroutine TrapBuildEdges(npoly, poff, px, py, E, status, oriented)
+  !> plain(i) (optional): polygon i is known to need no resolution of its self-contacts (TrapPolygonPlain).
+  subroutine TrapBuildEdges(npoly, poff, px, py, E, status, oriented, plain)
     integer(int64), intent(in) :: npoly, poff(:), px(:), py(:)
     type(FragSet), intent(inout) :: E
     integer, intent(out) :: status
-    logical, intent(in), optional :: oriented
+    logical, intent(in), optional :: oriented, plain(:)
     integer(int64), allocatable :: cnt(:), off(:), craw(:), flist(:)
     integer(int32), allocatable :: ori(:)
     logical, allocatable :: cpx(:), resolved(:)
@@ -798,6 +799,9 @@ contains
        call poly_scan(px, py, poff(i), poff(i + 1) - 1, cnt(i), ori(i), st1, craw(i))
        status = max(status, st1)
        cpx(i) = .false.
+       if (present(plain)) then
+          if (plain(i)) cycle
+       end if
        if (st1 == 0 .and. .not. keep .and. craw(i) >= 3) &
             cpx(i) = poly_contact(px, py, poff(i), poff(i + 1) - 1, craw(i))
     end do
@@ -854,6 +858,21 @@ contains
     end do
     !$omp end parallel do
   end subroutine TrapBuildEdges
+
+  !> .true.: TrapBuildEdges takes the edges of the polygon px(a:b), py(a:b) as they are, because it does not touch
+  !> itself or its windings are right all the same.
+  logical function TrapPolygonPlain(px, py, a, b) result(plain)
+    integer(int64), intent(in) :: px(:), py(:), a, b
+    type(FragSet) :: R
+    integer(int64) :: cnt, craw
+    integer(int32) :: ori
+    integer :: st
+    plain = .true.
+    call poly_scan(px, py, a, b, cnt, ori, st, craw)
+    if (st /= 0 .or. craw < 3) return
+    if (.not. poly_contact(px, py, a, b, craw)) return
+    call poly_resolve(px, py, a, b, craw, ori, R, plain)
+  end function TrapPolygonPlain
 
   !> Count the non-degenerate edges of one polygon and its orientation (+1 ccw, -1 cw, 0 flat).
   !> cnt and ori are 0 for a polygon with net area 0 or fewer than 3 edges; craw is the edge

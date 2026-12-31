@@ -76,6 +76,20 @@ int ldb_stream_boxes(const char* path, ldb_box_cb cb, void* ud, char* errbuf, si
 typedef int (*ldb_batch_cb)(void* ud, int layer, int datatype, const int32_t* xyxy, int64_t n);
 int ldb_stream_batches(const char* path, ldb_batch_cb cb, void* ud, char* errbuf, size_t errbuf_sz);
 
+void ldb_stream_exact(int on);                          /* slanted shapes as one batch of bounding boxes only */
+int ldb_stream_slanted(int layer, int datatype);        /* 1: the last ldb_stream_batches met such a shape there, 0: no,
+                                                           -1: it did not run this way, or not to its end */
+/* The exact flattened shapes of nsel layers of an OASIS file (polygons, rectangles, path outlines) in
+   batches, without holding the file's shapes in memory (layoutdb.cpp).  cb(ud, k, np, n, nv, xy): np shapes
+   of selection k with n[i] vertices, x and y in turn; k = -1: forget everything given so far.  It returns 0, or
+   1 to stop.  Of a file with a hierarchy only layers with slanted shapes are given (every layer when
+   a cell is placed at an angle that is no multiple of 90 degrees).  cell: NULL or "" for all top cells.
+   *nshapes: shapes given, or met in the selected layers.  0 ok, 1 stopped by cb, 3 not OASIS, -2 no such
+   cell, -1 error (errbuf). */
+typedef int (*ldb_shape_cb)(void* ud, int k, int64_t np, const int32_t* n, int64_t nv, const int32_t* xy);
+int ldb_stream_shapes(const char* path, const char* cell, int nsel, const int* layers, const int* dts,
+                      ldb_shape_cb cb, void* ud, int64_t* nshapes, char* errbuf, size_t errbuf_sz);
+
 /* Iterate geometry as polygons with explicit vertices (DBU coordinates).
    xs/ys have npts entries. For bbox-only elements, a 4-point closed rectangle is emitted.
    element_kind: 0=boundary/polygon,1=path,2=box/rect */

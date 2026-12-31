@@ -26,14 +26,17 @@
 
 using namespace oasis_parse;
 
-static int parse_oasis_impl(LdbFile* f, ldb_box_cb stream_cb, void* stream_ud, LdbBoxRuns* runs = nullptr);
+static int parse_oasis_impl(LdbFile* f, ldb_box_cb stream_cb, void* stream_ud, LdbBoxRuns* runs = nullptr, LdbShapeSink* sink = nullptr);
 bool parse_oasis(LdbFile* f) { return parse_oasis_impl(f, nullptr, nullptr) == 0; }
 // Flat streaming parse: every box is passed to cb as it is decoded, with no per-box storage.
 // Returns 0 ok, 2 file has placements (hierarchical, nothing usable was streamed), -1 error (f->error).
 // runs: takes the boxes of the blocks that were decoded in parallel, many at a time; cb the others.
 int parse_oasis_stream(LdbFile* f, ldb_box_cb cb, void* ud, LdbBoxRuns* runs) { return parse_oasis_impl(f, cb, ud, runs); }
 
-static int parse_oasis_impl(LdbFile* f, ldb_box_cb stream_cb, void* stream_ud, LdbBoxRuns* runs) {
+// The exact shapes go to sink; f->cells gets the names, and the placements when the sink asks for them.
+int parse_oasis_shapes(LdbFile* f, LdbShapeSink* sink) { return parse_oasis_impl(f, nullptr, nullptr, nullptr, sink); }
+
+static int parse_oasis_impl(LdbFile* f, ldb_box_cb stream_cb, void* stream_ud, LdbBoxRuns* runs, LdbShapeSink* sink) {
     const uint8_t* data = (const uint8_t*)f->map;
     const size_t magic = oasis_codec::magic_length(data, f->size);
     if (!magic) { f->error = "not an OASIS file (bad magic)"; return -1; }
@@ -52,6 +55,10 @@ static int parse_oasis_impl(LdbFile* f, ldb_box_cb stream_cb, void* stream_ud, L
         ps.geometry_only = true; ps.want_props = false; ps.keep_polys = false; ps.keep_texts = false;
         ps.propstrings.lean = true;
     }
+    if (sink) {
+        ps.shapes_to = sink; ps.geometry_only = ps.low_memory = ps.propstrings.lean = true;
+        ps.want_props = ps.keep_polys = ps.keep_curves = ps.keep_texts = false;
+    }
     const db::CblockBackend backend = db::cblock_backend_from_env();
     std::unique_ptr<CblockSource> source;
     double scan_ms = 0.0;
@@ -67,7 +74,8 @@ static int parse_oasis_impl(LdbFile* f, ldb_box_cb stream_cb, void* stream_ud, L
         } catch (...) { refs.clear(); }
         scan_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
         if (refs.size() >= 2) {
-            source.reset(new CblockSource(std::move(refs), backend, ps.nvst, &ps.cstats, runs ? 128 : 256));   // streamed: 16 bytes a box, not 2 to 8
+            source.reset(new CblockSource(std::move(refs), backend, ps.nvst, &ps.cstats, runs ? 128 : sink ? 48 : 256));   // streamed: 16 bytes a box, not 2 to 8; 8 a vertex
+            source->mapped = true;
             ps.src = source.get();
             const char* e = std::getenv("LDB_OASIS_AHEAD");        // 0: every block in its turn
             if ((stream_cb ? runs != nullptr : ps.geometry_only && ps.low_memory) && hb::detail::engine_threads() > 1 && !(e && *e == '0'))

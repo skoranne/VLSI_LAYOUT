@@ -52,6 +52,7 @@ module ControlModule
   use DataStructuresModule, only: UnionFind
   use TrapCompactModule, only: TrapColdBytes
   use OutlineStoreModule, only: OutlineBytes
+  use ColdFileModule, only: ColdFileBytes, ColdFileDir
   use CompactLayerModule, only: CompactLayer, CompactDecodeBlocks, CompactDecodeColdInto, CompactBytes, K_CL_BLOCK
   use CompactEntropyModule, only: CompactFreeze, CompactThaw, CompactPayloadBytes
   use GeometryModule, only: Box
@@ -557,9 +558,10 @@ contains
        if( lower_ext == 'oas' .or. lower_ext == 'oasis' ) &
             call ldb_hier_adopt_want_c( merge( 1, 0, hier_bool_run == 1 ) )
        if( present(filter_ht) .and. present(filter_prefix) ) then
-          call LoadLayoutDBFile(load_design, MAX_LAYERS, filter_ht=filter_ht, filter_prefix=filter_prefix)
+          call LoadLayoutDBFile(load_design, MAX_LAYERS, filter_ht=filter_ht, filter_prefix=filter_prefix, &
+               exact=AnyAngleEnabled())
        else
-          call LoadLayoutDBFile(load_design, MAX_LAYERS)
+          call LoadLayoutDBFile(load_design, MAX_LAYERS, exact=AnyAngleEnabled())
        end if
        if( AnyAngleEnabled() ) call LoadAnyAngleLayers(load_design, fn)
        call PostProcessDesign(load_design, MAX_LAYERS, min(hash_nitems(load_design%ht), MAX_LAYERS), .false.)
@@ -2175,6 +2177,7 @@ contains
       case( 'temp_folder' )
          write(*,*) 'USING TEMP_FOLDER = ', trim(value)
          TEMPORARY_FOLDER = trim(value)
+         call ColdFileDir( trim(value) )
       case( 'band_boxes' )
          if( var_integer( name, value, n ) ) call BandSetTarget( n )
       case( 'anyangle' )         !> 1: load non-Manhattan shapes exactly, as canonical trapezoids
@@ -5399,7 +5402,7 @@ contains
     type(Design), intent(in), target :: dbs(:)
     integer, intent(in) :: ndb
     integer(kind=int64), intent(in) :: budget_total
-    integer(kind=int64) :: tw, tc, rw, bx, nl, cb, vm, rss
+    integer(kind=int64) :: tw, tc, rw, bx, nl, cb, vm, rss, disk, most
     integer :: d, l, ip
     tw = 0; tc = 0; rw = 0; bx = 0; nl = 0; cb = 0
     do d = 1, min( ndb, size(dbs) )
@@ -5421,9 +5424,10 @@ contains
        end do
     end do
     call ReadProcessMemoryUsage( vm, rss )
-    write(*,'(A,I0,A,7(F0.2,A))') 'MEMREPORT layers=', nl, ' traps_warm=', tw/1.0d9, ' GB cold=', tc/1.0d9, &
+    call ColdFileBytes( disk, most )
+    write(*,'(A,I0,A,8(F0.2,A))') 'MEMREPORT layers=', nl, ' traps_warm=', tw/1.0d9, ' GB cold=', tc/1.0d9, &
          ' GB outlines=', rw/1.0d9, ' GB boxes=', bx/1.0d9, ' GB compact=', cb/1.0d9, ' GB counted=', budget_total/1.0d9, &
-         ' GB rss=', rss*1024.0d0/1.0d9, ' GB'
+         ' GB rss=', rss*1024.0d0/1.0d9, ' GB on_disk=', disk/1.0d9, ' GB'
   end subroutine mem_report
 
   !> True for the dummy operand of unary ops: `nothing` or `<db>:nothing` (any db name,

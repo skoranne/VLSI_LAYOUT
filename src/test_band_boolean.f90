@@ -2,13 +2,15 @@
 ! Author : Sandeep Koranne (C) 2026. All rights reserved.
 ! Purpose: Randomised checks of the compressed any-angle path against the one-pass engine. Per case:
 !   * OutlineStoreModule: the polygons of OutlineAppend/OutlineDecodeAll are the input polygons (as a
-!     set, vertex by vertex), and OutlineTransform multiplies and rounds as defined
+!     set, vertex by vertex), and OutlineTransform multiplies and rounds as defined;
+!     OutlineRegroup keeps the polygons of a set that was appended in many parts
 !   * BandBooleanModule: for OR, AND, NOT, XOR, B-A and any number of bands (down to a band per row) the
 !     trapezoids are those of TrapBooleanPolygons, one by one; also TOP_POSITIVE of oriented polygons
 !   * AnyAngleMorph / AnyAngleMorphPair of a layer in parts (AnyAngleSetBand > 0) and in one piece (0):
 !     the same trapezoids
 !   The operands hold rectangles, triangles, rotated rectangles, stars that cross themselves, slivers
 !   as tall as the case, and shifted copies, so that edges are shared and pass close to vertices.
+!   Without arguments the program runs itself once more with all packed blocks on disk, in the coders used there.
 !   usage: test_band_boolean.exe [ncases] [seed]
 program test_band_boolean
   use, intrinsic :: iso_fortran_env, only: int32, int64, real64
@@ -39,6 +41,7 @@ program test_band_boolean
   integer(int64) :: G, nb, bands_seen, traps_seen, off
   integer, allocatable :: sd(:)
   character(len=32) :: arg
+  character(len=1024) :: arg_long
   ncase = 12; seed = 4711
   if (command_argument_count() >= 1) then
      call get_command_argument(1, arg); read(arg, *) ncase
@@ -57,6 +60,11 @@ program test_band_boolean
      call add_copies(B, A)
      call store(A, SA); call store(B, SB)
      call check_store(A, SA); call check_store(B, SB)
+     call check_regroup(A)
+     if (mod(icase, 2) == 0) then                                             ! else every band finds out itself
+        call BandPrepare(SA, s); call BandPrepare(SB, k)
+        if (s /= 0 .or. k /= 0) call bad('BandPrepare')
+     end if
      call TrapBooleanPolygons(A%n, A%o, A%x, A%y, B%n, B%o, B%x, B%y, NOP, OPS, res, st, s)
      if (s /= 0 .or. st%anomalies /= 0) call bad('one pass')
      do k = 1, NOP
@@ -77,9 +85,42 @@ program test_band_boolean
   end do
   write(*, '(A,I0,A,I0,A,I0,A,I0)') 'test_band_boolean: cases=', ncase, ' bands=', bands_seen, ' traps=', traps_seen, &
        ' failures=', nfail
+  if (command_argument_count() == 0) then
+     call get_command_argument(0, arg_long)
+     call execute_command_line('MAGPARSER_COLD_RAM_GB=0 "'//trim(arg_long)//'" 12 815', exitstat=s)
+     if (s /= 0) nfail = nfail + 1
+  end if
   if (nfail /= 0) error stop 1
 
 contains
+
+  subroutine check_regroup(P)
+    type(Polys), intent(in) :: P
+    type(OutlineSet) :: S
+    type(Polys) :: Q
+    integer(int64) :: i, m, a, b
+    integer :: s1, flat
+    m = max(1_int64, P%n/9)
+    do flat = 0, 2                                    ! 1: all polygons begin on one row; 2: on one column too
+       Q = P
+       do i = 1, P%n
+          a = P%o(i); b = P%o(i + 1) - 1
+          if (flat >= 1 .and. b >= a) Q%y(a:b) = P%y(a:b) - minval(P%y(a:b))
+          if (flat == 2 .and. b >= a) Q%x(a:b) = P%x(a:b) - minval(P%x(a:b))
+       end do
+       do i = 0, P%n - 1, m
+          a = P%o(i + 1); b = min(P%n, i + m)
+          call OutlineAppend(S, b - i, P%o(i + 1:b + 1) - a + 1, Q%x(a:P%o(b + 1) - 1), Q%y(a:P%o(b + 1) - 1), s1, &
+               quick=flat == 1)
+          if (s1 /= 0) call bad('OutlineAppend of a part')
+       end do
+       call OutlineRegroup(S, 100_int64, s1)
+       if (s1 /= 0) call bad('OutlineRegroup')
+       if (S%np /= P%n .or. S%nv /= P%m) call bad('OutlineRegroup: counts')
+       call check_store(Q, S)
+       call OutlineRelease(S)
+    end do
+  end subroutine check_regroup
 
   subroutine bad(what)
     character(len=*), intent(in) :: what

@@ -16,6 +16,7 @@
 #include "oasis_codec.hpp"
 #include "multigon.hpp"
 #include "ldb_guard.hpp"
+#include "flat_xform.hpp"
 #include <climits>
 #include <cstring>
 #include <cstdio>
@@ -28,6 +29,8 @@
 #include <functional>
 #include <future>
 #include <memory>
+#include <sys/mman.h>
+#include <unistd.h>
 
 namespace oasis_parse {
 
@@ -158,9 +161,15 @@ public:
         db::HostBuffer buf;
         std::vector<std::shared_ptr<Parser>> ahead;   // blocks decoded ahead of their turn; null: not possible
     };
+    bool mapped = false;                    // the blocks lie in a read-only mapping of the file: inflated ones are dropped from memory
     std::function<void(Window&, const std::vector<CblockRef>&)> ahead;   // fills Window::ahead (Ahead::run)
 
 private:
+    static void drop_pages(const uint8_t* a, const uint8_t* b) {   // read again from the file when needed
+        static const uintptr_t page = (uintptr_t)sysconf(_SC_PAGESIZE);
+        const uintptr_t p = ((uintptr_t)a + page - 1) / page * page, q = (uintptr_t)b / page * page;
+        if (q > p) madvise((void*)p, q - p, MADV_DONTNEED);
+    }
     std::unique_ptr<Window> decode(size_t first) {
         std::unique_ptr<Window> w(new Window);
         w->first = first;
@@ -210,6 +219,7 @@ private:
             rate = (double)off / std::max(s, 1e-9);           // bytes/s of decompressed output
         }
         ++windows_done_;
+        if (mapped && !w->jobs.empty()) drop_pages(w->jobs.front().src, w->jobs.back().src + w->jobs.back().comp_len);
         if (ahead) ahead(*w, refs_);
         return w;
     }
@@ -255,6 +265,9 @@ struct Parser {
     db::NvcompStatus nvst;
     size_t cblocks = 0, approximated = 0;
     std::set<std::pair<int, int>> approx_layers;   // (layer, datatype) with approximated shapes
+    void tell_slanted() {                    // before note_approx: the sink is told once a layer and parser
+        if (!approx_layers.count({ (int)m.layer, (int)m.datatype })) runs_to->slanted((int)m.layer, (int)m.datatype);
+    }
     void note_approx() { ++approximated; approx_layers.insert({ (int)m.layer, (int)m.datatype }); }
     bool saw_end = false, want_props = false;
     bool keep_polys = false;                 // also store exact non-rectangle shapes (LdbCell::polys)
@@ -278,6 +291,38 @@ struct Parser {
     Run& run_of(int layer, int dt) {
         if (runs.empty() || runs.back().layer != layer || runs.back().dt != dt) runs.push_back({ layer, dt, runs_to->dropped(layer, dt), {} });
         return runs.back();
+    }
+    // Exact shapes for a sink instead of boxes (ldb_stream_shapes), in runs of one cell and layer.
+    LdbShapeSink* shapes_to = nullptr;
+    std::vector<LdbShapeRun> shape_runs;
+    size_t shape_words = 0;
+    void give_shapes() {
+        for (LdbShapeRun& r : shape_runs) if (!r.n.empty()) shapes_to->run(std::move(r));
+        shape_runs.clear(); shape_words = 0;
+    }
+    void put_shape(Reader& s, const Repetition& rep, const std::vector<Pt>& v) {
+        if (v.size() < 3 || !layer_wanted((int)m.layer, (int)m.datatype) || !shapes_to->wanted((int)m.layer, (int)m.datatype)) return;
+        charge(s, 1, rep);
+        int64_t x1 = v[0].x, y1 = v[0].y, x2 = x1, y2 = y1;
+        for (auto& q : v) { x1 = std::min(x1, q.x); x2 = std::max(x2, q.x); y1 = std::min(y1, q.y); y2 = std::max(y2, q.y); }
+        rep_range(s, rep, x1, y1, x2, y2);
+        if (shape_runs.empty() || shape_runs.back().cell != cur || shape_runs.back().layer != (int)m.layer || shape_runs.back().dt != (int)m.datatype) {
+            shape_runs.emplace_back(); shape_runs.back().cell = cur; shape_runs.back().layer = (int)m.layer; shape_runs.back().dt = (int)m.datatype;
+        }
+        LdbShapeRun* r = &shape_runs.back();
+        rep.for_each([&](int64_t ox, int64_t oy) {
+            if (std::min(x1 + ox, y1 + oy) < -INT32_MAX || std::max(x2 + ox, y2 + oy) > INT32_MAX) {
+                if (part) throw Dependent{};                        // reported in its turn
+                s.fail("layer " + std::to_string(m.layer) + "/" + std::to_string(m.datatype) + ": shape outside the 32-bit coordinate range");
+            }
+            r->n.push_back((int32_t)v.size());
+            for (auto& q : v) { r->xy.push_back((int32_t)(q.x + ox)); r->xy.push_back((int32_t)(q.y + oy)); }
+            shape_words += 2 * v.size() + 1;
+            if (!part && shape_words > (1u << 22)) {
+                give_shapes(); shape_runs.emplace_back(); r = &shape_runs.back();
+                r->cell = cur; r->layer = (int)m.layer; r->dt = (int)m.datatype;
+            }
+        });
     }
     size_t skip = 0;                         // drop this many boxes first (re-decode of a dependent block)
     // Shape budget (LDB_MAX_SHAPES): boxes, kept polygons and texts one load may create with
@@ -407,6 +452,7 @@ struct Parser {
     void emit(Reader& s, const Repetition& rep, int kind, int64_t x1, int64_t y1, int64_t x2, int64_t y2) {
         if (scan_only) return;
         if (cur < 0) s.fail("geometry outside a cell");
+        if (shapes_to) { if (x1 != x2 && y1 != y2) put_shape(s, rep, { { x1, y1 }, { x2, y1 }, { x2, y2 }, { x1, y2 } }); return; }
         charge(s, 1, rep);
         rep_range(s, rep, x1, y1, x2, y2);
         rep.for_each([&](int64_t ox, int64_t oy) { add_box(m.layer, m.datatype, kind, x1 + ox, y1 + oy, x2 + ox, y2 + oy); });
@@ -455,6 +501,14 @@ struct Parser {
     // Fill `verts` (a closed polygon) as rectangles.
     void emit_polygon(Reader& s, const Repetition& rep) {
         if (scan_only) return;
+        if (shapes_to) {
+            if (cur < 0) s.fail("geometry outside a cell");
+            if (!is_manhattan(verts)) note_approx();
+            put_shape(s, rep, verts); return;
+        }
+        if (runs_to && runs_to->exact_slanted && !is_manhattan(verts)) {
+            tell_slanted(); emit_bbox_of(s, rep, 0, verts, 0); return;
+        }
         keep_poly(s, rep, 0);
         rects.clear();
         if (is_manhattan(verts)) fracture_manhattan(verts, rects);
@@ -506,13 +560,15 @@ struct Parser {
         ldb_low_memory_cell(cells[(size_t)cur].cell, (size_t)cur, low_memory_threshold);
     }
     void start_cell(const CellRef& id) {
+        if (shapes_to && shapes_to->flat_only && !scan_only) { if (part) throw Dependent{}; if (!cells.empty()) throw StreamHier{}; }
         cell_done();
         PCell pc; pc.id = id; cells.push_back(std::move(pc));
         cur = (long)cells.size() - 1; m.reset_for_cell(); set(D_CELL_RESET);
     }
 
     void placement(Reader& s, bool general) {
-        if (stream_cb && !scan_only) throw StreamHier{};
+        if ((stream_cb || (shapes_to && shapes_to->flat_only && !part)) && !scan_only) throw StreamHier{};
+        if (part && shapes_to && shapes_to->flat_only) throw Dependent{};
         if (part && runs_to) throw Dependent{};
         if (cur < 0 && !scan_only) s.fail("PLACEMENT outside a cell");
         uint8_t info = s.u8();
@@ -533,7 +589,7 @@ struct Parser {
         coord(s, (info & 0x10) != 0, m.place_y, D_PY);
         const Repetition* rep = &single();
         if (info & 0x08) { read_rep_into(s); rep = &m.rep.get(); }
-        if (scan_only) return;
+        if (scan_only || (shapes_to && !shapes_to->placements)) return;
         if (!rep->regular) charge(s, 1, *rep);
         last_inst_lo = cells[(size_t)cur].insts.size();
         struct SetHi { Parser* p; ~SetHi() { p->last_inst_hi = p->cells[(size_t)p->cur].insts.size(); } } set_hi{ this };
@@ -683,12 +739,32 @@ struct Parser {
         if (m.path_pts.get().empty()) return;
         verts.clear(); verts.push_back({ m.geom_x, m.geom_y });
         for (auto& q : m.path_pts.get()) verts.push_back({ s.add(m.geom_x, q.x), s.add(m.geom_y, q.y) });
+        if (shapes_to) {
+            if (scan_only) return;
+            LdbPolyElem pe; pe.layer = (int)m.layer; pe.datatype = (int)m.datatype; pe.kind = 1;
+            pe.width = 2 * hw; pe.pathtype = 4; pe.ext_begin = m.ext_start; pe.ext_end = m.ext_end;
+            if (cur < 0) s.fail("geometry outside a cell");
+            charge(s, 1, rep);
+            const std::vector<Pt> line = verts; std::vector<std::vector<LdbPoint>> outl;
+            // One outline per place: a mitre that ends halfway between two grid points is rounded away
+            // from zero, so a shifted path need not have the shifted outline (ldb_iterate_polygons_flat).
+            rep.for_each([&](int64_t ox, int64_t oy) {
+                pe.pts.clear(); for (auto& q : line) pe.pts.push_back({ s.add(q.x, ox), s.add(q.y, oy) });
+                outl.clear(); ldbflat::path_outline(pe, outl);
+                for (auto& o : outl) {
+                    verts.clear(); for (auto& q : o) verts.push_back({ q.x, q.y });
+                    if (!is_manhattan(verts)) note_approx();
+                    put_shape(s, Repetition(), verts);
+                }
+            });
+            return;
+        }
         keep_poly(s, rep, 1, hw);                       // exact path, zero-width centrelines included
         if (hw == 0) return;                         // no area: no boxes
         rects.clear();
         if (!path_to_rects(verts, hw, m.ext_start, m.ext_end, rects)) {             // any-angle: outline box
             int64_t x1, y1, x2, y2;
-            if (ldbgeom::path_bbox(verts, hw, m.ext_start, m.ext_end, x1, y1, x2, y2)) { note_approx(); emit(s, rep, 1, x1, y1, x2, y2); }
+            if (ldbgeom::path_bbox(verts, hw, m.ext_start, m.ext_end, x1, y1, x2, y2)) { if (runs_to && runs_to->exact_slanted && !scan_only) tell_slanted(); note_approx(); emit(s, rep, 1, x1, y1, x2, y2); }
             return;
         }
         emit_rects(s, rep, 1);
@@ -966,7 +1042,7 @@ struct Parser {
     static constexpr uint64_t kAheadShapes = 1u << 29, kAheadRuns = 1u << 26;   // of a window: 2 to 4 GB when encoded; 1 GB as boxes
     size_t taken = 0;
     void as_part(const Parser& of) {
-        f = of.f; geometry_only = low_memory = propstrings.lean = part = true; low_memory_threshold = of.low_memory_threshold; runs_to = of.runs_to;
+        f = of.f; geometry_only = low_memory = propstrings.lean = part = true; low_memory_threshold = of.low_memory_threshold; runs_to = of.runs_to; shapes_to = of.shapes_to;
         ptarget = 5; cblock_depth = 1;
     }
     static StateStep state_step(const Parser& of, const uint8_t* p, size_t n, bool relative, const Modal* from = nullptr, uint32_t known = 0) {
@@ -1003,8 +1079,9 @@ struct Parser {
     // Append a block; false: nothing done, decode it here.
     bool take(Parser& q) {
         PCell& head = q.cells[0];
-        const bool some = !head.insts.empty() || !head.cell.boxes_compact.empty() || !q.runs.empty();
+        const bool some = !head.insts.empty() || !head.cell.boxes_compact.empty() || !q.runs.empty() || (!q.shape_runs.empty() && q.shape_runs[0].cell == 0);
         if (ptarget == 0 || (cur < 0 && some) || q.shapes > shape_budget - shapes || !same_state(m, *q.start, q.start_def)) return false;
+        const long first = cur;                                    // cells of q: 0 is this one, k the k-th after it
         shapes += q.shapes; streamed += q.streamed; boxes_added += q.boxes_added; approximated += q.approximated;
         approx_layers.insert(q.approx_layers.begin(), q.approx_layers.end());
         if (some) {
@@ -1019,6 +1096,11 @@ struct Parser {
         if (q.cells.size() > 1) cell_done();
         for (size_t i = 1; i < q.cells.size(); ++i) cells.push_back(std::move(q.cells[i]));
         if (q.cells.size() > 1) cur = (long)cells.size() - 1;
+        if (!q.shape_runs.empty()) {
+            give_shapes();                                         // its own first
+            for (LdbShapeRun& r : q.shape_runs) r.cell = r.cell == 0 ? first : first + r.cell;
+            shape_runs.swap(q.shape_runs); give_shapes();
+        }
         for (Run& r : q.runs) if (!r.xyxy.empty()) runs_to->run(r.layer, r.dt, std::move(r.xyxy));
         le_cell = -1; last_elem_kind = -1; last_inst_lo = last_inst_hi = 0;
         overlay(m, q.m, q.def);
@@ -1154,6 +1236,7 @@ struct Parser {
 
     void finish() {
         cell_done();
+        if (shapes_to) give_shapes();
         f->dbu_per_micron = unit;
         for (auto& pc : cells) {
             std::string name = cell_name(pc.id);

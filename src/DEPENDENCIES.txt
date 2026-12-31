@@ -1,4 +1,4 @@
-LIB_OBJS = commonmodule.o wide_int.o exact_predicates.o trapezoid.o trap_compact.o heap_policy.o trap_arena.o region_split.o slab_pairs.o edge_cover.o trap_merge.o rict.o trap_band_stream.o trap_out_capi.o trap_pnum.o trap_topo.o trap_morph.o trap_pred.o region_capi.o nurbs_curve.o c2_nurbs.o nurbs_bool.o ps_curves.o hobby_curves.o ps_overlay.o nurbs_gpu.o device_registry.o geom_backend.o compact_layer.o compact_trap.o outline_store.o band_boolean.o compact_entropy.o measure.o systeminfo.o systeminfo_macos.o hashtable.o geometry.o box_transform.o design.o band_exec.o anyangle_ops.o pic_ctr.o array_stmt.o \
+LIB_OBJS = commonmodule.o wide_int.o exact_predicates.o trapezoid.o cold_file.o cold_file_api.o trap_compact.o heap_policy.o trap_arena.o region_split.o slab_pairs.o edge_cover.o trap_merge.o rict.o trap_band_stream.o trap_out_capi.o trap_pnum.o trap_topo.o trap_morph.o trap_pred.o region_capi.o nurbs_curve.o c2_nurbs.o nurbs_bool.o ps_curves.o hobby_curves.o ps_overlay.o nurbs_gpu.o device_registry.o geom_backend.o compact_layer.o compact_trap.o outline_store.o band_boolean.o compact_entropy.o measure.o systeminfo.o systeminfo_macos.o hashtable.o geometry.o box_transform.o design.o band_exec.o anyangle_ops.o pic_ctr.o array_stmt.o \
            controlparser.o tsv_sim.o hdfdata.o datastructures.o \
            rtree.o pnum_cc.o pnum_cc_gpu.o box_not_native.o box_not_gpu.o kernel_dump.o pnummerge.o hier_topo_de9im.o magparser.o contour.o version_mod.o morton.o \
 	   polygon_fracture.o boxmerge.o kldata.o design_impl.o design_boolean_impl.o design_topo_impl.o design_device_impl.o gpu_morton_sort.o\
@@ -45,7 +45,7 @@ device_registry.o: gpu_morton.o
 diskdesign_impl.o: design.o serialization.o box_codec.o snappy_apif.o utilities.o
 magparser.o: prop_oasis.o polygon_fracture.o design.o morton.o kldata.o diskdesign_impl.o
 mainmagparser.o: magparser.o controlparser.o rpc_server.o
-controlparser.o: outline_store.o layoutdb_f_api.o box_transform.o compact_layer.o compact_entropy.o magparser.o anyangle_ops.o pic_ctr.o trap_morph.o array_stmt.o fascl.o prop_oasis.o design.o band_exec.o layoutdb_loader.o trs_optimizer.o fascl_connect.o tech_stacks.o measure.o tsv_sim.o wafer_warp.o antenna_pid.o drc_sky130.o ebeam_pec.o hier_topo_de9im.o datastructures.o
+controlparser.o: cold_file_api.o outline_store.o layoutdb_f_api.o box_transform.o compact_layer.o compact_entropy.o magparser.o anyangle_ops.o pic_ctr.o trap_morph.o array_stmt.o fascl.o prop_oasis.o design.o band_exec.o layoutdb_loader.o trs_optimizer.o fascl_connect.o tech_stacks.o measure.o tsv_sim.o wafer_warp.o antenna_pid.o drc_sky130.o ebeam_pec.o hier_topo_de9im.o datastructures.o
 compressed_spatial_index.o: commonmodule.o geometry.o morton.o box_codec.o snappy_apif.o compact_layer.o
 layout_files.o: geometry.o layoutdb_f_api.o
 layoutdb_loader.o: layoutdb_f_api.o design.o geometry.o commonmodule.o hashtable.o compressed_spatial_index.o profiler.o
@@ -74,7 +74,7 @@ test_clw_fuzz.o: compact_wire.o compact_layer.o geometry.o
 property_table.o: geometry.o datastructures.o compact_layer.o
 fascl.o: design.o property_table.o pnummerge.o trap_pnum.o trapezoid.o geometry.o
 fascl_connect.o: fascl.o design.o property_table.o tech_stacks.o commonmodule.o trapezoid.o
-prop_oasis.o: fascl.o design.o property_table.o anyangle_ops.o trap_morph.o
+prop_oasis.o: fascl.o design.o property_table.o anyangle_ops.o trap_morph.o outline_store.o
 tech_stacks.o: hashtable.o
 
 # Any-angle exact kernel (wide_int: portable int128; exact_predicates: orientation, hot pixels)
@@ -132,9 +132,10 @@ test_nurbs.o: nurbs_curve.o nurbs_bool.o
 test_nurbs_offset.o: trapezoid.o trap_merge.o trap_pnum.o trap_morph.o
 box_not_native.o: geometry.o rtree.o
 kernel_dump.o: geometry.o rtree.o
-trap_compact.o: trapezoid.o
-outline_store.o: trap_compact.o compact_layer.o
-band_boolean.o: trapezoid.o trap_merge.o trap_compact.o compact_trap.o outline_store.o
+trap_compact.o: trapezoid.o cold_file_api.o compact_layer.o
+cold_file_api.o: trapezoid.o
+outline_store.o: trap_compact.o compact_layer.o cold_file_api.o
+band_boolean.o: trapezoid.o trap_merge.o trap_compact.o compact_trap.o outline_store.o compact_layer.o cold_file_api.o
 rict.o: trap_merge.o trapezoid.o exact_predicates.o
 rictcmp_main.o: rict.o trap_merge.o trapezoid.o wide_int.o
 pnum_cc.o: device_registry.o
