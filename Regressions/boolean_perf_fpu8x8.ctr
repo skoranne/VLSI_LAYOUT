@@ -1,15 +1,18 @@
 # Boolean perf regression: FPU_8x8 (poly vs diff)
-# Run from src/: ./MAGPARSER.exe ../Regressions/boolean_perf_fpu8x8.ctr 10
+# Run from src/: ./MAGPARSER.exe ../Regressions/boolean_perf_fpu8x8.ctr 64
 program bool_perf_fpu
 systeminfo
 var debug_verbosity 0
-decl design d1 = /scratch1/skoranne/OSS_EDA_TOOLS/DESIGNS/FPU_8x8_DATA/FPU_8x8.mag
+# times the flat engine, as with the .bin inputs before
+var execution flat
+# layers by GDS number: diff L65_D20, poly L66_D20
+decl design d1 = /home/skoranne/FPU_8x8_FLAT.oas
 decl memory m1 = nothing
 info
 exec init m1:nothing
-exec run m1:and_pd = d1:poly * d1:diff
-exec run m1:or_pd  = d1:poly + d1:diff
-exec run m1:xor_pd = d1:poly ^ d1:diff
-exec run m1:not_pd = d1:poly ! d1:diff
+exec run m1:and_pd = d1:L66_D20 * d1:L65_D20
+exec run m1:or_pd  = d1:L66_D20 + d1:L65_D20
+exec run m1:xor_pd = d1:L66_D20 ^ d1:L65_D20
+exec run m1:not_pd = d1:L66_D20 ! d1:L65_D20
 flush
 end

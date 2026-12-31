@@ -99,9 +99,9 @@ def cases():
     c.append(("db_xor_full", "full", "cmd", {"cmd": ["bash", str(SRC / "db/regressions/xor_regression.sh")]}))
     c.append(("snapround_full", "full", "cmd", {"cmd": ["bash", str(SRC / "regress/anyangle/snapround/run_snapround.sh")]}))
     # large tier (timing)
-    c.append(("fpu8x8", "large", "ctr", {"ctr": SRC / "FPU8x8.ctr"}))
+    c.append(("fpu8x8", "large", "ctr", {"ctr": SRC / "FPU8x8.ctr", "max_layers": 64}))
     for p in sorted((ROOT / "Regressions").glob("boolean_perf_*.ctr")):
-        c.append(("perf_" + p.stem, "large", "ctr", {"ctr": p}))
+        c.append(("perf_" + p.stem, "large", "ctr", {"ctr": p, "max_layers": 64}))
     return c
 
 

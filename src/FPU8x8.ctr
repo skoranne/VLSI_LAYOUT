@@ -1,15 +1,19 @@
 # Control file for MAGPARSER
 include(`/home/skoranne/GITHUB/VLSI_LAYOUT/src/op_template.m4')dnl
+# Load the design by default (without it every operation runs on empty layers).
+ifdef(`LOAD_DATA',,`define(`LOAD_DATA',1)')dnl
 program FPU8x8
 systeminfo
 var temp_folder MTL_FPU8x8_PQR/
 var temporary_layers 2
-var abort_on_xor 1
+# diff XOR poly at the end is not empty, so XOR must not abort
+var abort_on_xor 0
 var abort_on_assert_zero 2
 var debug_verbosity 0
 ifdef(`LOAD_DATA',`dnl
 # decl design d1 = /scratch1/skoranne/OSS_EDA_TOOLS/DESIGNS/MW4x4_FLAT_DATA/MW4x4_FLAT1.mag
-decl design d1_input = /scratch1/skoranne/OSS_EDA_TOOLS/DESIGNS/FPU_8x8_DATA/FPU_8x8.mag
+# layers by GDS number: diff L65_D20, poly L66_D20, li1 L67_D20, met1 L68_D20, met2 L69_D20, met3 L70_D20, met4 L71_D20, met5 L72_D20
+decl design d1_input = /home/skoranne/FPU_8x8_FLAT.oas
 # decl design d1 = /scratch1/skoranne/OSS_EDA_TOOLS/DESIGNS/MW4x4_FLAT_DATA/MW4x4_FLAT.mag
 # decl design d1_input = /scratch1/skoranne/OSS_EDA_TOOLS/DESIGNS/SMALL_SDT/SMALL_SDT.mag
 # decl design d1 = /scratch1/skoranne/OSS_EDA_TOOLS/DESIGNS/SDT16_DATA/SDT16_6x6.mag
@@ -19,15 +23,15 @@ decl memory t1 = nothing
 info
 exec init t1:nothing
 ifdef(`LOAD_DATA',`dnl
-exec run d1:nwell = d1_input:poly COPY t1:nothing
-exec run d1:diff  = d1_input:diff COPY t1:nothing
-exec run d1:poly  = d1_input:poly COPY t1:nothing
-exec run d1:met1  = d1_input:met1 COPY t1:nothing
-exec run d1:li1   = d1_input:li1  COPY  t1:nothing
-exec run d1:met2  = d1_input:met2 COPY t1:nothing
-exec run d1:met3  = d1_input:met3 COPY t1:nothing
-exec run d1:met4  = d1_input:met4 COPY t1:nothing
-exec run d1:met5  = d1_input:met5 COPY t1:nothing
+exec run d1:nwell = d1_input:L66_D20 COPY t1:nothing
+exec run d1:diff  = d1_input:L65_D20 COPY t1:nothing
+exec run d1:poly  = d1_input:L66_D20 COPY t1:nothing
+exec run d1:met1  = d1_input:L68_D20 COPY t1:nothing
+exec run d1:li1   = d1_input:L67_D20  COPY  t1:nothing
+exec run d1:met2  = d1_input:L69_D20 COPY t1:nothing
+exec run d1:met3  = d1_input:L70_D20 COPY t1:nothing
+exec run d1:met4  = d1_input:L71_D20 COPY t1:nothing
+exec run d1:met5  = d1_input:L72_D20 COPY t1:nothing
 delete d1_input
 ',`dnl
 # info "Not loading data"

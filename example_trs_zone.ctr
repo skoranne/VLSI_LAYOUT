@@ -1,11 +1,12 @@
 # CTR with CONNECT ZONE markers: no rewrites inside a zone
 program trs_zone
 START CONNECT ZONE 1
-decl design d = MW4x4_FLAT.mag
+# layers by GDS number: diff L65_D20, poly L66_D20
+decl hierdesign d = /home/skoranne/MW4x4.oas
 decl memory m = nothing
-exec run m:r1 = d:diff NOT d:diff
-exec run m:bna = d:poly NOT d:diff
-exec run m:r2 = d:diff * m:bna
+exec run m:r1 = d:L65_D20 NOT d:L65_D20
+exec run m:bna = d:L66_D20 NOT d:L65_D20
+exec run m:r2 = d:L65_D20 * m:bna
 END CONNECT ZONE 1
-exec run m:keep = d:diff * d:poly
+exec run m:keep = d:L65_D20 * d:L66_D20
 end

@@ -12,7 +12,8 @@ runs it under memwatch.py (shared-memory guard).  Rules:
   * other angles: depth-1 identities exact, chained ones ASSERT_THIN k (k = snap depth, dbu);
   * selector (9E-DIM) identities only on box (Manhattan, non-anyangle) designs;
   * every suite carries negative controls that must fail.
-Exit 0 only when every case passes; results in <out>/summary.json.
+A script case that lacks its input or tool exits with 77 and is reported as SKIP.
+Exit 0 only when every case passes or is skipped; results in <out>/summary.json.
 """
 import argparse, glob, json, os, subprocess, sys, time
 
@@ -25,6 +26,7 @@ SDT = f'{D}/SMALL_SDT/SMALL_SDT_C.oas'
 SDT16S = f'{D}/ROTATION/SDT16S_R%03d.oas'
 MW1 = f'{D}/ROTATION_1DEG/MW_R%03d.oas'
 MW4X4 = os.environ.get('STRESS_MW4X4', '/home/skoranne/MW4x4.oas')
+K_SKIP = 77                                       # exit status of a script case that could not run
 L4 = 'A=L65_D20,B=L66_D20,C=L67_D20,D=L68_D20'
 L2 = 'A=L65_D20,B=L66_D20'
 L3 = 'A=L65_D20,B=L66_D20,C=L68_D16'
@@ -83,8 +85,8 @@ def run_case(c, out, exe, mw):
         t0 = time.time()
         p = subprocess.run(c['script'], capture_output=True, text=True)
         open(os.path.join(d, 'run.out'), 'w').write(p.stdout + p.stderr)
-        info = [l for l in p.stdout.splitlines() if l.startswith('==') or 'FAIL' in l][:12]
-        return dict(name=c['name'], status='PASS' if p.returncode == 0 else 'FAIL', rc=p.returncode,
+        info = [l for l in p.stdout.splitlines() if l.startswith(('==', '[SKIP]')) or 'FAIL' in l][:12]
+        return dict(name=c['name'], status={0: 'PASS', K_SKIP: 'SKIP'}.get(p.returncode, 'FAIL'), rc=p.returncode,
                     seconds=round(time.time() - t0, 1), info=info)
     g = [sys.executable, GEN, 'gen', '--out', d, '--layers', c['layers'], '--tier', c['rtier'],
          '--per-ctr', str(c['per_ctr']), '--thin', c['thin']]
@@ -124,6 +126,9 @@ def main():
     if a.only:
         want = set(a.only.split(','))
         sel = [c for c in cases() if c['name'] in want]
+        unknown = want - {c['name'] for c in sel}
+        if unknown:
+            sys.exit('stress_suite: no such case: ' + ', '.join(sorted(unknown)) + ' (see list)')
     if a.cmd == 'list':
         for c in sel:
             src = ' '.join(c['script']) if c['script'] else (c['array'][0] + ' [' + c['array'][1] + ']' if c['array'] else c['design'])
@@ -140,10 +145,12 @@ def main():
         for l in r['info']:
             print('    ' + l)
         json.dump(res, open(os.path.join(out, 'summary.json'), 'w'), indent=1)
-        if r['status'] != 'PASS' and not a.keep_going:
+        if r['status'] not in ('PASS', 'SKIP') and not a.keep_going:
             break
-    bad = [r for r in res if r['status'] != 'PASS']
-    print(f"== stress tier {a.tier}: {len(res) - len(bad)}/{len(sel)} cases pass ==")
+    skip = [r['name'] for r in res if r['status'] == 'SKIP']
+    bad = [r for r in res if r['status'] not in ('PASS', 'SKIP')]
+    print(f"== stress tier {a.tier}: {len(res) - len(bad) - len(skip)}/{len(sel)} cases pass" +
+          (f", {len(skip)} skipped: {', '.join(skip)}" if skip else '') + ' ==')
     sys.exit(0 if not bad and len(res) == len(sel) else 1)
 
 

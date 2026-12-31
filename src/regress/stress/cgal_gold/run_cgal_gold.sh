@@ -4,11 +4,13 @@
 # For every clip and op (OR AND NOT XOR BNOTA): our result C must satisfy the exact tube check
 # C in E(+)S_1/2 and E(-)S_1/2 in C (one snap rounding).  --xcheck N also compares CGAL's exact
 # areas with the independent Fraction gold (gold_check.py) on the first N clips.
+# Exit 77: skipped, no CGAL or no clips.
 set -u
 HERE=$(cd "$(dirname "$0")" && pwd)
 GOLD=$HERE/../../anyangle/gold
 EXE=$HERE/cgal_bool_gold
 CGAL=${CGAL_ROOT:-/scratch1/skoranne/CURVILINEAR_KERNELS/src/CGAL-5.6}
+if [ ! -x "$EXE" ] && ! ls -d "$CGAL"/*/include >/dev/null 2>&1; then echo "[SKIP] cgal gold: no CGAL in $CGAL (CGAL_ROOT)"; exit 77; fi
 if [ ! -x "$EXE" ] || [ "$HERE/cgal_bool_gold.cpp" -nt "$EXE" ]; then
   INC=$(ls -d "$CGAL"/*/include | sed 's/^/-I/' | tr '\n' ' ')
   # header-only build without GMP first; fall back to GMP/MPFR (older CGAL / gcc 8: ambiguous
@@ -20,7 +22,7 @@ XN=0; [ "${1:-}" = --xcheck ] && XN=${2:-10}
 n=0; fail=0; klfail=0; xbad=0; terr=0
 shopt -s nullglob
 set -- "$GOLD"/clips/*.json "$GOLD"/synth/*.json
-[ $# -gt 0 ] || { echo "[SKIP] cgal gold: no clip JSON yet (run regress/anyangle/gold/run_gold.sh first)"; exit 0; }
+[ $# -gt 0 ] || { echo "[SKIP] cgal gold: no clip JSON yet (run regress/anyangle/gold/run_gold.sh first)"; exit 77; }
 for j in "$@"; do
   n=$((n+1))
   out=$("$EXE" "$j" --assert 2>&1); rc=$?
