@@ -673,6 +673,7 @@ module DrawUsingOpenGL
      logical                                :: cache_valid = .false.
      logical                                :: density     = .false.  ! drawn from the density image
      logical                                :: outline_only = .false. ! placement outlines (cell view)
+     logical                                :: is_overlay  = .false.  ! secondary project file (e.g. metal fill)
      integer(c_int)                         :: curves      = -1       ! slot in viewer_curves.cpp, -1: boxes
    contains
      procedure :: destroy => drawn_layer_destroy
@@ -680,10 +681,20 @@ module DrawUsingOpenGL
 
   !> Load-phase and frame statistics (filled by the program and the render loop).
   integer, parameter :: K_RING = 512
+  integer, parameter, public :: K_MAX_PROJ_FILES = 16
   type, public :: ViewerStats
      character(len=512) :: file = ''
      character(len=32)  :: format = ''
      integer(int64)     :: file_bytes = -1_int64
+     character(len=512) :: project_file    = ''
+     character(len=128) :: project_backend = ''
+     character(len=256) :: project_title   = ''
+     integer            :: n_project_files = 0
+     character(len=512) :: proj_paths(K_MAX_PROJ_FILES)  = ''
+     character(len=64)  :: proj_tags(K_MAX_PROJ_FILES)   = ''
+     real(real64)       :: proj_mb(K_MAX_PROJ_FILES)     = 0.0_real64
+     integer            :: proj_layers(K_MAX_PROJ_FILES) = 0
+     integer(int64)     :: proj_boxes(K_MAX_PROJ_FILES)  = 0_int64
      integer            :: strict = -1          ! OASIS strict tables: 1 yes, 0 no, -1 n/a
      real(real64)       :: probe_s = 0.0_real64
      real(real64)       :: tables_ms = -1.0_real64
@@ -877,6 +888,16 @@ contains
     peak_rss_b = int(ldb_peak_rss_bytes_c(), int64)
 
     write(*,'(A)') '---------------- MAGVIEWER performance ----------------'
+    if (vstats%n_project_files > 0) then
+       write(*,'(A,A,A,A,A,I0,A,A,A)') '  project         ', trim(vstats%project_file), '  (', &
+            trim(vstats%project_backend), ', ', vstats%n_project_files, ' files: ', &
+            trim(vstats%project_title), ')'
+       do i = 1, min(vstats%n_project_files, K_MAX_PROJ_FILES)
+          write(*,'(A,I0,A,A,A,A,A,F0.2,A,I0,A,I0,A)') '  project[', i, ':', trim(vstats%proj_tags(i)), '] ', &
+               trim(vstats%proj_paths(i)), '  (', vstats%proj_mb(i), ' MB, ', &
+               vstats%proj_layers(i), ' layers, ', vstats%proj_boxes(i), ' boxes)'
+       end do
+    end if
     if (vstats%file_bytes >= 0_int64) then
        write(*,'(A,A,A,F0.2,A)') '  file            ', trim(vstats%file), '  (', &
             real(vstats%file_bytes, real64) / 1048576.0_real64, ' MB)'
@@ -1406,7 +1427,10 @@ contains
     end do
 
     do i = 1, n_layers
-       if (parse_ld_name(layers(i)%name, ll, dd)) then
+       if (layers(i)%is_overlay) then
+          lpairs(2*i - 1) = -999999_c_int32_t
+          lpairs(2*i)     = -999999_c_int32_t
+       else if (parse_ld_name(layers(i)%name, ll, dd)) then
           lpairs(2*i - 1) = int(ll, c_int32_t)
           lpairs(2*i)     = int(dd, c_int32_t)
        else if (layers(i)%outline_only .or. trim(layers(i)%name) == 'INSTANCES') then
@@ -1430,6 +1454,16 @@ contains
     end if
 
     do i = 1, n_layers
+       if (layers(i)%is_overlay) then
+          ! Secondary project overlays (e.g. floating SKY130 metal fill) have no datalake net IDs;
+          ! keep their own base_index so their visibility is controlled by their Layers checkbox.
+          if (.not. associated(layers(i)%index, layers(i)%base_index)) then
+             layers(i)%index => layers(i)%base_index
+             call layers(i)%chunk_cache%clear()
+             layers(i)%cache_valid = .false.
+          end if
+          cycle
+       end if
        if (got > 0_c_int32_t) then
           bcnt = oas_nets_layer_box_count(int(i - 1, c_int32_t))
        else
@@ -2297,13 +2331,17 @@ contains
       do idx = 1, n_layers
          if (dom_layer >= 0 .and. has_ld(idx) .and. l_arr(idx) == dom_layer) then
             call inferno_rgb(real(d_arr(idx) - dmin, c_float) / real(max(1, dmax - dmin), c_float), layers(idx)%color)
+         else if (layers(idx)%is_overlay) then
+            layers(idx)%color(1) = 0.65_c_float + 0.35_c_float * sin(real(idx, c_float) * 2.39996_c_float + 0.90_c_float)
+            layers(idx)%color(2) = 0.65_c_float + 0.35_c_float * sin(real(idx, c_float) * 2.39996_c_float + 2.99_c_float)
+            layers(idx)%color(3) = 0.65_c_float + 0.35_c_float * sin(real(idx, c_float) * 2.39996_c_float + 5.08_c_float)
+            layers(idx)%alpha    = 0.65_c_float
          else
             layers(idx)%color(1) = 0.55_c_float + 0.45_c_float * sin(real(idx, c_float) * 2.39996_c_float)
             layers(idx)%color(2) = 0.55_c_float + 0.45_c_float * sin(real(idx, c_float) * 2.39996_c_float + 2.09_c_float)
             layers(idx)%color(3) = 0.55_c_float + 0.45_c_float * sin(real(idx, c_float) * 2.39996_c_float + 4.18_c_float)
          end if
          if (layers(idx)%outline_only) layers(idx)%color = [0.80_c_float, 0.80_c_float, 0.80_c_float]
-         layers(idx)%visible     = .true.
          layers(idx)%cache_valid = .false.
          call layers(idx)%chunk_cache%init(K_CSI_DEFAULT_CACHE)
       end do
@@ -2966,9 +3004,9 @@ end module DrawUsingOpenGL
 
 program magviewer
   use, intrinsic :: iso_fortran_env, only: int64, real64
-  use, intrinsic :: iso_c_binding,   only: c_int, c_char, c_int32_t, c_int64_t, c_size_t, c_null_char, c_ptr, c_f_pointer, c_associated, c_null_ptr
+  use, intrinsic :: iso_c_binding,   only: c_int, c_double, c_char, c_int32_t, c_int64_t, c_size_t, c_null_char, c_ptr, c_f_pointer, c_associated, c_null_ptr
   use DrawUsingOpenGL,              only: ps_offset_on, fnx_info, DrawnLayer, SimpleWindow, UpdateVisibleLayerCaches, K_MAX_OPENGL_CAPACITY, &
-                                          vstats, PrintKeyMap, PrintPerfReport, wall_seconds, tiled, placements, &
+                                          vstats, K_MAX_PROJ_FILES, PrintKeyMap, PrintPerfReport, wall_seconds, tiled, placements, &
                                           LoadErrorMarkers, LoadNets, CloseNets, &
                                           cell_list, n_cells_total, cur_cell_idx, cur_cell, view_depth, view_flattened, reload_req, have_cell_list, &
                                           cell_disp, cell_disp_idx, cell_disp_depth, n_cell_disp, net_hl_dirty, &
@@ -2991,6 +3029,50 @@ program magviewer
   use MagicVLSILayoutParser,        only: parseMagicLayoutFile
   use SystemInformationModule,      only: ReadProcessMemoryUsage
   implicit none
+
+  interface
+     integer(c_int) function viewer_project_is_project_path(path) bind(C, name="viewer_project_is_project_path")
+       import :: c_int, c_char
+       character(kind=c_char), intent(in) :: path(*)
+     end function viewer_project_is_project_path
+
+     integer(c_int) function viewer_project_load(path, title_out, title_len, backend_out, backend_len, &
+                                                 err_out, err_len) bind(C, name="viewer_project_load")
+       import :: c_int, c_char
+       character(kind=c_char), intent(in)  :: path(*)
+       character(kind=c_char), intent(out) :: title_out(*), backend_out(*), err_out(*)
+       integer(c_int), value               :: title_len, backend_len, err_len
+     end function viewer_project_load
+
+     integer(c_int) function viewer_project_entry(idx, path_out, path_len, alias_out, alias_len, &
+                                                  role_out, role_len, cell_out, cell_len, &
+                                                  flatten_out, visible_out, offset_x_um_out, offset_y_um_out) &
+                                                  bind(C, name="viewer_project_entry")
+       import :: c_int, c_double, c_char
+       integer(c_int), value               :: idx, path_len, alias_len, role_len, cell_len
+       character(kind=c_char), intent(out) :: path_out(*), alias_out(*), role_out(*), cell_out(*)
+       integer(c_int), intent(out)         :: flatten_out, visible_out
+       real(c_double), intent(out)         :: offset_x_um_out, offset_y_um_out
+     end function viewer_project_entry
+
+     subroutine viewer_project_clear() bind(C, name="viewer_project_clear")
+     end subroutine viewer_project_clear
+  end interface
+
+  type :: ProjectOverlayData
+     character(len=512) :: path  = ''
+     character(len=64)  :: alias = ''
+     character(len=64)  :: role  = ''
+     character(len=256) :: cell  = ''
+     integer            :: flatten = 1
+     logical            :: visible = .true.
+     real(real64)       :: ox_um = 0.0_real64, oy_um = 0.0_real64
+     integer(int64)     :: file_bytes = -1_int64
+     integer            :: nlayers = 0
+     type(OasisTables)  :: tables
+     type(CompressedSpatialIndex), allocatable :: indices(:)
+     character(len=64), allocatable :: layer_names(:)
+  end type ProjectOverlayData
 
 
   integer :: narg, iarg, ios, extpos, j, ch, max_layers, num_layers, i
@@ -3023,7 +3105,18 @@ program magviewer
   real(real64)         :: ps_offset_d
   integer, allocatable :: order(:)
   type(CompressedSpatialIndex), allocatable, target :: empty_idx(:)
-  integer :: n_extra, n_total, ia, ib, n_curves
+  integer :: n_extra, n_total, ia, ib, n_curves, n_proj_entries, ip, n_ov_layers, ov_row
+  logical :: is_project, cli_use_hier, cli_has_cell, ov_hier
+  character(len=64) :: primary_tag
+  type(ProjectOverlayData), target :: ov_data(K_MAX_PROJ_FILES)
+  character(kind=c_char, len=256) :: c_proj_title, c_proj_backend, c_proj_cell
+  character(kind=c_char, len=512) :: c_proj_err, c_proj_path
+  character(kind=c_char, len=64)  :: c_proj_alias, c_proj_role
+  integer(c_int) :: c_proj_flat, c_proj_vis, c_npe
+  real(c_double) :: c_proj_ox, c_proj_oy, c_ov_u
+  real(real64)   :: ov_unit, ov_scale, ov_read_sum, ov_idx_sum
+  integer(int64) :: ov_dx, ov_dy
+  type(Box)      :: ov_mbr
   character(kind=c_char, len=512) :: curves_err
   integer(K_COORDINATE_KIND) :: cx, cy, qw, qh, min_span
 
@@ -3032,8 +3125,8 @@ program magviewer
 
   narg = command_argument_count()
   if (narg < 1) then
-     write(*,'(A)') 'Usage: MAGVIEWER.exe <layout.mag|layout.gds|layout.oas|layer.bin|layer.snap|curves.ps|curves.eps> ' // &
-          '[max_layers] [--flatten] [--cell NAME] [--errors ERRORS.oas] ' // &
+     write(*,'(A)') 'Usage: MAGVIEWER.exe <layout.mag|layout.gds|layout.oas|project.json|project.duckdb|' // &
+          'layer.bin|layer.snap|curves.ps> [max_layers] [--flatten] [--cell NAME] [--errors ERRORS.oas] ' // &
           '[--ps CURVES.ps [--ps-offset D]] [--info|--headless] [--keys]'
      write(*,'(A)') '  A PostScript/EPS file can also be opened standalone (MAGVIEWER.exe curves.ps or --ps curves.ps).'
      write(*,'(A)') '  GDS/OASIS with placements open as a cell view of the top cell (its own shapes,' // &
@@ -3053,6 +3146,11 @@ program magviewer
   errors_path   = ''
   ps_path       = ''
   ps_offset_d   = 0.0_real64
+  is_project    = .false.
+  n_proj_entries = 0
+  primary_tag   = 'design'
+  cli_use_hier  = .false.
+  cli_has_cell  = .false.
 
   iarg = 0
   do while (iarg < narg)
@@ -3061,14 +3159,17 @@ program magviewer
      if (ios /= 0) cycle
      if (arg(1:7) == '--cell=') then
         view_cell = arg(8:)
+        cli_has_cell = .true.
         cycle
      end if
      select case (trim(arg))
      case ('--flatten', '-flatten', '--flat', '--hier', '-H')
         use_hier = .true.
+        cli_use_hier = .true.
      case ('--cell', '-cell')
         iarg = iarg + 1
         call get_command_argument(iarg, view_cell, status=ios)
+        cli_has_cell = .true.
         if (ios /= 0 .or. len_trim(view_cell) == 0) then
            write(*,'(A)') 'ERROR: --cell needs a cell name'
            stop 2
@@ -3136,6 +3237,81 @@ program magviewer
   if (len_trim(filename) == 0 .and. .not. ps_only) then
      write(*,'(A)') 'ERROR: missing input layout or PostScript filename.'
      stop 2
+  end if
+
+  ! Multifile JSON / DuckDB project manifest (.json, .duckdb, .db):
+  ! Entry 1 is the primary design layout (preserving cell hierarchy + datalake Nets);
+  ! Entries 2..N are overlaid onto the same world coordinate frame (e.g. separate SKY130 metal fill OASIS).
+  if (.not. ps_only .and. viewer_project_is_project_path(trim(filename) // c_null_char) == 1_c_int) then
+     c_proj_title = ''; c_proj_backend = ''; c_proj_err = ''
+     c_npe = viewer_project_load(trim(filename) // c_null_char, &
+                                 c_proj_title, int(len(c_proj_title), c_int), &
+                                 c_proj_backend, int(len(c_proj_backend), c_int), &
+                                 c_proj_err, int(len(c_proj_err), c_int))
+     if (c_npe <= 0_c_int) then
+        j = index(c_proj_err, c_null_char); if (j > 0) c_proj_err(j:) = ' '
+        write(*,'(A,A,A,A)') 'ERROR: MAGVIEWER project load failed for ', trim(filename), ': ', trim(c_proj_err)
+        stop 2
+     end if
+     j = index(c_proj_title,   c_null_char); if (j > 0) c_proj_title(j:)   = ' '
+     j = index(c_proj_backend, c_null_char); if (j > 0) c_proj_backend(j:) = ' '
+     is_project             = .true.
+     n_proj_entries         = min(int(c_npe), K_MAX_PROJ_FILES)
+     vstats%project_file    = trim(filename)
+     vstats%project_title   = trim(c_proj_title)
+     vstats%project_backend = trim(c_proj_backend)
+     vstats%n_project_files = n_proj_entries
+     write(*,'(A,A,A,A,A,I0,A,A,A)') 'INFO: MAGVIEWER project opened: ', trim(filename), ' (', &
+          trim(vstats%project_backend), ', ', n_proj_entries, ' files, title="', &
+          trim(vstats%project_title), '")'
+
+     do ip = 1, n_proj_entries
+        c_proj_path = ''; c_proj_alias = ''; c_proj_role = ''; c_proj_cell = ''
+        c_proj_flat = -1_c_int; c_proj_vis = 1_c_int; c_proj_ox = 0.0_c_double; c_proj_oy = 0.0_c_double
+        if (viewer_project_entry(int(ip - 1, c_int), &
+             c_proj_path, int(len(c_proj_path), c_int), c_proj_alias, int(len(c_proj_alias), c_int), &
+             c_proj_role, int(len(c_proj_role), c_int), c_proj_cell, int(len(c_proj_cell), c_int), &
+             c_proj_flat, c_proj_vis, c_proj_ox, c_proj_oy) /= 0_c_int) then
+           write(*,'(A,I0)') 'ERROR: failed reading project entry ', ip
+           stop 2
+        end if
+        j = index(c_proj_path,  c_null_char); if (j > 0) c_proj_path(j:)  = ' '
+        j = index(c_proj_alias, c_null_char); if (j > 0) c_proj_alias(j:) = ' '
+        j = index(c_proj_role,  c_null_char); if (j > 0) c_proj_role(j:)  = ' '
+        j = index(c_proj_cell,  c_null_char); if (j > 0) c_proj_cell(j:)  = ' '
+        vstats%proj_paths(ip) = trim(c_proj_path)
+        vstats%proj_tags(ip)  = trim(c_proj_alias)
+        inquire(file=trim(c_proj_path), size=vm_kb, iostat=ios)
+        if (ios == 0 .and. vm_kb >= 0_int64) vstats%proj_mb(ip) = real(vm_kb, real64) / 1048576.0_real64
+        write(*,'(A,I0,A,A,A,A,A,F0.2,A)') 'INFO:   project[', ip, ':', trim(c_proj_alias), '] = ', &
+             trim(c_proj_path), ' (', vstats%proj_mb(ip), ' MB)'
+        if (ip == 1) then
+           filename    = trim(c_proj_path)
+           primary_tag = trim(c_proj_alias)
+           if (.not. cli_has_cell .and. len_trim(c_proj_cell) > 0) view_cell = trim(c_proj_cell)
+           if (.not. cli_use_hier .and. c_proj_flat >= 0_c_int)    use_hier  = (c_proj_flat /= 0_c_int)
+        else
+           ov_data(ip)%path    = trim(c_proj_path)
+           ov_data(ip)%alias   = trim(c_proj_alias)
+           ov_data(ip)%role    = trim(c_proj_role)
+           ov_data(ip)%cell    = trim(c_proj_cell)
+           ov_data(ip)%flatten = int(c_proj_flat)
+           ov_data(ip)%visible = (c_proj_vis /= 0_c_int)
+           ov_data(ip)%ox_um   = real(c_proj_ox, real64)
+           ov_data(ip)%oy_um   = real(c_proj_oy, real64)
+           if (ios == 0) ov_data(ip)%file_bytes = vm_kb
+        end if
+     end do
+     call viewer_project_clear()
+
+     ! Update primary file extension from Entry 1
+     fext = ''
+     extpos = index(trim(filename), '.', back=.true.)
+     if (extpos > 0) fext = filename(extpos + 1:)
+     do j = 1, len_trim(fext)
+        ch = iachar(fext(j:j))
+        if (ch >= iachar('A') .and. ch <= iachar('Z')) fext(j:j) = achar(ch + 32)
+     end do
   end if
 
   if (ps_only) then
@@ -3407,6 +3583,43 @@ program magviewer
   vstats%bd = viewer_load_breakdown
   n_loaded_layers = num_layers
 
+  ! Load secondary project overlay files (e.g. separate SKY130 metal fill OASIS) in world DBU
+  n_ov_layers = 0
+  if (is_project .and. n_proj_entries > 1) then
+     ov_read_sum = 0.0_real64; ov_idx_sum = 0.0_real64
+     do ip = 2, n_proj_entries
+        ov_unit = vstats%unit_per_um
+        if (ov_data(ip)%tables%open(trim(ov_data(ip)%path))) then
+           if (ov_data(ip)%tables%unit() > 0.0_real64) ov_unit = ov_data(ip)%tables%unit()
+        else if (fdef_layout_dbu(trim(ov_data(ip)%path)//c_null_char, c_ov_u) == 0) then
+           if (c_ov_u > 0.0_c_double) ov_unit = real(c_ov_u, real64)
+        end if
+        ov_scale = vstats%unit_per_um / max(1.0e-9_real64, ov_unit)
+        ov_dx    = nint(ov_data(ip)%ox_um * vstats%unit_per_um, int64)
+        ov_dy    = nint(ov_data(ip)%oy_um * vstats%unit_per_um, int64)
+        ov_hier  = (ov_data(ip)%flatten /= 0)
+        write(*,'(A,I0,A,A,A,A)') 'INFO: MAGVIEWER loading project overlay [', ip, ':', &
+             trim(ov_data(ip)%alias), ']: ', trim(ov_data(ip)%path)
+        call LoadLayoutDBToCompressedIndex(trim(ov_data(ip)%path), max_layers, ov_hier, &
+             ov_data(ip)%indices, ov_data(ip)%layer_names, ov_data(ip)%nlayers, ov_mbr, &
+             view_cell=trim(ov_data(ip)%cell), coord_scale=ov_scale, dx_dbu=ov_dx, dy_dbu=ov_dy)
+        ov_read_sum = ov_read_sum + viewer_last_read_s
+        ov_idx_sum  = ov_idx_sum  + viewer_last_index_s
+        n_ov_layers = n_ov_layers + max(0, ov_data(ip)%nlayers)
+        vstats%proj_layers(ip) = max(0, ov_data(ip)%nlayers)
+        vstats%proj_boxes(ip)  = 0_int64
+        do k = 1, ov_data(ip)%nlayers
+           if (.not. ov_data(ip)%indices(k)%is_empty()) &
+                vstats%proj_boxes(ip) = vstats%proj_boxes(ip) + ov_data(ip)%indices(k)%n_boxes
+        end do
+     end do
+     call system_clock(count=t_end)
+     t_load_s = real(t_end - t_start, real64) / real(max(1_int64, clock_rate), real64)
+     vstats%read_s  = vstats%read_s  + ov_read_sum
+     vstats%index_s = vstats%index_s + ov_idx_sum
+     n_loaded_layers = num_layers + n_ov_layers
+  end if
+
   call system_clock(count=t_step0)
 
   ! Aggregate compressed index statistics
@@ -3447,7 +3660,7 @@ program magviewer
      end do
   end if
 
-  allocate(drawn_layers(max(1, n_total)))
+  allocate(drawn_layers(max(1, n_total + n_ov_layers)))
   do ia = 1, n_total
      ib = order(ia)
      if (ib > num_layers) then
@@ -3456,6 +3669,7 @@ program magviewer
         lname = tables%layer_name(int(ll, int64), int(dd, int64))
         write(drawn_layers(ia)%label, '(I0,A,I0,A)') ll, '/', dd, '  (in cells)'
         if (len_trim(lname) > 0) drawn_layers(ia)%label = trim(lname) // '  ' // trim(drawn_layers(ia)%label)
+        if (is_project) drawn_layers(ia)%label = trim(drawn_layers(ia)%label) // '  [' // trim(primary_tag) // ']'
         drawn_layers(ia)%base_index => empty_idx(ib - num_layers)
         drawn_layers(ia)%index      => drawn_layers(ia)%base_index
         drawn_layers(ia)%visible    = .true.
@@ -3465,13 +3679,47 @@ program magviewer
      i = order(ia)
      if (i > num_layers) cycle
      call fill_row(ia, i)
+     if (is_project) drawn_layers(ia)%label = trim(drawn_layers(ia)%label) // '  [' // trim(primary_tag) // ']'
   end do
-  num_layers = n_total
+  if (is_project) then
+     vstats%proj_layers(1) = n_total
+     vstats%proj_boxes(1)  = total_boxes
+  end if
+  if (is_project .and. n_ov_layers > 0) then
+     ov_row = n_total
+     do ip = 2, n_proj_entries
+        do k = 1, ov_data(ip)%nlayers
+           ov_row = ov_row + 1
+           drawn_layers(ov_row)%name       = trim(ov_data(ip)%layer_names(k))
+           drawn_layers(ov_row)%label      = trim(ov_data(ip)%layer_names(k))
+           if (parse_ld(ov_data(ip)%layer_names(k), ll, dd)) then
+              lname = ov_data(ip)%tables%layer_name(int(ll, int64), int(dd, int64))
+              if (len_trim(lname) == 0) lname = tables%layer_name(int(ll, int64), int(dd, int64))
+              write(drawn_layers(ov_row)%label, '(I0,A,I0)') ll, '/', dd
+              if (len_trim(lname) > 0) drawn_layers(ov_row)%label = trim(lname) // '  ' // trim(drawn_layers(ov_row)%label)
+           end if
+           drawn_layers(ov_row)%label      = trim(drawn_layers(ov_row)%label) // '  [' // trim(ov_data(ip)%alias) // ']'
+           drawn_layers(ov_row)%base_index => ov_data(ip)%indices(k)
+           drawn_layers(ov_row)%index      => drawn_layers(ov_row)%base_index
+           drawn_layers(ov_row)%visible    = ov_data(ip)%visible
+           drawn_layers(ov_row)%is_overlay = .true.
+           if (.not. ov_data(ip)%indices(k)%is_empty()) then
+              total_boxes    = total_boxes    + ov_data(ip)%indices(k)%n_boxes
+              total_tree_b   = total_tree_b   + ov_data(ip)%indices(k)%tree_bytes()
+              total_chunk_b  = total_chunk_b  + ov_data(ip)%indices(k)%chunk_bytes()
+              total_comp_b   = total_comp_b   + ov_data(ip)%indices(k)%memory_bytes()
+              total_uncomp_b = total_uncomp_b + ov_data(ip)%indices(k)%uncompressed_bytes()
+              global_mbr     = global_mbr     + ov_data(ip)%indices(k)%layer_mbr
+           end if
+        end do
+     end do
+  end if
+  num_layers = n_total + n_ov_layers
   if (n_curves > 0) then
      j = view_depth                                    ! of the view without --flatten: the cell's own shapes
      if (j < 0 .and. vinfo%hierarchical .and. .not. vinfo%flattened) j = 0
      call viewer_curves_root(trim(vinfo%cell) // c_null_char, int(j, c_int))
-     do i = 1, num_layers
+     do i = 1, n_total
         if (parse_ld(drawn_layers(i)%name, ll, dd)) drawn_layers(i)%curves = viewer_curves_slot(int(ll, c_int), int(dd, c_int))
      end do
   end if
@@ -3632,6 +3880,18 @@ program magviewer
         call drawn_layers(i)%destroy()
         if (i <= size(indices)) call indices(i)%destroy()
      end do
+     if (is_project .and. n_proj_entries > 1) then
+        do ip = 2, n_proj_entries
+           if (allocated(ov_data(ip)%indices)) then
+              do k = 1, size(ov_data(ip)%indices)
+                 call ov_data(ip)%indices(k)%destroy()
+              end do
+              deallocate(ov_data(ip)%indices)
+           end if
+           if (allocated(ov_data(ip)%layer_names)) deallocate(ov_data(ip)%layer_names)
+           call ov_data(ip)%tables%close()
+        end do
+     end if
      call CloseNets()
      stop 0
   end if
@@ -3650,6 +3910,18 @@ program magviewer
   do i = 1, size(indices)
      call indices(i)%destroy()
   end do
+  if (is_project .and. n_proj_entries > 1) then
+     do ip = 2, n_proj_entries
+        if (allocated(ov_data(ip)%indices)) then
+           do k = 1, size(ov_data(ip)%indices)
+              call ov_data(ip)%indices(k)%destroy()
+           end do
+           deallocate(ov_data(ip)%indices)
+        end if
+        if (allocated(ov_data(ip)%layer_names)) deallocate(ov_data(ip)%layer_names)
+        call ov_data(ip)%tables%close()
+     end do
+  end if
   if (allocated(indices)) deallocate(indices)
   if (allocated(layer_names)) deallocate(layer_names)
   if (allocated(drawn_layers)) deallocate(drawn_layers)

@@ -1482,7 +1482,8 @@ contains
   ! ------------------------------------------------------------------
   subroutine LoadLayoutDBToCompressedIndex(filename, max_layers, use_hier, &
                                            indices, layer_names, num_layers, global_mbr, view_cell, info, &
-                                           placements, hier_depth, known_hier, on_fh)
+                                           placements, hier_depth, known_hier, on_fh, &
+                                           coord_scale, dx_dbu, dy_dbu)
     character(len=*), intent(in)                            :: filename
     integer, intent(in)                                     :: max_layers
     logical, intent(in)                                     :: use_hier
@@ -1496,15 +1497,23 @@ contains
     integer, intent(in), optional                           :: hier_depth
     logical, intent(in), optional                           :: known_hier
     procedure(fh_hook_iface), optional                      :: on_fh
+    real(real64), intent(in), optional                      :: coord_scale
+    integer(int64), intent(in), optional                    :: dx_dbu, dy_dbu
 
     type(Design), target :: tmp_design
     integer              :: i
-    logical              :: use_compact
-    integer(int64)       :: t0, t1, t2, rate
+    logical              :: use_compact, need_xform
+    integer(int64)       :: t0, t1, t2, rate, ox, oy, kb
+    real(real64)         :: sc
 
     num_layers = 0
     viewer_load_breakdown = ViewerLoadBreakdown()
     call reset_to_infinity(global_mbr)
+    sc = 1.0_real64; ox = 0_int64; oy = 0_int64
+    if (present(coord_scale)) sc = coord_scale
+    if (present(dx_dbu))      ox = dx_dbu
+    if (present(dy_dbu))      oy = dy_dbu
+    need_xform = (abs(sc - 1.0_real64) > 1.0e-12_real64) .or. (ox /= 0_int64) .or. (oy /= 0_int64)
 
     allocate(character(len=len_trim(filename)) :: tmp_design%fileName)
     tmp_design%fileName = trim(filename)
@@ -1538,7 +1547,21 @@ contains
     allocate(layer_names(num_layers))
     do i = 1, num_layers
        layer_names(i) = trim(tmp_design%layerNames(i))
-       if (tmp_design%layers(i)%is_compact .and. allocated(tmp_design%layers(i)%cextra)) then
+       if (need_xform) then
+          call LayerExpand(tmp_design%layers(i), build_tree=.false.)
+          if (tmp_design%layers(i)%n_used > 0_int64 .and. &
+              allocated(tmp_design%layers(i)%layer_boxes)) then
+             !$omp parallel do schedule(static) if(tmp_design%layers(i)%n_used >= 65536_int64)
+             do kb = 1_int64, tmp_design%layers(i)%n_used
+                tmp_design%layers(i)%layer_boxes(kb)%x1 = int(nint(real(tmp_design%layers(i)%layer_boxes(kb)%x1, real64) * sc, int64) + ox, K_COORDINATE_KIND)
+                tmp_design%layers(i)%layer_boxes(kb)%y1 = int(nint(real(tmp_design%layers(i)%layer_boxes(kb)%y1, real64) * sc, int64) + oy, K_COORDINATE_KIND)
+                tmp_design%layers(i)%layer_boxes(kb)%x2 = int(nint(real(tmp_design%layers(i)%layer_boxes(kb)%x2, real64) * sc, int64) + ox, K_COORDINATE_KIND)
+                tmp_design%layers(i)%layer_boxes(kb)%y2 = int(nint(real(tmp_design%layers(i)%layer_boxes(kb)%y2, real64) * sc, int64) + oy, K_COORDINATE_KIND)
+             end do
+             !$omp end parallel do
+             call indices(i)%build_auto(tmp_design%layers(i)%layer_boxes, tmp_design%layers(i)%n_used)
+          end if
+       else if (tmp_design%layers(i)%is_compact .and. allocated(tmp_design%layers(i)%cextra)) then
           ! Streamed in parts: the index takes ownership of all parts.
           block
             type(CompactLayer), allocatable :: parts(:)

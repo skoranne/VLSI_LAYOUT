@@ -439,11 +439,17 @@ uint64_t synthesize_2d_arrays(std::vector<TopoInst>& inst, uint64_t& n_arrays_ou
         }
     }
     uint64_t collapsed = 0;
-    for (auto& kv : groups) {
-        auto& vec = kv.second;
+    std::vector<std::vector<TopoInst>*> gvecs;
+    gvecs.reserve(groups.size());
+    for (auto& kv : groups) gvecs.push_back(&kv.second);
+    struct GOut { std::vector<TopoInst> out; uint64_t arrs = 0, col = 0; };
+    std::vector<GOut> gouts(gvecs.size());
+    detail::par_for(gvecs.size(), gvecs.size() >= 4 && inst.size() >= 8192, 1, [&](size_t gi) {
+        auto& vec = *gvecs[gi];
+        auto& go = gouts[gi];
         if (vec.size() < 2) {
-            out.push_back(vec[0]);
-            continue;
+            go.out.push_back(vec[0]);
+            return;
         }
         // Sort by (ty, tx) to discover exact horizontal/general 1D runs, then stack matching runs into 2D lattices.
         std::sort(vec.begin(), vec.end(), [](const TopoInst& a, const TopoInst& b) {
@@ -477,10 +483,8 @@ uint64_t synthesize_2d_arrays(std::vector<TopoInst>& inst, uint64_t& n_arrays_ou
         std::vector<size_t> leftovers;
         for (size_t i = 0; i < n; ++i) {
             if (used[i]) continue;
-            // Find next unused point on same y row to propose step dx
             int64_t best_dx = 0;
             int64_t best_len = 1;
-            // Check up to 8 next neighbors on the same row to find longest arithmetic progression
             int checked = 0;
             for (size_t j = i + 1; j < n && vec[j].t.ty == vec[i].t.ty && checked < 8; ++j) {
                 if (used[j]) continue;
@@ -506,7 +510,6 @@ uint64_t synthesize_2d_arrays(std::vector<TopoInst>& inst, uint64_t& n_arrays_ou
         }
         // Step 2: Stack congruent 1D runs (same x0, dx, cols) into 2D lattices along constant dy!
         std::vector<char> rused(runs.size(), 0);
-        // Group runs by (x0, dx, cols) sorted by y0
         std::map<std::tuple<int64_t, int64_t, int64_t>, std::vector<size_t>> rgrp;
         for (size_t i = 0; i < runs.size(); ++i)
             rgrp[{ runs[i].x0, runs[i].dx, runs[i].cols }].push_back(i);
@@ -550,9 +553,9 @@ uint64_t synthesize_2d_arrays(std::vector<TopoInst>& inst, uint64_t& n_arrays_ou
                 arr.rows = best_rows;
                 arr.ux = runs[ri].dx; arr.uy = 0;
                 arr.vx = 0; arr.vy = best_rows > 1 ? best_dy : 0;
-                out.push_back(normalize_array_inst(arr));
-                ++n_arrays_out;
-                collapsed += (uint64_t)(arr.cols * arr.rows - 1);
+                go.out.push_back(normalize_array_inst(arr));
+                ++go.arrs;
+                go.col += (uint64_t)(arr.cols * arr.rows - 1);
             }
         }
         // Step 3: For remaining singletons, discover vertical 1D columns (same tx, constant dy).
@@ -589,19 +592,24 @@ uint64_t synthesize_2d_arrays(std::vector<TopoInst>& inst, uint64_t& n_arrays_ou
                     arr.t = vec[i].t;
                     arr.cols = best_len; arr.rows = 1;
                     arr.ux = 0; arr.uy = best_dy;
-                    out.push_back(normalize_array_inst(arr));
-                    ++n_arrays_out;
-                    collapsed += (uint64_t)(best_len - 1);
+                    go.out.push_back(normalize_array_inst(arr));
+                    ++go.arrs;
+                    go.col += (uint64_t)(best_len - 1);
                 } else {
                     used[i] = 1;
-                    out.push_back(vec[i]);
+                    go.out.push_back(vec[i]);
                 }
             }
         } else {
             for (size_t i : leftovers) {
-                if (!used[i]) { used[i] = 1; out.push_back(vec[i]); }
+                if (!used[i]) { used[i] = 1; go.out.push_back(vec[i]); }
             }
         }
+    });
+    for (auto& go : gouts) {
+        out.insert(out.end(), go.out.begin(), go.out.end());
+        n_arrays_out += go.arrs;
+        collapsed += go.col;
     }
     inst.swap(out);
     return collapsed;
@@ -885,10 +893,25 @@ DensityResult flat_density(const std::vector<Box>& canon_boxes, const Box& chip_
     R.nx = (chip_bbox.x2 - chip_bbox.x1 + step_dbu - 1) / step_dbu;
     R.ny = (chip_bbox.y2 - chip_bbox.y1 + step_dbu - 1) / step_dbu;
     if (R.nx <= 0 || R.ny <= 0 || R.nx * R.ny > 100000000LL) { R.error = "density grid too large"; return R; }
-    std::vector<int64_t> grid((size_t)(R.nx * R.ny), 0);
-    for (const auto& b : canon_boxes) {
-        accumulate_box_grid(b, R.origin_x, R.origin_y, step_dbu, R.nx, R.ny, grid);
-        ++R.clipped_boxes;
+    const size_t ncell = (size_t)(R.nx * R.ny);
+    std::vector<int64_t> grid(ncell, 0);
+    if (canon_boxes.size() >= 65536 && ncell <= 262144) {
+        const size_t G = 65536, nb = (canon_boxes.size() + G - 1) / G;
+        std::vector<std::vector<int64_t>> tgrid(nb, std::vector<int64_t>(ncell, 0));
+        detail::par_for(nb, true, 1, [&](size_t bi) {
+            const size_t i0 = bi * G, i1 = std::min(canon_boxes.size(), i0 + G);
+            auto& lg = tgrid[bi];
+            for (size_t i = i0; i < i1; ++i)
+                accumulate_box_grid(canon_boxes[i], R.origin_x, R.origin_y, step_dbu, R.nx, R.ny, lg);
+        });
+        for (const auto& lg : tgrid)
+            for (size_t c = 0; c < ncell; ++c) grid[c] += lg[c];
+        R.clipped_boxes = canon_boxes.size();
+    } else {
+        for (const auto& b : canon_boxes) {
+            accumulate_box_grid(b, R.origin_x, R.origin_y, step_dbu, R.nx, R.ny, grid);
+            ++R.clipped_boxes;
+        }
     }
     finish_density_windows(grid, chip_bbox, step_dbu, win_dbu, min_d, max_d, max_viol_boxes, R);
     R.t_eval = now_sec() - t0;

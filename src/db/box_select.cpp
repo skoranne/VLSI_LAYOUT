@@ -174,5 +174,226 @@ bool box_select(const B32* A, size_t na, const B32* B, size_t nb, int op, Result
     return true;
 }
 
+namespace {
+// Classify one edge s of box a simultaneously for all 4 base edge relations:
+// bit 0: kInsideEdge, bit 1: kOutsideEdge, bit 2: kCoincIn, bit 3: kCoincOut
+inline uint8_t edge_classify4(const B32& a, int e, const std::vector<B32>& t, std::vector<Run>& run) {
+    const bool flat = e <= 1, up_is_in = e == 0 || e == 2;
+    const int32_t lo = flat ? a.x1 : a.y1, hi = flat ? a.x2 : a.y2;
+    const int32_t c = e == 0 ? a.y1 : e == 1 ? a.y2 : e == 2 ? a.x1 : a.x2;
+    if (lo >= hi) return (1u << 0) | (1u << 1);
+    run.clear();
+    bool touched = false;
+    for (const auto& b : t) {
+        const int32_t s1 = flat ? b.x1 : b.y1, s2 = flat ? b.x2 : b.y2;
+        const int32_t c1 = flat ? b.y1 : b.x1, c2 = flat ? b.y2 : b.x2;
+        if (c < c1 || c > c2 || s2 < lo || s1 > hi) continue;
+        touched = true;
+        const uint8_t f = (uint8_t)((c < c2 ? 1 : 0) | (c > c1 ? 2 : 0));
+        if (f && s1 < hi && s2 > lo && s1 < s2) run.push_back(Run{ s1, s2, f });
+    }
+    if (!touched) return (1u << 1);   // kOutsideEdge only
+    if (run.empty()) return 0;
+    if (run.size() > 1) std::sort(run.begin(), run.end(), [](const Run& p, const Run& q) { return p.s1 < q.s1; });
+    bool all_in = true, any_cin = false, any_cout = false;
+    int32_t p = lo, r1 = lo, r2 = lo;
+    size_t k = 0;
+    while (p < hi) {
+        for (; k < run.size() && run[k].s1 <= p; ++k) {
+            if (run[k].sides & 1) r1 = std::max(r1, run[k].s2);
+            if (run[k].sides & 2) r2 = std::max(r2, run[k].s2);
+        }
+        const bool up = r1 > p, down = r2 > p;
+        if (!up || !down) all_in = false;
+        if (up != down) {
+            if (up == up_is_in) any_cin = true;
+            else any_cout = true;
+        }
+        int32_t n = hi;
+        if (k < run.size()) n = std::min(n, run[k].s1);
+        if (up) n = std::min(n, r1);
+        if (down) n = std::min(n, r2);
+        p = n;
+    }
+    return (uint8_t)((all_in ? 1u : 0u) | (any_cin ? 4u : 0u) | (any_cout ? 8u : 0u));
+}
+
+inline bool edge_bit_holds(int base, uint8_t cls4) {
+    switch (base) {
+    case kInsideEdge:  return (cls4 & 1u) != 0;
+    case kOutsideEdge: return (cls4 & 2u) != 0;
+    case kCoincIn:     return (cls4 & 4u) != 0;
+    case kCoincOut:    return (cls4 & 8u) != 0;
+    default:           return false;
+    }
+}
+}  // namespace
+
+bool box_select_batch(const B32* A, size_t na, const B32* B, size_t nb,
+                      size_t n_ops, const int* ops, const int* keep_flags, int want_digest,
+                      std::vector<Result>& outs, int64_t* counts_out,
+                      int64_t* areas_out, int64_t* hsums_out, int64_t* hxors_out) {
+    if (n_ops == 0 || !ops || !keep_flags || nb >= UINT32_MAX) return false;
+    outs.assign(n_ops, Result{});
+    bool any_box = false, any_edge = false;
+    std::vector<int> bases(n_ops);
+    std::vector<uint8_t> negs(n_ops), is_edges(n_ops);
+    for (size_t k = 0; k < n_ops; ++k) {
+        if (ops[k] < 101 || ops[k] > 132) return false;
+        const int base = ops[k] - (ops[k] - 101) % 2;
+        bases[k] = base;
+        negs[k] = (ops[k] != base) ? 1 : 0;
+        const bool ed = (base >= kInsideEdge && base <= kCoincOut);
+        is_edges[k] = ed ? 1 : 0;
+        if (ed) any_edge = true;
+        else any_box = true;
+        if (counts_out) counts_out[k] = 0;
+        if (areas_out) areas_out[k] = 0;
+        if (hsums_out) hsums_out[k] = 0;
+        if (hxors_out) hxors_out[k] = 0;
+    }
+    if (na == 0) return true;
+
+    const std::shared_ptr<const Grid> gp = nb ? grid_of(B, nb) : std::make_shared<const Grid>();
+    const Grid& g = *gp;
+    const std::vector<Chunk> c = chunks(A, na, g);
+    const size_t nc = c.size();
+
+    std::vector<std::unique_ptr<Sink>> sinks(n_ops);
+    for (size_t k = 0; k < n_ops; ++k) {
+        if (keep_flags[k]) sinks[k].reset(new Sink(nc));
+    }
+    std::vector<BoxDigest> chunk_dig(nc * n_ops);
+
+    par_for(nc, true, 1, [&](size_t ci) {
+        std::vector<std::vector<B32>> bufs(n_ops);
+        for (size_t k = 0; k < n_ops; ++k) {
+            if (keep_flags[k]) bufs[k].reserve(std::min<size_t>(4096, (c[ci].e - c[ci].i) * (is_edges[k] ? 2 : 1)));
+        }
+        std::vector<B32> t;
+        std::vector<Run> run;
+        BoxDigest* dg = &chunk_dig[ci * n_ops];
+
+        for (size_t i = c[ci].i; i < c[ci].e; ++i) {
+            const B32& a = A[i];
+            unsigned f = 0;
+            if (any_box && nb > 0) {
+                cells(g, a.x1, a.y1, a.x2, a.y2, [&](const uint32_t* p, const uint32_t* z) {
+                    for (; p < z; ++p) {
+                        const B32& b = B[*p];
+                        if (a.x1 > b.x2 || a.x2 < b.x1 || a.y1 > b.y2 || a.y2 < b.y1) continue;
+                        f |= relate(a, b);
+                        // Early-exit only when every requested box op is already settled
+                        bool all_set = true;
+                        for (size_t k = 0; k < n_ops; ++k) {
+                            if (!is_edges[k] && !settled(bases[k], f)) { all_set = false; break; }
+                        }
+                        if (all_set) return true;
+                    }
+                    return false;
+                });
+            }
+            uint8_t cls4[4] = { 2u, 2u, 2u, 2u };
+            B32 eb[4];
+            if (any_edge) {
+                t.clear();
+                if (nb > 0) query(B, g, a.x1, a.y1, a.x2, a.y2, [&](uint32_t, const B32& b) { t.push_back(b); });
+                for (int s = 0; s < 4; ++s) {
+                    cls4[s] = edge_classify4(a, s, t, run);
+                    eb[s] = edge_box(a, s);
+                }
+            }
+            for (size_t k = 0; k < n_ops; ++k) {
+                if (!is_edges[k]) {
+                    if (holds(bases[k], f) != (negs[k] != 0)) {
+                        if (keep_flags[k]) bufs[k].push_back(a);
+                        if (want_digest) dg[k].add(a.x1, a.y1, a.x2, a.y2);
+                        else ++dg[k].n;
+                    }
+                } else {
+                    for (int s = 0; s < 4; ++s) {
+                        if (edge_bit_holds(bases[k], cls4[s]) != (negs[k] != 0)) {
+                            const B32& e = eb[s];
+                            if (keep_flags[k]) bufs[k].push_back(e);
+                            if (want_digest) dg[k].add(e.x1, e.y1, e.x2, e.y2);
+                            else ++dg[k].n;
+                        }
+                    }
+                }
+            }
+        }
+        for (size_t k = 0; k < n_ops; ++k) {
+            if (keep_flags[k] && !bufs[k].empty()) sinks[k]->put(ci, bufs[k]);
+        }
+    });
+
+    for (size_t k = 0; k < n_ops; ++k) {
+        if (keep_flags[k]) outs[k] = sinks[k]->done();
+        BoxDigest tot;
+        for (size_t ci = 0; ci < nc; ++ci) tot.merge(chunk_dig[ci * n_ops + k]);
+        if (counts_out) counts_out[k] = tot.n;
+        if (areas_out)  areas_out[k]  = tot.area;
+        if (hsums_out)  hsums_out[k]  = (int64_t)tot.hsum;
+        if (hxors_out)  hxors_out[k]  = (int64_t)tot.hxor;
+    }
+    return true;
+}
+
+bool boxes_disjoint(const B32* A, size_t na) {
+    if (na <= 1) return true;
+    if (na >= UINT32_MAX) return false;
+    Grid g;
+    g.build(A, na, 6);
+    std::atomic<bool> ov(false);
+    const size_t ncell = (size_t)g.nx * (size_t)g.ny;
+    blocks(ncell, 1024, [&](size_t c0, size_t c1) {
+        if (ov.load(std::memory_order_relaxed)) return;
+        std::vector<std::pair<int32_t, uint32_t>> s;
+        std::vector<uint32_t> act;
+        for (size_t c = c0; c < c1; ++c) {
+            const uint32_t *b = g.idx.data() + g.off[c], *q = g.idx.data() + g.off[c + 1];
+            const ptrdiff_t m = q - b;
+            if (m <= 1) continue;
+            if (m <= 24) {
+                for (const uint32_t* p = b; p < q; ++p) {
+                    const B32& ra = A[*p];
+                    for (const uint32_t* r = p + 1; r < q; ++r) {
+                        const B32& rb = A[*r];
+                        if (ra.x1 < rb.x2 && rb.x1 < ra.x2 && ra.y1 < rb.y2 && rb.y1 < ra.y2) {
+                            ov.store(true, std::memory_order_relaxed);
+                            return;
+                        }
+                    }
+                }
+                continue;
+            }
+            s.clear(); act.clear();
+            for (const uint32_t* p = b; p < q; ++p) s.push_back({ A[*p].x1, *p });
+            std::sort(s.begin(), s.end());
+            for (const auto& x : s) {
+                const B32& rb = A[x.second];
+                size_t k = 0;
+                for (uint32_t j : act) {
+                    const B32& ra = A[j];
+                    if (ra.x2 <= x.first) continue;   // positive-area overlap requires ra.x2 > rb.x1
+                    act[k++] = j;
+                    if (ra.y1 < rb.y2 && rb.y1 < ra.y2) {
+                        ov.store(true, std::memory_order_relaxed);
+                        return;
+                    }
+                }
+                act.resize(k);
+                act.push_back(x.second);
+            }
+        }
+    });
+    return !ov.load(std::memory_order_relaxed);
+}
+
+void box_select_drop_cache() {
+    std::lock_guard<std::mutex> lk(g_mu);
+    g_grids.clear();
+}
+
 }  // namespace flat
 }  // namespace hb

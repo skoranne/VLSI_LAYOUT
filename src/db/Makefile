@@ -1,6 +1,6 @@
 CXX ?= g++
 AR ?= ar
-CXXFLAGS ?= -O2 -std=c++17 -Wall -Wextra -I. -DLAYOUTDB_USE_ZLIB
+CXXFLAGS ?= -O3 -std=c++17 -Wall -Wextra -I. -DLAYOUTDB_USE_ZLIB
 # Position-independent so the same objects build liblayoutdb.so (Julia ccall shims).
 CXXFLAGS += -fPIC
 LDFLAGS ?= -lz

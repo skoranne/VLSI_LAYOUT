@@ -47,7 +47,7 @@ module DesignModule
   public :: LayerHas, LayerMark, LayerUnmark, LayerReserve
   public :: LayerCompact, LayerExpand, LayerDropCompact, LayerExpandedBytes, CompactLayersEnabled, TrapLayerCold, TrapLayerWarm, TrapLayerExpandedBytes
   public :: TrapLayerColdBytes, TrapLayerDecodeCopy, TrapColdFormSet
-  public :: LayerAppendPart, LayerFinishParts
+  public :: LayerAppendPart, LayerFinishParts, release_tree_only
   public :: push_box, ClearLayer, CopyLayer, AssignFromBox, swap_layer, FinalizeLayer, DeleteDesign
   public :: LayerMoveInto
   public :: LayerDeviceEnsure, LayerDeviceRelease, LayerTreeBuilt, LayerDeviceTouch, LayerDeviceDone
@@ -1124,27 +1124,43 @@ contains
     end block
 #else
     if( input_layer%n_used >= K_FRAME_THRESHOLD .and. .not. sl_heal_forced() ) then
-       !> Same strategy as the KLBIN load (PNumLoop): certify disjointness on the tree (GPU),
-       !> and only heal when needed, with the tiled parallel merge instead of the serial scanline.
-       if( NeedsSorting( input_layer ) ) then
-          tp = PhaseBegin('pre.sort')
-          call sort_layer_boxes( input_layer, use_morton=.false. )
-          call PhaseEnd('pre.sort', tp, input_layer%n_used)
-       end if
+       !> When no R-tree exists yet, use the fast C++ multi-threaded grid disjointness check
+       !> (200 MB transient grid vs 2.5+ GB Fortran R-tree) and go straight to MergeHealLayer if needed.
        if( NeedsRTree( input_layer ) ) then
-          tp = PhaseBegin('pre.rtree')
-          call rebuild_rtree( input_layer )
-          call PhaseEnd('pre.rtree', tp, input_layer%n_used)
-       end if
-       tp = PhaseBegin('pre.certify')
-       if( CertifyHealing( input_layer ) ) then
-          call PhaseEnd('pre.certify', tp, input_layer%n_used)
-          call LayerMark( input_layer, LAYER_STATE_HEAL )      !> boxes, order and tree unchanged
+          block
+            use iso_c_binding, only: c_int, c_int64_t, c_ptr, c_loc
+            interface
+               function ldb_boxes_disjoint_c(a, na) bind(C, name="ldb_boxes_disjoint")
+                 import :: c_int, c_int64_t, c_ptr
+                 integer(c_int) :: ldb_boxes_disjoint_c
+                 type(c_ptr), value :: a
+                 integer(c_int64_t), value :: na
+               end function ldb_boxes_disjoint_c
+            end interface
+            tp = PhaseBegin('pre.certify')
+            if( ldb_boxes_disjoint_c( c_loc( input_layer%layer_boxes(1) ), &
+                 int( input_layer%n_used, c_int64_t ) ) == 1_c_int ) then
+               call PhaseEnd('pre.certify', tp, input_layer%n_used)
+               call LayerMark( input_layer, LAYER_STATE_HEAL )
+            else
+               call PhaseEnd('pre.certify', tp, input_layer%n_used)
+               call EnsureLayerRTree( input_layer, heal=.false. )
+               tp = PhaseBegin('pre.mergeheal')
+               call MergeHealLayer( input_layer )
+               call PhaseEnd('pre.mergeheal', tp, input_layer%n_used)
+            end if
+          end block
        else
-          call PhaseEnd('pre.certify', tp, input_layer%n_used)
-          tp = PhaseBegin('pre.mergeheal')
-          call MergeHealLayer( input_layer )             !> sets state HEAL only
-          call PhaseEnd('pre.mergeheal', tp, input_layer%n_used)
+          tp = PhaseBegin('pre.certify')
+          if( CertifyHealing( input_layer ) ) then
+             call PhaseEnd('pre.certify', tp, input_layer%n_used)
+             call LayerMark( input_layer, LAYER_STATE_HEAL )      !> boxes, order and tree unchanged
+          else
+             call PhaseEnd('pre.certify', tp, input_layer%n_used)
+             tp = PhaseBegin('pre.mergeheal')
+             call MergeHealLayer( input_layer )             !> sets state HEAL only
+             call PhaseEnd('pre.mergeheal', tp, input_layer%n_used)
+          end if
        end if
        output_box_count = input_layer%n_used
     else

@@ -22,6 +22,8 @@
 #include <condition_variable>
 #ifdef __GLIBC__
 #include <malloc.h>
+#elif defined(__APPLE__)
+#include <malloc/malloc.h>
 #endif
 #include <thread>
 #include <utility>
@@ -115,8 +117,39 @@ struct RowSweep {
 inline void trim_heap() {
 #ifdef __GLIBC__
     malloc_trim(0);
+#elif defined(__APPLE__)
+    malloc_zone_pressure_relief(nullptr, 0);
 #endif
 }
+
+// Exact per-box digest matching Fortran PrintLayerDigest (controlparser.f90).
+struct BoxDigest {
+    int64_t n = 0;
+    int64_t area = 0;
+    uint64_t hsum = 0;
+    uint64_t hxor = 0;
+    inline void add(int32_t x1_32, int32_t y1_32, int32_t x2_32, int32_t y2_32) {
+        constexpr uint64_t M32 = 0xFFFFFFFFULL, M48 = 0xFFFFFFFFFFFFULL;
+        const int64_t x1 = x1_32, y1 = y1_32, x2 = x2_32, y2 = y2_32;
+        ++n;
+        area += (x2 - x1) * (y2 - y1);
+        uint64_t h = ((uint64_t)(x1 * 73856093LL)) & M32;
+        h = ((h ^ (uint64_t)(y1 * 19349663LL)) * 83492791ULL) & M32;
+        h = ((h ^ (uint64_t)(x2 * 2654435761LL)) * 40503ULL) & M32;
+        h = (h ^ (uint64_t)(y2 * 2246822519LL)) & M32;
+        h = ((h ^ (h >> 15)) * 668265263ULL) & M32;
+        h = h ^ (h >> 13);
+        hsum = (hsum + h) & M48;
+        hxor ^= h;
+    }
+    inline void merge(const BoxDigest& o) {
+        constexpr uint64_t M48 = 0xFFFFFFFFFFFFULL;
+        n += o.n;
+        area += o.area;
+        hsum = (hsum + o.hsum) & M48;
+        hxor ^= o.hxor;
+    }
+};
 
 // true while the thread evaluates one of many parallel tasks: nested loops stay sequential
 inline bool& in_worker() { static thread_local bool f = false; return f; }
