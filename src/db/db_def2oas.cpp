@@ -255,7 +255,7 @@ int main(int argc, char** argv) {
         if (!f) { fprintf(stderr, "ERROR cannot open %s: %s\n", l.c_str(), e); return 2; }
         lib_fh.push_back(f);
     }
-    struct OutCell { std::string name; LdbCell* src = nullptr; const LefMacro* lef = nullptr; };
+    struct OutCell { std::string name; LdbCell* src = nullptr; LdbFile* lf = nullptr; const LefMacro* lef = nullptr; };
     std::vector<OutCell> out_cells;
     std::unordered_map<std::string, size_t> out_index;
     std::function<void(const std::string&)> want = [&](const std::string& name) {
@@ -264,7 +264,7 @@ int main(int argc, char** argv) {
         for (auto* fh : lib_fh) {
             LdbFile* lf = (LdbFile*)fh;
             auto it = lf->cell_index.find(name);
-            if (it != lf->cell_index.end()) { oc.src = &lf->cells[it->second]; break; }
+            if (it != lf->cell_index.end()) { oc.src = &lf->cells[it->second]; oc.lf = lf; break; }
         }
         if (!oc.src) { auto im = cv.lef.macros.find(name); if (im != cv.lef.macros.end()) oc.lef = &im->second; }
         out_index[name] = out_cells.size();
@@ -331,9 +331,12 @@ int main(int argc, char** argv) {
                 auto it = cell_ref.find(in.ref_name);
                 if (it == cell_ref.end()) continue;
                 o.placement(it->second, in.tr);
-                for (auto& kv : in.info().props) {
-                    if (kv.first == "S_GDS_PROPERTY" && !in.info().name.empty())
-                        o.prop(pn["S_GDS_PROPERTY"], {Out::V{-1, "", true, 61}, Out::V{-1, in.info().name}}, true, "");
+                std::string iname_buf;
+                if (oc.lf) {
+                    const char* iname = in.inst_name_cstr(oc.lf->str_pool, iname_buf);
+                    if (iname && iname[0]) {
+                        o.prop(pn["S_GDS_PROPERTY"], {Out::V{-1, "", true, 61}, Out::V{-1, iname}}, true, "");
+                    }
                 }
             }
         } else if (oc.lef) {

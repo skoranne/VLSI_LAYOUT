@@ -327,7 +327,7 @@ test_layout_files.exe: test_layout_files.f90 viewer_tiles.o $(LIBRARY) db/liblay
 	$(FORTRAN_COMPILER) $(FCFLAGS) test_layout_files.f90 viewer_tiles.o $(LIBRARY) -o $@ $(LDFLAGS) $(LDLIBS)
 viewer_tiles.o: viewer_tiles.f90 $(LIBRARY)
 	$(FORTRAN_COMPILER) $(FCFLAGS) -c viewer_tiles.f90 -o $@
-db/oas_nets.o: db/oas_nets.cpp db/oas_nets.hpp db/def_oasis_schema.hpp db/layoutdb_internal.hpp
+db/oas_nets.o: db/oas_nets.cpp db/oas_nets.hpp db/def_oasis_schema.hpp db/layoutdb_internal.hpp db/str_table.hpp db/oasis_codec.hpp db/fracture.hpp db/multigon.hpp
 	g++ -O2 -std=c++17 -c $< -o $@ -Idb
 include viewer_ui.mk
 MAGVIEWER.exe: magviewer.f90 $(LIBRARY) viewer_gl.o viewer_font.o viewer_tiles.o $(UI_OBJS) db/oas_nets.o db/liblayoutdb.a

@@ -16,6 +16,8 @@
 #include <cstring>
 #include <functional>
 #include <string>
+#include <unordered_map>
+#include <unordered_set>
 #include <vector>
 #include <fcntl.h>
 #include <sys/mman.h>
@@ -46,8 +48,8 @@ struct ldb_oas_info {
     uint64_t file_size = 0;
     std::vector<LayerName> layers;
     std::vector<CellInfo> cells;
-    std::vector<std::pair<uint64_t, std::string>> propnames;   // refnum -> name
-    std::vector<std::pair<uint64_t, std::string>> propstrings; // refnum -> string
+    std::unordered_map<uint64_t, std::string> propnames;   // refnum -> name (O(1) lookup, typically < 64 entries)
+    std::unordered_map<uint64_t, std::string> propstrings; // only refs actually used by file properties!
     std::vector<std::pair<std::string, std::vector<std::string>>> fileprops;   // file properties: name, values as text
     int verified = -1;                                         // ldb_oas_info_verify result
 };
@@ -68,14 +70,16 @@ void read_interval(Reader& s, uint64_t& lo, uint64_t& hi) {
 
 // PROPERTY record body (after the record id). Returns the name ("" when given by an unknown
 // reference) and the values. Keeps the modal name/values for record 29.
+// When `wanted_ps` is non-null, unresolved PROPSTRING references (types 13..15) are recorded in it
+// instead of requiring the whole PROPSTRING table (tens of millions of strings in a data lake) up front.
 struct PropModal { std::string name; std::vector<PropVal> vals; };
-void read_property(Reader& s, ldb_oas_info* I, PropModal& m) {
+void read_property(Reader& s, ldb_oas_info* I, PropModal& m, std::unordered_set<uint64_t>* wanted_ps = nullptr) {
     uint8_t info = s.u8();
     if (info & 0x04) {
         if (info & 0x02) {
             uint64_t r = s.uint_();
-            m.name.clear();
-            for (auto& p : I->propnames) if (p.first == r) { m.name = p.second; break; }
+            auto it = I->propnames.find(r);
+            m.name = (it != I->propnames.end()) ? it->second : std::string();
         } else m.name = s.str();
     }
     if (!(info & 0x08)) {
@@ -87,13 +91,19 @@ void read_property(Reader& s, ldb_oas_info* I, PropModal& m) {
             else if (v.type == 8) v.u = s.uint_();
             else if (v.type == 9) v.i = s.sint();
             else if (v.type <= 12) v.s = s.str();
-            else if (v.type <= 15) {                         // PROPSTRING reference: resolve
+            else if (v.type <= 15) {                         // PROPSTRING reference
                 v.u = s.uint_();
-                for (auto& p : I->propstrings) if (p.first == v.u) { v.s = p.second; break; }
+                auto it = I->propstrings.find(v.u);
+                if (it != I->propstrings.end()) v.s = it->second;
+                else if (wanted_ps) wanted_ps->insert(v.u);
             }
             else s.fail("invalid property value type");
-            m.vals.push_back(v);
+            m.vals.push_back(std::move(v));
         }
+    } else if (wanted_ps) {
+        for (const auto& v : m.vals)
+            if (v.type >= 13 && v.type <= 15 && I->propstrings.find(v.u) == I->propstrings.end())
+                wanted_ps->insert(v.u);
     }
 }
 
@@ -168,20 +178,45 @@ void parse_propname_table(ldb_oas_info* I, const uint8_t* data, uint64_t size) {
     if (!I->table_off[2]) return;
     uint64_t implicit = 0;
     for_table(data, size, I->table_off[2], "PROPNAME table", [](uint8_t id) { return id == 7 || id == 8; }, [&](Reader& s, uint8_t id) {
-        if (id == 7) I->propnames.push_back({ implicit++, s.str() });
-        else if (id == 8) { std::string nm = s.str(); I->propnames.push_back({ s.uint_(), nm }); }
+        if (id == 7) { std::string nm = s.str(); I->propnames[implicit++] = std::move(nm); }
+        else if (id == 8) { std::string nm = s.str(); I->propnames[s.uint_()] = std::move(nm); }
         else return false;
         return true;
     });
 }
 
-void parse_propstring_table(ldb_oas_info* I, const uint8_t* data, uint64_t size) {
-    if (!I->table_off[3]) return;
+// Resolve only the PROPSTRING reference IDs actually requested in `wanted` (stopping immediately
+// once all wanted IDs are resolved, so a multi-GB PROPSTRING table with file properties in the
+// first CBLOCK inflates only one CBLOCK instead of hundreds).
+void parse_propstring_table_selective(ldb_oas_info* I, const uint8_t* data, uint64_t size,
+                                      std::unordered_set<uint64_t>& wanted) {
+    if (!I->table_off[3] || wanted.empty()) return;
     uint64_t implicit = 0;
     for_table(data, size, I->table_off[3], "PROPSTRING table", [](uint8_t id) { return id == 9 || id == 10; }, [&](Reader& s, uint8_t id) {
-        if (id == 9) I->propstrings.push_back({ implicit++, s.str() });
-        else if (id == 10) { std::string v = s.str(); I->propstrings.push_back({ s.uint_(), v }); }
-        else return false;
+        if (id == 9) {
+            const uint64_t ref = implicit++;
+            auto it = wanted.find(ref);
+            if (it != wanted.end()) {
+                I->propstrings[ref] = s.str();
+                wanted.erase(it);
+                if (wanted.empty()) return false;
+            } else {
+                s.skip_str();
+            }
+        } else if (id == 10) {
+            const size_t at = s.off;
+            s.skip_str();
+            const uint64_t ref = s.uint_();
+            auto it = wanted.find(ref);
+            if (it != wanted.end()) {
+                const size_t end = s.off;
+                s.off = at;
+                I->propstrings[ref] = s.str();
+                s.off = end;
+                wanted.erase(it);
+                if (wanted.empty()) return false;
+            }
+        } else return false;
         return true;
     });
 }
@@ -259,25 +294,14 @@ ldb_oas_info_t* ldb_oas_info_open(const char* path, char* errbuf, size_t errbuf_
             if (e.u8() != 2) throw ParseError{ "last 256 bytes are not an END record (table offsets in END expected)" };
             for (int i = 0; i < 6; ++i) { I->table_flag[i] = e.uint_(); I->table_off[i] = e.uint_(); }
         }
-        // Name tables first: file properties may name themselves and their values by reference.
+        // PROPNAME table is tiny; parse it up front so file property names resolve in O(1).
+        // PROPSTRING table can be tens of millions of entries in a data lake: scan file properties
+        // first and resolve only the PROPSTRING references they actually touch.
         parse_propname_table(I, data, size);
-        parse_propstring_table(I, data, size);
-        // file properties right after START (S_TOP_CELL, DEF2OASIS, ...), also when the writer put
-        // them into CBLOCKs: those are inflated one by one until a record other than a property
         PropModal pm;
         uint64_t next_pn = 0, next_ps = 0;
-        auto take = [&]() {
-            if (pm.name == "S_TOP_CELL" && I->top.empty() && !pm.vals.empty() && pm.vals[0].type >= 10 && pm.vals[0].type <= 15)
-                I->top = pm.vals[0].s;
-            std::vector<std::string> vs;
-            for (auto& v : pm.vals) {
-                if (v.type == 8) vs.push_back(std::to_string(v.u));
-                else if (v.type == 9) vs.push_back(std::to_string(v.i));
-                else if (v.type >= 10) vs.push_back(v.s);
-                else vs.push_back("");
-            }
-            I->fileprops.push_back({pm.name, vs});
-        };
+        std::vector<PropModal> raw_fprops;
+        std::unordered_set<uint64_t> wanted_ps;
         // returns false at the first record that is not a property (or PAD)
         std::function<bool(Reader&)> props = [&](Reader& r) -> bool {
             while (!r.eof()) {
@@ -308,17 +332,38 @@ ldb_oas_info_t* ldb_oas_info_open(const char* path, char* errbuf, size_t errbuf_
                     auto& tab = id <= 8 ? I->propnames : I->propstrings;
                     uint64_t& next = id <= 8 ? next_pn : next_ps;
                     uint64_t ref = (id == 8 || id == 10) ? r.uint_() : next++;
-                    tab.push_back({ref, nm});
+                    tab[ref] = std::move(nm);
+                    if (id >= 9) wanted_ps.erase(ref);
                     continue;
                 }
                 if (id != 28 && id != 29) return false;
                 r.off++;
-                if (id == 28) read_property(r, I, pm);
-                take();
+                if (id == 28) read_property(r, I, pm, &wanted_ps);
+                raw_fprops.push_back(pm);
             }
             return true;
         };
         props(s);
+        if (!wanted_ps.empty()) parse_propstring_table_selective(I, data, size, wanted_ps);
+        for (auto& fp : raw_fprops) {
+            for (auto& v : fp.vals) {
+                if (v.type >= 13 && v.type <= 15 && v.s.empty()) {
+                    auto it = I->propstrings.find(v.u);
+                    if (it != I->propstrings.end()) v.s = it->second;
+                }
+            }
+            if (fp.name == "S_TOP_CELL" && I->top.empty() && !fp.vals.empty() && fp.vals[0].type >= 10 && fp.vals[0].type <= 15)
+                I->top = fp.vals[0].s;
+            std::vector<std::string> vs;
+            vs.reserve(fp.vals.size());
+            for (auto& v : fp.vals) {
+                if (v.type == 8) vs.push_back(std::to_string(v.u));
+                else if (v.type == 9) vs.push_back(std::to_string(v.i));
+                else if (v.type >= 10) vs.push_back(std::move(v.s));
+                else vs.push_back("");
+            }
+            I->fileprops.push_back({ std::move(fp.name), std::move(vs) });
+        }
         parse_cellname_table(I, data, size);
         parse_layername_table(I, data, size);
         if (I->top.empty() && I->cells.size() == 1) I->top = I->cells[0].name;

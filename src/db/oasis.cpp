@@ -26,6 +26,64 @@
 
 using namespace oasis_parse;
 
+// When START or END provides a strict PROPNAME table offset (`table_flag[2] == 1`), pre-read the
+// tiny PROPNAME table before streaming cells. Then `!want_props` (default / MAGVIEWER cell view)
+// immediately knows every property name by number, enabling `propstrings.lean = true` so non-name
+// placement properties (`DEF_COMP`) and tens of millions of unused `PROPSTRING`s are skipped.
+static void try_preload_strict_propnames(const uint8_t* data, size_t size, size_t magic, Parser& ps) {
+    if (size < magic + 8) return;
+    try {
+        Reader s(data + magic, size - magic, "START");
+        if (s.u8() != 1) return;
+        s.skip_str();
+        (void)s.real();
+        const uint64_t offset_flag = s.uint_();
+        uint64_t flag = 0, off = 0;
+        if (offset_flag == 0) {
+            for (int i = 0; i < 6; ++i) { const uint64_t f = s.uint_(), o = s.uint_(); if (i == 2) { flag = f; off = o; } }
+        } else if (size >= magic + 256 && data[size - 256] == 2) {
+            Reader e(data + size - 256 + 1, 255, "END");
+            for (int i = 0; i < 6; ++i) { const uint64_t f = e.uint_(), o = e.uint_(); if (i == 2) { flag = f; off = o; } }
+        }
+        if (flag != 1 || off == 0 || off >= size) return;
+        auto read_recs = [&](Reader& r) -> bool {
+            while (!r.eof()) {
+                const uint8_t id = r.u8();
+                if (id == 0) continue;
+                if (id == 7) ps.propnames.add_implicit(r.str_view());
+                else if (id == 8) { std::string_view nm = r.str_view(); ps.propnames.add(r.uint_(), nm); }
+                else return false;
+            }
+            return true;
+        };
+        if (data[off] != 34) {
+            Reader r(data + off, size - (size_t)off, "PROPNAME preload");
+            read_recs(r);
+        } else {
+            uint64_t cur = off;
+            std::vector<uint8_t> out;
+            while (cur < size && data[cur] == 34) {
+                Reader h(data + cur + 1, size - (size_t)cur - 1, "PROPNAME CBLOCK");
+                const uint64_t comp_type = h.uint_(), ulen = h.uint_(), clen = h.uint_();
+                if (comp_type != 0 || ulen > (64ull << 20) || !oasis_codec::cblock_sizes_ok(ulen, clen)) break;
+                h.need(clen);
+                out.clear();
+                if (!db::decompress_cblock(0, h.p + h.off, (size_t)clen, out, (size_t)ulen, ps.nvst, nullptr) || out.size() != ulen) break;
+                if (out.empty() || (out[0] != 0 && out[0] != 7 && out[0] != 8)) break;
+                Reader r(out.data(), out.size(), "PROPNAME CBLOCK");
+                if (!read_recs(r)) break;
+                cur += 1 + h.off + clen;
+            }
+        }
+        ps.propnames.next_implicit = 0; // reset so walking the table during main parse assigns identical implicit ids
+        ps.propnames_preloaded = true;
+    } catch (...) {
+        ps.propnames = NameTable{};
+        ps.propnames.trie = &ps.str_pool;
+        ps.propnames_preloaded = false;
+    }
+}
+
 static int parse_oasis_impl(LdbFile* f, ldb_box_cb stream_cb, void* stream_ud, LdbBoxRuns* runs = nullptr);
 bool parse_oasis(LdbFile* f) { return parse_oasis_impl(f, nullptr, nullptr) == 0; }
 // Flat streaming parse: every box is passed to cb as it is decoded, with no per-box storage.
@@ -51,6 +109,9 @@ static int parse_oasis_impl(LdbFile* f, ldb_box_cb stream_cb, void* stream_ud, L
     if (f->open_flags & LDB_OPEN_GEOMETRY_ONLY) {
         ps.geometry_only = true; ps.want_props = false; ps.keep_polys = false; ps.keep_texts = false;
         ps.propstrings.lean = true;
+    } else if (!ps.want_props && !stream_cb) {
+        try_preload_strict_propnames(data, f->size, magic, ps);
+        if (ps.propnames_preloaded) ps.propstrings.lean = true;
     }
     const db::CblockBackend backend = db::cblock_backend_from_env();
     std::unique_ptr<CblockSource> source;

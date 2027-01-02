@@ -5,6 +5,7 @@
 #include "layoutdb_internal.hpp"
 #include "compact_boxes.hpp"
 #include <sys/mman.h>
+#include <sys/resource.h>
 #include <sys/stat.h>
 #include <fcntl.h>
 #include <unistd.h>
@@ -407,16 +408,17 @@ extern "C" int ldb_print_propnames(ldb_file_t* fh, void* out_fp) { LDB_API_TRY
 
 extern "C" int ldb_iterate_properties(ldb_file_t* fh, ldb_property_cb cb, void* ud) { LDB_API_TRY
     auto* f=(LdbFile*)fh; if(!f||!cb) return -1;
-    for(auto& p : f->file_properties) cb(ud, p.target_kind, p.cell.c_str(), p.name.c_str(), p.value.c_str());
+    std::string scratch;
+    for(auto& p : f->file_properties) cb(ud, p.target_kind, p.cell.c_str(), p.name.c_str(), p.joined_value(scratch));
     for(auto& c : f->cells){
-        for(auto& p : c.properties) cb(ud, p.target_kind, p.cell.empty()?c.name.c_str():p.cell.c_str(), p.name.c_str(), p.value.c_str());
+        for(auto& p : c.properties) cb(ud, p.target_kind, p.cell.empty()?c.name.c_str():p.cell.c_str(), p.name.c_str(), p.joined_value(scratch));
     }
     return 0;
  LDB_API_CATCH(-1) }
 
 extern "C" size_t ldb_memory_bytes(const ldb_file_t* fh){ LDB_API_TRY
     auto* f=(const LdbFile*)fh; if(!f) return 0;
-    size_t s = sizeof(LdbFile) + f->mem_bytes_extra;
+    size_t s = sizeof(LdbFile) + f->mem_bytes_extra + f->str_pool.memory_bytes();
     for(auto& c: f->cells){
         s += c.name.size() + c.layer_ext.size()*64 + c.refs.size()*32;
         s += c.boxes.size()*sizeof(LdbBoxElem);
@@ -425,6 +427,26 @@ extern "C" size_t ldb_memory_bytes(const ldb_file_t* fh){ LDB_API_TRY
         s += c.properties.size()*sizeof(LdbProperty);
     }
     return s;
+ LDB_API_CATCH(0) }
+
+extern "C" size_t ldb_str_pool_stats(const ldb_file_t* fh, size_t* out_strings, size_t* out_nodes){ LDB_API_TRY
+    if (out_strings) *out_strings = 0;
+    if (out_nodes)   *out_nodes   = 0;
+    auto* f = (const LdbFile*)fh;
+    if (!f) return 0;
+    if (out_strings) *out_strings = f->str_pool.num_strings();
+    if (out_nodes)   *out_nodes   = f->str_pool.num_nodes();
+    return f->str_pool.memory_bytes();
+ LDB_API_CATCH(0) }
+
+extern "C" size_t ldb_peak_rss_bytes(void){ LDB_API_TRY
+    struct rusage ru{};
+    if (::getrusage(RUSAGE_SELF, &ru) != 0) return 0;
+#if defined(__APPLE__)
+    return (size_t)ru.ru_maxrss;
+#else
+    return (size_t)ru.ru_maxrss * 1024ull;
+#endif
  LDB_API_CATCH(0) }
 
 bool write_gdsii_model(const LdbFile* f, const char* path, std::string& err);   // gdsii.cpp

@@ -123,7 +123,7 @@ contains
   !> trapezoid geometry), and are named L<layer>_D<datatype>.  On any failure lhs is untouched and
   !> applied = .false., so the caller runs the flat operation.
   subroutine HierHookTry( design_dbs, d1, l1, d2, l2, op_str, lhs_layer, dirty, applied, &
-                          lo, hi, line, lhs_db, lhs_l, do_compact, keep_lhs )
+                          lo, hi, line, lhs_db, lhs_l, do_compact, keep_lhs, skip_digest )
     use iso_c_binding, only: c_char, c_int, c_int32_t, c_int64_t, c_size_t, c_null_char, c_ptr, c_null_ptr, c_loc
     type(Design), intent(inout), target :: design_dbs(:)
     integer, intent(in) :: d1, l1, d2, l2
@@ -138,39 +138,53 @@ contains
     !> destination (db, layer) for keeping compact hierarchical OASIS form, and compaction control
     integer, intent(in), optional :: lhs_db, lhs_l
     logical, intent(in), optional :: do_compact, keep_lhs
+    logical, intent(out), optional :: skip_digest
     interface
-       function ldb_hierop_mem_c(in_path, op, a_layer, a_dt, b_layer, b_dt, lo, hi, res, errbuf, errbuf_sz) &
-            bind(C, name="ldb_hierop_mem")
+       function ldb_hierop_mem_ex_c(in_path, op, a_layer, a_dt, b_layer, b_dt, lo, hi, &
+            keep_out, want_dig, dig4, res, errbuf, errbuf_sz) bind(C, name="ldb_hierop_mem_ex")
          import :: c_int, c_int64_t, c_char, c_size_t, c_ptr
-         integer(c_int) :: ldb_hierop_mem_c
+         integer(c_int) :: ldb_hierop_mem_ex_c
          character(kind=c_char), intent(in) :: in_path(*), op(*)
-         integer(c_int), value :: a_layer, a_dt, b_layer, b_dt
+         integer(c_int), value :: a_layer, a_dt, b_layer, b_dt, keep_out, want_dig
          integer(c_int64_t), value :: lo, hi
+         integer(c_int64_t), intent(out) :: dig4(4)
          type(c_ptr), intent(out) :: res
          character(kind=c_char), intent(out) :: errbuf(*)
          integer(c_size_t), value :: errbuf_sz
-       end function ldb_hierop_mem_c
+       end function ldb_hierop_mem_ex_c
        function ldb_hier_result_count_c(res) bind(C, name="ldb_hier_result_count")
          import :: c_int64_t, c_ptr
          integer(c_int64_t) :: ldb_hier_result_count_c
          type(c_ptr), value :: res
        end function ldb_hier_result_count_c
+       function ldb_hier_result_is_flat_c(res) bind(C, name="ldb_hier_result_is_flat")
+         import :: c_int, c_ptr
+         integer(c_int) :: ldb_hier_result_is_flat_c
+         type(c_ptr), value :: res
+       end function ldb_hier_result_is_flat_c
+       function ldb_hier_result_next_chunk_c(res, xyxy, max_boxes) bind(C, name="ldb_hier_result_next_chunk")
+         import :: c_int64_t, c_ptr
+         integer(c_int64_t) :: ldb_hier_result_next_chunk_c
+         type(c_ptr), value :: res, xyxy
+         integer(c_int64_t), value :: max_boxes
+       end function ldb_hier_result_next_chunk_c
        function ldb_hier_result_fill_c(res, xyxy, cap) bind(C, name="ldb_hier_result_fill")
          import :: c_int, c_int64_t, c_ptr
          integer(c_int) :: ldb_hier_result_fill_c
          type(c_ptr), value :: res, xyxy
          integer(c_int64_t), value :: cap
        end function ldb_hier_result_fill_c
-       function ldb_flat_op_mem_c(in_path, op, a_layer, a_dt, a, na, keep_a, b_layer, b_dt, b, nb, keep_b, lo, hi, res) &
-            bind(C, name="ldb_flat_op_mem")
+       function ldb_flat_op_mem_ex_c(in_path, op, a_layer, a_dt, a, na, keep_a, b_layer, b_dt, b, nb, keep_b, &
+            lo, hi, keep_out, want_dig, dig4, res) bind(C, name="ldb_flat_op_mem_ex")
          import :: c_int, c_int64_t, c_char, c_ptr
-         integer(c_int) :: ldb_flat_op_mem_c
+         integer(c_int) :: ldb_flat_op_mem_ex_c
          character(kind=c_char), intent(in) :: in_path(*), op(*)
-         integer(c_int), value :: a_layer, a_dt, keep_a, b_layer, b_dt, keep_b
+         integer(c_int), value :: a_layer, a_dt, keep_a, b_layer, b_dt, keep_b, keep_out, want_dig
          integer(c_int64_t), value :: na, nb, lo, hi
          type(c_ptr), value :: a, b
+         integer(c_int64_t), intent(out) :: dig4(4)
          type(c_ptr), intent(out) :: res
-       end function ldb_flat_op_mem_c
+       end function ldb_flat_op_mem_ex_c
        function ldb_flat_op_wanted_c(op, n) bind(C, name="ldb_flat_op_wanted")
          import :: c_int, c_int64_t, c_char
          integer(c_int) :: ldb_flat_op_wanted_c
@@ -206,14 +220,17 @@ contains
          integer(c_int), value :: db_id, layer_id
        end subroutine ldb_hier_drop_result_c
     end interface
+    integer(int64), parameter :: K_STREAM_CHUNK = 16777216_int64
     character(len=:), allocatable :: fn1, fn2
     character(kind=c_char, len=1024) :: c_err
     integer :: aL, aD, bL, bD, rc
-    integer(c_int64_t) :: vlo, vhi
-    logical :: f1, f2, keep1, keep2, same
-    integer(int64) :: n
+    integer(c_int) :: c_keep_out, c_want_dig
+    integer(c_int64_t) :: vlo, vhi, dig4(4), got
+    logical :: f1, f2, keep1, keep2, same, want_keep, want_compact, is_disj
+    integer(int64) :: n, chunk_sz
     type(c_ptr) :: res, dst
     applied = .false.
+    if( present(skip_digest) ) skip_digest = .false.
     vlo = 0_c_int64_t; vhi = huge(vhi)
     if( present(lo) ) vlo = int(lo, c_int64_t)
     if( present(hi) ) vhi = int(hi, c_int64_t)
@@ -226,6 +243,14 @@ contains
        keep1 = dag_next_use( design_dbs(d1), l1, line ) < huge(1)
        keep2 = dag_next_use( design_dbs(d2), l2, line ) < huge(1)
     end if
+    want_keep = .true.
+    if( present(keep_lhs) ) want_keep = keep_lhs
+    if( abort_on_xor > 0 .and. ( trim(op_str) == '^' .or. trim(op_str) == 'XOR' ) ) want_keep = .true.
+    want_compact = .false.
+    if( present(do_compact) ) want_compact = do_compact
+    c_keep_out = merge( 1_c_int, 0_c_int, want_keep )
+    c_want_dig = merge( 1_c_int, 0_c_int, LayerDigestEnabled() )
+    dig4 = 0_c_int64_t
     !> operands that are still the geometry of the file go by their name
     f1 = as_loaded( d1, l1, fn1, aL, aD )
     f2 = as_loaded( d2, l2, fn2, bL, bD )
@@ -233,8 +258,8 @@ contains
     res = c_null_ptr
     rc = 1
     if( f1 .and. f2 .and. fn1 == fn2 ) then
-       rc = ldb_hierop_mem_c( fn1//c_null_char, trim(op_str)//c_null_char, int(aL,c_int), int(aD,c_int), &
-            int(bL,c_int), int(bD,c_int), vlo, vhi, res, c_err, int(len(c_err),c_size_t) )
+       rc = ldb_hierop_mem_ex_c( fn1//c_null_char, trim(op_str)//c_null_char, int(aL,c_int), int(aD,c_int), &
+            int(bL,c_int), int(bD,c_int), vlo, vhi, c_keep_out, c_want_dig, dig4, res, c_err, int(len(c_err),c_size_t) )
        if( rc /= 0 ) write(*,*) 'INFO: hier_bool_run=1 hierarchical boolean fallback (rc=', rc, '): ', &
             trim(c_err(1:max(1,index(c_err, c_null_char)-1)))
     end if
@@ -243,23 +268,67 @@ contains
        if( .not. ( f1 .and. f2 ) ) write(*,*) 'INFO: hier_bool_run=1 operand not a layer as loaded, flat path: ', trim(op_str)
        return
     end if
-    n = ldb_hier_result_count_c( res )
     call ClearLayer( lhs_layer )
+    if( .not. want_keep ) then
+       !> Dead LHS: zero flat box allocation in Fortran!
+       n = int( dig4(1), int64 )
+       lhs_layer%layerState = LAYER_STATE_HEAL
+       if( LayerDigestEnabled() .and. present(lhs_db) .and. present(lhs_l) .and. present(line) ) then
+          if( lhs_db > 0 .and. lhs_l > 0 ) then
+             call PrintLayerDigestValues( trim(design_dbs(lhs_db)%designName)//':'// &
+                  trim(design_dbs(lhs_db)%layerNames(lhs_l)), line - 1, &
+                  int(dig4(1),int64), int(dig4(2),int64), int(dig4(3),int64), int(dig4(4),int64) )
+             if( present(skip_digest) ) skip_digest = .true.
+          end if
+       end if
+       applied = .true.
+       if( f1 .and. .not. keep1 ) call ldb_flat_forget_c( int(aL,c_int), int(aD,c_int) )
+       if( f2 .and. .not. keep2 ) call ldb_flat_forget_c( int(bL,c_int), int(bD,c_int) )
+       write(*,'(A,A,A,I0,A,A)') ' INFO: hier_bool_run=1 hierarchical boolean applied: op=', trim(op_str), &
+            ' boxes=', n, ' src=', trim(fn1)
+       return
+    end if
+    n = ldb_hier_result_count_c( res )
+    is_disj = ( ldb_hier_result_disjoint_c( res ) == 1 )
     dst = c_null_ptr
-    if( n > 0 ) then
-       call LayerReserve( lhs_layer, n )
-       dst = c_loc( lhs_layer%layer_boxes(1) )      !> type Box is four consecutive int32
-       rc = ldb_hier_result_fill_c( res, dst, int(n,c_int64_t) )
-    end if
-    lhs_layer%layerState = LAYER_STATE_NONE
-    !> what the check of a layer this large for overlaps would find; a smaller one is merged again
-    if( n >= K_FRAME_THRESHOLD ) then
-       if( ldb_hier_result_disjoint_c( res ) == 1 ) lhs_layer%layerState = LAYER_STATE_HEAL
-    end if
-    if( rc == 0 .and. present(lhs_db) .and. present(lhs_l) ) then
-       if( lhs_db > 0 .and. lhs_l > 0 ) then
-          rc = ldb_hier_keep_result_c( int(lhs_db, c_int), int(lhs_l, c_int), res )
-          rc = 0
+    if( n > 0 .and. want_compact .and. n >= 2000000_int64 .and. ldb_hier_result_is_flat_c( res ) == 1 ) then
+       !> Stream directly from C++ slabs into CompactLayer parts (256 MB chunk buffer vs multi-GB array)
+       chunk_sz = min( n, K_STREAM_CHUNK )
+       call LayerReserve( lhs_layer, chunk_sz )
+       dst = c_loc( lhs_layer%layer_boxes(1) )
+       rc = 0
+       do
+          got = ldb_hier_result_next_chunk_c( res, dst, int(chunk_sz, c_int64_t) )
+          if( got < 0_c_int64_t ) then
+             rc = -1; exit
+          end if
+          if( got == 0_c_int64_t ) exit
+          lhs_layer%n_used = int( got, int64 )
+          call LayerAppendPart( lhs_layer )
+       end do
+       if( rc == 0 ) then
+          call LayerFinishParts( lhs_layer )
+          if( lhs_layer%is_compact .and. n >= K_FRAME_THRESHOLD .and. is_disj ) &
+               lhs_layer%compact_state = LAYER_STATE_HEAL
+       end if
+    else
+       if( n > 0 ) then
+          call LayerReserve( lhs_layer, n )
+          dst = c_loc( lhs_layer%layer_boxes(1) )      !> type Box is four consecutive int32
+          rc = ldb_hier_result_fill_c( res, dst, int(n,c_int64_t) )
+       end if
+       lhs_layer%layerState = LAYER_STATE_NONE
+       if( n >= K_FRAME_THRESHOLD .and. is_disj ) lhs_layer%layerState = LAYER_STATE_HEAL
+       if( rc == 0 .and. present(lhs_db) .and. present(lhs_l) ) then
+          if( lhs_db > 0 .and. lhs_l > 0 ) then
+             rc = ldb_hier_keep_result_c( int(lhs_db, c_int), int(lhs_l, c_int), res )
+             rc = 0
+          end if
+       end if
+       if( rc == 0 ) then
+          lhs_layer%n_used = n
+          lhs_layer%is_compact = .false.
+          if( want_compact .and. want_keep .and. n >= 2000000_int64 ) call LayerCompact( lhs_layer )
        end if
     end if
     call ldb_hier_result_free_c( res )
@@ -267,11 +336,6 @@ contains
        write(*,*) 'INFO: hier_bool_run=1 hierarchical result could not be read, flat path: ', trim(op_str)
        call ClearLayer( lhs_layer )
        return
-    end if
-    lhs_layer%n_used = n
-    lhs_layer%is_compact = .false.
-    if( present(do_compact) .and. present(keep_lhs) ) then
-       if( do_compact .and. keep_lhs .and. n >= 2000000_int64 ) call LayerCompact( lhs_layer )
     end if
     applied = .true.
     if( f1 .and. .not. keep1 ) call ldb_flat_forget_c( int(aL,c_int), int(aD,c_int) )
@@ -330,9 +394,9 @@ contains
       else if( .not. ( f2 .and. len(src) > 0 ) ) then
          pb = boxes_of( B, tb, nb )
       end if
-      rc = ldb_flat_op_mem_c( src//c_null_char, trim(op_str)//c_null_char, int(aL,c_int), int(aD,c_int), pa, &
+      rc = ldb_flat_op_mem_ex_c( src//c_null_char, trim(op_str)//c_null_char, int(aL,c_int), int(aD,c_int), pa, &
            int(na,c_int64_t), merge(1_c_int,0_c_int,keep1), int(bL,c_int), int(bD,c_int), pb, int(nb,c_int64_t), &
-           merge(1_c_int,0_c_int,keep2), vlo, vhi, res )
+           merge(1_c_int,0_c_int,keep2), vlo, vhi, c_keep_out, c_want_dig, dig4, res )
     end subroutine on_boxes
   end subroutine HierHookTry
 
@@ -837,23 +901,36 @@ contains
 
   !> Regression aid: when MAGPARSER_LAYER_DIGEST is set (to anything but 0), print an
   !> order-independent digest of an operation's output layer so that runs (CPU vs GPU,
-  !> baseline vs modified build) can be compared exactly. No effect when unset.
-  subroutine PrintLayerDigest( lyr, lname, line_no )
-    type(Layer), intent(in) :: lyr
-    character(len=*), intent(in) :: lname
-    integer, intent(in) :: line_no
+  logical function LayerDigestEnabled()
     logical, save :: initialized = .false., enabled = .false.
     character(len=16) :: ev
     integer :: evlen, evstat
-    integer(kind=int64) :: i, h, hsum, hxor, area, n
-    integer(kind=int64), parameter :: M32 = int(z'FFFFFFFF', int64)
-    type(Box) :: b
     if( .not. initialized ) then
        call get_environment_variable( 'MAGPARSER_LAYER_DIGEST', ev, evlen, evstat )
        enabled = ( evstat == 0 .and. evlen > 0 .and. ev(1:1) /= '0' )
        initialized = .true.
     end if
-    if( .not. enabled ) return
+    LayerDigestEnabled = enabled
+  end function LayerDigestEnabled
+
+  subroutine PrintLayerDigestValues( lname, line_no, n, area, hsum, hxor )
+    character(len=*), intent(in) :: lname
+    integer, intent(in) :: line_no
+    integer(kind=int64), intent(in) :: n, area, hsum, hxor
+    if( .not. LayerDigestEnabled() ) return
+    write(*,'(A,I0,A,A,A,I0,A,I0,A,I0,A,I0)') 'LAYER_DIGEST line=', line_no, ' layer=', lname, &
+         ' n=', n, ' area=', area, ' hsum=', hsum, ' hxor=', hxor
+  end subroutine PrintLayerDigestValues
+
+  !> baseline vs modified build) can be compared exactly. No effect when unset.
+  subroutine PrintLayerDigest( lyr, lname, line_no )
+    type(Layer), intent(in) :: lyr
+    character(len=*), intent(in) :: lname
+    integer, intent(in) :: line_no
+    integer(kind=int64) :: i, h, hsum, hxor, area, n
+    integer(kind=int64), parameter :: M32 = int(z'FFFFFFFF', int64)
+    type(Box) :: b
+    if( .not. LayerDigestEnabled() ) return
     if( LayerIsAnyAngle( lyr ) ) then
        write(*,'(A,I0,A,A,A,I0,A,I0)') 'LAYER_DIGEST line=', line_no, ' layer=', lname, &
             ' traps=', lyr%n_traps, ' hsum=', AnyAngleDigest( lyr )
@@ -1578,7 +1655,114 @@ contains
          ctr_errors = ctr_errors + 1
          write(*,'(A)') 'ERROR: exec density: any-angle layer not supported (fracture first)'; return
       end if
-      if( L%is_compact ) call LayerExpand( L )
+      !> Multi-threaded C++ CMP density path (reuses cached FlatMerged / FileParts when as_loaded,
+      !> or heals & clips in parallel without building a 2.5 GB Fortran R-tree).
+      block
+        use iso_c_binding, only: c_char, c_int, c_int64_t, c_double, c_ptr, c_null_ptr, c_null_char, c_loc
+        interface
+           function ldb_density_mem_c(in_path, la, da, boxes, nboxes, is_healed, keep_merged, &
+                has_e, ext4, step_d, win_d, dmin_d, dmax_d, dbu_d, csv_p, out_i, out_d) &
+                bind(C, name="ldb_density_mem")
+             import :: c_char, c_int, c_int64_t, c_double, c_ptr
+             integer(c_int) :: ldb_density_mem_c
+             character(kind=c_char), intent(in) :: in_path(*), csv_p(*)
+             integer(c_int), value :: la, da, is_healed, keep_merged, has_e
+             type(c_ptr), value :: boxes
+             integer(c_int64_t), value :: nboxes, step_d, win_d
+             integer(c_int64_t), intent(in) :: ext4(4)
+             real(c_double), value :: dmin_d, dmax_d, dbu_d
+             integer(c_int64_t), intent(out) :: out_i(11)
+             real(c_double), intent(out) :: out_d(2)
+           end function ldb_density_mem_c
+        end interface
+        integer(c_int64_t) :: c_ext(4), out_i(11)
+        real(c_double) :: out_d(2)
+        character(len=:), allocatable :: fn_d, ext_s
+        character(len=32) :: dkey
+        integer :: aL, aD, dpos, dv, rc_d
+        logical :: as_oas, dhit
+        type(c_ptr) :: pbox
+        c_ext = 0_c_int64_t
+        if( have_ext ) then
+           c_ext(1) = nint(ext(1)/dbu_um, int64); c_ext(2) = nint(ext(2)/dbu_um, int64)
+           c_ext(3) = nint(ext(3)/dbu_um, int64); c_ext(4) = nint(ext(4)/dbu_um, int64)
+           if( c_ext(3) <= c_ext(1) .or. c_ext(4) <= c_ext(2) ) then
+              ctr_errors = ctr_errors + 1
+              write(*,'(A)') 'ERROR: exec density: empty extent'; return
+           end if
+        end if
+        as_oas = .false.; aL = 0; aD = 0; fn_d = ''
+        if( hier_bool_run == 1 .and. allocated( design_dbs(dbi)%fileName ) ) then
+           fn_d = trim(design_dbs(dbi)%fileName)
+           dpos = index(fn_d, '.', back=.true.)
+           if( dpos > 0 ) then
+              ext_s = lower_f(fn_d(dpos+1:))
+              if( ext_s == 'oas' .or. ext_s == 'oasis' ) then
+                 write(dkey,'(I0,A,I0)') dbi, ':', li
+                 call hash_get( hier_dirty, trim(dkey), dv, dhit )
+                 if( .not. dhit ) then
+                    write(dkey,'(I0,A)') dbi, ':*'
+                    call hash_get( hier_dirty, trim(dkey), dv, dhit )
+                 end if
+                 if( .not. dhit ) as_oas = parse_ld_name( design_dbs(dbi)%layerNames(li), aL, aD )
+              end if
+           end if
+        end if
+        rc_d = -1
+        if( as_oas ) then
+           rc_d = int( ldb_density_mem_c( fn_d//c_null_char, int(aL,c_int), int(aD,c_int), &
+                c_null_ptr, 0_c_int64_t, 0_c_int, 1_c_int, merge(1_c_int,0_c_int,have_ext), c_ext, &
+                int(s,c_int64_t), int(w,c_int64_t), real(dmin,c_double), real(dmax,c_double), &
+                real(dbu_um,c_double), trim(csvpath)//c_null_char, out_i, out_d ) )
+        end if
+        if( rc_d /= 0 .and. rc_d /= 4 .and. rc_d /= 5 .and. rc_d /= 6 .and. rc_d /= 7 ) then
+           if( L%is_compact ) call LayerExpand( L, build_tree=.false. )
+           pbox = c_null_ptr
+           if( L%n_used > 0 ) pbox = c_loc( L%layer_boxes(1) )
+           rc_d = int( ldb_density_mem_c( ''//c_null_char, 0_c_int, 0_c_int, &
+                pbox, int(L%n_used,c_int64_t), merge(1_c_int,0_c_int,.not. NeedsHealing(L)), 0_c_int, &
+                merge(1_c_int,0_c_int,have_ext), c_ext, int(s,c_int64_t), int(w,c_int64_t), &
+                real(dmin,c_double), real(dmax,c_double), real(dbu_um,c_double), &
+                trim(csvpath)//c_null_char, out_i, out_d ) )
+        end if
+        if( rc_d == 4 ) then
+           ctr_errors = ctr_errors + 1
+           write(*,'(A,A)') 'ERROR: exec density: empty layer and no extent= ', trim(ref); return
+        else if( rc_d == 5 ) then
+           ctr_errors = ctr_errors + 1
+           write(*,'(A)') 'ERROR: exec density: empty extent'; return
+        else if( rc_d == 6 ) then
+           ctr_errors = ctr_errors + 1
+           write(*,'(A)') 'ERROR: exec density: step too small for the extent (> 1e8 cells)'; return
+        else if( rc_d == 7 ) then
+           ctr_errors = ctr_errors + 1
+           write(*,'(A,A)') 'ERROR: exec density: cannot write ', trim(csvpath); return
+        else if( rc_d == 0 ) then
+           if( .not. have_ext ) &
+                write(*,'(A)') 'WARNING: exec density: extent defaults to the layer bbox; pass extent= (die) for sign-off'
+           tot  = int(out_i(1), int64); nwin = int(out_i(2), int64); nbad = int(out_i(3), int64)
+           lox  = int(out_i(4), int64); loy  = int(out_i(5), int64)
+           hix  = int(out_i(6), int64); hiy  = int(out_i(7), int64)
+           ex0  = int(out_i(8), int64); ey0  = int(out_i(9), int64)
+           ex1  = int(out_i(10), int64); ey1 = int(out_i(11), int64)
+           dlo  = real(out_d(1), real64); dhi = real(out_d(2), real64)
+           garea_ext = real(ex1-ex0, real64) * real(ey1-ey0, real64)
+           write(*,'(A,I0,A,A,A,F0.3,A,F0.3,A,I0,A,I0)') 'CMP_DENSITY line=', line_no, ' layer=', trim(ref), &
+                ' window_um=', win_um, ' step_um=', step_um, ' windows=', nwin, ' bad=', nbad
+           write(*,'(A,F0.6,A,F0.6,A,F0.3,A,F0.3,A,F0.6,A,F0.3,A,F0.3,A,F0.4,A,F0.4)') '  global=', real(tot,real64)/garea_ext, &
+                ' min=', dlo, ' at (', real(lox,real64)*dbu_um, ',', real(loy,real64)*dbu_um, ') max=', dhi, &
+                ' at (', real(hix,real64)*dbu_um, ',', real(hiy,real64)*dbu_um, ') limits=', dmin, '..', dmax
+           ok = ( nbad == 0 )
+           if( ok ) then
+              write(*,'(A)') '  CMP_DENSITY: PASS'
+           else
+              write(*,'(A)') '  CMP_DENSITY: FAIL'
+              if( abort_fail ) error stop 'exec density: window density out of range (fail=1)'
+           end if
+           return
+        end if
+      end block
+      if( L%is_compact ) call LayerExpand( L, build_tree=.false. )
       if( L%n_used > 0 .and. NeedsHealing( L ) ) call PreprocessLayer( L )
       if( have_ext ) then
          ex0 = nint(ext(1)/dbu_um, int64); ey0 = nint(ext(2)/dbu_um, int64)
@@ -1871,7 +2055,7 @@ contains
     type(Design), allocatable, target :: design_dbs(:)
     type(Layer), pointer :: lhs_layer, rhs1_layer, rhs2_layer !> either dont use
     type(hash_type) :: ht, dag_last_use, dag_db_refs, dag_whole_db
-    logical :: hier_applied
+    logical :: hier_applied, skip_finish_digest
     logical :: ins
     character :: operator_char !> single letter only
     character(len=256) :: TEMPORARY_FOLDER
@@ -3158,7 +3342,8 @@ contains
          call HierHookTry( design_dbs, rhs1_db_index, rhs1_layer_index, rhs2_db_index, rhs2_layer_index, &
               operator_char, lhs_layer, hier_dirty, hier_applied, line=line_number, &
               lhs_db=lhs_db_index, lhs_l=lhs_layer_index, do_compact=compact_on, &
-              keep_lhs=(.not. dag_gc_on .or. dag_next_use( design_dbs(lhs_db_index), lhs_layer_index, line_number ) < huge(1)) )
+              keep_lhs=(.not. dag_gc_on .or. dag_next_use( design_dbs(lhs_db_index), lhs_layer_index, line_number ) < huge(1)), &
+              skip_digest=skip_finish_digest )
          if( hier_applied ) then
             call touch_layers( lhs_layer, rhs1_layer, rhs2_layer )
             banded_done = .true.
@@ -3230,8 +3415,8 @@ contains
          end if
       end if
       if( .not. banded_done ) then
-      call LayerExpand( rhs1_layer )
-      call LayerExpand( rhs2_layer )
+      call LayerExpand( rhs1_layer, build_tree=(operator_char == '*') )
+      call LayerExpand( rhs2_layer, build_tree=(operator_char == '*' .or. operator_char == '@') )
       call LayerDropCompact( lhs_layer )   !> about to be overwritten
       call touch_layers( lhs_layer, rhs1_layer, rhs2_layer )
       select case (operator_char)
@@ -3481,7 +3666,8 @@ contains
             call HierHookTry( design_dbs, rhs1_db_index, rhs1_layer_index, rhs1_db_index, rhs1_layer_index, &
                  'SIZE', lhs_layer, hier_dirty, hier_applied, vr_lo, vr_lo, line=line_number, &
                  lhs_db=lhs_db_index, lhs_l=lhs_layer_index, do_compact=compact_on, &
-                 keep_lhs=(.not. dag_gc_on .or. dag_next_use( design_dbs(lhs_db_index), lhs_layer_index, line_number ) < huge(1)) )
+                 keep_lhs=(.not. dag_gc_on .or. dag_next_use( design_dbs(lhs_db_index), lhs_layer_index, line_number ) < huge(1)), &
+                 skip_digest=skip_finish_digest )
             if( hier_applied ) then
                call touch_layers( lhs_layer, rhs1_layer, rhs2_layer )
                banded_done = .true.
@@ -3529,7 +3715,8 @@ contains
             call drop_hier_out( lhs_db_index, lhs_layer_index )
             call HierHookTry( design_dbs, rhs1_db_index, rhs1_layer_index, rhs2_db_index, rhs2_layer_index, &
                  trim(primary_operator), lhs_layer, hier_dirty, hier_applied, line=line_number, &
-                 lhs_db=lhs_db_index, lhs_l=lhs_layer_index, do_compact=compact_on, keep_lhs=keep_out )
+                 lhs_db=lhs_db_index, lhs_l=lhs_layer_index, do_compact=compact_on, keep_lhs=keep_out, &
+                 skip_digest=skip_finish_digest )
             if( hier_applied ) then
                call touch_layers( lhs_layer, rhs1_layer, rhs2_layer )
                banded_done = .true.
@@ -3546,12 +3733,14 @@ contains
                   call HierHookTry( design_dbs, rhs1_db_index, rhs1_layer_index, rhs1_db_index, rhs1_layer_index, &
                        trim(primary_operator), lhs_layer, hier_dirty, &
                        hier_applied, vr_lo, vr_hi, line=line_number, &
-                       lhs_db=lhs_db_index, lhs_l=lhs_layer_index, do_compact=compact_on, keep_lhs=keep_out )
+                       lhs_db=lhs_db_index, lhs_l=lhs_layer_index, do_compact=compact_on, keep_lhs=keep_out, &
+                       skip_digest=skip_finish_digest )
                else
                   call HierHookTry( design_dbs, rhs1_db_index, rhs1_layer_index, rhs2_db_index, rhs2_layer_index, &
                        trim(primary_operator), lhs_layer, hier_dirty, &
                        hier_applied, vr_lo, vr_hi, line=line_number, &
-                       lhs_db=lhs_db_index, lhs_l=lhs_layer_index, do_compact=compact_on, keep_lhs=keep_out )
+                       lhs_db=lhs_db_index, lhs_l=lhs_layer_index, do_compact=compact_on, keep_lhs=keep_out, &
+                       skip_digest=skip_finish_digest )
                end if
                if( hier_applied ) then
                   call touch_layers( lhs_layer, rhs1_layer, rhs2_layer )
@@ -3561,7 +3750,8 @@ contains
                call drop_hier_out( lhs_db_index, lhs_layer_index )
                call HierHookTry( design_dbs, rhs1_db_index, rhs1_layer_index, rhs2_db_index, rhs2_layer_index, &
                     trim(primary_operator), lhs_layer, hier_dirty, hier_applied, line=line_number, &
-                    lhs_db=lhs_db_index, lhs_l=lhs_layer_index, do_compact=compact_on, keep_lhs=keep_out )
+                    lhs_db=lhs_db_index, lhs_l=lhs_layer_index, do_compact=compact_on, keep_lhs=keep_out, &
+                    skip_digest=skip_finish_digest )
                if( hier_applied ) then
                   call touch_layers( lhs_layer, rhs1_layer, rhs2_layer )
                   banded_done = .true.
@@ -3820,14 +4010,13 @@ contains
       if( .not. banded_done ) then
          call drop_hier_out( lhs_db_index, lhs_layer_index )
          if( associated( rhs1_layer ) ) then
-            ! ASSERT_ZERO only counts boxes and GROW only reads them: building the
-            ! R-tree of a 100M-box input there was pure overhead (later ops that need
-            ! a tree rebuild it lazily through EnsureLayerRTree).
-            call LayerExpand( rhs1_layer, build_tree = .not. ( primary_operator == 'ASSERT_ZERO' &
-                 .or. primary_operator == 'GROW' ) )
+            call LayerExpand( rhs1_layer, build_tree = (primary_operator == 'SHRINK' .or. &
+                 primary_operator == 'AND' .or. primary_operator == 'EXTENTS' .or. &
+                 primary_operator == 'EXTENT_PER_OBJECT') )
          end if
          if( associated( rhs2_layer ) ) then
-            call LayerExpand( rhs2_layer )
+            call LayerExpand( rhs2_layer, build_tree = (primary_operator == 'NOT' .or. &
+                 primary_operator == 'MINUS' .or. primary_operator == 'SUBTRACT') )
          end if
          if( associated( lhs_layer ) ) then
             call LayerDropCompact( lhs_layer )
@@ -3867,7 +4056,7 @@ contains
            call MarkHierDirty( lhs_db_index, lhs_layer_index )
          end block
       end if
-      if( associated( lhs_layer ) ) call PrintLayerDigest( lhs_layer, &
+      if( associated( lhs_layer ) .and. .not. skip_finish_digest ) call PrintLayerDigest( lhs_layer, &
            trim(design_dbs(lhs_db_index)%designName)//':'// &
            trim(design_dbs(lhs_db_index)%layerNames(lhs_layer_index)), line_number-1 )
       if( dag_gc_on ) then
@@ -3966,19 +4155,333 @@ contains
          call exec_init()
       case( 'run' )
          units_fixed = .true.                    !> its distances are in the unit of the run
+         skip_finish_digest = .false.
          call resolve_run_operands()
          if( len_trim(run_op) == 1 .and. index( '+@*%^~!', run_op(1:1) ) > 0 ) then
             call run_symbol_operator()
+            call finish_run()
          else
-            call run_text_operator()
+            block
+              logical :: batch_handled
+              call try_fused_topo_select_batch( batch_handled )
+              if( .not. batch_handled ) then
+                 call run_text_operator()
+                 call finish_run()
+              end if
+            end block
          end if
-         call finish_run()
       case( 'modedesign' )
          call exec_modedesign()
       case default
          call ctr_syntax_error( line_number-1, 'unknown exec command "'//trim(rest(1:pos-1))//'"' )
       end select
     end subroutine run_exec_statement
+
+    !> Lookahead multi-selector batching: fuse consecutive box-level DE-9IM / *_EDGE selectors
+    !> sharing the same Manhattan (RHS1, RHS2) pair into one parallel C++ grid pass (ldb_box_select_batch),
+    !> and avoid materializing dead LHS output boxes in RAM.
+    subroutine try_fused_topo_select_batch( handled )
+      use iso_c_binding, only: c_int, c_int64_t, c_ptr, c_null_ptr, c_loc, c_associated
+      use RTreeBuilderGPU, only: gpu_offload_enabled
+      logical, intent(out) :: handled
+      interface
+         function ldb_box_select_batch_c(a, na, b, nb, n_ops, ops, keep_f, want_dig, &
+              res_out, cnt_out, area_out, hsum_out, hxor_out) bind(C, name="ldb_box_select_batch")
+           import :: c_int, c_int64_t, c_ptr
+           integer(c_int) :: ldb_box_select_batch_c
+           type(c_ptr), value :: a, b
+           integer(c_int64_t), value :: na, nb
+           integer(c_int), value :: n_ops, want_dig
+           integer(c_int), intent(in) :: ops(*), keep_f(*)
+           type(c_ptr), intent(out) :: res_out(*)
+           integer(c_int64_t), intent(out) :: cnt_out(*), area_out(*), hsum_out(*), hxor_out(*)
+         end function ldb_box_select_batch_c
+         function ldb_hier_result_next_chunk_c(res, xyxy, max_boxes) bind(C, name="ldb_hier_result_next_chunk")
+           import :: c_int64_t, c_ptr
+           integer(c_int64_t) :: ldb_hier_result_next_chunk_c
+           type(c_ptr), value :: res, xyxy
+           integer(c_int64_t), value :: max_boxes
+         end function ldb_hier_result_next_chunk_c
+         function ldb_hier_result_fill_c(res, xyxy, cap) bind(C, name="ldb_hier_result_fill")
+           import :: c_int, c_int64_t, c_ptr
+           integer(c_int) :: ldb_hier_result_fill_c
+           type(c_ptr), value :: res, xyxy
+           integer(c_int64_t), value :: cap
+         end function ldb_hier_result_fill_c
+         subroutine ldb_hier_result_free_c(res) bind(C, name="ldb_hier_result_free")
+           import :: c_ptr
+           type(c_ptr), value :: res
+         end subroutine ldb_hier_result_free_c
+      end interface
+      integer, parameter :: K_MAX_BATCH = 64
+      integer(int64), parameter :: K_STREAM_CHUNK = 16777216_int64
+      integer(int64) :: op0, opk, na_est, nb_est, chunk_sz, n_k
+      integer(c_int) :: c_ops(K_MAX_BATCH), c_keep(K_MAX_BATCH), c_want_dig, rc_b
+      integer :: b_lhs_db(K_MAX_BATCH), b_lhs_l(K_MAX_BATCH), b_line(K_MAX_BATCH)
+      character(len=256) :: b_lhs_key(K_MAX_BATCH), b_opname(K_MAX_BATCH)
+      type(c_ptr) :: b_res(K_MAX_BATCH), pa, pb, dst
+      integer(c_int64_t) :: b_cnt(K_MAX_BATCH), b_area(K_MAX_BATCH), b_hsum(K_MAX_BATCH), b_hxor(K_MAX_BATCH), got
+      integer :: nb_ops, k, p, p2, db2, l2, pk_db_l, pk_l_l, pk_db_r1, pk_l_r1, pk_db_r2, pk_l_r2
+      integer :: pk_ios, pk_nargs, j
+      logical :: pk_too_long, pk_found, keep0, keepk, any_alias
+      character(len=4096) :: pk_raw, pk_line, pk_rest, pk_norm
+      character(len=64) :: pk_kw, pk_sub, pk_op
+      character(len=256) :: pk_rhs2, buf2, pk_lhs_tok, pk_rhs1_tok, pk_lhs_nm
+      character(len=32) :: ev_b
+      integer :: ev_l, ev_st
+      type(Layer), pointer :: Ldst
+
+      handled = .false.
+      call get_environment_variable( 'MAGPARSER_FUSED_BATCH', ev_b, ev_l, ev_st )
+      if( ev_st == 0 .and. ev_l > 0 .and. ev_b(1:1) == '0' ) return
+      op0 = topo_select_code( trim(run_op) )
+      if( op0 <= 0_int64 ) return
+      if( AnyAngleForce() ) return
+      if( .not. associated(rhs1_layer) .or. .not. associated(lhs_layer) ) return
+      if( LayerIsAnyAngle( rhs1_layer ) ) return
+      if( trim(run_rhs2) == 'nothing' ) return
+
+      ! Resolve RHS2 of the current line without mutating parser state if we bail out
+      p = index( trim(run_rhs2), ':' )
+      if( p <= 1 ) return
+      call hash_get( ht, trim(run_rhs2(1:p-1)), db2, pk_found )
+      if( .not. pk_found ) return
+      buf2 = adjustl(trim(run_rhs2(p+1:)))
+      p2 = index( buf2, ' ' )
+      if( p2 == 0 ) p2 = len_trim(buf2) + 1
+      call hash_get( design_dbs(db2)%ht, trim(buf2(1:p2-1)), l2, pk_found )
+      if( .not. pk_found ) return
+      if( l2 > size( design_dbs(db2)%layers ) ) return
+      if( LayerIsAnyAngle( design_dbs(db2)%layers(l2) ) ) return
+
+      ! Do not batch aliased `X = X OP Y` or `Y = X OP Y`
+      if( (lhs_db_index == rhs1_db_index .and. lhs_layer_index == rhs1_layer_index) .or. &
+          (lhs_db_index == db2 .and. lhs_layer_index == l2) ) return
+
+      na_est = LayerBoxCount( rhs1_layer )
+      nb_est = LayerBoxCount( design_dbs(db2)%layers(l2) )
+      if( na_est + nb_est < 50000_int64 ) return
+      if( gpu_offload_enabled( na_est ) ) return
+
+      rhs2_db_index = db2
+      rhs2_layer_index = l2
+      rhs2_ctr_key = trim(design_dbs(db2)%designName)//':'//trim(buf2(1:p2-1))
+      rhs2_layer => design_dbs(db2)%layers(l2)
+      if( compact_on ) call layer_thaw( rhs2_layer )
+
+      keep0 = ( .not. dag_gc_on ) .or. ( dag_next_use( design_dbs(lhs_db_index), lhs_layer_index, line_number ) < huge(1) )
+
+      nb_ops = 1
+      c_ops(1)    = int( op0, c_int )
+      c_keep(1)   = merge( 1_c_int, 0_c_int, keep0 )
+      b_lhs_db(1) = lhs_db_index
+      b_lhs_l(1)  = lhs_layer_index
+      b_line(1)   = line_number - 1
+      b_lhs_key(1)= lhs_ctr_key
+      b_opname(1) = trim(run_op)
+
+      ! Peek ahead for consecutive box-level selectors on the exact same (rhs1, rhs2)
+      peek_loop: do while( nb_ops < K_MAX_BATCH )
+         call read_ctr_line( unit, pk_raw, pk_ios, pk_too_long )
+         if( pk_ios < 0 ) exit peek_loop
+         if( pk_ios > 0 .or. pk_too_long ) then
+            backspace( unit )
+            exit peek_loop
+         end if
+         call detab_line( pk_raw )
+         pk_line = adjustl( pk_raw )
+         if( len_trim(pk_line) == 0 .or. pk_line(1:1) == '#' ) then
+            backspace( unit )
+            exit peek_loop
+         end if
+         p = index( pk_line, ' ' )
+         if( p == 0 ) then
+            backspace( unit ); exit peek_loop
+         end if
+         pk_kw = lower_f( pk_line(1:p-1) )
+         if( trim(pk_kw) /= 'exec' ) then
+            backspace( unit ); exit peek_loop
+         end if
+         pk_rest = adjustl( pk_line(p+1:) )
+         p = index( pk_rest, ' ' )
+         if( p == 0 ) then
+            backspace( unit ); exit peek_loop
+         end if
+         pk_sub = lower_f( pk_rest(1:p-1) )
+         if( trim(pk_sub) /= 'run' ) then
+            backspace( unit ); exit peek_loop
+         end if
+         pk_rest = adjustl( pk_rest(p+1:) )
+         if( index( pk_rest, 'PROPERTY:' ) == 1 ) then
+            backspace( unit ); exit peek_loop
+         end if
+         ! Quick check: line must have '=' and 4 tokens `LHS = RHS1 OP RHS2` (no extra numeric args)
+         if( index( pk_rest, '=' ) <= 1 ) then
+            backspace( unit ); exit peek_loop
+         end if
+         call NormalizeRunLine( pk_rest, line_number, pk_norm, pk_op, pk_rhs2, pk_nargs, run_args )
+         opk = topo_select_code( trim(pk_op) )
+         if( opk <= 0_int64 .or. pk_nargs /= 0 .or. trim(pk_rhs2) == 'nothing' ) then
+            backspace( unit ); exit peek_loop
+         end if
+         ! Parse LHS and RHS1 from pk_norm ("<lhs> = <rhs1> <op> <rhs2>")
+         p = index( pk_norm, ' ' )
+         pk_lhs_tok = pk_norm(1:p-1)
+         pk_rest = adjustl( pk_norm(p+1:) )   ! "= <rhs1> ..."
+         p = index( pk_rest, ' ' )
+         pk_rest = adjustl( pk_rest(p+1:) )   ! "<rhs1> <op> <rhs2>"
+         p = index( pk_rest, ' ' )
+         pk_rhs1_tok = pk_rest(1:p-1)
+
+         ! Check RHS1 == (rhs1_db_index, rhs1_layer_index)
+         p = index( trim(pk_rhs1_tok), ':' )
+         if( p <= 1 ) then; backspace( unit ); exit peek_loop; end if
+         call hash_get( ht, trim(pk_rhs1_tok(1:p-1)), pk_db_r1, pk_found )
+         if( .not. pk_found .or. pk_db_r1 /= rhs1_db_index ) then; backspace( unit ); exit peek_loop; end if
+         call hash_get( design_dbs(pk_db_r1)%ht, trim(pk_rhs1_tok(p+1:)), pk_l_r1, pk_found )
+         if( .not. pk_found .or. pk_l_r1 /= rhs1_layer_index ) then; backspace( unit ); exit peek_loop; end if
+
+         ! Check RHS2 == (rhs2_db_index, rhs2_layer_index)
+         p = index( trim(pk_rhs2), ':' )
+         if( p <= 1 ) then; backspace( unit ); exit peek_loop; end if
+         call hash_get( ht, trim(pk_rhs2(1:p-1)), pk_db_r2, pk_found )
+         if( .not. pk_found .or. pk_db_r2 /= rhs2_db_index ) then; backspace( unit ); exit peek_loop; end if
+         call hash_get( design_dbs(pk_db_r2)%ht, trim(pk_rhs2(p+1:)), pk_l_r2, pk_found )
+         if( .not. pk_found .or. pk_l_r2 /= rhs2_layer_index ) then; backspace( unit ); exit peek_loop; end if
+
+         ! Resolve or create LHS layer slot
+         p = index( trim(pk_lhs_tok), ':' )
+         if( p <= 1 ) then; backspace( unit ); exit peek_loop; end if
+         call hash_get( ht, trim(pk_lhs_tok(1:p-1)), pk_db_l, pk_found )
+         if( .not. pk_found ) then; backspace( unit ); exit peek_loop; end if
+         pk_lhs_nm = trim(pk_lhs_tok(p+1:))
+         pk_l_l = -1
+         call hash_get( design_dbs(pk_db_l)%ht, trim(pk_lhs_nm), pk_l_l, pk_found )
+         if( pk_found ) then
+            ! Reject if LHS aliases RHS1, RHS2, or any earlier LHS in this batch
+            any_alias = (pk_db_l == rhs1_db_index .and. pk_l_l == rhs1_layer_index) .or. &
+                        (pk_db_l == rhs2_db_index .and. pk_l_l == rhs2_layer_index)
+            do j = 1, nb_ops
+               if( b_lhs_db(j) == pk_db_l .and. b_lhs_l(j) == pk_l_l ) any_alias = .true.
+            end do
+            if( any_alias ) then; backspace( unit ); exit peek_loop; end if
+         else
+            pk_l_l = hash_nitems( design_dbs(pk_db_l)%ht ) + 1
+            call hash_put( design_dbs(pk_db_l)%ht, trim(pk_lhs_nm), pk_l_l, pk_found )
+            call ensure_layer_capacity( design_dbs(pk_db_l), pk_l_l )
+            design_dbs(pk_db_l)%layerNames(pk_l_l) = trim(adjustl(TEMPORARY_LAYER_PREFIX))//trim(adjustl(pk_lhs_nm))
+            filename_work = path_join( TEMPORARY_FOLDER, trim(design_dbs(pk_db_l)%designName)//'_'// &
+                 trim(design_dbs(pk_db_l)%layerNames(pk_l_l)) )
+            if( design_dbs(pk_db_l)%design_direction == DESIGN_DIRECTION_MEMORY ) &
+                 filename_work = trim(filename_work)//trim(spill_suffix)
+            design_dbs(pk_db_l)%layers(pk_l_l)%fileName = filename_work(1:len_trim(filename_work))
+         end if
+
+         ! Consume this line into the batch!
+         line_number = line_number + 1
+         nb_ops = nb_ops + 1
+         keepk = ( .not. dag_gc_on ) .or. ( dag_next_use( design_dbs(pk_db_l), pk_l_l, line_number ) < huge(1) )
+         c_ops(nb_ops)     = int( opk, c_int )
+         c_keep(nb_ops)    = merge( 1_c_int, 0_c_int, keepk )
+         b_lhs_db(nb_ops)  = pk_db_l
+         b_lhs_l(nb_ops)   = pk_l_l
+         b_line(nb_ops)    = line_number - 1
+         b_lhs_key(nb_ops) = trim(design_dbs(pk_db_l)%designName)//':'//trim(pk_lhs_nm)
+         b_opname(nb_ops)  = trim(pk_op)
+      end do peek_loop
+
+      ! Prepare RHS1 and RHS2 once (expand without building R-trees, heal once, release any R-tree)
+      rhs1_layer => design_dbs(rhs1_db_index)%layers(rhs1_layer_index)
+      rhs2_layer => design_dbs(rhs2_db_index)%layers(rhs2_layer_index)
+      call RestoreIfSpilled( rhs1_layer )
+      call RestoreIfSpilled( rhs2_layer )
+      if( rhs1_layer%is_compact ) call LayerExpand( rhs1_layer, build_tree=.false. )
+      if( rhs2_layer%is_compact ) call LayerExpand( rhs2_layer, build_tree=.false. )
+      call EnsureLayerHealed( rhs1_layer )
+      call EnsureLayerHealed( rhs2_layer )
+      call release_tree_only( rhs1_layer )
+      call release_tree_only( rhs2_layer )
+
+      pa = c_null_ptr; pb = c_null_ptr
+      if( rhs1_layer%n_used > 0 ) pa = c_loc( rhs1_layer%layer_boxes(1) )
+      if( rhs2_layer%n_used > 0 ) pb = c_loc( rhs2_layer%layer_boxes(1) )
+      c_want_dig = merge( 1_c_int, 0_c_int, LayerDigestEnabled() )
+      b_res = c_null_ptr
+      b_cnt = 0_c_int64_t; b_area = 0_c_int64_t; b_hsum = 0_c_int64_t; b_hxor = 0_c_int64_t
+
+      call StartMarkTime( trim(b_opname(1)) )
+      rc_b = ldb_box_select_batch_c( pa, int(rhs1_layer%n_used, c_int64_t), &
+           pb, int(rhs2_layer%n_used, c_int64_t), int(nb_ops, c_int), &
+           c_ops, c_keep, c_want_dig, b_res, b_cnt, b_area, b_hsum, b_hxor )
+      call StopMarkTime( trim(b_opname(1)) )
+
+      if( rc_b /= 0_c_int ) then
+         if( nb_ops > 1 ) error stop "ldb_box_select_batch failed"
+         return
+      end if
+
+      if( nb_ops > 1 ) then
+         write(*,'(A,I0,A,A,A,A,A,I0,A,I0)') 'INFO: fused box_select_batch ops=', nb_ops, &
+              ' A=', trim(rhs1_ctr_key), ' B=', trim(rhs2_ctr_key), &
+              ' |A|=', rhs1_layer%n_used, ' |B|=', rhs2_layer%n_used
+      end if
+
+      do k = 1, nb_ops
+         Ldst => design_dbs(b_lhs_db(k))%layers(b_lhs_l(k))
+         call ForgetSpill( design_dbs(b_lhs_db(k)), Ldst )
+         call drop_hier_out( b_lhs_db(k), b_lhs_l(k) )
+         call ClearLayer( Ldst )
+         n_k = int( b_cnt(k), int64 )
+         if( c_keep(k) /= 0_c_int .and. c_associated( b_res(k) ) ) then
+            if( n_k > 0 .and. compact_on .and. n_k >= 2000000_int64 ) then
+               chunk_sz = min( n_k, K_STREAM_CHUNK )
+               call LayerReserve( Ldst, chunk_sz )
+               dst = c_loc( Ldst%layer_boxes(1) )
+               do
+                  got = ldb_hier_result_next_chunk_c( b_res(k), dst, int(chunk_sz, c_int64_t) )
+                  if( got <= 0_c_int64_t ) exit
+                  Ldst%n_used = int( got, int64 )
+                  call LayerAppendPart( Ldst )
+               end do
+               call LayerFinishParts( Ldst )
+               if( Ldst%is_compact ) Ldst%compact_state = LAYER_STATE_HEAL
+            else if( n_k > 0 ) then
+               call LayerReserve( Ldst, n_k )
+               rc_b = ldb_hier_result_fill_c( b_res(k), c_loc( Ldst%layer_boxes(1) ), int(n_k, c_int64_t) )
+               Ldst%n_used = n_k
+               Ldst%is_compact = .false.
+               Ldst%layerState = LAYER_STATE_HEAL
+            else
+               call LayerMark( Ldst, LAYER_STATE_HEAL )
+            end if
+            call ldb_hier_result_free_c( b_res(k) )
+            call touch_layers( Ldst, rhs1_layer, rhs2_layer )
+         else
+            if( c_associated( b_res(k) ) ) call ldb_hier_result_free_c( b_res(k) )
+            call LayerMark( Ldst, LAYER_STATE_HEAL )
+         end if
+         call MarkHierDirty( b_lhs_db(k), b_lhs_l(k) )
+         if( LayerDigestEnabled() ) then
+            if( c_keep(k) /= 0_c_int .and. c_want_dig == 0_c_int ) then
+               call PrintLayerDigest( Ldst, trim(design_dbs(b_lhs_db(k))%designName)//':'// &
+                    trim(design_dbs(b_lhs_db(k))%layerNames(b_lhs_l(k))), b_line(k) )
+            else
+               call PrintLayerDigestValues( trim(design_dbs(b_lhs_db(k))%designName)//':'// &
+                    trim(design_dbs(b_lhs_db(k))%layerNames(b_lhs_l(k))), b_line(k), &
+                    int(b_cnt(k),int64), int(b_area(k),int64), int(b_hsum(k),int64), int(b_hxor(k),int64) )
+            end if
+         end if
+         if( dag_gc_on ) then
+            call dag_gc_layer( design_dbs, rhs1_db_index, rhs1_layer_index, trim(rhs1_ctr_key), &
+                 b_line(k), dag_last_use, dag_whole_db, dag_has_flush, compact_on )
+            call dag_gc_layer( design_dbs, rhs2_db_index, rhs2_layer_index, trim(rhs2_ctr_key), &
+                 b_line(k), dag_last_use, dag_whole_db, dag_has_flush, compact_on )
+            call dag_gc_layer( design_dbs, b_lhs_db(k), b_lhs_l(k), trim(b_lhs_key(k)), &
+                 b_line(k), dag_last_use, dag_whole_db, dag_has_flush, compact_on )
+         end if
+      end do
+      handled = .true.
+    end subroutine try_fused_topo_select_batch
 
     !> Write the output designs (and spilled memory designs) to disk, one layer at a time.
     subroutine run_flush_statement()

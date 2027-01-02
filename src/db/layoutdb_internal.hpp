@@ -1,6 +1,7 @@
 #pragma once
 #include "layoutdb.h"
 #include "multigon.hpp"
+#include "str_table.hpp"
 #include <string>
 #include <unordered_set>
 #include <memory>
@@ -49,6 +50,7 @@ struct LdbTransform {
     double mag=1.0;
     double angle_deg=0.0;
     int mirror_x=0;          // reflect about x axis before rotation
+    uint32_t inst_name_id=0; // compact RadixTrie node id in LdbFile::str_pool (0 = unnamed; sits in alignment padding)
     int64_t cols=1, rows=1;  // AREF/repetition array counts
     int64_t dx=0, dy=0;      // step vector for columns (col spacing in x,y)
     int64_t row_dx=0, row_dy=0; // step vector for rows
@@ -63,6 +65,7 @@ public:
     operator const std::string&() const { return *s_; }
     const std::string& str() const { return *s_; }
     const char* c_str() const { return s_->c_str(); }
+    const std::string* ptr() const { return s_; }
     friend std::string operator+(const std::string& a, const CellName& b) { return a + *b.s_; }
     friend bool operator==(const CellName& a, const CellName& b) { return a.s_ == b.s_; }
     friend bool operator!=(const CellName& a, const CellName& b) { return a.s_ != b.s_; }
@@ -80,10 +83,16 @@ struct LdbInstance {
         std::vector<std::pair<std::string, std::string>> props;   // (property name, values joined by ' ')
         std::vector<std::pair<std::string, std::vector<std::string>>> propv;   // (property name, each value)
     };
-    // most placements have none, and geometry-only reads leave them out: 80 bytes for each of them
+    // most placements have none, and geometry-only / lean cell-view reads leave Props out:
+    // placement names sit in tr.inst_name_id (LdbFile::str_pool) with zero heap overhead
     const Props& info() const { static const Props none; return p_ ? *p_ : none; }
     Props& edit() { if (!p_) p_.reset(new Props); return *p_; }
-    void clear_info() { p_.reset(); }
+    void clear_info() { p_.reset(); tr.inst_name_id = 0; }
+    const char* inst_name_cstr(const ldbstr::RadixTrie& pool, std::string& scratch) const {
+        if (p_ && !p_->name.empty()) return p_->name.c_str();
+        if (tr.inst_name_id != 0) { pool.assign_to(tr.inst_name_id, scratch); return scratch.c_str(); }
+        return "";
+    }
     LdbInstance() = default;
     LdbInstance(LdbInstance&&) = default;
     LdbInstance& operator=(LdbInstance&&) = default;
@@ -106,12 +115,26 @@ struct LdbProperty {
     int target_kind = 0; // 0=file,1=cell,2=element,3=instance
     std::string cell;
     std::string name;
-    std::string value;                 // values joined by ' '
+    std::string value;                 // values joined by ' ' (built lazily via joined_value() for OASIS)
     std::vector<std::string> values;   // each value (numbers in decimal; OASIS reals with %.17g)
     std::vector<uint8_t> types;        // OASIS property value type of each value (0-15)
     // element properties (OASIS): the element they follow, as a range in LdbCell::boxes (0),
     // polys (1) or texts (2); -1 unknown (more than one entry when the element has a repetition)
     int elem_kind = -1; size_t elem_lo = 0, elem_hi = 0;
+
+    const char* joined_value(std::string& scratch) const {
+        if (!value.empty() || values.empty()) return value.c_str();
+        if (values.size() == 1) return values[0].c_str();
+        size_t total = values.size() - 1;
+        for (const auto& s : values) total += s.size();
+        scratch.clear();
+        scratch.reserve(total);
+        for (size_t i = 0; i < values.size(); ++i) {
+            if (i) scratch.push_back(' ');
+            scratch.append(values[i]);
+        }
+        return scratch.c_str();
+    }
 };
 
 struct LdbCell {
@@ -151,7 +174,7 @@ struct LdbFile {
     // any-angle paths (bounding box), round-ended paths, circles.  Exact consumers refuse these.
     std::set<std::pair<int, int>> approx_layers;
     std::map<int, std::string> propnames;
-    std::map<int, std::string> propstrings;
+    ldbstr::RadixTrie str_pool;                  // prefix-compressed interned instance/property strings
     std::vector<LdbRawRecord> gds_records; // lossless GDSII stream (no longer filled: see gds_raw_len)
     size_t gds_raw_len = 0;     // GDSII: bytes of the mapped file up to and including ENDLIB
                                 // (lossless write-back straight from the mapping, no per-record copies)

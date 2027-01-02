@@ -41,6 +41,8 @@
 #include "metal_fill.hpp"
 #include "fracture.hpp"
 #include "layoutdb.h"
+#include "layoutdb_hier.h"
+#include "layoutdb_internal.hpp"
 #include "oasis_writer.hpp"
 #include <algorithm>
 #include <atomic>
@@ -52,9 +54,11 @@
 #include <cstring>
 #include <functional>
 #include <map>
+#include <memory>
 #include <numeric>
 #include <set>
 #include <string>
+#include <sys/stat.h>
 #include <thread>
 #include <unordered_map>
 #include <vector>
@@ -62,10 +66,16 @@
 namespace mfill {
 
 using i64 = int64_t;
-struct R { i64 x1, y1, x2, y2; };
-static inline i64 W(const R& r) { return r.x2 - r.x1; }
-static inline i64 H(const R& r) { return r.y2 - r.y1; }
-static inline R grow(const R& r, i64 d) { return R{r.x1 - d, r.y1 - d, r.x2 + d, r.y2 + d}; }
+struct R {
+    int32_t x1, y1, x2, y2;
+    constexpr R() : x1(0), y1(0), x2(0), y2(0) {}
+    constexpr R(i64 a, i64 b, i64 c, i64 d)
+        : x1((int32_t)a), y1((int32_t)b), x2((int32_t)c), y2((int32_t)d) {}
+};
+static_assert(sizeof(R) == 16, "R must be 16 bytes for direct i32 flatten");
+static inline i64 W(const R& r) { return (i64)r.x2 - (i64)r.x1; }
+static inline i64 H(const R& r) { return (i64)r.y2 - (i64)r.y1; }
+static inline R grow(const R& r, i64 d) { return R{(i64)r.x1 - d, (i64)r.y1 - d, (i64)r.x2 + d, (i64)r.y2 + d}; }
 static inline bool open_ov(const R& a, const R& b) { return a.x1 < b.x2 && b.x1 < a.x2 && a.y1 < b.y2 && b.y1 < a.y2; }
 
 // ------------------------------------------------------------------------------------------------
@@ -198,6 +208,14 @@ static Measure union_measure_1(std::vector<R>& bs, bool want_perim, double& vert
     vert_perim = 0;
     Measure m;
     if (bs.empty()) return m;
+    if (bs.size() == 1) {
+        i64 w = W(bs[0]), h = H(bs[0]);
+        if (w > 0 && h > 0) {
+            m.area = (double)w * (double)h;
+            if (want_perim) { m.perim = 2.0 * (double)h; vert_perim = 2.0 * (double)w; }
+        }
+        return m;
+    }
     std::vector<i64> ys; ys.reserve(bs.size() * 2);
     for (auto& b : bs) { ys.push_back(b.y1); ys.push_back(b.y2); }
     std::sort(ys.begin(), ys.end()); ys.erase(std::unique(ys.begin(), ys.end()), ys.end());
@@ -290,28 +308,103 @@ static void poly_cb(void* ud, const char*, int layer, int dt, int, int npts, con
         dst.push_back(R{x1, y1, x2, y2});
     }
 }
-static bool load_input(const char* path, Input& in, std::string& err) {
+static int rule_by_gds_early(int g) { for (int i = 0; i < kNR; ++i) if (kRules[i].gds == g) return i; return -1; }
+
+static bool load_input(const char* path, Input& in, const std::string& pnmode, std::string& err) {
     char eb[512] = {0};
     bool is_oas = false;
+    uint64_t file_sz = 0;
     {
+        struct stat st;
+        if (stat(path, &st) == 0 && st.st_size > 0) file_sz = (uint64_t)st.st_size;
         FILE* fp = fopen(path, "rb");
         if (!fp) { err = std::string("cannot open ") + path; return false; }
         char m[32] = {0}; size_t n = fread(m, 1, sizeof m, fp); fclose(fp);
         is_oas = oasis_codec::magic_length(m, n) != 0;
     }
     if (is_oas) {
+        int ncells = 0;
         ldb_oas_info_t* info = ldb_oas_info_open(path, eb, sizeof eb);
         if (info) {
             double u = ldb_oas_info_unit(info);
             if (u > 0) in.dbu = 1.0 / u;
             char tn[1024] = {0};
             if (ldb_oas_info_top(info, tn, sizeof tn) == 0 || tn[0]) in.top = tn;
+            ncells = ldb_oas_info_n_cells(info);
             ldb_oas_info_close(info);
         }
-        StreamCtx c{&in};
-        int rc = ldb_stream_boxes(path, stream_cb, &c, eb, sizeof eb);
-        if (rc == 0 && !c.need_full) return true;
-        in.shapes.clear();
+        if (ncells <= 1) {
+            StreamCtx c{&in};
+            int rc = ldb_stream_boxes(path, stream_cb, &c, eb, sizeof eb);
+            if (rc == 0 && !c.need_full) return true;
+            in.shapes.clear();
+        }
+    }
+    // Fast parallel layer-selective flatten path for Manhattan hierarchical or path-bearing layouts:
+    // oasis.cpp / gdsii.cpp already fracture rectangles, Manhattan polygons, and Manhattan paths
+    // into LdbCell::boxes and record any non-Manhattan / round approximations in approx_layers.
+    {
+        ldb_open_opts_t oo; memset(&oo, 0, sizeof oo);
+        if (pnmode == "none" || (pnmode != "labels" && file_sz >= (16ULL << 20))) {
+            oo.flags = LDB_OPEN_LOW_MEMORY | LDB_OPEN_GEOMETRY_ONLY;
+            oo.large_cell_box_threshold = UINT64_MAX;
+        } else {
+            oo.flags = LDB_OPEN_DEFAULT;
+        }
+        ldb_file_t* f = ldb_open_opts(path, &oo, eb, sizeof eb);
+        if (!f) { err = std::string("cannot read ") + path + ": " + eb; return false; }
+        double dpm = ldb_dbu_per_micron(f);
+        if (dpm > 0) in.dbu = 1.0 / dpm;
+        if (in.top.empty() && ldb_top_cell_count(f) > 0) {
+            const char* tn = ldb_top_cell_name(f, 0);
+            if (tn && tn[0]) in.top = tn;
+        }
+        const LdbFile* fi = (const LdbFile*)f;
+        bool want_approx = false;
+        for (const auto& ld : fi->approx_layers) {
+            if (want_layer(ld.first)) { want_approx = true; break; }
+        }
+        if (!want_approx) {
+            if (!(fi->open_flags & LDB_OPEN_GEOMETRY_ONLY) && pnmode != "none") {
+                bool has_beol_text = false;
+                for (const auto& cell : fi->cells) {
+                    for (const auto& tx : cell.texts) {
+                        if (rule_by_gds_early(tx.layer) >= 0) { has_beol_text = true; break; }
+                    }
+                    if (has_beol_text) break;
+                }
+                if (has_beol_text) {
+                    ldb_iterate_texts_flat(f, [](void* ud, const char*, int l, int t, int64_t x, int64_t y, const char* str) {
+                        if (rule_by_gds_early(l) >= 0)
+                            ((Input*)ud)->texts.push_back({l, t, x, y, str ? str : ""});
+                    }, &in);
+                }
+            }
+            int consumed = 0;
+            ldb_flat_plan_t* plan = ldb_flat_plan_create(f, in.top.empty() ? nullptr : in.top.c_str(), 1, &consumed);
+            ldb_close(f);
+            if (plan) {
+                bool plan_ok = true;
+                int nl = ldb_flat_plan_nlayers(plan);
+                for (int i = 0; i < nl; ++i) {
+                    int l = 0, dt = 0; int64_t nb = 0;
+                    if (ldb_flat_plan_layer(plan, i, &l, &dt, &nb) != 0 || !want_layer(l) || nb <= 0) continue;
+                    auto& dst = in.shapes[{l, dt}];
+                    size_t old = dst.size();
+                    dst.resize(old + (size_t)nb);
+                    int64_t ext[4] = {0}, bad[5] = {0};
+                    if (ldb_flat_plan_fill_i32(plan, i, (int32_t*)(dst.data() + old), nb, ext, bad) != 0) {
+                        plan_ok = false; break;
+                    }
+                }
+                ldb_flat_plan_free(plan);
+                if (plan_ok) return true;
+                in.shapes.clear();
+            }
+            in.texts.clear();
+        } else {
+            ldb_close(f);
+        }
     }
     ldb_open_opts_t oo; memset(&oo, 0, sizeof oo); oo.flags = LDB_OPEN_SHAPES;
     ldb_file_t* f = ldb_open_opts(path, &oo, eb, sizeof eb);
@@ -453,11 +546,42 @@ static bool make_pass(const std::string& spec, const Rule& r, double dbu, i64 gr
 }
 
 // ------------------------------------------------------------------------------------------------
-// Nets: union-find over li1/met1..met5 (datatypes 20, 16) and their cuts.
-struct Nets {
-    std::vector<uint32_t> par;
-    uint32_t find(uint32_t a) { while (par[a] != a) { par[a] = par[par[a]]; a = par[a]; } return a; }
-    void unite(uint32_t a, uint32_t b) { a = find(a); b = find(b); if (a != b) { if (a < b) std::swap(a, b); par[a] = b; } }
+// Nets: lock-free atomic union-find over li1/met1..met5 (datatypes 20, 16) and their cuts.
+struct AtomicNets {
+    std::unique_ptr<std::atomic<uint32_t>[]> par;
+    size_t sz = 0;
+    void init(size_t n, int threads) {
+        sz = n;
+        par.reset(new std::atomic<uint32_t>[n]);
+        int T = (n >= 100000) ? std::max(1, threads) : 1;
+        if (T <= 1) {
+            for (size_t i = 0; i < n; ++i) par[i].store((uint32_t)i, std::memory_order_relaxed);
+        } else {
+            std::vector<std::thread> th;
+            for (int t = 0; t < T; ++t) th.emplace_back([&, t]() {
+                size_t s = (n * (size_t)t) / (size_t)T, e = (n * (size_t)(t + 1)) / (size_t)T;
+                for (size_t i = s; i < e; ++i) par[i].store((uint32_t)i, std::memory_order_relaxed);
+            });
+            for (auto& x : th) x.join();
+        }
+    }
+    uint32_t find(uint32_t x) {
+        while (true) {
+            uint32_t p = par[x].load(std::memory_order_relaxed);
+            if (p == x) return x;
+            uint32_t gp = par[p].load(std::memory_order_relaxed);
+            if (p != gp) par[x].compare_exchange_weak(p, gp, std::memory_order_relaxed);
+            x = p;
+        }
+    }
+    void unite(uint32_t a, uint32_t b) {
+        while (true) {
+            a = find(a); b = find(b);
+            if (a == b) return;
+            if (a < b) std::swap(a, b);
+            if (par[a].compare_exchange_weak(a, b, std::memory_order_relaxed)) return;
+        }
+    }
 };
 struct RouteLayer {            // one routing layer's conductors with net ids
     std::vector<R> b; std::vector<uint32_t> net; Grid g;
@@ -478,6 +602,7 @@ static int rule_by_gds(int g) { for (int i = 0; i < kNR; ++i) if (kRules[i].gds 
 // not overestimated and dC/C is not underestimated
 static void build_nets(Input& in, const R& world, Conn& cn, int threads, const std::string& pnmode, double c_scale) {
     auto t0 = std::chrono::steady_clock::now();
+    int T = std::max(1, threads);
     // routing boxes
     std::vector<size_t> base(kNR + 6, 0);
     size_t tot = 0;
@@ -490,43 +615,73 @@ static void build_nets(Input& in, const R& world, Conn& cn, int threads, const s
         base[i] = tot; tot += L.b.size();
     }
     // cuts: mcon 67:44 (li1-met1), via 68:44 ... via4 71:44
-    std::vector<R> cuts[5]; size_t cbase[5];
+    const std::vector<R>* cuts[5] = {nullptr, nullptr, nullptr, nullptr, nullptr};
+    size_t cut_sz[5] = {0, 0, 0, 0, 0}, cbase[5] = {0, 0, 0, 0, 0};
     for (int k = 0; k < 5; ++k) {
         auto it = in.shapes.find({67 + k, 44});
-        if (it != in.shapes.end()) cuts[k] = it->second;
-        cbase[k] = tot; tot += cuts[k].size();
+        if (it != in.shapes.end()) { cuts[k] = &it->second; cut_sz[k] = it->second.size(); }
+        cbase[k] = tot; tot += cut_sz[k];
     }
-    Nets uf; uf.par.resize(tot); std::iota(uf.par.begin(), uf.par.end(), 0u);
+    AtomicNets uf; uf.init(tot, T);
+    // Build all 6 routing layer grids in parallel
+    {
+        int Tg = std::min(T, kNR);
+        std::vector<std::thread> th;
+        for (int t = 0; t < Tg; ++t) th.emplace_back([&, t]() {
+            for (int i = t; i < kNR; i += Tg) cn.rl[i].g.build(cn.rl[i].b, world, 2000);
+        });
+        for (auto& x : th) x.join();
+    }
+    // Same-layer contact (edge or overlap; corner-only contact does not connect), parallelized per layer
     for (int i = 0; i < kNR; ++i) {
         auto& L = cn.rl[i];
-        L.g.build(L.b, world, 2000);
-        // same-layer contact (edge or overlap; corner-only contact does not connect)
-        for (uint32_t a = 0; a < (uint32_t)L.b.size(); ++a) {
-            const R& ra = L.b[a];
-            L.g.any(ra, [&](uint32_t c) {
-                if (c <= a) return false;
-                const R& rb = L.b[c];
-                i64 xo = std::min(ra.x2, rb.x2) - std::max(ra.x1, rb.x1), yo = std::min(ra.y2, rb.y2) - std::max(ra.y1, rb.y1);
-                if (xo >= 0 && yo >= 0 && (xo > 0 || yo > 0)) uf.unite((uint32_t)(base[i] + a), (uint32_t)(base[i] + c));
-                return false;
-            });
-        }
-    }
-    for (int k = 0; k < 5; ++k) {
-        int lo = rule_by_gds(67 + k), hi = rule_by_gds(68 + k);
-        for (uint32_t a = 0; a < (uint32_t)cuts[k].size(); ++a) {
-            const R& ca = cuts[k][a];
-            for (int li : {lo, hi}) {
-                if (li < 0) continue;
-                auto& L = cn.rl[li];
-                L.g.any(ca, [&](uint32_t c) {
-                    if (open_ov(ca, L.b[c])) uf.unite((uint32_t)(cbase[k] + a), (uint32_t)(base[li] + c));
+        uint32_t nb = (uint32_t)L.b.size();
+        if (nb == 0) continue;
+        int Tl = (nb >= 4096) ? T : 1;
+        std::vector<std::thread> th;
+        for (int t = 0; t < Tl; ++t) th.emplace_back([&, t]() {
+            uint32_t a0 = (uint32_t)(((uint64_t)nb * (uint64_t)t) / (uint64_t)Tl);
+            uint32_t a1 = (uint32_t)(((uint64_t)nb * (uint64_t)(t + 1)) / (uint64_t)Tl);
+            for (uint32_t a = a0; a < a1; ++a) {
+                const R& ra = L.b[a];
+                L.g.any(ra, [&](uint32_t c) {
+                    if (c <= a) return false;
+                    const R& rb = L.b[c];
+                    i64 xo = (i64)std::min(ra.x2, rb.x2) - (i64)std::max(ra.x1, rb.x1);
+                    i64 yo = (i64)std::min(ra.y2, rb.y2) - (i64)std::max(ra.y1, rb.y1);
+                    if (xo >= 0 && yo >= 0 && (xo > 0 || yo > 0)) uf.unite((uint32_t)(base[i] + a), (uint32_t)(base[i] + c));
                     return false;
                 });
             }
-        }
+        });
+        for (auto& x : th) x.join();
     }
-    // compact net ids
+    // Cut-to-routing contact, parallelized across cuts
+    for (int k = 0; k < 5; ++k) {
+        if (!cuts[k] || cut_sz[k] == 0) continue;
+        const auto& cv = *cuts[k];
+        int lo = rule_by_gds(67 + k), hi = rule_by_gds(68 + k);
+        uint32_t nc = (uint32_t)cv.size();
+        int Tl = (nc >= 4096) ? T : 1;
+        std::vector<std::thread> th;
+        for (int t = 0; t < Tl; ++t) th.emplace_back([&, t]() {
+            uint32_t a0 = (uint32_t)(((uint64_t)nc * (uint64_t)t) / (uint64_t)Tl);
+            uint32_t a1 = (uint32_t)(((uint64_t)nc * (uint64_t)(t + 1)) / (uint64_t)Tl);
+            for (uint32_t a = a0; a < a1; ++a) {
+                const R& ca = cv[a];
+                for (int li : {lo, hi}) {
+                    if (li < 0) continue;
+                    auto& L = cn.rl[li];
+                    L.g.any(ca, [&](uint32_t c) {
+                        if (open_ov(ca, L.b[c])) uf.unite((uint32_t)(cbase[k] + a), (uint32_t)(base[li] + c));
+                        return false;
+                    });
+                }
+            }
+        });
+        for (auto& x : th) x.join();
+    }
+    // compact net ids (deterministic sequential assignment)
     std::vector<uint32_t> id(tot, UINT32_MAX); uint32_t n = 0;
     for (int i = 0; i < kNR; ++i) {
         auto& L = cn.rl[i]; L.net.resize(L.b.size());
@@ -536,21 +691,53 @@ static void build_nets(Input& in, const R& world, Conn& cn, int threads, const s
             L.net[a] = id[r];
         }
     }
+    std::vector<uint32_t>().swap(id);
+    uf.par.reset();
     cn.nnets = n; cn.C.assign(n, 0.0); cn.used.assign(n, 0.0);
-    // C per net: per routing layer, union area / perimeter of the net's boxes on that layer
+    // C per net: per routing layer, O(N) counting-sort grouping by net id + parallel union_measure
     double dbu = in.dbu;
+    std::vector<uint32_t> cnt, off, active_nets;
     for (int i = 0; i < kNR; ++i) {
         auto& L = cn.rl[i];
-        std::vector<uint32_t> ord(L.b.size()); std::iota(ord.begin(), ord.end(), 0u);
-        std::sort(ord.begin(), ord.end(), [&](uint32_t a, uint32_t b) { return L.net[a] < L.net[b]; });
-        std::vector<R> grp;
-        for (size_t s = 0; s < ord.size();) {
-            size_t e = s; uint32_t nn = L.net[ord[s]]; grp.clear();
-            while (e < ord.size() && L.net[ord[e]] == nn) grp.push_back(L.b[ord[e++]]);
-            Measure m = union_measure(grp, true);
-            cn.C[nn] += c_scale * (kRules[i].cpersq * m.area * dbu * dbu + kRules[i].edgecap * m.perim * dbu);
-            s = e;
+        if (L.b.empty()) continue;
+        cnt.assign(n, 0);
+        for (uint32_t nn : L.net) cnt[nn]++;
+        active_nets.clear();
+        off.resize(n + 1);
+        uint32_t cur = 0;
+        for (uint32_t nn = 0; nn < n; ++nn) {
+            off[nn] = cur;
+            if (cnt[nn] > 0) { active_nets.push_back(nn); cur += cnt[nn]; }
         }
+        off[n] = cur;
+        std::vector<uint32_t> pos(off.begin(), off.begin() + n);
+        std::vector<R> sorted_boxes(L.b.size());
+        for (size_t a = 0; a < L.b.size(); ++a) {
+            sorted_boxes[pos[L.net[a]]++] = L.b[a];
+        }
+        size_t ng = active_nets.size();
+        int Tl = (ng >= 1024) ? T : 1;
+        std::vector<std::thread> th;
+        for (int t = 0; t < Tl; ++t) th.emplace_back([&, t]() {
+            size_t g0 = (ng * (size_t)t) / (size_t)Tl, g1 = (ng * (size_t)(t + 1)) / (size_t)Tl;
+            std::vector<R> grp;
+            for (size_t gi = g0; gi < g1; ++gi) {
+                uint32_t nn = active_nets[gi];
+                uint32_t s = off[nn], e = off[nn] + cnt[nn];
+                Measure m;
+                if (e - s == 1) {
+                    const R& b0 = sorted_boxes[s];
+                    i64 w = W(b0), h = H(b0);
+                    if (w > 0 && h > 0) { m.area = (double)w * (double)h; m.perim = 2.0 * (double)(w + h); }
+                } else {
+                    grp.assign(sorted_boxes.begin() + s, sorted_boxes.begin() + e);
+                    m = union_measure(grp, true);
+                }
+                // Each nn appears at most once in active_nets on layer i, so cn.C[nn] has no cross-thread sharing.
+                cn.C[nn] += c_scale * (kRules[i].cpersq * m.area * dbu * dbu + kRules[i].edgecap * m.perim * dbu);
+            }
+        });
+        for (auto& x : th) x.join();
     }
     cn.on = true;
     // supply nets: labelled VPWR/VGND/VDD/VSS/vccd*/vssd*/VPB/VNB (when texts were read), else
@@ -593,10 +780,9 @@ static void build_nets(Input& in, const R& world, Conn& cn, int threads, const s
         say("METALFILL supply nets: %zu (%s); largest nets by C:%s\n", ns, lab ? "labels" : (pnmode == "auto" ? "auto: C >= 20x the next net" : "none"), top.c_str());
     }
     double dt = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    size_t ncuts_all = cut_sz[0] + cut_sz[1] + cut_sz[2] + cut_sz[3] + cut_sz[4];
     say("METALFILL nets: %zu conductor boxes, %zu cuts, %u nets (union-find li1..met5 + mcon/via..via4), %.2f s\n",
-        tot - (cuts[0].size() + cuts[1].size() + cuts[2].size() + cuts[3].size() + cuts[4].size()),
-        cuts[0].size() + cuts[1].size() + cuts[2].size() + cuts[3].size() + cuts[4].size(), n, dt);
-    (void)threads;
+        tot - ncuts_all, ncuts_all, n, dt);
 }
 
 // ------------------------------------------------------------------------------------------------
@@ -617,7 +803,7 @@ struct Cells {
             A[(size_t)j * nx + i] = (double)(std::min(ex0 + (i + 1) * s, ex1) - (ex0 + i * s)) * (double)(std::min(ey0 + (j + 1) * s, ey1) - (ey0 + j * s));
     }
     template <class F> void clip(const R& r, F f) const {   // f(cell, area)
-        i64 bx0 = std::max(r.x1, ex0), by0 = std::max(r.y1, ey0), bx1 = std::min(r.x2, ex1), by1 = std::min(r.y2, ey1);
+        i64 bx0 = std::max<i64>(r.x1, ex0), by0 = std::max<i64>(r.y1, ey0), bx1 = std::min<i64>(r.x2, ex1), by1 = std::min<i64>(r.y2, ey1);
         if (bx1 <= bx0 || by1 <= by0) return;
         int cx0 = (int)((bx0 - ex0) / s), cx1 = (int)((bx1 - 1 - ex0) / s), cy0 = (int)((by0 - ey0) / s), cy1 = (int)((by1 - 1 - ey0) / s);
         for (int j = cy0; j <= cy1; ++j) {
@@ -628,18 +814,42 @@ struct Cells {
             }
         }
     }
-    // exact union area per cell of possibly overlapping boxes
-    void add_union(const std::vector<R>& bs) {
-        std::vector<std::vector<R>> per((size_t)nx * ny);
+    // exact union area per cell of possibly overlapping boxes (flat CSR + multi-threaded sweep)
+    void add_union(const std::vector<R>& bs, int threads = 1) {
+        size_t nc = (size_t)nx * (size_t)ny;
+        if (bs.empty() || nc == 0) return;
+        std::vector<size_t> cnt(nc, 0);
         for (auto& r : bs) {
-            i64 bx0 = std::max(r.x1, ex0), by0 = std::max(r.y1, ey0), bx1 = std::min(r.x2, ex1), by1 = std::min(r.y2, ey1);
+            i64 bx0 = std::max<i64>(r.x1, ex0), by0 = std::max<i64>(r.y1, ey0), bx1 = std::min<i64>(r.x2, ex1), by1 = std::min<i64>(r.y2, ey1);
+            if (bx1 <= bx0 || by1 <= by0) continue;
+            int cx0 = (int)((bx0 - ex0) / s), cx1 = (int)((bx1 - 1 - ex0) / s), cy0 = (int)((by0 - ey0) / s), cy1 = (int)((by1 - 1 - ey0) / s);
+            for (int j = cy0; j <= cy1; ++j) for (int i = cx0; i <= cx1; ++i) cnt[(size_t)j * nx + i]++;
+        }
+        std::vector<size_t> off(nc + 1, 0);
+        for (size_t k = 0; k < nc; ++k) off[k + 1] = off[k] + cnt[k];
+        if (off[nc] == 0) return;
+        std::vector<R> flat(off[nc]);
+        std::vector<size_t> pos(off.begin(), off.begin() + nc);
+        for (auto& r : bs) {
+            i64 bx0 = std::max<i64>(r.x1, ex0), by0 = std::max<i64>(r.y1, ey0), bx1 = std::min<i64>(r.x2, ex1), by1 = std::min<i64>(r.y2, ey1);
             if (bx1 <= bx0 || by1 <= by0) continue;
             int cx0 = (int)((bx0 - ex0) / s), cx1 = (int)((bx1 - 1 - ex0) / s), cy0 = (int)((by0 - ey0) / s), cy1 = (int)((by1 - 1 - ey0) / s);
             for (int j = cy0; j <= cy1; ++j) for (int i = cx0; i <= cx1; ++i)
-                per[(size_t)j * nx + i].push_back(R{std::max(bx0, ex0 + i * s), std::max(by0, ey0 + j * s),
-                                                    std::min(bx1, ex0 + (i + 1) * s), std::min(by1, ey0 + (j + 1) * s)});
+                flat[pos[(size_t)j * nx + i]++] = R{std::max(bx0, ex0 + i * s), std::max(by0, ey0 + j * s),
+                                                    std::min(bx1, ex0 + (i + 1) * s), std::min(by1, ey0 + (j + 1) * s)};
         }
-        for (size_t k = 0; k < per.size(); ++k) if (!per[k].empty()) m[k] += union_measure(per[k], false).area;
+        int T = (nc >= 64) ? std::max(1, threads) : 1;
+        std::vector<std::thread> th;
+        for (int t = 0; t < T; ++t) th.emplace_back([&, t]() {
+            size_t k0 = (nc * (size_t)t) / (size_t)T, k1 = (nc * (size_t)(t + 1)) / (size_t)T;
+            std::vector<R> sub;
+            for (size_t k = k0; k < k1; ++k) {
+                if (off[k] == off[k + 1]) continue;
+                sub.assign(flat.begin() + off[k], flat.begin() + off[k + 1]);
+                m[k] += union_measure(sub, false).area;
+            }
+        });
+        for (auto& x : th) x.join();
     }
     struct Stat { double gl, lo, hi; i64 lox, loy, hix, hiy; int nwin, nbad; };
     Stat windows(int mw, double dmin, double dmax, double dbu, FILE* csv) const {
@@ -714,11 +924,12 @@ struct Engine {
                     // dedupe: a box spanning several buckets is reported once (first bucket it meets)
                     int ba0, ba1, bc0, bc1; L.g.span(b, ba0, ba1, bc0, bc1);
                     if (i != std::max(a0, ba0) || j != std::max(c0, bc0)) continue;
-                    i64 dx = std::max({b.x1 - t.x2, t.x1 - b.x2, (i64)0}), dy = std::max({b.y1 - t.y2, t.y1 - b.y2, (i64)0});
+                    i64 dx = std::max<i64>({(i64)b.x1 - (i64)t.x2, (i64)t.x1 - (i64)b.x2, (i64)0});
+                    i64 dy = std::max<i64>({(i64)b.y1 - (i64)t.y2, (i64)t.y1 - (i64)b.y2, (i64)0});
                     double face, s;
                     if (dx > 0 && dy > 0) continue;               // diagonal: no facing edges
-                    if (dx > 0) { face = (double)(std::min(b.y2, t.y2) - std::max(b.y1, t.y1)); s = (double)dx; }
-                    else if (dy > 0) { face = (double)(std::min(b.x2, t.x2) - std::max(b.x1, t.x1)); s = (double)dy; }
+                    if (dx > 0) { face = (double)((i64)std::min(b.y2, t.y2) - (i64)std::max(b.y1, t.y1)); s = (double)dx; }
+                    else if (dy > 0) { face = (double)((i64)std::min(b.x2, t.x2) - (i64)std::max(b.x1, t.x1)); s = (double)dy; }
                     else continue;                                // overlap: impossible after the keepout
                     if (face <= 0 || s >= (double)scut) continue;
                     // parallel plate over the wire thickness plus a fringe allowance kFringe (um),
@@ -753,7 +964,7 @@ struct Engine {
                     int ba0, ba1, bc0, bc1; L.g.span(b0, ba0, ba1, bc0, bc1);
                     if (i != std::max(a0, ba0) || j != std::max(c0, bc0)) continue;
                     R b = grow(b0, hd);
-                    double A = (double)(std::min(b.x2, t.x2) - std::max(b.x1, t.x1)) * (double)(std::min(b.y2, t.y2) - std::max(b.y1, t.y1)) * dbu * dbu;
+                    double A = (double)((i64)std::min(b.x2, t.x2) - (i64)std::max(b.x1, t.x1)) * (double)((i64)std::min(b.y2, t.y2) - (i64)std::max(b.y1, t.y1)) * dbu * dbu;
                     if (A <= 0) continue;
                     out.push_back({L.net[c], (float)(eps * A / h)});
                 }
@@ -813,7 +1024,7 @@ static void fill_layer(Engine& E, LayerCfg& lc, LayerResult& out, const std::str
         std::vector<R> dens;
         for (int dt : {20}) { auto it = E.in.shapes.find({r.gds, dt}); if (it != E.in.shapes.end()) dens.insert(dens.end(), it->second.begin(), it->second.end()); }
         for (auto& kv : E.in.shapes) if (kv.first.first == r.fill_l) dens.insert(dens.end(), kv.second.begin(), kv.second.end());
-        cells.add_union(dens);
+        cells.add_union(dens, E.threads);
     }
     int mw = (int)llround(win_um / step_um);
     FILE* csv = nullptr;
@@ -954,11 +1165,11 @@ static void fill_layer(Engine& E, LayerCfg& lc, LayerResult& out, const std::str
         std::vector<std::pair<int, double>> con;
         for (uint32_t ci : ord) {
             const Cand& c = cands[ci];
-            int home = cells.idx((c.bb.x1 + c.bb.x2) / 2, (c.bb.y1 + c.bb.y2) / 2);
+            int home = cells.idx(((i64)c.bb.x1 + (i64)c.bb.x2) / 2, ((i64)c.bb.y1 + (i64)c.bb.y2) / 2);
             if (cells.m[home] >= lc.target * cells.A[home]) { rej_need++; continue; }
             con.clear();
             if (P.kind == "track") cells.clip(c.bb, [&](int k, double a) { con.push_back({k, a}); });
-            else for (auto& x : P.rects) cells.clip(R{c.bb.x1 + x.x1, c.bb.y1 + x.y1, c.bb.x1 + x.x2, c.bb.y1 + x.y2}, [&](int k, double a) { con.push_back({k, a}); });
+            else for (auto& x : P.rects) cells.clip(R{(i64)c.bb.x1 + x.x1, (i64)c.bb.y1 + x.y1, (i64)c.bb.x1 + x.x2, (i64)c.bb.y1 + x.y2}, [&](int k, double a) { con.push_back({k, a}); });
             double a = 0; bool ok = true;
             for (auto& q : con) { a += q.second; if (cells.m[q.first] + q.second > lc.maxd * cells.A[q.first]) ok = false; }
             if (!ok) { rej_cap++; continue; }
@@ -990,42 +1201,55 @@ static void fill_layer(Engine& E, LayerCfg& lc, LayerResult& out, const std::str
         r.name, out.fill.size(), out.area_added * dbu * dbu, before.gl, after.gl, before.lo, after.lo, before.hi, after.hi,
         rej_need, rej_cap, rej_g, rej_t, secs);
     out.fails = 0;
-    // ---- self-check: DRC (clearance, fill-fill gap, width, area, grid, die), LVS isolation
+    // ---- self-check: DRC (clearance, fill-fill gap, width, area, grid, die), LVS isolation (multi-threaded)
     {
-        long long bad_keep = 0, bad_gap = 0, bad_w = 0, bad_area = 0, bad_grid = 0, bad_die = 0, touch = 0;
         i64 wmin = (i64)llround(r.w / dbu), smin = (i64)llround(r.s / dbu);
+        i64 hugew = r.huge_w > 0 ? (i64)llround(r.huge_w / dbu) : 0, huges = (i64)llround(r.huge_s / dbu);
+        i64 kmin = std::max((i64)llround(r.s / dbu), r.huge_s > 0 ? (i64)llround(r.huge_s / dbu) : (i64)0);
         double amin = r.area / (dbu * dbu);
         std::vector<R> frs; std::vector<uint32_t> owner;
+        frs.reserve(out.fill.size()); owner.reserve(out.fill.size());
         for (uint32_t i = 0; i < out.fill.size(); ++i) {
             const Placed& f = out.fill[i]; const Pass& P = lc.passes[f.pass];
             if (P.kind == "track") { frs.push_back(f.bb); owner.push_back(i); }
-            else for (auto& x : P.rects) { frs.push_back(R{f.bb.x1 + x.x1, f.bb.y1 + x.y1, f.bb.x1 + x.x2, f.bb.y1 + x.y2}); owner.push_back(i); }
+            else for (auto& x : P.rects) { frs.push_back(R{(i64)f.bb.x1 + x.x1, (i64)f.bb.y1 + x.y1, (i64)f.bb.x1 + x.x2, (i64)f.bb.y1 + x.y2}); owner.push_back(i); }
         }
         Grid FG2; FG2.build(frs, E.world, 8000);
-        for (uint32_t i = 0; i < out.fill.size(); ++i) {
-            const Placed& f = out.fill[i]; const Pass& P = lc.passes[f.pass];
-            // clearance to the conductors: the pass keepout and, independently of the pass
-            // parameters, the DRC minimum (layer spacing, huge-metal spacing)
-            i64 kmin = std::max((i64)llround(r.s / dbu), r.huge_s > 0 ? (i64)llround(r.huge_s / dbu) : (i64)0);
-            R q = grow(f.bb, std::max(P.keep, kmin));
-            if (OG.any(q, [&](uint32_t c) { return open_ov(q, O[c]); })) bad_keep++;
-            R t1 = grow(f.bb, 1);
-            if (OG.any(t1, [&](uint32_t c) { return open_ov(t1, O[c]); })) touch++;
-            if (f.bb.x1 < E.die.x1 || f.bb.y1 < E.die.y1 || f.bb.x2 > E.die.x2 || f.bb.y2 > E.die.y2) bad_die++;
-            double a = P.kind == "track" ? (double)W(f.bb) * H(f.bb) : 0;
-            if (P.kind != "track") for (auto& x : P.rects) a += (double)W(x) * H(x);
-            if (a < amin) bad_area++;
-        }
-        for (uint32_t k = 0; k < frs.size(); ++k) {
-            const R& x = frs[k];
-            if (std::min(W(x), H(x)) < wmin) bad_w++;
-            if (x.x1 % E.grid || x.y1 % E.grid || x.x2 % E.grid || x.y2 % E.grid) { if (getenv("MF_DEBUG") && bad_grid < 5) say("  offgrid %lld %lld %lld %lld pass %d\n", (long long)x.x1, (long long)x.y1, (long long)x.x2, (long long)x.y2, (int)out.fill[owner[k]].pass); bad_grid++; }
-            const Pass& P = lc.passes[out.fill[owner[k]].pass];
-            (void)P;
-            i64 hugew = r.huge_w > 0 ? (i64)llround(r.huge_w / dbu) : 0, huges = (i64)llround(r.huge_s / dbu);
-            bool hx = hugew > 0 && std::min(W(x), H(x)) >= hugew;
-            R q = grow(x, hx ? std::max(smin, huges) : smin);
-            if (FG2.any(q, [&](uint32_t c) { return owner[c] != owner[k] && open_ov(q, frs[c]); })) bad_gap++;
+        int T = std::max(1, E.threads);
+        struct ChkCnt { long long keep = 0, gap = 0, w = 0, area = 0, grid = 0, die = 0, touch = 0; };
+        std::vector<ChkCnt> tc(T);
+        std::vector<std::thread> th;
+        for (int t = 0; t < T; ++t) th.emplace_back([&, t]() {
+            ChkCnt& c = tc[t];
+            size_t n1 = out.fill.size();
+            size_t s1 = (n1 * (size_t)t) / (size_t)T, e1 = (n1 * (size_t)(t + 1)) / (size_t)T;
+            for (size_t i = s1; i < e1; ++i) {
+                const Placed& f = out.fill[i]; const Pass& P = lc.passes[f.pass];
+                R q = grow(f.bb, std::max(P.keep, kmin));
+                if (OG.any(q, [&](uint32_t id) { return open_ov(q, O[id]); })) c.keep++;
+                R t1 = grow(f.bb, 1);
+                if (OG.any(t1, [&](uint32_t id) { return open_ov(t1, O[id]); })) c.touch++;
+                if (f.bb.x1 < E.die.x1 || f.bb.y1 < E.die.y1 || f.bb.x2 > E.die.x2 || f.bb.y2 > E.die.y2) c.die++;
+                double a = P.kind == "track" ? (double)W(f.bb) * H(f.bb) : 0;
+                if (P.kind != "track") for (auto& x : P.rects) a += (double)W(x) * H(x);
+                if (a < amin) c.area++;
+            }
+            size_t n2 = frs.size();
+            size_t s2 = (n2 * (size_t)t) / (size_t)T, e2 = (n2 * (size_t)(t + 1)) / (size_t)T;
+            for (size_t k = s2; k < e2; ++k) {
+                const R& x = frs[k];
+                if (std::min(W(x), H(x)) < wmin) c.w++;
+                if ((i64)x.x1 % E.grid || (i64)x.y1 % E.grid || (i64)x.x2 % E.grid || (i64)x.y2 % E.grid) c.grid++;
+                bool hx = hugew > 0 && std::min(W(x), H(x)) >= hugew;
+                R q = grow(x, hx ? std::max(smin, huges) : smin);
+                if (FG2.any(q, [&](uint32_t id) { return owner[id] != owner[k] && open_ov(q, frs[id]); })) c.gap++;
+            }
+        });
+        for (auto& x : th) x.join();
+        long long bad_keep = 0, bad_gap = 0, bad_w = 0, bad_area = 0, bad_grid = 0, bad_die = 0, touch = 0;
+        for (auto& c : tc) {
+            bad_keep += c.keep; bad_gap += c.gap; bad_w += c.w; bad_area += c.area;
+            bad_grid += c.grid; bad_die += c.die; touch += c.touch;
         }
         long long f = bad_keep + bad_gap + bad_w + bad_area + bad_grid + bad_die + touch;
         say("METALFILL %s check: keepout=%lld fill-fill<space=%lld width=%lld area=%lld offgrid=%lld outside-die=%lld "
@@ -1043,7 +1267,7 @@ static int run(const char* path, const char* opts) {
     g_quiet = E.o.get("quiet") == "1";
     auto t0 = std::chrono::steady_clock::now();
     std::string err;
-    if (!load_input(path, E.in, err)) { say("METALFILL ERROR: %s\n", err.c_str()); if (g_rep) fclose(g_rep); return -1; }
+    if (!load_input(path, E.in, E.o.get("power_nets", "auto"), err)) { say("METALFILL ERROR: %s\n", err.c_str()); if (g_rep) fclose(g_rep); return -1; }
     E.dbu = E.in.dbu;
     E.grid = std::max<i64>(1, (i64)llround(atof(E.o.get("grid", "0.005").c_str()) / E.dbu));
     E.threads = atoi(E.o.get("threads", "0").c_str());
@@ -1141,7 +1365,7 @@ static int run(const char* path, const char* opts) {
             for (auto& f : E.res[i].fill) {
                 const Pass& P = E.cfg[i].passes[f.pass];
                 if (P.kind == "track") rs.push_back(f.bb);
-                else for (auto& x : P.rects) rs.push_back(R{f.bb.x1 + x.x1, f.bb.y1 + x.y1, f.bb.x1 + x.x2, f.bb.y1 + x.y2});
+                else for (auto& x : P.rects) rs.push_back(R{(i64)f.bb.x1 + x.x1, (i64)f.bb.y1 + x.y1, (i64)f.bb.x1 + x.x2, (i64)f.bb.y1 + x.y2});
             }
             std::sort(rs.begin(), rs.end(), [](const R& a, const R& b) {
                 if (W(a) != W(b)) return W(a) < W(b);

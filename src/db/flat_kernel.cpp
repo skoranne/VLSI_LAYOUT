@@ -27,7 +27,38 @@ void Result::add(Result&& r) { n_ += r.n_; for (auto& p : r.v_) v_.push_back(std
 void Result::copy_to(B32* dst) {
     std::vector<size_t> o(v_.size() + 1, 0); for (size_t k = 0; k < v_.size(); ++k) o[k + 1] = o[k] + v_[k].n;
     par_for(v_.size(), true, std::max<size_t>(1, v_.size() / 4096), [&](size_t k) { std::memcpy(dst + o[k], v_[k].p, v_[k].n * sizeof(B32)); v_[k].hold.reset(); });
-    v_.clear(); n_ = 0;
+    v_.clear(); n_ = 0; cur_piece_ = 0; cur_off_ = 0;
+}
+size_t Result::copy_next(B32* dst, size_t max_boxes) {
+    size_t copied = 0;
+    while (copied < max_boxes && cur_piece_ < v_.size()) {
+        Piece& pc = v_[cur_piece_];
+        const size_t avail = pc.n - cur_off_;
+        const size_t take = std::min(max_boxes - copied, avail);
+        if (take > 0) std::memcpy(dst + copied, pc.p + cur_off_, take * sizeof(B32));
+        copied += take;
+        cur_off_ += take;
+        if (cur_off_ >= pc.n) {
+            pc.hold.reset();
+            ++cur_piece_;
+            cur_off_ = 0;
+        }
+    }
+    if (cur_piece_ >= v_.size()) { v_.clear(); n_ = 0; cur_piece_ = 0; cur_off_ = 0; }
+    return copied;
+}
+void Result::digest(detail::BoxDigest& out) const {
+    out = detail::BoxDigest{};
+    if (v_.empty()) return;
+    std::vector<detail::BoxDigest> pd(v_.size());
+    par_for(v_.size(), v_.size() > 1, 1, [&](size_t k) {
+        detail::BoxDigest d;
+        const B32* p = v_[k].p;
+        const size_t n = v_[k].n;
+        for (size_t i = 0; i < n; ++i) d.add(p[i].x1, p[i].y1, p[i].x2, p[i].y2);
+        pd[k] = d;
+    });
+    for (const auto& d : pd) out.merge(d);
 }
 Boxes Result::take() { Boxes r; r.resize((size_t)n_); copy_to(r.data()); return r; }
 

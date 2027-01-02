@@ -13,7 +13,15 @@ module LayoutDBLoaderModule
   implicit none
   private
   public :: LoadLayoutDBFile, LoadLayoutDBFileHier, CountLoadedLayers, LoadLayoutDBToCompressedIndex
-  public :: PrintLayoutViewInfo, PlacementsBuildGrid, PlacementAt, OrientName
+  public :: PrintLayoutViewInfo, PlacementsBuildGrid, PlacementAt, OrientName, PlacementInstName, ResetPlacements, fh_hook_iface
+  public :: PlacementsMemoryBytes
+
+  abstract interface
+     subroutine fh_hook_iface(fh)
+       import :: c_ptr
+       type(c_ptr), intent(in) :: fh
+     end subroutine fh_hook_iface
+  end interface
 
   !> How a GDSII/OASIS file was turned into layers (filled when the caller asks for it).
   !>   flat file                 : hierarchical = .false.
@@ -37,15 +45,27 @@ module LayoutDBLoaderModule
   !> orient: 0..7 = R0 R90 R180 R270 MX MX+R90 MX+R180 MX+R270 (DEF N W S E FS FW FN FE),
   !> -1 for a non-orthogonal or magnified placement. tri: leg length of the orientation
   !> marker in the placed cell's coordinates. bbox: placed extent in the viewed cell.
+  integer, parameter :: K_PL_CPTR_SIZE = 4096
+  integer, parameter :: K_PL_CPTR_MASK = 4095
+
   type, public :: LayoutPlacements
      integer(int64) :: n = 0_int64
      integer(int64), allocatable :: ox(:), oy(:), bx1(:), by1(:), bx2(:), by2(:)
      integer(int32), allocatable :: tri(:), cell(:)
      integer(int8),  allocatable :: orient(:)
-     character(len=64),  allocatable :: inst(:)
+     ! Compact packed byte pool for instance names: inst_off(i) == 0 for unnamed placements (e.g. vias),
+     ! else inst_pool(off) = achar(len), inst_pool(off+1 : off+len) = characters (zero 64-byte padding).
+     integer(int64), allocatable :: inst_off(:)
+     character(len=1), allocatable :: inst_pool(:)
+     integer(int64) :: inst_pool_used = 0_int64
      character(len=128), allocatable :: cell_names(:)
      integer :: n_cells = 0
      integer(int64) :: n_named = 0_int64
+     ! Fast O(1) interned CellName pointer cache/table during placement_callback
+     integer(c_intptr_t) :: last_cptr = 0_c_intptr_t
+     integer(int32)      :: last_cidx = 0_int32
+     integer(c_intptr_t) :: cptr_tab(0:K_PL_CPTR_MASK) = 0_c_intptr_t
+     integer(int32)      :: cidx_tab(0:K_PL_CPTR_MASK) = 0_int32
      ! uniform grid over the bboxes (CSR): bucket b holds gitems(gstart(b):gstart(b+1)-1)
      integer(int64) :: gx0 = 0, gy0 = 0, gs = 1
      integer :: gnx = 0, gny = 0
@@ -54,6 +74,24 @@ module LayoutDBLoaderModule
   end type LayoutPlacements
   !> Phase times of the last LoadLayoutDBToCompressedIndex (seconds), for the viewer's report.
   real(real64), public :: viewer_last_read_s = 0.0_real64, viewer_last_index_s = 0.0_real64
+
+  !> Fine-grained phase timings and C++ LdbFile / RadixTrie stats captured on file open.
+  type, public :: ViewerLoadBreakdown
+     real(real64)   :: open_s       = 0.0_real64   ! ldb_open_opts / ldb_stream_batches
+     real(real64)   :: summary_s    = 0.0_real64   ! cell tree + ldb_layer_summary_hier
+     real(real64)   :: geom_s       = 0.0_real64   ! geometry extract / flatten + compact
+     real(real64)   :: place_iter_s = 0.0_real64   ! ldb_iterate_placements
+     real(real64)   :: place_grid_s = 0.0_real64   ! PlacementsBuildGrid
+     real(real64)   :: index_s      = 0.0_real64   ! CompressedSpatialIndex (qRTree + chunks)
+     integer(int64) :: ldb_bytes    = 0_int64      ! transient C++ LdbFile model RAM
+     integer(int64) :: trie_bytes   = 0_int64      ! LdbFile::str_pool RadixTrie RAM
+     integer(int64) :: trie_strings = 0_int64
+     integer(int64) :: trie_nodes   = 0_int64
+     integer        :: file_cells   = 0
+     integer        :: file_tops    = 0
+     logical        :: streamed     = .false.
+  end type ViewerLoadBreakdown
+  type(ViewerLoadBreakdown), public :: viewer_load_breakdown
 
   integer(int32), parameter :: K_LD_CACHE_SIZE = 1024_int32
   integer(int32), parameter :: K_LD_CACHE_MASK = 1023_int32
@@ -557,7 +595,9 @@ contains
     block
       type(ldb_open_opts_c_t) :: opts
       real(real64) :: tp
-      opts%flags = LDB_OPEN_PROPERTY_F + LDB_OPEN_LOW_MEMORY_F
+      ! Default (cell view with placement names): lean low-memory mode without full LDB_OPEN_PROPERTY_F
+      ! (instance names are interned in LdbFile::str_pool without materializing DEF_NET/DEF_COMP maps).
+      opts%flags = LDB_OPEN_LOW_MEMORY_F
       opts%large_cell_box_threshold = 100000_c_int64_t
       if (present(geometry_only)) then
          if (geometry_only) then
@@ -566,7 +606,14 @@ contains
          end if
       end if
       tp = PhaseBegin('load.open')
-      fh_out = ldb_open_opts_c(cpath, opts, errbuf, esz)
+      block
+        integer(int64) :: ck0, ck1, ckr
+        call system_clock(ck0, ckr)
+        fh_out = ldb_open_opts_c(cpath, opts, errbuf, esz)
+        call system_clock(ck1)
+        viewer_load_breakdown%open_s = viewer_load_breakdown%open_s + &
+             real(ck1 - ck0, real64) / real(max(1_int64, ckr), real64)
+      end block
       call PhaseEnd('load.open', tp)
     end block
 
@@ -589,6 +636,16 @@ contains
        end block
        return
     end if
+
+    block
+      integer(c_size_t) :: nstr_c, nnod_c
+      viewer_load_breakdown%ldb_bytes    = int(ldb_memory_bytes_c(fh_out), int64)
+      viewer_load_breakdown%trie_bytes   = int(ldb_str_pool_stats_c(fh_out, nstr_c, nnod_c), int64)
+      viewer_load_breakdown%trie_strings = int(nstr_c, int64)
+      viewer_load_breakdown%trie_nodes   = int(nnod_c, int64)
+      viewer_load_breakdown%file_cells   = int(ldb_cell_count_c(fh_out))
+      viewer_load_breakdown%file_tops    = int(ldb_top_cell_count_c(fh_out))
+    end block
 
     if (ldb_is_strict_c(fh_out) /= 0) write(*,*) 'INFO: OASIS STRICT mode detected/enforced'
     write(*,'(A,A,A,I0)') 'INFO: Loading layout DB file (GDSII/OASIS): ', trim(fname), &
@@ -693,6 +750,80 @@ contains
     end if
   end function OrientName
 
+  subroutine ResetPlacements(pl)
+    type(LayoutPlacements), intent(inout) :: pl
+    if (allocated(pl%ox)) deallocate(pl%ox)
+    if (allocated(pl%oy)) deallocate(pl%oy)
+    if (allocated(pl%bx1)) deallocate(pl%bx1)
+    if (allocated(pl%by1)) deallocate(pl%by1)
+    if (allocated(pl%bx2)) deallocate(pl%bx2)
+    if (allocated(pl%by2)) deallocate(pl%by2)
+    if (allocated(pl%tri)) deallocate(pl%tri)
+    if (allocated(pl%cell)) deallocate(pl%cell)
+    if (allocated(pl%orient)) deallocate(pl%orient)
+    if (allocated(pl%inst_off)) deallocate(pl%inst_off)
+    if (allocated(pl%inst_pool)) deallocate(pl%inst_pool)
+    if (allocated(pl%cell_names)) deallocate(pl%cell_names)
+    if (allocated(pl%gstart)) deallocate(pl%gstart)
+    if (allocated(pl%gitems)) deallocate(pl%gitems)
+    pl%n = 0_int64
+    pl%inst_pool_used = 0_int64
+    pl%n_cells = 0
+    pl%n_named = 0_int64
+    pl%last_cptr = 0_c_intptr_t
+    pl%last_cidx = 0_int32
+    pl%cptr_tab = 0_c_intptr_t
+    pl%cidx_tab = 0_int32
+  end subroutine ResetPlacements
+
+  subroutine reserve_placements(pl, cap)
+    type(LayoutPlacements), intent(inout) :: pl
+    integer(int64), intent(in) :: cap
+    integer(int64) :: c
+    call ResetPlacements(pl)
+    c = max(1024_int64, cap)
+    allocate(pl%ox(c), pl%oy(c), pl%bx1(c), pl%by1(c), pl%bx2(c), pl%by2(c), &
+             pl%tri(c), pl%cell(c), pl%orient(c), pl%inst_off(c), pl%cell_names(128))
+    allocate(pl%inst_pool(65536))
+  end subroutine reserve_placements
+
+  pure subroutine PlacementsMemoryBytes(pl, array_bytes, pool_bytes, grid_bytes)
+    type(LayoutPlacements), intent(in) :: pl
+    integer(int64), intent(out) :: array_bytes, pool_bytes, grid_bytes
+    array_bytes = 0_int64; pool_bytes = 0_int64; grid_bytes = 0_int64
+    if (allocated(pl%ox))         array_bytes = array_bytes + int(size(pl%ox, kind=int64), int64) * 8_int64
+    if (allocated(pl%oy))         array_bytes = array_bytes + int(size(pl%oy, kind=int64), int64) * 8_int64
+    if (allocated(pl%bx1))        array_bytes = array_bytes + int(size(pl%bx1, kind=int64), int64) * 8_int64
+    if (allocated(pl%by1))        array_bytes = array_bytes + int(size(pl%by1, kind=int64), int64) * 8_int64
+    if (allocated(pl%bx2))        array_bytes = array_bytes + int(size(pl%bx2, kind=int64), int64) * 8_int64
+    if (allocated(pl%by2))        array_bytes = array_bytes + int(size(pl%by2, kind=int64), int64) * 8_int64
+    if (allocated(pl%tri))        array_bytes = array_bytes + int(size(pl%tri, kind=int64), int64) * 4_int64
+    if (allocated(pl%cell))       array_bytes = array_bytes + int(size(pl%cell, kind=int64), int64) * 4_int64
+    if (allocated(pl%orient))     array_bytes = array_bytes + int(size(pl%orient, kind=int64), int64) * 1_int64
+    if (allocated(pl%inst_off))   array_bytes = array_bytes + int(size(pl%inst_off, kind=int64), int64) * 8_int64
+    if (allocated(pl%cell_names)) array_bytes = array_bytes + int(size(pl%cell_names, kind=int64), int64) * 128_int64
+    if (allocated(pl%inst_pool))  pool_bytes  = int(size(pl%inst_pool, kind=int64), int64)
+    if (allocated(pl%gstart))     grid_bytes  = grid_bytes + int(size(pl%gstart, kind=int64), int64) * 8_int64
+    if (allocated(pl%gitems))     grid_bytes  = grid_bytes + int(size(pl%gitems, kind=int64), int64) * 4_int64
+  end subroutine PlacementsMemoryBytes
+
+  function PlacementInstName(pl, idx) result(nm)
+    type(LayoutPlacements), intent(in) :: pl
+    integer(int64), intent(in) :: idx
+    character(len=256) :: nm
+    integer(int64) :: off
+    integer :: l, j
+    nm = ''
+    if (idx < 1_int64 .or. idx > pl%n .or. .not. allocated(pl%inst_off) .or. .not. allocated(pl%inst_pool)) return
+    off = pl%inst_off(idx)
+    if (off <= 0_int64 .or. off > pl%inst_pool_used) return
+    l = iachar(pl%inst_pool(off))
+    l = min(l, int(min(255_int64, pl%inst_pool_used - off)))
+    do j = 1, l
+       nm(j:j) = pl%inst_pool(off + int(j, int64))
+    end do
+  end function PlacementInstName
+
   subroutine placement_callback(ud, ref_cell, inst_name, ox, oy, angle, mirror, mag, lx1, ly1, lx2, ly2, &
                                 wx1, wy1, wx2, wy2) bind(C)
     type(c_ptr), value        :: ud, ref_cell, inst_name
@@ -701,17 +832,20 @@ contains
     integer(c_int), value     :: mirror
     type(LayoutPlacements), pointer :: pl
     character(len=128) :: cn
-    integer(int64) :: n, cap
-    integer :: q, k
+    integer(int64) :: n, cap, p0, need, new_cap
+    integer(c_intptr_t) :: raddr
+    integer :: q, k, slot, probes, ilen
     real(c_double) :: qa
+    character(kind=c_char), pointer :: ics(:)
+    character(len=1), allocatable :: tp(:)
+
     call c_f_pointer(ud, pl)
     n = pl%n + 1_int64
     if (.not. allocated(pl%ox)) then
        cap = 1024_int64
-       allocate(pl%ox(cap), pl%oy(cap), pl%bx1(cap), pl%by1(cap), pl%bx2(cap), pl%by2(cap), &
-                pl%tri(cap), pl%cell(cap), pl%orient(cap), pl%inst(cap), pl%cell_names(64))
+       call reserve_placements(pl, cap)
     end if
-    if (n > size(pl%ox, kind=int64)) call grow_placements(pl, 2_int64 * size(pl%ox, kind=int64))
+    if (n > size(pl%ox, kind=int64)) call grow_placements(pl, max(n, size(pl%ox, kind=int64) + size(pl%ox, kind=int64) / 2_int64))
     pl%ox(n) = ox; pl%oy(n) = oy
     pl%bx1(n) = wx1; pl%by1(n) = wy1; pl%bx2(n) = wx2; pl%by2(n) = wy2
     qa = angle / 90.0_c_double
@@ -722,22 +856,73 @@ contains
        pl%orient(n) = -1_int8
     end if
     pl%tri(n) = int(max(1_int64, (min(lx2 - lx1, ly2 - ly1) * 2_int64) / 5_int64), int32)
-    call cstr(ref_cell, cn)
+
+    ! Fast O(1) lookup by interned CellName C pointer address
     k = 0
-    do q = pl%n_cells, 1, -1
-       if (pl%cell_names(q) == cn) then
-          k = q; exit
+    raddr = transfer(ref_cell, 0_c_intptr_t)
+    if (raddr /= 0_c_intptr_t .and. raddr == pl%last_cptr) then
+       k = int(pl%last_cidx)
+    else if (raddr /= 0_c_intptr_t) then
+       slot = int(iand(ieor(shiftr(raddr, 3), shiftr(raddr, 15)), int(K_PL_CPTR_MASK, c_intptr_t)))
+       do probes = 0, K_PL_CPTR_MASK
+          if (pl%cptr_tab(slot) == raddr) then
+             k = int(pl%cidx_tab(slot))
+             exit
+          else if (pl%cptr_tab(slot) == 0_c_intptr_t) then
+             exit
+          end if
+          slot = iand(slot + 1, K_PL_CPTR_MASK)
+       end do
+       if (k == 0) then
+          call cstr(ref_cell, cn)
+          do q = pl%n_cells, 1, -1
+             if (pl%cell_names(q) == cn) then
+                k = q; exit
+             end if
+          end do
+          if (k == 0) then
+             if (pl%n_cells >= size(pl%cell_names)) pl%cell_names = [pl%cell_names, pl%cell_names]
+             pl%n_cells = pl%n_cells + 1
+             pl%cell_names(pl%n_cells) = cn
+             k = pl%n_cells
+          end if
+          if (pl%cptr_tab(slot) == 0_c_intptr_t) then
+             pl%cptr_tab(slot) = raddr
+             pl%cidx_tab(slot) = int(k, int32)
+          end if
        end if
-    end do
-    if (k == 0) then
-       if (pl%n_cells >= size(pl%cell_names)) pl%cell_names = [pl%cell_names, pl%cell_names]
-       pl%n_cells = pl%n_cells + 1
-       pl%cell_names(pl%n_cells) = cn
-       k = pl%n_cells
+       pl%last_cptr = raddr
+       pl%last_cidx = int(k, int32)
     end if
     pl%cell(n) = int(k, int32)
-    call cstr(inst_name, pl%inst(n))
-    if (len_trim(pl%inst(n)) > 0) pl%n_named = pl%n_named + 1_int64
+
+    ! Pack non-empty instance name into byte pool (0 bytes per unnamed via placement)
+    pl%inst_off(n) = 0_int64
+    if (c_associated(inst_name)) then
+       call c_f_pointer(inst_name, ics, [256])
+       ilen = 0
+       do while (ilen < 255)
+          if (ics(ilen + 1) == c_null_char) exit
+          ilen = ilen + 1
+       end do
+       if (ilen > 0) then
+          need = pl%inst_pool_used + int(ilen + 1, int64)
+          if (need > size(pl%inst_pool, kind=int64)) then
+             new_cap = max(need, 2_int64 * size(pl%inst_pool, kind=int64))
+             allocate(tp(new_cap))
+             if (pl%inst_pool_used > 0_int64) tp(1:pl%inst_pool_used) = pl%inst_pool(1:pl%inst_pool_used)
+             call move_alloc(tp, pl%inst_pool)
+          end if
+          p0 = pl%inst_pool_used + 1_int64
+          pl%inst_pool(p0) = achar(ilen)
+          do q = 1, ilen
+             pl%inst_pool(p0 + int(q, int64)) = ics(q)
+          end do
+          pl%inst_pool_used = need
+          pl%inst_off(n) = p0
+          pl%n_named = pl%n_named + 1_int64
+       end if
+    end if
     pl%n = n
   contains
     subroutine cstr(p, out)
@@ -761,19 +946,18 @@ contains
     integer(int64), allocatable :: t8(:)
     integer(int32), allocatable :: t4(:)
     integer(int8),  allocatable :: t1(:)
-    character(len=64), allocatable :: ts(:)
     integer(int64) :: m
     m = pl%n
-    allocate(t8(cap)); t8(1:m) = pl%ox(1:m);  call move_alloc(t8, pl%ox)
-    allocate(t8(cap)); t8(1:m) = pl%oy(1:m);  call move_alloc(t8, pl%oy)
-    allocate(t8(cap)); t8(1:m) = pl%bx1(1:m); call move_alloc(t8, pl%bx1)
-    allocate(t8(cap)); t8(1:m) = pl%by1(1:m); call move_alloc(t8, pl%by1)
-    allocate(t8(cap)); t8(1:m) = pl%bx2(1:m); call move_alloc(t8, pl%bx2)
-    allocate(t8(cap)); t8(1:m) = pl%by2(1:m); call move_alloc(t8, pl%by2)
-    allocate(t4(cap)); t4(1:m) = pl%tri(1:m); call move_alloc(t4, pl%tri)
-    allocate(t4(cap)); t4(1:m) = pl%cell(1:m); call move_alloc(t4, pl%cell)
-    allocate(t1(cap)); t1(1:m) = pl%orient(1:m); call move_alloc(t1, pl%orient)
-    allocate(ts(cap)); ts(1:m) = pl%inst(1:m); call move_alloc(ts, pl%inst)
+    allocate(t8(cap)); t8(1:m) = pl%ox(1:m);       call move_alloc(t8, pl%ox)
+    allocate(t8(cap)); t8(1:m) = pl%oy(1:m);       call move_alloc(t8, pl%oy)
+    allocate(t8(cap)); t8(1:m) = pl%bx1(1:m);      call move_alloc(t8, pl%bx1)
+    allocate(t8(cap)); t8(1:m) = pl%by1(1:m);      call move_alloc(t8, pl%by1)
+    allocate(t8(cap)); t8(1:m) = pl%bx2(1:m);      call move_alloc(t8, pl%bx2)
+    allocate(t8(cap)); t8(1:m) = pl%by2(1:m);      call move_alloc(t8, pl%by2)
+    allocate(t4(cap)); t4(1:m) = pl%tri(1:m);      call move_alloc(t4, pl%tri)
+    allocate(t4(cap)); t4(1:m) = pl%cell(1:m);     call move_alloc(t4, pl%cell)
+    allocate(t1(cap)); t1(1:m) = pl%orient(1:m);   call move_alloc(t1, pl%orient)
+    allocate(t8(cap)); t8(1:m) = pl%inst_off(1:m); call move_alloc(t8, pl%inst_off)
   end subroutine grow_placements
 
   !> Grid over the placement bboxes, about 4 placements per bucket.
@@ -927,7 +1111,8 @@ contains
     end do
   end subroutine PrintLayoutViewInfo
 
-  subroutine LoadLayoutDBFile(load_design, MAX_LAYERS, compact, part_boxes, view_cell, info, placements, filter_ht, filter_prefix)
+  subroutine LoadLayoutDBFile(load_design, MAX_LAYERS, compact, part_boxes, view_cell, info, placements, &
+                              filter_ht, filter_prefix, known_hier, on_fh)
     type(Design), intent(inout), target :: load_design
     integer, intent(in)                 :: MAX_LAYERS
     logical, intent(in), optional       :: compact   !> override MAGPARSER_COMPACT_LAYERS
@@ -940,20 +1125,27 @@ contains
     !> layers the CTR does not use are left out while a flat OASIS file streams
     type(hash_type), intent(in), optional, target :: filter_ht
     character(len=*), intent(in), optional :: filter_prefix
+    logical, intent(in), optional       :: known_hier
+    procedure(fh_hook_iface), optional  :: on_fh
     type(c_ptr)               :: fh
     type(ldb_load_ctx), target :: ctx
     type(c_funptr)            :: cb
     integer(c_int)            :: rc
     integer                   :: i
-    logical                   :: view_hier
+    logical                   :: view_hier, skip_stream
 
     cb = c_funloc(box_callback)
+    skip_stream = .false.
+    if (present(known_hier)) skip_stream = skip_stream .or. known_hier
+    if (present(view_cell))  skip_stream = skip_stream .or. (len_trim(view_cell) > 0)
+
     ! Flat OASIS: stream boxes straight from the parser (no 48 B/box C++ copy of the geometry).
-    if (stream_enabled() .and. allocated(load_design%fileName)) then
+    if (.not. skip_stream .and. stream_enabled() .and. allocated(load_design%fileName)) then
        block
          character(kind=c_char), allocatable :: cpath(:)
          character(kind=c_char), target :: errbuf(512)
          integer :: k, n
+         integer(int64) :: ck0, ck1, ckr
          n = len_trim(load_design%fileName)
          allocate(cpath(n + 1))
          do k = 1, n
@@ -969,15 +1161,22 @@ contains
             ctx%filter_ht     => filter_ht
             ctx%filter_prefix = trim(filter_prefix)
          end if
+         call system_clock(ck0, ckr)
          rc = ldb_stream_batches_c(cpath, c_funloc(batch_callback), c_loc(ctx), errbuf, 512_c_size_t)
+         call system_clock(ck1)
          if (rc == 4_c_int) then
             write(*,'(A,A)') 'ERROR: ', c_string(c_loc(errbuf))
             error stop "coordinate out of range"
          end if
          if (rc == 0_c_int) then
+            viewer_load_breakdown%streamed = .true.
+            viewer_load_breakdown%geom_s = viewer_load_breakdown%geom_s + &
+                 real(ck1 - ck0, real64) / real(max(1_int64, ckr), real64)
             write(*,'(A,A)') 'INFO: Streamed OASIS: ', trim(load_design%fileName)
             fh = c_null_ptr
          else
+            viewer_load_breakdown%open_s = viewer_load_breakdown%open_s + &
+                 real(ck1 - ck0, real64) / real(max(1_int64, ckr), real64)
             write(*,'(A,I0,A)') 'INFO: OASIS stream not possible (rc=', rc, '), using full reader'
             do k = 1, size(load_design%layers)
                call ClearLayer(load_design%layers(k))
@@ -988,28 +1187,36 @@ contains
        rc = -1_c_int
     end if
     if (rc /= 0_c_int) then
-       ! Without a cell view (info / placements) only boxes are needed from the file.
+       ! Only cell view with `placements` needs placement instance names; `info` alone works with geometry_only.
        call load_ldb_common(load_design, MAX_LAYERS, fh, ctx, &
-            geometry_only=.not. (present(info) .or. present(placements)))
+            geometry_only=.not. present(placements))
        if (.not. c_associated(fh)) return
-       if (present(compact)) ctx%compact = compact
-       if (present(part_boxes)) ctx%part_boxes = part_boxes
-       if (present(filter_ht) .and. present(filter_prefix)) then
-          ctx%use_filter    = .true.
-          ctx%filter_ht     => filter_ht
-          ctx%filter_prefix = trim(filter_prefix)
-          ctx%fh            = fh
-       end if
-       if (present(info)) info%hierarchical = .false.
-       if (present(info)) then
-          if (ldb_is_hierarchical_c(fh) /= 0_c_int) then
-             if (present(view_cell)) then
-                call fill_view_info(fh, view_cell, info)
-             else
-                call fill_view_info(fh, '', info)
-             end if
-          end if
-       end if
+       block
+         integer(int64) :: ck0, ck1, ckr
+         call system_clock(ck0, ckr)
+         if (present(on_fh)) call on_fh(fh)
+         if (present(compact)) ctx%compact = compact
+         if (present(part_boxes)) ctx%part_boxes = part_boxes
+         if (present(filter_ht) .and. present(filter_prefix)) then
+            ctx%use_filter    = .true.
+            ctx%filter_ht     => filter_ht
+            ctx%filter_prefix = trim(filter_prefix)
+            ctx%fh            = fh
+         end if
+         if (present(info)) info%hierarchical = .false.
+         if (present(info)) then
+            if (ldb_is_hierarchical_c(fh) /= 0_c_int) then
+               if (present(view_cell)) then
+                  call fill_view_info(fh, view_cell, info)
+               else
+                  call fill_view_info(fh, '', info)
+               end if
+            end if
+         end if
+         call system_clock(ck1)
+         viewer_load_breakdown%summary_s = viewer_load_breakdown%summary_s + &
+              real(ck1 - ck0, real64) / real(max(1_int64, ckr), real64)
+       end block
        if (present(info)) then
           view_hier = info%hierarchical
        else
@@ -1019,18 +1226,40 @@ contains
           block
             character(kind=c_char), allocatable :: cc(:)
             integer :: k, n
+            integer(int64) :: n_exp, ck0, ck1, ckr
             n = len_trim(info%cell)
             allocate(cc(n + 1))
             do k = 1, n
                cc(k) = info%cell(k:k)
             end do
             cc(n + 1) = c_null_char
+            call system_clock(ck0, ckr)
             rc = ldb_iterate_cell_view_c(fh, cc, cb, c_loc(ctx))
+            call system_clock(ck1)
+            viewer_load_breakdown%geom_s = viewer_load_breakdown%geom_s + &
+                 real(ck1 - ck0, real64) / real(max(1_int64, ckr), real64)
             if (rc == -2_c_int) write(*,'(A,A)') 'ERROR: no cell named ', trim(info%cell)
             if (present(placements)) then
-               placements%n = 0_int64
+               call system_clock(ck0, ckr)
+               n_exp = 1024_int64
+               if (present(info)) n_exp = max(1024_int64, info%placements)
+               call reserve_placements(placements, n_exp)
                rc = ldb_iterate_placements_c(fh, cc, c_funloc(placement_callback), c_loc(placements))
+               call system_clock(ck1)
+               viewer_load_breakdown%place_iter_s = viewer_load_breakdown%place_iter_s + &
+                    real(ck1 - ck0, real64) / real(max(1_int64, ckr), real64)
+            end if
+            ! Release the C++ LdbFile model before allocating the placement CSR grid and R-trees
+            if (c_associated(fh)) then
+               call ldb_close_c(fh)
+               fh = c_null_ptr
+            end if
+            if (present(placements)) then
+               call system_clock(ck0, ckr)
                call PlacementsBuildGrid(placements)
+               call system_clock(ck1)
+               viewer_load_breakdown%place_grid_s = viewer_load_breakdown%place_grid_s + &
+                    real(ck1 - ck0, real64) / real(max(1_int64, ckr), real64)
                write(*,'(A,I0,A,I0,A,I0,A)') 'INFO: placements ', placements%n, ' (', placements%n_named, &
                     ' named) of ', placements%n_cells, ' cells'
             end if
@@ -1043,8 +1272,10 @@ contains
             character(kind=c_char) :: topc(1)
             real(real64) :: tp
             logical :: planned
+            integer(int64) :: ck0, ck1, ckr
             topc(1) = c_null_char
             planned = .false.
+            call system_clock(ck0, ckr)
             ! Layer-major (exact-size, parallel) unless the layers are compacted in parts.
             if (ctx%part_boxes <= 0_int64) planned = load_via_plan(fh, topc, ctx)
             if (.not. planned) then
@@ -1052,25 +1283,35 @@ contains
                rc = ldb_iterate_boxes_hier_c(fh, topc, -1_c_int, cb, c_loc(ctx))
                call PhaseEnd('load.iterate', tp)
             end if
+            call system_clock(ck1)
+            viewer_load_breakdown%geom_s = viewer_load_breakdown%geom_s + &
+                 real(ck1 - ck0, real64) / real(max(1_int64, ckr), real64)
           end block
        end if
        if (c_associated(fh)) call ldb_close_c(fh)
     end if
-    if (ctx%compact .and. ctx%part_boxes > 0_int64) then
-       do i = 1, ctx%num_unique_layers
-          call LayerFinishParts(load_design%layers(i))
-       end do
-    end if
-    if (ctx%compact .and. ctx%part_boxes > 0_int64) then
-       continue                                              ! finished above
-    else if (ctx%compact .and. ctx%interleaved) then
-       do i = 1, ctx%num_unique_layers
-          call LayerCompact(load_design%layers(i))
-       end do
-    else if (ctx%compact .and. ctx%last_layer_idx > 0) then
-       call LayerCompact(load_design%layers(ctx%last_layer_idx))
-    end if
-    call trim_design_layers(load_design, ctx%num_unique_layers)     ! what was not packed
+    block
+      integer(int64) :: ck0, ck1, ckr
+      call system_clock(ck0, ckr)
+      if (ctx%compact .and. ctx%part_boxes > 0_int64) then
+         do i = 1, ctx%num_unique_layers
+            call LayerFinishParts(load_design%layers(i))
+         end do
+      end if
+      if (ctx%compact .and. ctx%part_boxes > 0_int64) then
+         continue                                              ! finished above
+      else if (ctx%compact .and. ctx%interleaved) then
+         do i = 1, ctx%num_unique_layers
+            call LayerCompact(load_design%layers(i))
+         end do
+      else if (ctx%compact .and. ctx%last_layer_idx > 0) then
+         call LayerCompact(load_design%layers(ctx%last_layer_idx))
+      end if
+      call trim_design_layers(load_design, ctx%num_unique_layers)     ! what was not packed
+      call system_clock(ck1)
+      viewer_load_breakdown%geom_s = viewer_load_breakdown%geom_s + &
+           real(ck1 - ck0, real64) / real(max(1_int64, ckr), real64)
+    end block
     write(*,'(A,I0,A,A)') 'INFO: Loaded ', ctx%num_unique_layers, ' unique layers from ', trim(load_design%fileName)
     if (ctx%n_filtered_layers > 0) write(*,'(A,I0,A)') 'INFO: DAG demand-load skipped ', ctx%n_filtered_layers, &
          ' unused OASIS/GDS layer(s)'
@@ -1081,7 +1322,8 @@ contains
     end do
   end subroutine LoadLayoutDBFile
 
-  subroutine LoadLayoutDBFileHier(load_design, MAX_LAYERS, compact, view_cell, info, filter_ht, filter_prefix, lib_files, n_libs, hier_depth)
+  subroutine LoadLayoutDBFileHier(load_design, MAX_LAYERS, compact, view_cell, info, filter_ht, filter_prefix, &
+                                  lib_files, n_libs, hier_depth, on_fh)
     type(Design), intent(inout), target :: load_design
     integer, intent(in)                 :: MAX_LAYERS
     logical, intent(in), optional       :: compact
@@ -1092,6 +1334,7 @@ contains
     character(len=*), intent(in), optional :: lib_files(:)
     integer, intent(in), optional :: n_libs
     integer, intent(in), optional       :: hier_depth
+    procedure(fh_hook_iface), optional  :: on_fh
     type(c_ptr)               :: fh
     type(ldb_load_ctx), target :: ctx
     type(c_funptr)            :: cb
@@ -1100,8 +1343,16 @@ contains
     integer                   :: i, ilib, nlibs
     type(c_ptr), allocatable  :: lib_fhs(:)
 
-    call load_ldb_common(load_design, MAX_LAYERS, fh, ctx, geometry_only=.not. present(info))
+    call load_ldb_common(load_design, MAX_LAYERS, fh, ctx, geometry_only=.true.)
     if (.not. c_associated(fh)) return
+    block
+      integer(int64) :: ck0, ck1, ckr
+      call system_clock(ck0, ckr)
+      if (present(on_fh)) call on_fh(fh)
+      call system_clock(ck1)
+      viewer_load_breakdown%summary_s = viewer_load_breakdown%summary_s + &
+           real(ck1 - ck0, real64) / real(max(1_int64, ckr), real64)
+    end block
     if (present(compact)) ctx%compact = compact
     if (present(filter_ht) .and. present(filter_prefix)) then
        ctx%use_filter    = .true.
@@ -1128,9 +1379,8 @@ contains
             end do
             cpath(n + 1) = c_null_char
             errbuf = c_null_char; esz = 512_c_size_t
-            opts%flags = LDB_OPEN_PROPERTY_F + LDB_OPEN_LOW_MEMORY_F
+            opts%flags = LDB_OPEN_GEOMETRY_ONLY_F + LDB_OPEN_LOW_MEMORY_F
             opts%large_cell_box_threshold = 100000_c_int64_t
-            if (.not. present(info)) opts%flags = LDB_OPEN_GEOMETRY_ONLY_F + LDB_OPEN_LOW_MEMORY_F
             lib_fhs(ilib) = ldb_open_opts_c(cpath, opts, errbuf, esz)
             if (.not. c_associated(lib_fhs(ilib))) then
                write(*,'(A,A)') 'ERROR: failed to open library file: ', trim(lib_files(ilib))
@@ -1148,21 +1398,30 @@ contains
     depth_c = -1_c_int
     if (present(hier_depth)) depth_c = int(hier_depth, c_int)
     if (present(info)) then
-       info%hierarchical = ldb_is_hierarchical_c(fh) /= 0_c_int
-       if (info%hierarchical) then
-          if (present(view_cell)) then
-             call fill_view_info(fh, view_cell, info)
-          else
-             call fill_view_info(fh, '', info)
-          end if
-          info%flattened = .true.
-       end if
+       block
+         integer(int64) :: ck0, ck1, ckr
+         call system_clock(ck0, ckr)
+         info%hierarchical = ldb_is_hierarchical_c(fh) /= 0_c_int
+         if (info%hierarchical) then
+            if (present(view_cell)) then
+               call fill_view_info(fh, view_cell, info)
+            else
+               call fill_view_info(fh, '', info)
+            end if
+            info%flattened = .true.
+         end if
+         call system_clock(ck1)
+         viewer_load_breakdown%summary_s = viewer_load_breakdown%summary_s + &
+              real(ck1 - ck0, real64) / real(max(1_int64, ckr), real64)
+       end block
     end if
     block
       character(kind=c_char), allocatable :: cc(:)
       integer :: k, n
       real(real64) :: tp
       logical :: planned
+      integer(int64) :: ck0, ck1, ckr
+      call system_clock(ck0, ckr)
       n = 0
       if (present(view_cell)) n = len_trim(view_cell)
       allocate(cc(n + 1))
@@ -1177,6 +1436,9 @@ contains
          rc = ldb_iterate_boxes_hier_c(fh, cc, depth_c, cb, c_loc(ctx))
          call PhaseEnd('load.iterate', tp)
       end if
+      call system_clock(ck1)
+      viewer_load_breakdown%geom_s = viewer_load_breakdown%geom_s + &
+           real(ck1 - ck0, real64) / real(max(1_int64, ckr), real64)
     end block
     if (c_associated(fh)) call ldb_close_c(fh)
     if (allocated(lib_fhs)) then
@@ -1185,14 +1447,21 @@ contains
        end do
        deallocate(lib_fhs)
     end if
-    call trim_design_layers(load_design, ctx%num_unique_layers)
-    if (ctx%compact .and. ctx%interleaved) then
-       do i = 1, ctx%num_unique_layers
-          call LayerCompact(load_design%layers(i))
-       end do
-    else if (ctx%compact .and. ctx%last_layer_idx > 0) then
-       call LayerCompact(load_design%layers(ctx%last_layer_idx))
-    end if
+    block
+      integer(int64) :: ck0, ck1, ckr
+      call system_clock(ck0, ckr)
+      call trim_design_layers(load_design, ctx%num_unique_layers)
+      if (ctx%compact .and. ctx%interleaved) then
+         do i = 1, ctx%num_unique_layers
+            call LayerCompact(load_design%layers(i))
+         end do
+      else if (ctx%compact .and. ctx%last_layer_idx > 0) then
+         call LayerCompact(load_design%layers(ctx%last_layer_idx))
+      end if
+      call system_clock(ck1)
+      viewer_load_breakdown%geom_s = viewer_load_breakdown%geom_s + &
+           real(ck1 - ck0, real64) / real(max(1_int64, ckr), real64)
+    end block
     write(*,'(A,I0,A,A)') 'INFO: Hierarchically loaded ', ctx%num_unique_layers, &
          ' unique layers from ', trim(load_design%fileName)
     if (ctx%use_filter .and. ctx%n_filtered_layers > 0) then
@@ -1213,7 +1482,8 @@ contains
   ! ------------------------------------------------------------------
   subroutine LoadLayoutDBToCompressedIndex(filename, max_layers, use_hier, &
                                            indices, layer_names, num_layers, global_mbr, view_cell, info, &
-                                           placements, hier_depth)
+                                           placements, hier_depth, known_hier, on_fh, &
+                                           coord_scale, dx_dbu, dy_dbu)
     character(len=*), intent(in)                            :: filename
     integer, intent(in)                                     :: max_layers
     logical, intent(in)                                     :: use_hier
@@ -1225,14 +1495,25 @@ contains
     type(LayoutViewInfo), intent(inout), optional           :: info
     type(LayoutPlacements), intent(inout), optional         :: placements
     integer, intent(in), optional                           :: hier_depth
+    logical, intent(in), optional                           :: known_hier
+    procedure(fh_hook_iface), optional                      :: on_fh
+    real(real64), intent(in), optional                      :: coord_scale
+    integer(int64), intent(in), optional                    :: dx_dbu, dy_dbu
 
     type(Design), target :: tmp_design
     integer              :: i
-    logical              :: use_compact
-    integer(int64)       :: t0, t1, t2, rate
+    logical              :: use_compact, need_xform
+    integer(int64)       :: t0, t1, t2, rate, ox, oy, kb
+    real(real64)         :: sc
 
     num_layers = 0
+    viewer_load_breakdown = ViewerLoadBreakdown()
     call reset_to_infinity(global_mbr)
+    sc = 1.0_real64; ox = 0_int64; oy = 0_int64
+    if (present(coord_scale)) sc = coord_scale
+    if (present(dx_dbu))      ox = dx_dbu
+    if (present(dy_dbu))      oy = dy_dbu
+    need_xform = (abs(sc - 1.0_real64) > 1.0e-12_real64) .or. (ox /= 0_int64) .or. (oy /= 0_int64)
 
     allocate(character(len=len_trim(filename)) :: tmp_design%fileName)
     tmp_design%fileName = trim(filename)
@@ -1244,14 +1525,16 @@ contains
     call system_clock(t0, rate)
     if (use_hier) then
        if (present(hier_depth)) then
-          call LoadLayoutDBFileHier(tmp_design, max_layers, compact=use_compact, view_cell=view_cell, info=info, hier_depth=hier_depth)
+          call LoadLayoutDBFileHier(tmp_design, max_layers, compact=use_compact, view_cell=view_cell, info=info, &
+               hier_depth=hier_depth, on_fh=on_fh)
        else
-          call LoadLayoutDBFileHier(tmp_design, max_layers, compact=use_compact, view_cell=view_cell, info=info)
+          call LoadLayoutDBFileHier(tmp_design, max_layers, compact=use_compact, view_cell=view_cell, info=info, &
+               on_fh=on_fh)
        end if
     else
        call LoadLayoutDBFile(tmp_design, max_layers, compact=use_compact, &
             part_boxes=merge(env_int64('MAGVIEWER_PART_BOXES', 33554432_int64), 0_int64, use_compact), &
-            view_cell=view_cell, info=info, placements=placements)
+            view_cell=view_cell, info=info, placements=placements, known_hier=known_hier, on_fh=on_fh)
     end if
     num_layers = CountLoadedLayers(tmp_design)
     if (num_layers <= 0) then
@@ -1264,7 +1547,21 @@ contains
     allocate(layer_names(num_layers))
     do i = 1, num_layers
        layer_names(i) = trim(tmp_design%layerNames(i))
-       if (tmp_design%layers(i)%is_compact .and. allocated(tmp_design%layers(i)%cextra)) then
+       if (need_xform) then
+          call LayerExpand(tmp_design%layers(i), build_tree=.false.)
+          if (tmp_design%layers(i)%n_used > 0_int64 .and. &
+              allocated(tmp_design%layers(i)%layer_boxes)) then
+             !$omp parallel do schedule(static) if(tmp_design%layers(i)%n_used >= 65536_int64)
+             do kb = 1_int64, tmp_design%layers(i)%n_used
+                tmp_design%layers(i)%layer_boxes(kb)%x1 = int(nint(real(tmp_design%layers(i)%layer_boxes(kb)%x1, real64) * sc, int64) + ox, K_COORDINATE_KIND)
+                tmp_design%layers(i)%layer_boxes(kb)%y1 = int(nint(real(tmp_design%layers(i)%layer_boxes(kb)%y1, real64) * sc, int64) + oy, K_COORDINATE_KIND)
+                tmp_design%layers(i)%layer_boxes(kb)%x2 = int(nint(real(tmp_design%layers(i)%layer_boxes(kb)%x2, real64) * sc, int64) + ox, K_COORDINATE_KIND)
+                tmp_design%layers(i)%layer_boxes(kb)%y2 = int(nint(real(tmp_design%layers(i)%layer_boxes(kb)%y2, real64) * sc, int64) + oy, K_COORDINATE_KIND)
+             end do
+             !$omp end parallel do
+             call indices(i)%build_auto(tmp_design%layers(i)%layer_boxes, tmp_design%layers(i)%n_used)
+          end if
+       else if (tmp_design%layers(i)%is_compact .and. allocated(tmp_design%layers(i)%cextra)) then
           ! Streamed in parts: the index takes ownership of all parts.
           block
             type(CompactLayer), allocatable :: parts(:)
@@ -1293,6 +1590,7 @@ contains
     call system_clock(t2)
     viewer_last_read_s  = real(t1 - t0, real64) / real(rate, real64)
     viewer_last_index_s = real(t2 - t1, real64) / real(rate, real64)
+    viewer_load_breakdown%index_s = viewer_last_index_s
     write(*,'(A,F8.2,A,F8.2,A,L1,A)') 'INFO: MAGVIEWER read ', viewer_last_read_s, &
          ' s, index build ', viewer_last_index_s, ' s (compact=', use_compact, ')'
 

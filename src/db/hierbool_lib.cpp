@@ -8,6 +8,7 @@
 #include "hier_prune.hpp"
 #include "hier_flat.hpp"
 #include "hier_connect.hpp"
+#include "hier_group_rebuild.hpp"
 #include "flat_kernel.hpp"
 #include "gpu_flat_kernel.hpp"
 #include "box_select.hpp"
@@ -874,7 +875,10 @@ static std::shared_ptr<FileParts> g_parts;
 static void dag_cache_clear(){
     std::lock_guard<std::mutex> lk(g_dag_mu);
     hb::plan_cache_drop(0);
+    hb::flat_cache_drop();
+    hb::flat::box_select_drop_cache();
     g_dags.clear(); g_layer_ids.clear(); g_flats.clear(); g_parts.reset();
+    hb::detail::trim_heap();
 }
 // A model taken over from the loader has its cells encoded: decoded once, when the first operation
 // needs a Dag, not at every extraction of a layer.  The caller has the file open (busy).
@@ -1437,6 +1441,45 @@ std::shared_ptr<FileParts> file_parts(LdbFile* f){
             for(auto& p:P->pl[(size_t)c]){ if(p.child==last) continue; last=p.child; if(st[(size_t)last]==1) bad=true; else if(!st[(size_t)last]) dfs(last); } st[(size_t)c]=2; };
         for(size_t i=0;i<nc;++i) if(!st[i]) dfs((int)i);
     }
+    // Optimal hierarchy 2D lattice array synthesis on scattered placement lists (e.g., DEF2OASIS rows,
+    // filler/tap cells, and via arrays): exact multiset partition into (cols x rows) lattice placements.
+    if(!bad){
+        const char* se = getenv("HIERBOOL_SYNTH_ARRAYS");
+        const bool do_synth = !(se && *se == '0');
+        const size_t min_pl = (size_t)std::max(2.0, env_num("HIERBOOL_SYNTH_MIN", 8192.0));
+        if(do_synth){
+            uint64_t tot_col = 0, tot_arr = 0;
+            for(size_t i=0;i<nc;++i){
+                if(P->pl[i].size() < min_pl) continue;
+                std::vector<hb::TopoInst> ti; ti.reserve(P->pl[i].size());
+                for(size_t k=0;k<P->pl[i].size();++k){
+                    const hb::Place pl = P->place(i,k);
+                    hb::TopoInst t; t.cell=pl.child; t.t=pl.t; t.cols=pl.cols; t.rows=pl.rows;
+                    t.ux=pl.ux; t.uy=pl.uy; t.vx=pl.vx; t.vy=pl.vy;
+                    ti.push_back(t);
+                }
+                uint64_t na_c = 0;
+                const uint64_t col = hb::synthesize_2d_arrays(ti, na_c);
+                if(col > 0){
+                    tot_col += col; tot_arr += na_c;
+                    P->pl[i].clear(); P->pl[i].reserve(ti.size());
+                    P->array[i].clear();
+                    for(const auto& t : ti){
+                        int32_t arr_idx = -1;
+                        if(t.cols > 1 || t.rows > 1){
+                            arr_idx = (int32_t)P->array[i].size();
+                            P->array[i].push_back({std::max<int64_t>(1,t.cols),std::max<int64_t>(1,t.rows),t.ux,t.uy,t.vx,t.vy});
+                        }
+                        P->pl[i].push_back(FileParts::Small{t.cell,arr_idx,(int8_t)t.t.a,(int8_t)t.t.b,(int8_t)t.t.c,(int8_t)t.t.d,(int32_t)t.t.m,t.t.tx,t.t.ty});
+                    }
+                    P->pl[i].shrink_to_fit(); P->array[i].shrink_to_fit();
+                }
+            }
+            if(verbose && tot_col > 0)
+                fprintf(stderr,"[flatkernel]   synth2d   collapsed %llu placements into %llu 2D arrays\n",
+                        (unsigned long long)tot_col, (unsigned long long)tot_arr);
+        }
+    }
     P->ok=!bad;
     lap("places");
     std::lock_guard<std::mutex> lk(g_dag_mu);
@@ -1464,11 +1507,13 @@ struct OneLayer {        // a layer of the file, for FlatWalk
 // a layer of the open file in merged flat form, kept (HIERBOOL_FLAT_CACHE_MB, default 3072..7168 by RAM); null: not possible
 const int kBoxList=INT_MIN;                     // FlatEnt::l of a list of boxes, known by its content
 void flat_keep(FlatEnt&& e){                     // with g_dag_mu held
-    static const double def_mb=std::min(7168.0,std::max(3072.0,mem_available(0)/(14.0*1048576.0)));
-    const double lim=env_num("HIERBOOL_FLAT_CACHE_MB",def_mb)*1048576.0;
+    static const double def_mb=std::min(4096.0,std::max(2048.0,mem_available(0)/(16.0*1048576.0)));
+    const double lim=env_num("HIERBOOL_FLAT_CACHE_MB",env_num("HIERBOOL_CACHE_BUDGET_MB",def_mb))*1048576.0;
     double tot=(double)e.m->bytes(); for(auto& x:g_flats) tot+=(double)x.m->bytes();
-    while(tot>lim && !g_flats.empty()){ tot-=(double)g_flats.front().m->bytes(); g_flats.erase(g_flats.begin()); }
+    bool dropped=false;
+    while(tot>lim && !g_flats.empty()){ tot-=(double)g_flats.front().m->bytes(); g_flats.erase(g_flats.begin()); dropped=true; }
     if(tot<=lim) g_flats.push_back(std::move(e));
+    if(dropped) hb::detail::trim_heap();
 }
 // The same for a list of boxes: the result of an earlier operation, or a layer that did not come
 // from the open file.  keep: false when nothing will use it again.
@@ -1522,8 +1567,8 @@ struct BoxList { const int32_t* p; int64_t n; bool keep; };
 bool flat_kernel_size(double n,bool no_plan=false){
     static const double fmin=env_num("HIERBOOL_KERNEL_MIN",200000);
     static const double fmax=env_num("HIERBOOL_KERNEL_MAX",150e6);
-    static const double fmax_np=env_num("HIERBOOL_KERNEL_MAX",hb::flat::gpu_flat_available()?250e6:150e6);
-    return n>=fmin && n<=(no_plan?fmax_np:fmax);
+    static const double fmax_np=env_num("HIERBOOL_KERNEL_MAX",250e6);
+    return n>=(no_plan?std::min(fmin,1000.0):fmin) && n<=(no_plan?fmax_np:fmax);
 }
 int flat_kernel_op(const char* in,const char* op_s,int la,int da,int lb,int db,int64_t lo,int64_t hi,ldb_hier_result& R,const BoxList* a=nullptr,const BoxList* b=nullptr){
     const bool shrink=!strcmp(op_s,"SIZE");              // by lo: > 0 smaller, < 0 larger
@@ -1584,47 +1629,167 @@ static void prefetch_start(LdbFile* f){
 }
 }  // namespace
 
-// ldb_hierop_file2 with the result in memory (0: *res holds it, free with ldb_hier_result_free).
-// rc 6: this operation or a user option needs the file form.
-extern "C" int ldb_hierop_mem(const char* in, const char* op_s, int la,int da,int lb,int db, int64_t lo, int64_t hi,
-                              ldb_hier_result_t** res, char* errbuf, size_t errbuf_sz){ LDB_API_TRY
+namespace {
+// Fast bottom-up cell-level disjointness check & per-cell canonical merge on a hierarchical Boolean
+// result.  Returns true when every cell's own boxes are canonicalized and no sibling/array placements
+// overlap in area, so the flattened boxes are already interior-disjoint without flattening 150M boxes!
+static bool try_hier_disjoint(ldb_hier_result& R){
+    const size_t nc = R.cells.size();
+    if(nc == 0 || R.roots.empty()) return true;
+    std::vector<char> vis(nc,0), has_bb(nc,0);
+    std::vector<hb::Box> cbb(nc);
+    std::vector<int> topo; topo.reserve(nc);
+    std::function<void(int)> dfs=[&](int c){
+        if(c<0 || (size_t)c>=nc || vis[(size_t)c]) return;
+        vis[(size_t)c]=1;
+        for(const auto& in:R.cells[(size_t)c].inst) dfs(in.cell);
+        topo.push_back(c);
+    };
+    for(int r:R.roots) dfs(r);
+    for(int c:topo){
+        auto& C = R.cells[(size_t)c];
+        if(C.box.size() >= 2) C.box = hb::region_merge(C.box);
+        C.n = -1; C.has = false;
+        hb::Box bb{0,0,0,0}; bool hb_any=false;
+        std::vector<hb::Box> parts;
+        if(!C.box.empty()){
+            hb::Box lb; hb::bbox_of(C.box, lb);
+            bb = lb; hb_any = true;
+            parts.push_back(lb);
+        }
+        for(const auto& in : C.inst){
+            if(in.cell<0 || (size_t)in.cell>=nc || !has_bb[(size_t)in.cell]) continue;
+            const hb::Box b0 = in.t.apply(cbb[(size_t)in.cell]);
+            hb::Box pb = b0;
+            const int64_t km = std::max<int64_t>(0, in.cols-1), rm = std::max<int64_t>(0, in.rows-1);
+            const int64_t dx1 = km*in.ux, dy1 = km*in.uy, dx2 = rm*in.vx, dy2 = rm*in.vy;
+            pb = hb::hull(pb, hb::Box{b0.x1+dx1, b0.y1+dy1, b0.x2+dx1, b0.y2+dy1});
+            pb = hb::hull(pb, hb::Box{b0.x1+dx2, b0.y1+dy2, b0.x2+dx2, b0.y2+dy2});
+            pb = hb::hull(pb, hb::Box{b0.x1+dx1+dx2, b0.y1+dy1+dy2, b0.x2+dx1+dx2, b0.y2+dy1+dy2});
+            if(in.cols > 1 && hb::ovl(b0, hb::Box{b0.x1+in.ux, b0.y1+in.uy, b0.x2+in.ux, b0.y2+in.uy})) return false;
+            if(in.rows > 1 && hb::ovl(b0, hb::Box{b0.x1+in.vx, b0.y1+in.vy, b0.x2+in.vx, b0.y2+in.vy})) return false;
+            if(in.cols > 1 && in.rows > 1){
+                if(hb::ovl(b0, hb::Box{b0.x1+in.ux+in.vx, b0.y1+in.uy+in.vy, b0.x2+in.ux+in.vx, b0.y2+in.uy+in.vy})) return false;
+                if(hb::ovl(b0, hb::Box{b0.x1+in.ux-in.vx, b0.y1+in.uy-in.vy, b0.x2+in.ux-in.vx, b0.y2+in.uy-in.vy})) return false;
+            }
+            parts.push_back(pb);
+            bb = hb_any ? hb::hull(bb, pb) : pb; hb_any = true;
+        }
+        if(parts.size() > 1){
+            if(parts.size() > 500000) return false;
+            std::vector<size_t> ord(parts.size());
+            for(size_t i=0;i<parts.size();++i) ord[i]=i;
+            std::sort(ord.begin(), ord.end(), [&](size_t a, size_t b){ return parts[a].x1 < parts[b].x1; });
+            for(size_t i=0;i<ord.size();++i){
+                const hb::Box& pi = parts[ord[i]];
+                for(size_t j=i+1;j<ord.size();++j){
+                    const hb::Box& pj = parts[ord[j]];
+                    if(pj.x1 >= pi.x2) break;
+                    if(hb::ovl(pi, pj)) return false;
+                }
+            }
+        }
+        has_bb[(size_t)c] = hb_any ? 1 : 0;
+        cbb[(size_t)c] = bb;
+    }
+    // Check roots don't overlap each other if multiple roots exist
+    for(size_t i=0;i<R.roots.size();++i){
+        if(!has_bb[(size_t)R.roots[i]]) continue;
+        for(size_t j=i+1;j<R.roots.size();++j)
+            if(has_bb[(size_t)R.roots[j]] && hb::ovl(cbb[(size_t)R.roots[i]], cbb[(size_t)R.roots[j]])) return false;
+    }
+    R.n = 0;
+    for(int r:R.roots){ R.measure(r); R.n += R.cells[(size_t)r].n; }
+    R.disjoint = true;
+    return true;
+}
+
+static void compute_hier_result_digest(const ldb_hier_result& R, hb::detail::BoxDigest& out){
+    out = hb::detail::BoxDigest{};
+    if(R.n <= 0) return;
+    if(R.is_flat){ R.flat.digest(out); return; }
+    hb::detail::FlatWalk<ldb_hier_result> w(R, R.cells.size());
+    const int64_t n = R.n;
+    const size_t nslots = (size_t)std::max(1, std::min<int>(hb::detail::engine_threads() * 4, 128));
+    std::vector<hb::detail::BoxDigest> td(nslots);
+    std::vector<std::mutex> mus(nslots);
+    w.run(R.roots, [&](int64_t idx, const hb::Box& b){
+        // Group consecutive indices into coarse stripes to avoid lock contention
+        const size_t s = (size_t)((uint64_t)(idx >> 12) % nslots);
+        std::lock_guard<std::mutex> lk(mus[s]);
+        td[s].add((int32_t)b.x1, (int32_t)b.y1, (int32_t)b.x2, (int32_t)b.y2);
+    });
+    for(const auto& d : td) out.merge(d);
+    (void)n;
+}
+}  // namespace
+
+// Extended ldb_hierop_mem: when keep_lhs == 0 (dead CTR result layer), skips materializing/copying
+// flat box arrays back to Fortran and optionally computes exact LAYER_DIGEST in zero extra memory.
+extern "C" int ldb_hierop_mem_ex(const char* in, const char* op_s, int la,int da,int lb,int db, int64_t lo, int64_t hi,
+                                 int keep_lhs, int want_digest, int64_t* digest4,
+                                 ldb_hier_result_t** res, char* errbuf, size_t errbuf_sz){ LDB_API_TRY
     if(!res) return -2;
     *res=nullptr;
+    if(digest4){ digest4[0]=0; digest4[1]=0; digest4[2]=0; digest4[3]=0; }
     const int oc=op_code(op_s);
     const char* en=getenv("HIERBOOL_ENGINE"); const HierOpts ho=parse_hier_opts(nullptr);
-    // the operations and options that only the file form has
     if((hb::topo_code(op_s)<0 && hb::dim_code(op_s)<0 && !(oc>=0 && oc<=3) && strcmp(op_s,"SIZE")) || getenv("HIERBOOL_LEGACY") || (en && !strcmp(en,"context")) ||
        ho.verify || !ho.inline_ || !ho.json.empty() || ho.shards>0 || !ho.preserve.empty()){
         if(errbuf) snprintf(errbuf,errbuf_sz,"needs the file form"); return 6; }
     std::unique_ptr<ldb_hier_result> R(new ldb_hier_result);
     struct MemScope { MemScope(ldb_hier_result* r){ g_mem=r; hb::flat_result_wanted()=true; } ~MemScope(){ g_mem=nullptr; hb::flat_result_wanted()=false; } };
-    if(flat_kernel_op(in,op_s,la,da,lb,db,lo,hi,*R)==0){ *res=R.release(); return 0; }
+    if(flat_kernel_op(in,op_s,la,da,lb,db,lo,hi,*R)==0){
+        if(!keep_lhs){
+            if(digest4){
+                if(want_digest){ hb::detail::BoxDigest dg; compute_hier_result_digest(*R, dg); digest4[0]=dg.n; digest4[1]=dg.area; digest4[2]=(int64_t)dg.hsum; digest4[3]=(int64_t)dg.hxor; }
+                else digest4[0]=R->n;
+            }
+            R.reset();
+            return 0;
+        }
+        *res=R.release(); return 0;
+    }
     if(!strcmp(op_s,"SIZE")){ if(errbuf) snprintf(errbuf,errbuf_sz,"not for the kept flat layers"); return 6; }
     int rc; { MemScope ms(R.get()); rc=ldb_hierop_file2(in,"",op_s,la,da,lb,db,la,da,lo,hi,errbuf,errbuf_sz); }
-    // Cells may overlap: those of a union hold the boxes of A and the boxes of B (A + A: everything
-    // twice), and in any Boolean two placements may cover the same place.  The caller's areas and
-    // files would count that twice.  Keep the hierarchical cells alongside flat when they achieve
-    // >= 2x compression so a subsequent `exec oasout` can emit compact hierarchical OASIS directly.
-    if(rc==0 && oc>=0 && oc<=3 && !R->is_flat && R->n>0 && (double)R->n<=env_num("HIERBOOL_KERNEL_MAX",150e6)){
-        hb::flat::Boxes b; b.resize((size_t)R->n);
-        if(ldb_hier_result_fill(R.get(),(int32_t*)b.data(),R->n)==0){
-            uint64_t hboxes=0; for(auto& c:R->cells) hboxes+=c.box.size();
-            std::vector<ldb_hier_result::C> saved_cells; std::vector<int> saved_roots;
-            if(R->cells.size()>1 && hboxes>0 && hboxes*2 < (uint64_t)R->n){
-                saved_cells=std::move(R->cells); saved_roots=std::move(R->roots);
+    // Fast cell-level disjointness proof first; fall back to flat merge_layer only if result cells overlap.
+    if(rc==0 && oc>=0 && oc<=3 && !R->is_flat && R->n>0){
+        if(!try_hier_disjoint(*R) && (double)R->n<=env_num("HIERBOOL_KERNEL_MAX",150e6)){
+            hb::flat::Boxes b; b.resize((size_t)R->n);
+            if(ldb_hier_result_fill(R.get(),(int32_t*)b.data(),R->n)==0){
+                uint64_t hboxes=0; for(auto& c:R->cells) hboxes+=c.box.size();
+                std::vector<ldb_hier_result::C> saved_cells; std::vector<int> saved_roots;
+                if(keep_lhs && R->cells.size()>1 && hboxes>0 && hboxes*2 < (uint64_t)R->n){
+                    saved_cells=std::move(R->cells); saved_roots=std::move(R->roots);
+                }
+                R.reset(new ldb_hier_result);
+                const auto M=hb::flat::merge_layer(std::move(b), false);
+                long double region=0;
+                if(!saved_cells.empty()) for(auto& q:M->box()) region+=(long double)((int64_t)q.x2-q.x1)*(long double)((int64_t)q.y2-q.y1);
+                R->flat.add(M->keep);
+                R->is_flat=true; R->n=(int64_t)R->flat.size(); R->disjoint=true;
+                if(!saved_cells.empty()){ R->cells=std::move(saved_cells); R->roots=std::move(saved_roots); R->area=region; R->merged_n=R->n; }
             }
-            R.reset(new ldb_hier_result);
-            const auto M=hb::flat::merge_layer(std::move(b), false);
-            long double region=0;
-            if(!saved_cells.empty()) for(auto& q:M->box()) region+=(long double)((int64_t)q.x2-q.x1)*(long double)((int64_t)q.y2-q.y1);
-            R->flat.add(M->keep);
-            R->is_flat=true; R->n=(int64_t)R->flat.size(); R->disjoint=true;
-            if(!saved_cells.empty()){ R->cells=std::move(saved_cells); R->roots=std::move(saved_roots); R->area=region; R->merged_n=R->n; }
         }
     }
-    if(rc==0) *res=R.release();
+    if(rc==0){
+        if(!keep_lhs){
+            if(digest4){
+                if(want_digest){ hb::detail::BoxDigest dg; compute_hier_result_digest(*R, dg); digest4[0]=dg.n; digest4[1]=dg.area; digest4[2]=(int64_t)dg.hsum; digest4[3]=(int64_t)dg.hxor; }
+                else digest4[0]=R->n;
+            }
+            R.reset();
+            return 0;
+        }
+        *res=R.release();
+    }
     return rc;
  LDB_API_CATCH_EB(-1, errbuf, errbuf_sz) }
+
+extern "C" int ldb_hierop_mem(const char* in, const char* op_s, int la,int da,int lb,int db, int64_t lo, int64_t hi,
+                              ldb_hier_result_t** res, char* errbuf, size_t errbuf_sz){
+    return ldb_hierop_mem_ex(in, op_s, la, da, lb, db, lo, hi, 1, 0, nullptr, res, errbuf, errbuf_sz);
+}
 
 // ---------------------------------------------------------------------------------------------
 // Kept hierarchical outputs for direct hierarchical `exec oasout` without flattening.
@@ -1888,18 +2053,40 @@ extern "C" int ldb_flat_op_wanted(const char* op_s,int64_t n){
 // 1: this file is open for the hierarchical operations, so its layers need not be passed as boxes
 extern "C" int ldb_hier_file_kept(const char* in){ prefetch_wait(); std::lock_guard<std::mutex> lk(g_hfc.mu); return in && g_hfc.fh && g_hfc.path==in; }
 // a: na boxes of four int32, or null for layer la:da of the file.  A unary operation ignores B.
-extern "C" int ldb_flat_op_mem(const char* in,const char* op_s,int la,int da,const int32_t* a,int64_t na,int keep_a,int lb,int db,const int32_t* b,int64_t nb,int keep_b,
-                               int64_t lo,int64_t hi,ldb_hier_result_t** res){ LDB_API_TRY
+extern "C" int ldb_flat_op_mem_ex(const char* in,const char* op_s,int la,int da,const int32_t* a,int64_t na,int keep_a,int lb,int db,const int32_t* b,int64_t nb,int keep_b,
+                                  int64_t lo,int64_t hi,int keep_lhs,int want_digest,int64_t* digest4,ldb_hier_result_t** res){ LDB_API_TRY
     if(!res || !op_s) return -2;
-    *res=nullptr; std::unique_ptr<ldb_hier_result> R(new ldb_hier_result); const BoxList A{a,na,keep_a!=0}, B{b,nb,keep_b!=0};
+    *res=nullptr;
+    if(digest4){ digest4[0]=0; digest4[1]=0; digest4[2]=0; digest4[3]=0; }
+    std::unique_ptr<ldb_hier_result> R(new ldb_hier_result); const BoxList A{a,na,keep_a!=0}, B{b,nb,keep_b!=0};
     if(flat_kernel_op(in,op_s,la,da,lb,db,lo,hi,*R,a?&A:nullptr,b?&B:nullptr)) return 6;
+    if(!keep_lhs){
+        if(digest4){
+            if(want_digest){ hb::detail::BoxDigest dg; compute_hier_result_digest(*R, dg); digest4[0]=dg.n; digest4[1]=dg.area; digest4[2]=(int64_t)dg.hsum; digest4[3]=(int64_t)dg.hxor; }
+            else digest4[0]=R->n;
+        }
+        R.reset();
+        return 0;
+    }
     *res=R.release(); return 0;
  LDB_API_CATCH(-1) }
+extern "C" int ldb_flat_op_mem(const char* in,const char* op_s,int la,int da,const int32_t* a,int64_t na,int keep_a,int lb,int db,const int32_t* b,int64_t nb,int keep_b,
+                               int64_t lo,int64_t hi,ldb_hier_result_t** res){
+    return ldb_flat_op_mem_ex(in,op_s,la,da,a,na,keep_a,lb,db,b,nb,keep_b,lo,hi,1,0,nullptr,res);
+}
 // Nothing will use this layer of the file again: its merged form can go.
 extern "C" void ldb_flat_forget(int l,int d){
-    std::lock_guard<std::mutex> lk(g_dag_mu);
-    for(size_t i=0;i<g_flats.size();++i) if(g_flats[i].l==l && g_flats[i].d==d){ g_flats.erase(g_flats.begin()+(long)i); return; }
+    bool dropped=false;
+    { std::lock_guard<std::mutex> lk(g_dag_mu);
+      for(size_t i=0;i<g_flats.size();++i) if(g_flats[i].l==l && g_flats[i].d==d){ g_flats.erase(g_flats.begin()+(long)i); dropped=true; break; } }
+    if(dropped) hb::detail::trim_heap();
 }
+extern "C" void ldb_trim_heap(void){ hb::detail::trim_heap(); }
+extern "C" int ldb_boxes_disjoint(const int32_t* a, int64_t na){ LDB_API_TRY
+    if(na <= 1) return 1;
+    if(!a || na >= (int64_t)UINT32_MAX) return 0;
+    return hb::flat::boxes_disjoint((const hb::flat::B32*)a, (size_t)na) ? 1 : 0;
+ LDB_API_CATCH(0) }
 // The box-level selectors (box_select.hpp); op is a K_TOPO_* code.
 extern "C" int ldb_box_select(const int32_t* a,int64_t na,const int32_t* b,int64_t nb,int op,ldb_hier_result_t** res){ LDB_API_TRY
     if(!res) return -2;
@@ -1907,8 +2094,38 @@ extern "C" int ldb_box_select(const int32_t* a,int64_t na,const int32_t* b,int64
     if(!hb::flat::box_select((const hb::flat::B32*)a,(size_t)na,(const hb::flat::B32*)b,(size_t)nb,op,R->flat)) return 6;
     R->is_flat=true; R->n=(int64_t)R->flat.size(); *res=R.release(); return 0;
  LDB_API_CATCH(-1) }
-extern "C" int ldb_hier_result_disjoint(const ldb_hier_result_t* r){ return r && r->is_flat && r->disjoint; }
+// Vectorized multi-selector batch on the same (A, B) pair.
+extern "C" int ldb_box_select_batch(const int32_t* a, int64_t na, const int32_t* b, int64_t nb,
+                                    int n_ops, const int* ops, const int* keep_flags, int want_digest,
+                                    ldb_hier_result_t** res_out, int64_t* counts_out,
+                                    int64_t* areas_out, int64_t* hsums_out, int64_t* hxors_out){ LDB_API_TRY
+    if(n_ops <= 0 || !ops || !keep_flags || !res_out || na < 0 || nb < 0) return -2;
+    for(int k=0;k<n_ops;++k) res_out[k]=nullptr;
+    std::vector<hb::flat::Result> outs;
+    if(!hb::flat::box_select_batch((const hb::flat::B32*)a, (size_t)na, (const hb::flat::B32*)b, (size_t)nb,
+                                   (size_t)n_ops, ops, keep_flags, want_digest,
+                                   outs, counts_out, areas_out, hsums_out, hxors_out)) return 6;
+    for(int k=0;k<n_ops;++k){
+        if(keep_flags[k]){
+            std::unique_ptr<ldb_hier_result> R(new ldb_hier_result);
+            R->is_flat = true;
+            R->disjoint = true;
+            R->n = outs[(size_t)k].size();
+            R->flat = std::move(outs[(size_t)k]);
+            res_out[k] = R.release();
+        }
+    }
+    return 0;
+ LDB_API_CATCH(-1) }
+extern "C" int ldb_hier_result_is_flat(const ldb_hier_result_t* r){ return r && r->is_flat ? 1 : 0; }
+extern "C" int ldb_hier_result_disjoint(const ldb_hier_result_t* r){ return r && (r->disjoint) ? 1 : 0; }
 extern "C" int64_t ldb_hier_result_count(const ldb_hier_result_t* r){ return r? r->n : 0; }
+// Stream next chunk of up to max_boxes boxes from a flat result (releasing slabs as consumed).
+// Returns number of boxes copied (< 0 on error).
+extern "C" int64_t ldb_hier_result_next_chunk(ldb_hier_result_t* r, int32_t* xyxy, int64_t max_boxes){ LDB_API_TRY
+    if(!r || !r->is_flat || max_boxes <= 0 || !xyxy) return -1;
+    return (int64_t)r->flat.copy_next((hb::flat::B32*)xyxy, (size_t)max_boxes);
+ LDB_API_CATCH(-1) }
 // x1,y1,x2,y2 of every flat box, in parallel; cap in boxes
 extern "C" int ldb_hier_result_fill(ldb_hier_result_t* r, int32_t* xyxy, int64_t cap){ LDB_API_TRY
     if(!r || cap<r->n || (r->n && !xyxy)) return -1;
@@ -1920,6 +2137,167 @@ extern "C" int ldb_hier_result_fill(ldb_hier_result_t* r, int32_t* xyxy, int64_t
     return 0;
  LDB_API_CATCH(-1) }
 extern "C" void ldb_hier_result_free(ldb_hier_result_t* r){ delete r; }
+
+// Multi-threaded CMP pattern-density evaluation (exact match to DensityLayerRef in controlparser.f90):
+//   - If in_path != "" and boxes == nullptr, loads/reuses canonical merged layer (la, da) via flat_layer(fh, la, da).
+//   - Otherwise uses boxes[0..nboxes) (healing via merge_layer if !is_healed).
+//   - out_ints[0..8]: tot_area, nwin, nbad, lox, loy, hix, hiy, ex0, ey0 (and out_ints[9..10] = ex1, ey1)
+//   - out_dbls[0..1]: dlo, dhi
+extern "C" int ldb_density_mem(const char* in_path, int la, int da,
+                               const int32_t* boxes, int64_t nboxes, int is_healed, int keep_merged,
+                               int has_ext, const int64_t* ext4,
+                               int64_t step_dbu, int64_t win_dbu, double dmin, double dmax,
+                               double dbu_um, const char* csv_path,
+                               int64_t* out_ints, double* out_dbls){ LDB_API_TRY
+    if(step_dbu <= 0 || win_dbu <= 0 || (win_dbu % step_dbu) != 0 || !out_ints || !out_dbls) return -2;
+    std::shared_ptr<hb::flat::FlatMerged> M;
+    const hb::flat::B32* ptr = nullptr;
+    size_t nb = 0;
+    if(in_path && *in_path && !boxes){
+        ldb_open_opts_t oo{0,0}; oo.flags = hier_open_flags(in_path); char eb[256];
+        ldb_file_t* fh = hier_file_open(in_path, &oo, eb, sizeof eb);
+        if(!fh) return -1;
+        struct Close { ldb_file_t* f; ~Close(){ if(f) hier_file_close(f); } } close_{fh};
+        if(((LdbFile*)fh)->approx_layers.count({la, da})) return 3;
+        M = flat_layer(fh, la, da);
+        if(!M) return 3;
+        ptr = M->box().data();
+        nb = M->box().size();
+    } else if(boxes && nboxes > 0){
+        if(is_healed){
+            ptr = (const hb::flat::B32*)boxes;
+            nb = (size_t)nboxes;
+        } else {
+            M = flat_boxes((const hb::flat::B32*)boxes, nboxes, keep_merged != 0);
+            if(!M) return -1;
+            ptr = M->box().data();
+            nb = M->box().size();
+        }
+    }
+    int64_t ex0 = 0, ey0 = 0, ex1 = 0, ey1 = 0;
+    if(has_ext && ext4){
+        ex0 = ext4[0]; ey0 = ext4[1]; ex1 = ext4[2]; ey1 = ext4[3];
+    } else {
+        if(nb == 0) return 4;   // empty layer and no extent=
+        if(M && nb > 0){
+            ex0 = M->hull.x1; ey0 = M->hull.y1; ex1 = M->hull.x2; ey1 = M->hull.y2;
+        } else {
+            ex0 = INT64_MAX; ey0 = INT64_MAX; ex1 = INT64_MIN; ey1 = INT64_MIN;
+            for(size_t i=0;i<nb;++i){
+                ex0 = std::min<int64_t>(ex0, ptr[i].x1); ey0 = std::min<int64_t>(ey0, ptr[i].y1);
+                ex1 = std::max<int64_t>(ex1, ptr[i].x2); ey1 = std::max<int64_t>(ey1, ptr[i].y2);
+            }
+        }
+    }
+    if(ex1 <= ex0 || ey1 <= ey0) return 5;
+    const int64_t nx = (ex1 - ex0 + step_dbu - 1) / step_dbu;
+    const int64_t ny = (ey1 - ey0 + step_dbu - 1) / step_dbu;
+    if(nx <= 0 || ny <= 0 || nx * ny > 100000000LL) return 6;
+    const size_t ncell = (size_t)(nx * ny);
+    std::vector<int64_t> cellA(ncell, 0);
+    int64_t tot = 0;
+
+    auto accum_range = [&](size_t i0, size_t i1, int64_t* grid, int64_t& ltot){
+        for(size_t i=i0;i<i1;++i){
+            const int64_t bx0 = std::max<int64_t>(ptr[i].x1, ex0), by0 = std::max<int64_t>(ptr[i].y1, ey0);
+            const int64_t bx1 = std::min<int64_t>(ptr[i].x2, ex1), by1 = std::min<int64_t>(ptr[i].y2, ey1);
+            if(bx1 <= bx0 || by1 <= by0) continue;
+            ltot += (bx1 - bx0) * (by1 - by0);
+            const int64_t cx0 = (bx0 - ex0) / step_dbu, cx1 = (bx1 - 1 - ex0) / step_dbu;
+            const int64_t cy0 = (by0 - ey0) / step_dbu, cy1 = (by1 - 1 - ey0) / step_dbu;
+            for(int64_t iy = cy0; iy <= cy1; ++iy){
+                const int64_t oy0 = std::max<int64_t>(by0, ey0 + iy * step_dbu);
+                const int64_t oy1 = std::min<int64_t>(by1, ey0 + (iy + 1) * step_dbu);
+                const int64_t dy = oy1 - oy0;
+                for(int64_t ix = cx0; ix <= cx1; ++ix){
+                    const int64_t ox0 = std::max<int64_t>(bx0, ex0 + ix * step_dbu);
+                    const int64_t ox1 = std::min<int64_t>(bx1, ex0 + (ix + 1) * step_dbu);
+                    grid[(size_t)(iy * nx + ix)] += (ox1 - ox0) * dy;
+                }
+            }
+        }
+    };
+
+    if(nb >= 32768 && ncell <= 262144){
+        const size_t nsl = (size_t)std::max(1, std::min<int>(hb::detail::engine_threads() * 2, 64));
+        const size_t chunk = (nb + nsl - 1) / nsl;
+        const size_t nb_eff = (nb + chunk - 1) / chunk;
+        std::vector<std::vector<int64_t>> tg(nb_eff, std::vector<int64_t>(ncell, 0));
+        std::vector<int64_t> tt(nb_eff, 0);
+        hb::detail::par_for(nb_eff, true, 1, [&](size_t b){
+            accum_range(b * chunk, std::min(nb, (b + 1) * chunk), tg[b].data(), tt[b]);
+        });
+        for(size_t b=0;b<nb_eff;++b){
+            tot += tt[b];
+            for(size_t c=0;c<ncell;++c) cellA[c] += tg[b][c];
+        }
+    } else if(nb >= 65536){
+        // Large grid (> 262k cells): atomic accumulation
+        std::atomic<int64_t> atot(0);
+        const size_t G = 65536, nb_eff = (nb + G - 1) / G;
+        hb::detail::par_for(nb_eff, true, 1, [&](size_t b){
+            const size_t i0 = b * G, i1 = std::min(nb, i0 + G);
+            int64_t lt = 0;
+            for(size_t i=i0;i<i1;++i){
+                const int64_t bx0 = std::max<int64_t>(ptr[i].x1, ex0), by0 = std::max<int64_t>(ptr[i].y1, ey0);
+                const int64_t bx1 = std::min<int64_t>(ptr[i].x2, ex1), by1 = std::min<int64_t>(ptr[i].y2, ey1);
+                if(bx1 <= bx0 || by1 <= by0) continue;
+                lt += (bx1 - bx0) * (by1 - by0);
+                const int64_t cx0 = (bx0 - ex0) / step_dbu, cx1 = (bx1 - 1 - ex0) / step_dbu;
+                const int64_t cy0 = (by0 - ey0) / step_dbu, cy1 = (by1 - 1 - ey0) / step_dbu;
+                for(int64_t iy = cy0; iy <= cy1; ++iy){
+                    const int64_t dy = std::min<int64_t>(by1, ey0 + (iy + 1) * step_dbu) - std::max<int64_t>(by0, ey0 + iy * step_dbu);
+                    for(int64_t ix = cx0; ix <= cx1; ++ix){
+                        const int64_t dx = std::min<int64_t>(bx1, ex0 + (ix + 1) * step_dbu) - std::max<int64_t>(bx0, ex0 + ix * step_dbu);
+                        reinterpret_cast<std::atomic<int64_t>&>(cellA[(size_t)(iy * nx + ix)]).fetch_add(dx * dy, std::memory_order_relaxed);
+                    }
+                }
+            }
+            atot.fetch_add(lt, std::memory_order_relaxed);
+        });
+        tot = atot.load();
+    } else if(nb > 0){
+        accum_range(0, nb, cellA.data(), tot);
+    }
+
+    std::vector<int64_t> pre((size_t)((nx + 1) * (ny + 1)), 0);
+    auto P = [&](int64_t i, int64_t j) -> int64_t& { return pre[(size_t)(j * (nx + 1) + i)]; };
+    for(int64_t iy = 0; iy < ny; ++iy)
+        for(int64_t ix = 0; ix < nx; ++ix)
+            P(ix + 1, iy + 1) = cellA[(size_t)(iy * nx + ix)] + P(ix, iy + 1) + P(ix + 1, iy) - P(ix, iy);
+    std::vector<int64_t>().swap(cellA);
+
+    const int64_t m = win_dbu / step_dbu;
+    const int64_t mx = std::min(m, nx), my = std::min(m, ny);
+    FILE* csv = (csv_path && *csv_path) ? fopen(csv_path, "w") : nullptr;
+    if(csv_path && *csv_path && !csv) return 7;
+    if(csv) fprintf(csv, "x0_um,y0_um,x1_um,y1_um,density\n");
+
+    int64_t nbad = 0, nwin = 0, lox = 0, loy = 0, hix = 0, hiy = 0;
+    double dlo = 1e300, dhi = -1.0;
+    for(int64_t j = 0; j <= ny - my; ++j){
+        for(int64_t i = 0; i <= nx - mx; ++i){
+            const int64_t wx1 = std::min(ex0 + (i + mx) * step_dbu, ex1);
+            const int64_t wy1 = std::min(ey0 + (j + my) * step_dbu, ey1);
+            const int64_t wa = (wx1 - (ex0 + i * step_dbu)) * (wy1 - (ey0 + j * step_dbu));
+            if(wa <= 0) continue;
+            const double d = (double)(P(i + mx, j + my) - P(i, j + my) - P(i + mx, j) + P(i, j)) / (double)wa;
+            ++nwin;
+            if(d < dmin || d > dmax) ++nbad;
+            if(d < dlo){ dlo = d; lox = ex0 + i * step_dbu; loy = ey0 + j * step_dbu; }
+            if(d > dhi){ dhi = d; hix = ex0 + i * step_dbu; hiy = ey0 + j * step_dbu; }
+            if(csv) fprintf(csv, "%.4f,%.4f,%.4f,%.4f,%.6f\n",
+                            (double)(ex0 + i * step_dbu) * dbu_um, (double)(ey0 + j * step_dbu) * dbu_um,
+                            (double)wx1 * dbu_um, (double)wy1 * dbu_um, d);
+        }
+    }
+    if(csv) fclose(csv);
+    out_ints[0] = tot; out_ints[1] = nwin; out_ints[2] = nbad;
+    out_ints[3] = lox; out_ints[4] = loy;  out_ints[5] = hix; out_ints[6] = hiy;
+    out_ints[7] = ex0; out_ints[8] = ey0;  out_ints[9] = ex1; out_ints[10] = ey1;
+    out_dbls[0] = dlo; out_dbls[1] = dhi;
+    return 0;
+ LDB_API_CATCH(-1) }
 
 // Flat polygon / edge predicate with range [lo, hi) (MAGPARSER POLY_AREA ...)
 extern "C" int ldb_poly_pred_flat(const char* op_s, const int64_t* a, int64_t na, int64_t lo, int64_t hi,

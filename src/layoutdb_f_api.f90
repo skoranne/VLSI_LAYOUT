@@ -72,6 +72,24 @@ module layoutdb_f_api
        type(c_ptr), value :: f
      end function ldb_is_strict_c
 
+     function ldb_memory_bytes_c(f) bind(C, name="ldb_memory_bytes")
+       import :: c_ptr, c_size_t
+       integer(c_size_t) :: ldb_memory_bytes_c
+       type(c_ptr), value :: f
+     end function ldb_memory_bytes_c
+
+     function ldb_str_pool_stats_c(f, out_strings, out_nodes) bind(C, name="ldb_str_pool_stats")
+       import :: c_ptr, c_size_t
+       integer(c_size_t) :: ldb_str_pool_stats_c
+       type(c_ptr), value :: f
+       integer(c_size_t), intent(out) :: out_strings, out_nodes
+     end function ldb_str_pool_stats_c
+
+     function ldb_peak_rss_bytes_c() bind(C, name="ldb_peak_rss_bytes")
+       import :: c_size_t
+       integer(c_size_t) :: ldb_peak_rss_bytes_c
+     end function ldb_peak_rss_bytes_c
+
      function ldb_iterate_boxes_c(f, cb, ud) bind(C, name="ldb_iterate_boxes")
        import :: c_ptr, c_funptr, c_int
        integer(c_int) :: ldb_iterate_boxes_c

@@ -11,6 +11,7 @@
 // Coordinates are 32 bit (as in a MAGPARSER layer): half the memory traffic of hb::Box.
 #include "hier_engine.hpp"
 #include "hier_topo.hpp"
+#include "region_split.hpp"
 #include <cstdint>
 #include <memory>
 #include <vector>
@@ -40,11 +41,13 @@ public:
     void add(std::shared_ptr<const Boxes> v);                  // boxes of a kept layer, not copied
     void add(Result&& r);
     void copy_to(B32* dst);                                    // all boxes, once: the pieces are used up
+    size_t copy_next(B32* dst, size_t max_boxes);              // stream next chunk, releasing consumed slabs
+    void digest(detail::BoxDigest& out) const;                 // zero-alloc parallel box digest
     Boxes take();                                              // the same as a vector
 private:
     friend class Sink;
     struct Piece { const B32* p; size_t n; std::shared_ptr<const void> hold; };
-    std::vector<Piece> v_; int64_t n_ = 0;
+    std::vector<Piece> v_; int64_t n_ = 0; size_t cur_piece_ = 0, cur_off_ = 0;
 };
 
 // cells of 2^shx by 2^shy over the layer; every box is listed in all cells its closed extent meets

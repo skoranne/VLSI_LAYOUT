@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <cstring>
 #include <string>
+#include <string_view>
 #include <vector>
 #include <algorithm>
 #include <cmath>
@@ -61,10 +62,11 @@ struct Reader {
     }
     // Sign is the least significant bit, magnitude the remaining bits.
     int64_t sint() { uint64_t u = uint_(); int64_t m = (int64_t)(u >> 1); return (u & 1) ? -m : m; }
-    std::string str() {
+    std::string_view str_view() {
         uint64_t l = uint_(); need(l);
-        std::string s((const char*)p + off, (size_t)l); off += (size_t)l; return s;
+        std::string_view sv((const char*)p + off, (size_t)l); off += (size_t)l; return sv;
     }
+    std::string str() { return std::string(str_view()); }
     void skip_str() { uint64_t l = uint_(); need(l); off += (size_t)l; }
 
     double real_of(uint64_t type) {
