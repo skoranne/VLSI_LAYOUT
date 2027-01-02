@@ -58,7 +58,9 @@ module DrawUsingOpenGL
   use SystemInformationModule,      only: ReadProcessMemoryUsage
   use ViewerFontModule,             only: FONT_BITS, FONT_W, FONT_H
   use ViewerTileSourceModule,       only: TiledLayout
-  use LayoutDBLoaderModule,         only: LayoutPlacements, PlacementAt, OrientName
+  use LayoutDBLoaderModule,         only: LayoutPlacements, PlacementAt, OrientName, PlacementInstName, &
+                                          PlacementsMemoryBytes, LayoutViewInfo, ViewerLoadBreakdown
+  use layoutdb_f_api,               only: ldb_peak_rss_bytes_c
   use PsOverlayModule,              only: ps_overlay_loaded, ps_overlay_draw, ps_overlay_ntraps, &
                                           ps_overlay_bbox, &
                                           ps_overlay_set_offset, ps_overlay_bump_offset, &
@@ -108,6 +110,7 @@ module DrawUsingOpenGL
   integer, public :: cur_cell_idx = 0
   character(len=256), public :: cur_cell = ''
   integer, public :: view_depth = -1
+  logical, public :: view_flattened = .false.
   logical, public :: reload_req = .false.
   logical, public :: have_cell_list = .false.
   character(len=320), allocatable, public :: cell_disp(:)
@@ -120,14 +123,16 @@ module DrawUsingOpenGL
   logical, public :: show_props = .false.
   type(c_ptr), public :: g_window = c_null_ptr
 
-  !> Data-lake nets (DEF_NETREC / DEF_NET). flags bit 0 special,1 clock,2 power,3 ground,4 critical.
+  !> Data-lake nets (DEF_NETREC / DEF_NET). Names live in oas_nets.cpp RadixTrie (zero FFI string copy).
+  !> flags bit 0 special,1 clock,2 power,3 ground,4 critical.
   integer, public :: n_nets = 0
-  character(len=256), allocatable :: net_name(:), net_use(:)
-  integer, allocatable :: net_flags(:), net_nconn(:), net_idv(:)
+  integer, allocatable :: net_flags(:)
   logical, allocatable :: net_sel(:)
-  integer(c_int64_t), allocatable :: net_hl_box(:,:)   ! (4, n) dbu
+  logical, public :: nets_loaded = .false.
+  type(CompressedSpatialIndex), allocatable, target :: net_layer_indices(:)
+  logical, public :: net_filter_active = .false.
   integer :: n_net_hl = 0
-  logical :: net_hl_dirty = .true.
+  logical, public :: net_hl_dirty = .true.
   logical, public :: nets_show_special = .true., nets_show_clock = .true.
   logical, public :: nets_show_power = .true., nets_show_ground = .true., nets_show_signal = .true.
   logical, public :: nets_show_critical_only = .false.
@@ -283,6 +288,14 @@ module DrawUsingOpenGL
        import :: c_int32_t
        integer(c_int32_t), value :: i
      end function oas_nets_nconn
+     subroutine oas_nets_category_counts(out6) bind(C, name="oas_nets_category_counts")
+       import :: c_int32_t
+       integer(c_int32_t), intent(out) :: out6(6)
+     end subroutine oas_nets_category_counts
+     integer(c_int64_t) function oas_nets_memory_bytes(out_trie_b, out_trie_n) bind(C, name="oas_nets_memory_bytes")
+       import :: c_int64_t
+       integer(c_int64_t), intent(out) :: out_trie_b, out_trie_n
+     end function oas_nets_memory_bytes
      subroutine oas_nets_close() bind(C, name="oas_nets_close")
      end subroutine oas_nets_close
      integer(c_int32_t) function oas_nets_error(buf, n) bind(C, name="oas_nets_error")
@@ -311,6 +324,42 @@ module DrawUsingOpenGL
        integer(c_int32_t), value :: nmask, maxn
        integer(c_int64_t), intent(out) :: out4(*)
      end function oas_nets_shape_boxes_mask
+     integer(c_int32_t) function oas_nets_build_highlight_mask(path, sel_mask, nmask) bind(C, name="oas_nets_build_highlight_mask")
+       import :: c_char, c_int32_t
+       character(kind=c_char), intent(in) :: path(*)
+       integer(c_int32_t), intent(in) :: sel_mask(*)
+       integer(c_int32_t), value :: nmask
+     end function oas_nets_build_highlight_mask
+     integer(c_int32_t) function oas_nets_highlight_bucket_count(bucket) bind(C, name="oas_nets_highlight_bucket_count")
+       import :: c_int32_t
+       integer(c_int32_t), value :: bucket
+     end function oas_nets_highlight_bucket_count
+     integer(c_int32_t) function oas_nets_copy_highlight_bucket_quads(bucket, out8, max_boxes) &
+          bind(C, name="oas_nets_copy_highlight_bucket_quads")
+       import :: c_int32_t, c_int
+       integer(c_int32_t), value :: bucket, max_boxes
+       integer(c_int), intent(out) :: out8(*)
+     end function oas_nets_copy_highlight_bucket_quads
+     type(c_ptr) function oas_nets_top_cell_c() bind(C, name="oas_nets_top_cell")
+       import :: c_ptr
+     end function oas_nets_top_cell_c
+     integer(c_int32_t) function oas_nets_build_layer_boxes(path, sel_mask, nmask, hier_mode, &
+          layer_pairs, n_layers, non_signal_only) bind(C, name="oas_nets_build_layer_boxes")
+       import :: c_char, c_int32_t
+       character(kind=c_char), intent(in) :: path(*)
+       integer(c_int32_t), intent(in) :: sel_mask(*), layer_pairs(*)
+       integer(c_int32_t), value :: nmask, hier_mode, n_layers, non_signal_only
+     end function oas_nets_build_layer_boxes
+     integer(c_int32_t) function oas_nets_layer_box_count(layer_slot) bind(C, name="oas_nets_layer_box_count")
+       import :: c_int32_t
+       integer(c_int32_t), value :: layer_slot
+     end function oas_nets_layer_box_count
+     integer(c_int32_t) function oas_nets_copy_layer_boxes_i32(layer_slot, out_xyxy4, max_boxes) &
+          bind(C, name="oas_nets_copy_layer_boxes_i32")
+       import :: c_int32_t
+       integer(c_int32_t), value :: layer_slot, max_boxes
+       integer(c_int32_t), intent(out) :: out_xyxy4(*)
+     end function oas_nets_copy_layer_boxes_i32
   end interface
 
 
@@ -425,6 +474,11 @@ module DrawUsingOpenGL
        import :: c_int
        integer(c_int), value :: n
      end subroutine viewer_ui_set_net_count
+     subroutine viewer_ui_sync_net_sel(sel, n) bind(C, name="viewer_ui_sync_net_sel")
+       import :: c_int
+       integer(c_int), intent(in) :: sel(*)
+       integer(c_int), value :: n
+     end subroutine viewer_ui_sync_net_sel
      subroutine viewer_ui_set_net(i, name, nn, use, nu, flags, nconn, selected) bind(C, name="viewer_ui_set_net")
        import :: c_int, c_char
        integer(c_int), value :: i, nn, nu, flags, nconn, selected
@@ -608,6 +662,7 @@ module DrawUsingOpenGL
      character(len=64)                      :: name        = ''   ! loader name, e.g. L67_D20
      character(len=64)                      :: label       = ''   ! shown, e.g. "li1  67/20"
      type(CompressedSpatialIndex), pointer  :: index       => null()
+     type(CompressedSpatialIndex), pointer  :: base_index  => null()
      type(ChunkLRUCache)                    :: chunk_cache
      logical                                :: visible     = .true.
      real(c_float)                          :: color(3)    = [0.8_c_float, 0.3_c_float, 0.3_c_float]
@@ -628,13 +683,23 @@ module DrawUsingOpenGL
   type, public :: ViewerStats
      character(len=512) :: file = ''
      character(len=32)  :: format = ''
+     integer(int64)     :: file_bytes = -1_int64
      integer            :: strict = -1          ! OASIS strict tables: 1 yes, 0 no, -1 n/a
+     real(real64)       :: probe_s = 0.0_real64
      real(real64)       :: tables_ms = -1.0_real64
+     real(real64)       :: curves_s = 0.0_real64
      real(real64)       :: read_s = 0.0_real64, index_s = 0.0_real64, load_s = 0.0_real64
+     real(real64)       :: ui_setup_s = 0.0_real64, overlays_s = 0.0_real64, nets_s = 0.0_real64
+     real(real64)       :: open_total_s = 0.0_real64
+     type(ViewerLoadBreakdown) :: bd
      real(real64)       :: unit_per_um = 1000.0_real64   ! database steps per micron
      integer(int64)     :: t0_ticks = 0         ! program start (system_clock)
-     integer(int64)     :: total_boxes = 0
-     real(real64)       :: index_mb = 0.0_real64
+     integer            :: n_indexed_layers = 0, n_extra_layers = 0
+     integer            :: n_file_cells = 0, n_top_cells = 0
+     integer(int64)     :: total_boxes = 0, flat_boxes = 0
+     real(real64)       :: index_mb = 0.0_real64, uncomp_mb = 0.0_real64
+     real(real64)       :: tree_mb = 0.0_real64, chunk_mb = 0.0_real64
+     real(real64)       :: extent_w_um = 0.0_real64, extent_h_um = 0.0_real64
      real(real64)       :: first_frame_s = -1.0_real64
      integer(int64)     :: frames = 0
      real(real64)       :: frame_ms(K_RING) = 0.0_real64, query_ms(K_RING) = 0.0_real64, &
@@ -645,7 +710,7 @@ module DrawUsingOpenGL
   type(ViewerStats), public :: vstats
 
   public :: SimpleWindow, UpdateVisibleLayerCaches, PrintKeyMap, PrintPerfReport, wall_seconds
-  public :: LoadErrorMarkers, LoadNets, fnx_info
+  public :: LoadErrorMarkers, LoadNets, CloseNets, fnx_info
 
 contains
 
@@ -792,8 +857,10 @@ contains
   subroutine PrintPerfReport(n_layers, layers)
     integer, intent(in) :: n_layers
     type(DrawnLayer), intent(in) :: layers(:)
-    real(real64) :: fa, fp, qa, qp, da, dp
-    integer(int64) :: vm_kb, rss_kb, hits, misses
+    real(real64) :: fa, fp, qa, qp, da, dp, ratio_c, pl_mb, net_mb, db_mb, trie_mb
+    integer(int64) :: vm_kb, rss_kb, peak_rss_b, hits, misses
+    integer(int64) :: pl_arr_b, pl_pool_b, pl_grid_b, net_tot_b, net_trie_b, net_trie_n
+    integer(c_int32_t) :: cats(6)
     integer :: i
     call ring_stats(vstats%frame_ms, vstats%frames, fa, fp)
     call ring_stats(vstats%query_ms, vstats%frames, qa, qp)
@@ -807,26 +874,79 @@ contains
        hits = hits + tiled%hits; misses = misses + tiled%misses
     end if
     call ReadProcessMemoryUsage(vm_kb, rss_kb)
+    peak_rss_b = int(ldb_peak_rss_bytes_c(), int64)
+
     write(*,'(A)') '---------------- MAGVIEWER performance ----------------'
-    write(*,'(A,A)') '  file            ', trim(vstats%file)
-    if (vstats%strict >= 0) then
-       write(*,'(A,A,A,I0,A,F9.3,A)') '  format          ', trim(vstats%format), '  strict tables=', &
-            vstats%strict, '  (tables read in ', vstats%tables_ms, ' ms)'
+    if (vstats%file_bytes >= 0_int64) then
+       write(*,'(A,A,A,F0.2,A)') '  file            ', trim(vstats%file), '  (', &
+            real(vstats%file_bytes, real64) / 1048576.0_real64, ' MB)'
     else
-       write(*,'(A,A)') '  format          ', trim(vstats%format)
+       write(*,'(A,A)') '  file            ', trim(vstats%file)
     end if
-    write(*,'(A,F9.2,A,F9.2,A,F9.2,A)') '  load            read ', vstats%read_s, ' s  index ', &
-         vstats%index_s, ' s  total ', vstats%load_s, ' s'
-    write(*,'(A,I0,A,I0,A,F10.1,A)') '  data            layers ', n_layers, '  boxes ', vstats%total_boxes, &
-         '  index ', vstats%index_mb, ' MB'
-    write(*,'(A,F9.2,A)') '  first frame     ', vstats%first_frame_s, ' s after start'
+    if (vstats%strict >= 0) then
+       write(*,'(A,A,A,I0,A,F0.1,A,F9.3,A)') '  format          ', trim(vstats%format), &
+            '  strict tables=', vstats%strict, '  unit=', vstats%unit_per_um, &
+            ' dbu/um  (tables read in ', vstats%tables_ms, ' ms)'
+    else
+       write(*,'(A,A,A,F0.1,A)') '  format          ', trim(vstats%format), &
+            '  unit=', vstats%unit_per_um, ' dbu/um'
+    end if
+    if (is_datalake) then
+       write(*,'(A,I0,A,A,A,A)') '  datalake        DEF2OASIS schema ', dl_schema, &
+            '  design=', trim(dl_design), '  writer=', trim(dl_writer)
+    end if
+    if (len_trim(vstats%view) > 0) then
+       write(*,'(A,A)') '  view            ', trim(vstats%view)
+    end if
+    if (vstats%extent_w_um > 0.0_real64 .or. vstats%n_file_cells > 0) then
+       if (associated(placements) .and. placements%n > 0_int64) then
+          write(*,'(A,F0.2,A,F0.2,A,I0,A,I0,A,I0,A)') '  design          ', &
+               vstats%extent_w_um, ' x ', vstats%extent_h_um, ' um  cells ', vstats%n_file_cells, &
+               '  placements ', placements%n, ' (', placements%n_named, ' named)'
+       else
+          write(*,'(A,F0.2,A,F0.2,A,I0)') '  design          ', &
+               vstats%extent_w_um, ' x ', vstats%extent_h_um, ' um  cells ', max(1, vstats%n_file_cells)
+       end if
+    end if
+    if (n_nets > 0) then
+       cats = 0_c_int32_t
+       call oas_nets_category_counts(cats)
+       write(*,'(A,I0,A,I0,A,I0,A,I0,A,I0,A,I0,A)') '  nets            ', n_nets, &
+            '  (power ', cats(3), ', ground ', cats(4), ', clock ', cats(2), &
+            ', signal ', cats(1), ', critical ', cats(6), ')'
+    end if
+    write(*,'(A,F9.2,A,F9.2,A,F9.2,A,F9.2,A)') '  load            read ', vstats%read_s, &
+         ' s  index ', vstats%index_s, ' s  nets ', vstats%nets_s, &
+         ' s  open total ', max(vstats%load_s, vstats%open_total_s), ' s'
+    if (vstats%bd%open_s > 0.0_real64 .or. vstats%bd%geom_s > 0.0_real64) then
+       write(*,'(A,F7.2,A,F7.2,A,F7.2,A,F7.2,A,F7.2,A,F7.2,A)') &
+            '  load steps      db_open ', vstats%bd%open_s, ' s  summary ', vstats%bd%summary_s, &
+            ' s  geom ', vstats%bd%geom_s, ' s  place ', vstats%bd%place_iter_s, &
+            ' s  grid ', vstats%bd%place_grid_s, ' s  index ', vstats%index_s, ' s'
+    end if
+    ratio_c = 1.0_real64
+    if (vstats%index_mb > 0.0_real64) ratio_c = vstats%uncomp_mb / vstats%index_mb
+    if (vstats%flat_boxes > vstats%total_boxes) then
+       write(*,'(A,I0,A,I0,A,I0,A,I0,A,I0,A,F9.1,A,F0.2,A)') '  data            layers ', n_layers, &
+            ' (', vstats%n_indexed_layers, ' indexed, ', vstats%n_extra_layers, &
+            ' in cells)  boxes ', vstats%total_boxes, ' (flat ', vstats%flat_boxes, &
+            ')  index ', vstats%index_mb, ' MB (', ratio_c, 'x)'
+    else
+       write(*,'(A,I0,A,I0,A,F10.1,A,F0.2,A)') '  data            layers ', n_layers, &
+            '  boxes ', vstats%total_boxes, '  index ', vstats%index_mb, ' MB (', ratio_c, 'x)'
+    end if
+    if (vstats%first_frame_s >= 0.0_real64) then
+       write(*,'(A,F9.2,A)') '  first frame     ', vstats%first_frame_s, ' s after start'
+    end if
     write(*,'(A,I0)') '  frames          ', vstats%frames
-    write(*,'(A,3F10.2)') '  frame ms        last/avg/p95 ', &
-         vstats%frame_ms(int(mod(max(0_int64, vstats%frames - 1), int(K_RING, int64))) + 1), fa, fp
-    write(*,'(A,3F10.2)') '  query ms        last/avg/p95 ', &
-         vstats%query_ms(int(mod(max(0_int64, vstats%frames - 1), int(K_RING, int64))) + 1), qa, qp
-    write(*,'(A,3F10.2)') '  draw ms         last/avg/p95 ', &
-         vstats%draw_ms(int(mod(max(0_int64, vstats%frames - 1), int(K_RING, int64))) + 1), da, dp
+    if (vstats%frames > 0_int64) then
+       write(*,'(A,3F10.2)') '  frame ms        last/avg/p95 ', &
+            vstats%frame_ms(int(mod(max(0_int64, vstats%frames - 1), int(K_RING, int64))) + 1), fa, fp
+       write(*,'(A,3F10.2)') '  query ms        last/avg/p95 ', &
+            vstats%query_ms(int(mod(max(0_int64, vstats%frames - 1), int(K_RING, int64))) + 1), qa, qp
+       write(*,'(A,3F10.2)') '  draw ms         last/avg/p95 ', &
+            vstats%draw_ms(int(mod(max(0_int64, vstats%frames - 1), int(K_RING, int64))) + 1), da, dp
+    end if
     write(*,'(A,I0)') '  boxes drawn     ', vstats%boxes_drawn
     write(*,'(A,I0,A,I0)') '  chunk cache     hits ', hits, '  misses ', misses
     if (associated(tiled)) then
@@ -839,8 +959,28 @@ contains
        write(*,'(A,A,A,I0,A,F9.2,A)') '  last frame      ', merge('geometry', 'density ', tiled%geometry), &
             '  boxes in view ', tiled%estimate, '  decode ', tiled%decode_ms, ' ms'
     end if
-    write(*,'(A,F10.1,A,F10.1,A)') '  memory          VmRSS ', real(rss_kb, real64) / 1024.0_real64, &
+    write(*,'(A,F10.1,A,F10.1,A,F10.1,A)') '  memory          VmRSS ', real(rss_kb, real64) / 1024.0_real64, &
+         ' MB  PeakRSS ', real(peak_rss_b, real64) / 1048576.0_real64, &
          ' MB  VmSize ', real(vm_kb, real64) / 1024.0_real64, ' MB'
+    pl_mb = 0.0_real64; net_mb = 0.0_real64; db_mb = 0.0_real64; trie_mb = 0.0_real64
+    if (associated(placements) .and. placements%n > 0_int64) then
+       call PlacementsMemoryBytes(placements, pl_arr_b, pl_pool_b, pl_grid_b)
+       pl_mb = real(pl_arr_b + pl_pool_b + pl_grid_b, real64) / 1048576.0_real64
+    end if
+    if (n_nets > 0) then
+       net_trie_b = 0_c_int64_t; net_trie_n = 0_c_int64_t
+       net_tot_b  = int(oas_nets_memory_bytes(net_trie_b, net_trie_n), int64)
+       net_mb     = real(net_tot_b + int(n_nets, int64) * 8_int64, real64) / 1048576.0_real64
+    end if
+    if (vstats%bd%ldb_bytes > 0_int64) then
+       db_mb   = real(vstats%bd%ldb_bytes,  real64) / 1048576.0_real64
+       trie_mb = real(vstats%bd%trie_bytes, real64) / 1048576.0_real64
+    end if
+    if (pl_mb > 0.0_real64 .or. net_mb > 0.0_real64 .or. db_mb > 0.0_real64) then
+       write(*,'(A,F0.1,A,F0.1,A,F0.1,A,F0.1,A,F0.1,A)') &
+            '  mem breakdown   index ', vstats%index_mb, ' MB  placements ', pl_mb, &
+            ' MB  nets ', net_mb, ' MB  transient_db ', db_mb, ' MB (RadixTrie ', trie_mb, ' MB)'
+    end if
     write(*,'(A)') '--------------------------------------------------------'
   end subroutine PrintPerfReport
 
@@ -854,6 +994,7 @@ contains
     this%vbo_count   = 0
     this%cache_valid = .false.
     nullify(this%index)
+    nullify(this%base_index)
   end subroutine drawn_layer_destroy
 
 
@@ -875,14 +1016,15 @@ contains
     logical, intent(in)                    :: tree_mode
     integer(K_COORDINATE_KIND), intent(in) :: min_span
     integer :: i
+    integer(K_COORDINATE_KIND) :: eff_span
 
-    if (associated(tiled)) then
+    if (associated(tiled) .and. .not. net_filter_active) then
        call UpdateTiledLayerCaches(n_layers, layers, current_view, min_span)
        return
     end if
     !$omp parallel do default(none) &
-    !$omp shared(n_layers, layers, current_view, tree_mode, target_depth, min_span, dbu_per_px) &
-    !$omp private(i) schedule(dynamic, 1)
+    !$omp shared(n_layers, layers, current_view, tree_mode, target_depth, min_span, dbu_per_px, net_filter_active) &
+    !$omp private(i, eff_span) schedule(dynamic, 1)
     do i = 1, n_layers
        if (.not. layers(i)%visible) cycle
        if (layers(i)%cache_valid) cycle
@@ -891,7 +1033,7 @@ contains
           layers(i)%cache_valid = .true.
           cycle
        end if
-       if (layers(i)%curves >= 0 .and. .not. tree_mode) then
+       if (layers(i)%curves >= 0 .and. .not. tree_mode .and. .not. net_filter_active) then
           layers(i)%vbo_count   = viewer_curves_query(layers(i)%curves, real(current_view%x1, c_double), &
                real(current_view%y1, c_double), real(current_view%x2, c_double), real(current_view%y2, c_double), dbu_per_px)
           layers(i)%cache_valid = .true.
@@ -902,11 +1044,13 @@ contains
           layers(i)%cache_valid = .true.
           cycle
        end if
+       eff_span = min_span
+       if (net_filter_active .and. layers(i)%index%n_boxes <= 600000_int64) eff_span = 0_K_COORDINATE_KIND
        if (tree_mode) then
-          call layers(i)%index%query_mbrs_to_quads(current_view, target_depth, min_span, &
+          call layers(i)%index%query_mbrs_to_quads(current_view, target_depth, eff_span, &
                layers(i)%vbo_verts, layers(i)%vbo_count, K_MAX_OPENGL_CAPACITY)
        else
-          call layers(i)%index%query_boxes_to_quads(current_view, min_span, &
+          call layers(i)%index%query_boxes_to_quads(current_view, eff_span, &
                layers(i)%chunk_cache, layers(i)%vbo_verts, layers(i)%vbo_count, K_MAX_OPENGL_CAPACITY)
        end if
        layers(i)%cache_valid = .true.
@@ -916,7 +1060,7 @@ contains
     if (limit_told) return
     do i = 1, n_layers
        if (.not. layers(i)%visible) cycle
-       if (layers(i)%curves >= 0) then
+       if (layers(i)%curves >= 0 .and. .not. net_filter_active) then
           if (viewer_curves_full(layers(i)%curves) == 0) cycle
        else if (layers(i)%vbo_count < K_MAX_OPENGL_CAPACITY) then
           cycle
@@ -981,7 +1125,7 @@ contains
     call viewer_gfx_set_viewport(ui_width, 0_c_int, main_width, win_h)
     call viewer_gfx_set_ortho(cam%left, cam%right, cam%bottom, cam%top)
 
-    if (associated(tiled)) then
+    if (associated(tiled) .and. .not. net_filter_active) then
        if (any(layers(1:n_layers)%density .and. layers(1:n_layers)%visible)) then
           if (density_stale) then
              call tiled%density_image(layers(1:n_layers)%visible, layer_colors(n_layers, layers), &
@@ -992,15 +1136,13 @@ contains
           call RenderFrameGrid(cam)
           call RenderChipBox()
           call RenderErrorMarkers(cam)
-          if (net_hl_dirty) call RebuildNetHighlight()
-          call RenderNetHighlight(cam)
           call ps_overlay_draw(cam%zoom / max(vstats%unit_per_um, 1.0_real64), .true., .true.)
           return
        end if
     end if
     do i = 1, n_layers
        if (.not. layers(i)%visible) cycle
-       if (layers(i)%curves >= 0 .and. .not. tree_mode) then
+       if (layers(i)%curves >= 0 .and. .not. tree_mode .and. .not. net_filter_active) then
           call viewer_curves_draw(layers(i)%curves, layers(i)%color(1), layers(i)%color(2), layers(i)%color(3), &
                layers(i)%alpha, merge(1_c_int, 0_c_int, outlines))
           cycle
@@ -1016,12 +1158,19 @@ contains
        end if
        if (tree_mode) then
           call viewer_gfx_set_color(layers(i)%color(1), layers(i)%color(2), layers(i)%color(3), 0.75_c_float)
+       else if (net_filter_active) then
+          call viewer_gfx_set_color(layers(i)%color(1), layers(i)%color(2), layers(i)%color(3), &
+               max(0.72_c_float, layers(i)%alpha))
        else
           call viewer_gfx_set_color(layers(i)%color(1), layers(i)%color(2), layers(i)%color(3), layers(i)%alpha)
        end if
        call viewer_gfx_draw_boxes(int(i, c_int), int(layers(i)%vbo_gen, c_int), layers(i)%vbo_verts, nb, 0_c_int)
 
-       if (outlines) then
+       if (net_filter_active .and. .not. tree_mode .and. layers(i)%vbo_count <= 600000) then
+          ! Ensure sub-pixel power rails, straps, clock branches, and vias rasterize cleanly at full-chip zoom
+          call viewer_gfx_set_color(layers(i)%color(1), layers(i)%color(2), layers(i)%color(3), 0.90_c_float)
+          call viewer_gfx_draw_boxes(int(i, c_int), int(layers(i)%vbo_gen, c_int), layers(i)%vbo_verts, nb, 1_c_int)
+       else if (outlines) then
           ! Outline only when boxes are at least ~4 pixels wide on average (sampled), otherwise
           ! the edges of millions of tiny boxes hide the fill.
           ns = min(64, layers(i)%vbo_count)
@@ -1036,13 +1185,11 @@ contains
           end if
        end if
     end do
-    if (associated(placements)) then
+    if (associated(placements) .and. .not. net_filter_active) then
        if (any(layers(1:n_layers)%outline_only .and. layers(1:n_layers)%visible)) call RenderPlacementMarkers(cam)
     end if
     call RenderFrameGrid(cam)
     call RenderChipBox()
-    if (net_hl_dirty) call RebuildNetHighlight()
-    call RenderNetHighlight(cam)
     call RenderErrorMarkers(cam)
     if (ps_overlay_loaded() .and. ps_on) &
          call ps_overlay_draw(real(cam%zoom, real64), .true., ps_offset_on)
@@ -1068,13 +1215,34 @@ contains
     end do
   end function cptr_to_fstr
 
+  subroutine DestroyNetLayerIndices()
+    integer :: i
+    if (allocated(net_layer_indices)) then
+       do i = 1, size(net_layer_indices)
+          call net_layer_indices(i)%destroy()
+       end do
+       deallocate(net_layer_indices)
+    end if
+  end subroutine DestroyNetLayerIndices
+
+  subroutine CloseNets()
+    call oas_nets_close()
+    call DestroyNetLayerIndices()
+    n_nets = 0
+    n_net_hl = 0
+    net_filter_active = .false.
+    nets_loaded = .false.
+  end subroutine CloseNets
+
   subroutine LoadNets(path)
     character(len=*), intent(in) :: path
-    integer(c_int32_t) :: n, i, f
+    integer(c_int32_t) :: n, i, cats(6)
     character(kind=c_char, len=512) :: eb
     character(len=1024) :: cmd
     integer :: ln, nc
+    if (nets_loaded .and. trim(net_file) == trim(path)) return
     net_file = trim(path)
+    nets_loaded = .true.
     n = oas_nets_open(trim(path) // c_null_char)
     if (n < 0) then
        ln = oas_nets_error(eb, int(len(eb), c_int32_t))
@@ -1082,22 +1250,20 @@ contains
        n_nets = 0
        return
     end if
-    if (allocated(net_name)) deallocate(net_name, net_use, net_flags, net_nconn, net_idv, net_sel)
-    allocate(net_name(max(1,n)), net_use(max(1,n)), net_flags(max(1,n)), net_nconn(max(1,n)), net_idv(max(1,n)), net_sel(max(1,n)))
+    if (allocated(net_flags)) deallocate(net_flags, net_sel)
+    allocate(net_flags(max(1,n)), net_sel(max(1,n)))
     n_nets = n
     net_sel = .false.
     net_hl_dirty = .true.
+    net_filter_active = .false.
     n_net_hl = 0
+    call DestroyNetLayerIndices()
     do i = 0, n - 1
-       net_name(i+1) = cptr_to_fstr(oas_nets_name_c(i))
-       net_use(i+1)  = cptr_to_fstr(oas_nets_use_c(i))
        net_flags(i+1) = int(oas_nets_flags(i))
-       net_nconn(i+1) = int(oas_nets_nconn(i))
-       net_idv(i+1) = int(oas_nets_id(i))
     end do
     ! Optional STA critical-net marking: MAGVIEWER_STA_CMD may contain %s for the OASIS path.
     call get_environment_variable('MAGVIEWER_STA_CMD', cmd, length=ln)
-    if (ln > 0) then
+    if (ln > 0 .and. n > 0) then
        nc = int(oas_nets_mark_critical_cmd(trim(cmd)//c_null_char, trim(path)//c_null_char))
        if (nc >= 0) then
           do i = 0, n - 1
@@ -1109,8 +1275,14 @@ contains
           write(*,'(A,A)') 'NETS: STA command failed: ', eb(1:max(0,min(int(ln),len(eb))))
        end if
     end if
-    call oas_nets_close()
-    write(*,'(A,I0,A)') 'NETS: loaded ', n_nets, ' nets from data lake'
+    ! Keep oas_nets open: names stay in oas_nets.cpp's compact RadixTrie instead of 352 MB of fixed strings
+    if (n_nets > 0) then
+       cats = 0_c_int32_t
+       call oas_nets_category_counts(cats)
+       write(*,'(A,I0,A,I0,A,I0,A,I0,A,I0,A,I0,A)') 'NETS: loaded ', n_nets, &
+            ' nets from data lake (power ', cats(3), ', ground ', cats(4), &
+            ', clock ', cats(2), ', signal ', cats(1), ', critical ', cats(6), ')'
+    end if
     call PublishNets()
   end subroutine LoadNets
 
@@ -1128,47 +1300,167 @@ contains
     v = nets_show_signal
   end function NetVisibleByFilter
 
-  subroutine RebuildNetHighlight()
-    integer :: i, nsel
-    integer(c_int32_t) :: got
-    integer(c_int32_t), allocatable :: mask(:)
-    integer(c_int64_t) :: dummy(4,1)
+  !> Enforce filter cascade: 1) HIERARCHY (cur_cell, view_depth, view_flattened) ->
+  !> 2) LAYER visibility (layers(i)%visible) -> 3) NET purpose / selection.
+  !> Builds a per-layer CompressedSpatialIndex for each layer slot when net filtering is active,
+  !> or restores each layer's unfiltered base_index when all nets are shown.
+  subroutine SyncNetLayerFilter(n_layers, layers)
+    integer, intent(in)             :: n_layers
+    type(DrawnLayer), intent(inout) :: layers(:)
+    integer :: i, k, nsel, n_active_nets, f, ll, dd
+    logical :: want_filter, allow
+    integer(c_int32_t) :: got, bcnt, copied, hier_mode, non_sig_only
+    integer(c_int32_t), allocatable :: mask(:), lpairs(:), xyxy(:)
+    type(Box), allocatable :: lboxes(:)
     character(kind=c_char, len=1024) :: cpath
+    character(len=256) :: top_nm
+    real(real64) :: t0
+
     if (.not. net_hl_dirty) return
     net_hl_dirty = .false.
     n_net_hl = 0
-    if (len_trim(net_file) == 0 .or. n_nets <= 0) return
+
     nsel = 0
-    do i = 1, n_nets
-       if (net_sel(i)) nsel = nsel + 1
-    end do
-    if (nsel == 0) return
-    allocate(mask(n_nets))
+    if (nets_loaded .and. n_nets > 0 .and. allocated(net_sel)) then
+       do i = 1, n_nets
+          if (net_sel(i)) nsel = nsel + 1
+       end do
+    end if
+
+    want_filter = nets_loaded .and. n_nets > 0 .and. len_trim(net_file) > 0 .and. (nsel > 0 .or. &
+         (.not. nets_show_signal) .or. (.not. nets_show_power) .or. (.not. nets_show_ground) .or. &
+         (.not. nets_show_clock)  .or. (.not. nets_show_special) .or. nets_show_critical_only)
+
+    if (.not. want_filter) then
+       net_filter_active = .false.
+       do i = 1, n_layers
+          if (.not. associated(layers(i)%index, layers(i)%base_index)) then
+             layers(i)%index => layers(i)%base_index
+             call layers(i)%chunk_cache%clear()
+             layers(i)%cache_valid = .false.
+          end if
+       end do
+       call DestroyNetLayerIndices()
+       minimap_side = -1
+       density_stale = .true.
+       return
+    end if
+
+    ! Stage 1: HIERARCHY is most important.
+    top_nm = cptr_to_fstr(oas_nets_top_cell_c())
+    if (len_trim(top_nm) > 0 .and. len_trim(cur_cell) > 0 .and. trim(cur_cell) /= trim(top_nm)) then
+       if (nsel > 0 .or. nets_show_critical_only) then
+          ! Viewing a subcell while specific top-cell net(s) are selected: subcell owns 0 of those net shapes.
+          call DestroyNetLayerIndices()
+          allocate(net_layer_indices(max(1, n_layers)))
+          net_filter_active = .true.
+          do i = 1, n_layers
+             layers(i)%index => net_layer_indices(i)
+             call layers(i)%chunk_cache%clear()
+             layers(i)%cache_valid = .false.
+          end do
+          minimap_side = -1
+          return
+       else
+          ! Viewing a standalone subcell with only purpose filtering (e.g. Hide Signal Nets):
+          ! library cells have no signal-net records, so show the subcell's own layers normally.
+          net_filter_active = .false.
+          do i = 1, n_layers
+             layers(i)%index => layers(i)%base_index
+             call layers(i)%chunk_cache%clear()
+             layers(i)%cache_valid = .false.
+          end do
+          call DestroyNetLayerIndices()
+          minimap_side = -1
+          return
+       end if
+    end if
+
+    if (view_depth == 0) then
+       hier_mode = 1_c_int32_t       ! depth 0: own shapes only (no subcells, no INSTANCES)
+    else if (view_depth >= 1 .or. view_flattened) then
+       hier_mode = 2_c_int32_t       ! depth >= 1 or --flatten: expand VIA_* placements onto child layers
+    else
+       hier_mode = 0_c_int32_t       ! cell view: own shapes on (layer,dt) + VIA_* outlines on INSTANCES
+    end if
+
+    ! Stage 3 mask (Stage 2 LAYER visibility is enforced per-layer by layers(i)%visible)
+    allocate(mask(n_nets), lpairs(2 * max(1, n_layers)))
     mask = 0_c_int32_t
+    non_sig_only  = 1_c_int32_t
+    n_active_nets = 0
     do i = 1, n_nets
-       if (net_sel(i)) mask(i) = 1_c_int32_t
+       f = net_flags(i)
+       if (nsel > 0) then
+          allow = net_sel(i)
+          if (allow .and. (.not. nets_show_signal) .and. iand(f, 15) == 0) allow = .false.
+          if (allow .and. nets_show_critical_only  .and. iand(f, 16) == 0) allow = .false.
+       else
+          allow = NetVisibleByFilter(i)
+       end if
+       if (allow) then
+          mask(i) = 1_c_int32_t
+          n_active_nets = n_active_nets + 1
+          if (iand(f, 31) == 0) non_sig_only = 0_c_int32_t
+       end if
     end do
-    cpath = trim(net_file) // c_null_char
-    ! the query finds the names of the selected nets in the reader's list, which LoadNets gave back
-    got = oas_nets_open(cpath)
-    if (got >= 0) got = oas_nets_shape_boxes_mask(cpath, mask, int(n_nets, c_int32_t), dummy, 0_c_int32_t)
-    if (got <= 0) then
-       if (got < 0) write(*,'(A)') 'NETS: highlight query failed'
-       call oas_nets_close()
-       return
+
+    do i = 1, n_layers
+       if (parse_ld_name(layers(i)%name, ll, dd)) then
+          lpairs(2*i - 1) = int(ll, c_int32_t)
+          lpairs(2*i)     = int(dd, c_int32_t)
+       else if (layers(i)%outline_only .or. trim(layers(i)%name) == 'INSTANCES') then
+          lpairs(2*i - 1) = -1_c_int32_t
+          lpairs(2*i)     = -1_c_int32_t
+       else
+          lpairs(2*i - 1) = -999999_c_int32_t
+          lpairs(2*i)     = -999999_c_int32_t
+       end if
+    end do
+
+    call DestroyNetLayerIndices()
+    allocate(net_layer_indices(max(1, n_layers)))
+
+    t0  = wall_seconds()
+    got = 0_c_int32_t
+    if (n_active_nets > 0) then
+       cpath = trim(net_file) // c_null_char
+       got = oas_nets_build_layer_boxes(cpath, mask, int(n_nets, c_int32_t), &
+                                        hier_mode, lpairs, int(n_layers, c_int32_t), non_sig_only)
     end if
-    if (allocated(net_hl_box)) deallocate(net_hl_box)
-    allocate(net_hl_box(4, got))
-    got = oas_nets_shape_boxes_mask(cpath, mask, int(n_nets, c_int32_t), net_hl_box, got)
-    call oas_nets_close()
-    if (got < 0) then
-       n_net_hl = 0
-       write(*,'(A)') 'NETS: highlight query failed'
-       return
-    end if
-    n_net_hl = int(got)
-    write(*,'(A,I0,A,I0,A)') 'NETS: highlighted ', n_net_hl, ' shape(s) from ', nsel, ' selected net(s)'
-  end subroutine RebuildNetHighlight
+
+    do i = 1, n_layers
+       if (got > 0_c_int32_t) then
+          bcnt = oas_nets_layer_box_count(int(i - 1, c_int32_t))
+       else
+          bcnt = 0_c_int32_t
+       end if
+       if (bcnt > 0_c_int32_t) then
+          allocate(xyxy(4 * int(bcnt)), lboxes(int(bcnt)))
+          copied = oas_nets_copy_layer_boxes_i32(int(i - 1, c_int32_t), xyxy, bcnt)
+          do k = 1, int(copied)
+             lboxes(k) = Box(int(xyxy(4*k - 3), K_COORDINATE_KIND), &
+                             int(xyxy(4*k - 2), K_COORDINATE_KIND), &
+                             int(xyxy(4*k - 1), K_COORDINATE_KIND), &
+                             int(xyxy(4*k),     K_COORDINATE_KIND))
+          end do
+          if (copied > 0_c_int32_t) then
+             call net_layer_indices(i)%build_auto(lboxes, int(copied, int64))
+             n_net_hl = n_net_hl + int(copied)
+          end if
+          deallocate(xyxy, lboxes)
+       end if
+       layers(i)%index => net_layer_indices(i)
+       call layers(i)%chunk_cache%clear()
+       layers(i)%cache_valid = .false.
+    end do
+
+    net_filter_active = .true.
+    minimap_side = -1
+    density_stale = .true.
+    write(*,'(A,I0,A,I0,A,I0,A,F0.3,A)') 'NETS: filtered ', n_net_hl, ' shape(s) across layers from ', &
+         n_active_nets, ' active net(s) (hier_mode=', hier_mode, ') in ', wall_seconds() - t0, ' s'
+  end subroutine SyncNetLayerFilter
 
   !> Read the error OASIS `path` (markers in its own units, scaled to the layout's).
   subroutine LoadErrorMarkers(path)
@@ -1237,23 +1529,6 @@ contains
        c = 0.5_c_double * (y1 + y2); y1 = c - 0.5_c_double * m; y2 = c + 0.5_c_double * m
     end if
   end subroutine err_draw_box
-
-  subroutine RenderNetHighlight(cam)
-    type(CameraState), intent(in) :: cam
-    integer :: i
-    real(c_double) :: x1, y1, x2, y2
-    integer, parameter :: K_MAX_DRAWN = 50000
-    if (n_net_hl <= 0) return
-    do i = 1, min(n_net_hl, K_MAX_DRAWN)
-       x1 = real(net_hl_box(1,i), c_double); y1 = real(net_hl_box(2,i), c_double)
-       x2 = real(net_hl_box(3,i), c_double); y2 = real(net_hl_box(4,i), c_double)
-       if (x2 < cam%left .or. x1 > cam%right .or. y2 < cam%bottom .or. y1 > cam%top) cycle
-       call viewer_gfx_set_color(0.20_c_float, 1.00_c_float, 0.95_c_float, 0.35_c_float)
-       call viewer_gfx_fill_rect(x1, y1, x2, y2)
-       call viewer_gfx_set_color(0.20_c_float, 1.00_c_float, 0.95_c_float, 1.0_c_float)
-       call viewer_gfx_draw_line_loop([x1, y1, x2, y1, x2, y2, x1, y2], 4_c_int, 1.0_c_float)
-    end do
-  end subroutine RenderNetHighlight
 
   !> Grow or shrink the PostScript overlay's offset by one step and report it. The offset is
   !> recomputed by nurbs_offset on the spans; nothing is written to disk.
@@ -1426,9 +1701,9 @@ contains
   function placement_line(i) result(line)
     integer(int64), intent(in) :: i
     character(len=320) :: line
-    character(len=64) :: nm
+    character(len=256) :: nm
     associate(pl => placements)
-      nm = pl%inst(i)
+      nm = PlacementInstName(pl, i)
       if (len_trim(nm) == 0) nm = '(unnamed)'
       write(line, '(A,A,A,A,A,F0.3,A,F0.3,A,A)') 'placement ', trim(nm), '  cell ', &
            trim(pl%cell_names(pl%cell(i))), '  at (', real(pl%ox(i), real64) / vstats%unit_per_um, ', ', &
@@ -1473,7 +1748,7 @@ contains
     half_dim = 0.5_c_double * max(mbr_w, mbr_h) * 1.05_c_double
     call viewer_gfx_set_ortho(mbr_cx - half_dim, mbr_cx + half_dim, mbr_cy - half_dim, mbr_cy + half_dim)
 
-    if (associated(tiled)) then           ! whole design from the density pyramid
+    if (associated(tiled) .and. .not. net_filter_active) then           ! whole design from the density pyramid
        if (minimap_side /= side .or. .not. allocated(minimap_vis)) then
           minimap_side = -1
        else if (size(minimap_vis) /= n_layers) then
@@ -1647,9 +1922,10 @@ contains
        write(line, '(A,ES9.2,A,I0,A,F7.1,A)') 'um/px ', cam%zoom / u, ' | boxes ', vstats%boxes_drawn, &
             ' | ', last, ' ms   (? keys)'
     end if
-    if (associated(tiled)) then
+    if (associated(tiled) .and. .not. net_filter_active) then
        if (.not. tiled%geometry) line = trim(line) // ' | density'
     end if
+    if (net_filter_active) line = trim(line) // ' | net-filtered'
     if (len_trim(vstats%view) > 0) line = trim(line) // ' | ' // trim(vstats%view)
     call viewer_gfx_set_color(0.9_c_float, 0.9_c_float, 0.6_c_float, 1.0_c_float)
     call draw_text(6.0, 3.0, trim(adjustl(line)))
@@ -1874,10 +2150,12 @@ contains
     type(DrawnLayer), intent(inout) :: layers(:)
     integer, intent(in) :: n, idx
     logical, intent(in) :: solo
+    integer :: i
     if (idx < 1 .or. idx > n) return
     if (solo) then
-       call set_all(layers, n, .false.)
-       layers(idx)%visible = .true.
+       do i = 1, n
+          layers(i)%visible = (i == idx)
+       end do
     else
        layers(idx)%visible = .not. layers(idx)%visible
     end if
@@ -2047,8 +2325,10 @@ contains
     end if
     window = g_window
     call PublishLayoutInfo(n_layers, layers, mbr)
+    if (nets_loaded) call PublishNets()
 
-    cam%win_w = max(1.0_c_double, real(win_w0, c_double) - real(ui_width, c_double))
+    cell_w_eff = merge(K_CELL_W, 0_c_int, have_cell_list)
+    cam%win_w = max(1.0_c_double, real(win_w0 - ui_width - cell_w_eff, c_double))
     cam%win_h = max(1.0_c_double, real(win_h0, c_double))
     call cam%fit_to_mbr(mbr)
     if (env_set('MAGVIEWER_VIEW', envv)) then        ! start view x1,y1,x2,y2 in um
@@ -2274,29 +2554,65 @@ contains
           if (cmd_id == 0_c_int) exit
           cmd_out = 'ok'
           select case (int(cmd_kind))
-          case (20)  ! net filter: a1=index (0 signal,1 clock,2 power,3 ground,4 special,5 critical-only), a2=on/off
+          case (20)  ! net purpose filter (canvas + list): a1=index (0 signal,1 clock,2 power,3 ground,4 special,5 critical-only), a2=on/off
              select case (nint(cmd_a(1)))
-             case (0); nets_show_signal = cmd_a(2) > 0.5_c_double
+             case (0)
+                nets_show_signal = cmd_a(2) > 0.5_c_double
+                if (nets_show_signal) then
+                   cmd_out = 'signal nets shown'
+                else
+                   cmd_out = 'signal nets hidden'
+                end if
              case (1); nets_show_clock = cmd_a(2) > 0.5_c_double
              case (2); nets_show_power = cmd_a(2) > 0.5_c_double
              case (3); nets_show_ground = cmd_a(2) > 0.5_c_double
              case (4); nets_show_special = cmd_a(2) > 0.5_c_double
              case (5); nets_show_critical_only = cmd_a(2) > 0.5_c_double
              end select
-             ! Also toggle highlight selection for small categories (clock/power/ground/special).
-             ! Signal is excluded: bulk-selecting all signals is expensive and not useful.
-             if (nint(cmd_a(1)) >= 1 .and. nint(cmd_a(1)) <= 4) then
-                li = nint(cmd_a(1))
-                do j = 1, n_nets
-                   select case (li)
-                   case (1); if (iand(net_flags(j),2) /= 0)  net_sel(j) = cmd_a(2) > 0.5_c_double
-                   case (2); if (iand(net_flags(j),4) /= 0)  net_sel(j) = cmd_a(2) > 0.5_c_double
-                   case (3); if (iand(net_flags(j),8) /= 0)  net_sel(j) = cmd_a(2) > 0.5_c_double
-                   case (4); if (iand(net_flags(j),1) /= 0)  net_sel(j) = cmd_a(2) > 0.5_c_double
-                   end select
-                end do
-                net_hl_dirty = .true.
+             net_hl_dirty = .true.
+             call PublishNets()
+          case (23)  ! select/isolate net category on visible layers: a1=category (1 clock,2 power,3 ground,4 special,5 critical,98 clear sel,99 reset all), a2=1/0, a3=1 solo
+             li = nint(cmd_a(1))
+             if (li == 99) then
+                net_sel = .false.
+                nets_show_signal = .true.; nets_show_clock = .true.; nets_show_power = .true.
+                nets_show_ground = .true.; nets_show_special = .true.; nets_show_critical_only = .false.
+                cmd_out = 'showing all nets'
+             else if (li == 98) then
+                net_sel = .false.
+                cmd_out = 'cleared net selection'
+             else
+                block
+                  logical :: turn_on, solo_cat
+                  integer :: nchanged
+                  turn_on  = cmd_a(2) > 0.5_c_double
+                  solo_cat = cmd_a(3) > 0.5_c_double
+                  if (solo_cat) net_sel = .false.
+                  nchanged = 0
+                  do j = 1, n_nets
+                     select case (li)
+                     case (1)
+                        if (iand(net_flags(j), 2) /= 0) then; net_sel(j) = turn_on; nchanged = nchanged + 1; end if
+                     case (2)
+                        if (iand(net_flags(j), 4) /= 0) then; net_sel(j) = turn_on; nchanged = nchanged + 1; end if
+                     case (3)
+                        if (iand(net_flags(j), 8) /= 0) then; net_sel(j) = turn_on; nchanged = nchanged + 1; end if
+                     case (4)
+                        if (iand(net_flags(j), 1) /= 0 .and. iand(net_flags(j), 14) == 0) then
+                           net_sel(j) = turn_on; nchanged = nchanged + 1
+                        end if
+                     case (5)
+                        if (iand(net_flags(j), 16) /= 0) then; net_sel(j) = turn_on; nchanged = nchanged + 1; end if
+                     end select
+                  end do
+                  if (turn_on) then
+                     write(cmd_out, '(A,I0,A)') 'selected ', nchanged, ' net(s) on visible layer(s)'
+                  else
+                     write(cmd_out, '(A,I0,A)') 'unselected ', nchanged, ' net(s)'
+                  end if
+                end block
              end if
+             net_hl_dirty = .true.
              call PublishNets()
           case (21)  ! net select: a1=index(0-based), a2=select
              li = nint(cmd_a(1)) + 1
@@ -2304,11 +2620,16 @@ contains
                 net_sel(li) = cmd_a(2) > 0.5_c_double
                 net_cur = li
                 net_hl_dirty = .true.
-                if (iand(net_flags(li),16) /= 0) then
-                   write(cmd_out,'(A,A,A,A,A)') 'net ', trim(net_name(li)), ' use=', trim(net_use(li)), ' [CRITICAL]'
-                else
-                   write(cmd_out,'(A,A,A,A)') 'net ', trim(net_name(li)), ' use=', trim(net_use(li))
-                end if
+                block
+                  character(len=256) :: nnm, nus
+                  nnm = cptr_to_fstr(oas_nets_name_c(int(li - 1, c_int32_t)))
+                  nus = cptr_to_fstr(oas_nets_use_c(int(li - 1, c_int32_t)))
+                  if (iand(net_flags(li),16) /= 0) then
+                     write(cmd_out,'(A,A,A,A,A)') 'net ', trim(nnm), ' use=', trim(nus), ' [CRITICAL]'
+                  else
+                     write(cmd_out,'(A,A,A,A)') 'net ', trim(nnm), ' use=', trim(nus)
+                  end if
+                end block
                 call PublishNets()
              else
                 cmd_out = 'error: no such net'
@@ -2322,28 +2643,20 @@ contains
                    character(kind=c_char, len=512) :: eb2
                    character(len=1024) :: scmd
                    integer :: ln2
-                   nc2 = oas_nets_open(trim(net_file) // c_null_char)
-                   if (nc2 < 0) then
-                      ln2 = int(oas_nets_error(eb2, int(len(eb2), c_int32_t)))
-                      cmd_out = 'error: reopen nets: ' // eb2(1:max(0,min(ln2,len(eb2))))
+                   if (nint(cmd_a(1)) == 1 .and. cmd_ns > 0) then
+                      nc2 = oas_nets_mark_critical_file(trim(cmd_s(1:cmd_ns)) // c_null_char)
                    else
-                      if (nint(cmd_a(1)) == 1 .and. cmd_ns > 0) then
-                         nc2 = oas_nets_mark_critical_file(trim(cmd_s(1:cmd_ns)) // c_null_char)
-                      else
-                         call get_environment_variable('MAGVIEWER_STA_CMD', scmd, length=ln2)
-                         if (ln2 <= 0) then
-                            cmd_out = 'error: set MAGVIEWER_STA_CMD (command; %s = OASIS path) or pass a critical-nets file'
-                            call oas_nets_close()
-                            call viewer_ui_command_done(cmd_id, trim(cmd_out), int(len_trim(cmd_out), c_int))
-                            cycle
-                         end if
-                         nc2 = oas_nets_mark_critical_cmd(trim(scmd)//c_null_char, trim(net_file)//c_null_char)
+                      call get_environment_variable('MAGVIEWER_STA_CMD', scmd, length=ln2)
+                      if (ln2 <= 0) then
+                         cmd_out = 'error: set MAGVIEWER_STA_CMD (command; %s = OASIS path) or pass a critical-nets file'
+                         call viewer_ui_command_done(cmd_id, trim(cmd_out), int(len_trim(cmd_out), c_int))
+                         cycle
                       end if
+                      nc2 = oas_nets_mark_critical_cmd(trim(scmd)//c_null_char, trim(net_file)//c_null_char)
                    end if
                    if (nc2 < 0) then
                       ln2 = int(oas_nets_error(eb2, int(len(eb2), c_int32_t)))
                       cmd_out = 'error: STA mark failed: ' // eb2(1:max(0,min(ln2,len(eb2))))
-                      call oas_nets_close()
                    else
                       block
                          integer(c_int32_t) :: ii
@@ -2351,14 +2664,98 @@ contains
                             net_flags(ii+1) = int(oas_nets_flags(ii))
                          end do
                       end block
-                      call oas_nets_close()
                       write(cmd_out,'(A,I0,A)') 'marked ', nc2, ' critical nets'
+                      net_hl_dirty = .true.
                       call PublishNets()
                    end if
                 end block
              end if
+          case (1)                                       ! set view x1 y1 x2 y2
+             block
+               real(c_double) :: u
+               type(Box) :: vb
+               u = vstats%unit_per_um
+               vb = Box(clamp_coord(min(cmd_a(1), cmd_a(3)) * u), clamp_coord(min(cmd_a(2), cmd_a(4)) * u), &
+                        clamp_coord(max(cmd_a(1), cmd_a(3)) * u), clamp_coord(max(cmd_a(2), cmd_a(4)) * u))
+               call cam%fit_to_mbr(vb); dirty = .true.
+             end block
+          case (2)                                       ! fit
+             call cam%fit_to_mbr(mbr); dirty = .true.
+          case (3)                                       ! zoom by factor (> 1: in) about the centre
+             if (cmd_a(1) > 0.0_c_double) then
+                call cam%zoom_about(1.0_c_double / cmd_a(1), 0.5_c_double * cam%win_w, 0.5_c_double * cam%win_h)
+                dirty = .true.
+             else
+                cmd_out = 'error: factor must be > 0'
+             end if
+          case (4)                                       ! centre at x y
+             cam%pan_x = cmd_a(1) * vstats%unit_per_um - 0.5_c_double * cam%win_w
+             cam%pan_y = cmd_a(2) * vstats%unit_per_um - 0.5_c_double * cam%win_h
+             call cam%update_bounds(); dirty = .true.
+          case (5)                                       ! layer a1 visible a2
+             li = nint(cmd_a(1))
+             if (li >= 1 .and. li <= n_layers) then
+                if (cmd_a(2) > 0.5_c_double) then
+                   layers(li)%visible = .true.
+                else
+                   layers(li)%visible = .false.
+                end if
+                dirty = .true.
+             else
+                cmd_out = 'error: no such layer'
+             end if
+          case (6)                                       ! all layers on / off
+             if (cmd_a(1) > 0.5_c_double) then
+                call set_all(layers, n_layers, .true.)
+             else
+                call set_all(layers, n_layers, .false.)
+             end if
+             dirty = .true.
+          case (7)                                       ! solo
+             li = nint(cmd_a(1))
+             if (li >= 1 .and. li <= n_layers) then
+                call toggle_or_solo(layers, n_layers, li, .true.)
+                dirty = .true.
+             else
+                cmd_out = 'error: no such layer'
+             end if
+          case (8)                                       ! placement at x y
+             if (.not. associated(placements)) then
+                cmd_out = 'not a cell view: open a hierarchical file without --flatten to see placements'
+             else
+                block
+                  integer(int64) :: hp
+                  hp = PlacementAt(placements, int(cmd_a(1) * vstats%unit_per_um, int64), &
+                                   int(cmd_a(2) * vstats%unit_per_um, int64))
+                  if (hp > 0_int64) then
+                     cmd_out = placement_line(hp)
+                  else
+                     cmd_out = 'no placement there'
+                  end if
+                end block
+             end if
+          case (10)
+             should_quit = .true.
+          case (11)                                      ! error overlay: a1 mode (1 index, 2 step, 3 at x y)
+             if (n_err <= 0) then
+                cmd_out = 'no error overlay: start MAGVIEWER with --errors FILE.oas'
+             else
+                li = 0
+                select case (nint(cmd_a(1)))
+                case (1); li = nint(cmd_a(2)); if (li < 1 .or. li > n_err) li = 0
+                case (2); li = NextError(merge(-1, 1, cmd_a(2) < 0.0_c_double))
+                case (3); li = ErrorAt(cmd_a(2) * vstats%unit_per_um, cmd_a(3) * vstats%unit_per_um, cam%zoom)
+                end select
+                if (li > 0) then
+                   err_cur = li; err_on = .true.
+                   call GoToError(li); dirty = .true.
+                   write(cmd_out, '(A,I0,A,I0,A,A)') 'error ', li, ' of ', n_err, ': ', trim(err_text(li))
+                else
+                   cmd_out = 'no such error'
+                end if
+             end if
           case default
-             call RunUICommand(int(cmd_kind), cmd_a, cmd_out)
+             cmd_out = 'error: unknown command'
           end select
           call viewer_ui_command_done(cmd_id, trim(cmd_out), int(len_trim(cmd_out), c_int))
        end do
@@ -2399,6 +2796,12 @@ contains
             hover = PlacementAt(placements, int(mouse_world%x, int64), int(mouse_world%y, int64))
        err_hover = 0
        if (in_view) err_hover = ErrorAt(mouse_world%x, mouse_world%y, cam%zoom)
+
+       ! --- apply Hierarchy -> Layer -> Net filter before querying layer caches ---
+       if (net_hl_dirty) then
+          call SyncNetLayerFilter(n_layers, layers)
+          dirty = .true.
+       end if
 
        ! --- query (index -> vertex buffers) ---
        tq0 = wall_seconds()
@@ -2441,8 +2844,9 @@ contains
        call record_frame(since_ms(tf0), tq, td)
        if (vstats%first_frame_s < 0.0_real64) then
           vstats%first_frame_s = wall_seconds() - real(vstats%t0_ticks, real64) / clock_rate_r()
-          write(*,'(A,F9.3,A,F9.2,A,F9.2,A,I0)') 'PERF: first frame ', vstats%first_frame_s, &
-               ' s after start (query ', tq, ' ms, draw ', td, ' ms, boxes ', vstats%boxes_drawn
+          write(*,'(A,F9.3,A,F9.2,A,F9.2,A,I0,A)') 'PERF: first frame ', vstats%first_frame_s, &
+               ' s after start (query ', tq, ' ms, draw ', td, ' ms, boxes ', vstats%boxes_drawn, ')'
+          if (.not. bench) call PrintPerfReport(n_layers, layers)
        end if
        if (bench .and. bench_step <= bench_n) then
           write(*,'(A,I3,1X,A10,A,F10.3,A,F10.3,A,I10,A,ES10.3,A,A)') 'BENCH step ', bench_step, bench_kind, &
@@ -2486,83 +2890,6 @@ contains
 
   contains
 
-    !> Execute one UI / assistant / MCP command (kinds as in viewer_ui.cpp); coordinates in um.
-    subroutine RunUICommand(kind, a, out)
-      integer, intent(in) :: kind
-      real(c_double), intent(in) :: a(4)
-      character(len=*), intent(out) :: out
-      real(c_double) :: u
-      type(Box) :: vb
-      integer :: li
-      integer(int64) :: h
-      u = vstats%unit_per_um
-      out = 'ok'
-      select case (kind)
-      case (1)                                       ! set view x1 y1 x2 y2
-         vb = Box(clamp_coord(min(a(1), a(3)) * u), clamp_coord(min(a(2), a(4)) * u), &
-                  clamp_coord(max(a(1), a(3)) * u), clamp_coord(max(a(2), a(4)) * u))
-         call cam%fit_to_mbr(vb); dirty = .true.
-      case (2)                                       ! fit
-         call cam%fit_to_mbr(mbr); dirty = .true.
-      case (3)                                       ! zoom by factor (> 1: in) about the centre
-         if (a(1) > 0.0_c_double) then
-            call cam%zoom_about(1.0_c_double / a(1), 0.5_c_double * cam%win_w, 0.5_c_double * cam%win_h)
-            dirty = .true.
-         else
-            out = 'error: factor must be > 0'
-         end if
-      case (4)                                       ! centre at x y
-         cam%pan_x = a(1) * u - 0.5_c_double * cam%win_w
-         cam%pan_y = a(2) * u - 0.5_c_double * cam%win_h
-         call cam%update_bounds(); dirty = .true.
-      case (5)                                       ! layer a1 visible a2
-         li = nint(a(1))
-         if (li >= 1 .and. li <= n_layers) then
-            layers(li)%visible = a(2) > 0.5_c_double; dirty = .true.
-         else
-            out = 'error: no such layer'
-         end if
-      case (6)                                       ! all layers on / off
-         call set_all(layers, n_layers, a(1) > 0.5_c_double); dirty = .true.
-      case (7)                                       ! solo
-         li = nint(a(1))
-         call toggle_or_solo(layers, n_layers, li, .true.); dirty = .true.
-      case (8)                                       ! placement at x y
-         if (.not. associated(placements)) then
-            out = 'not a cell view: open a hierarchical file without --flatten to see placements'
-         else
-            h = PlacementAt(placements, int(a(1) * u, int64), int(a(2) * u, int64))
-            if (h > 0_int64) then
-               out = placement_line(h)
-            else
-               out = 'no placement there'
-            end if
-         end if
-      case (11)                                      ! error overlay: a1 mode (1 index, 2 step, 3 at x y)
-         li = 0
-         if (n_err <= 0) then
-            out = 'no error overlay: start MAGVIEWER with --errors FILE.oas'
-            return
-         end if
-         select case (nint(a(1)))
-         case (1); li = nint(a(2)); if (li < 1 .or. li > n_err) li = 0
-         case (2); li = NextError(merge(-1, 1, a(2) < 0.0_c_double))
-         case (3); li = ErrorAt(a(2) * u, a(3) * u, cam%zoom)
-         end select
-         if (li > 0) then
-            err_cur = li; err_on = .true.
-            call GoToError(li); dirty = .true.
-            write(out, '(A,I0,A,I0,A,A)') 'error ', li, ' of ', n_err, ': ', trim(err_text(li))
-         else
-            out = 'no such error'
-         end if
-      case (10)
-         should_quit = .true.
-      case default
-         out = 'error: unknown command'
-      end select
-    end subroutine RunUICommand
-
     !> Zoom to error i (its box, at least 2 um or 40 times its size, around it) and print it.
     subroutine GoToError(i)
       integer, intent(in) :: i
@@ -2602,22 +2929,28 @@ contains
     integer, intent(in) :: n_layers
     type(DrawnLayer), intent(in) :: layers(:)
     integer :: i
+    integer(c_int) :: vis_c
     do i = 1, n_layers
+       if (layers(i)%visible) then
+          vis_c = 1_c_int
+       else
+          vis_c = 0_c_int
+       end if
        call viewer_ui_set_layer(int(i, c_int), trim(layers(i)%label), int(len_trim(layers(i)%label), c_int), &
-            layers(i)%color(1), layers(i)%color(2), layers(i)%color(3), merge(1_c_int, 0_c_int, layers(i)%visible))
+            layers(i)%color(1), layers(i)%color(2), layers(i)%color(3), vis_c)
     end do
   end subroutine PublishLayers
 
   subroutine PublishNets()
     integer :: i, crit
+    integer(c_int), allocatable :: sel_c(:)
     crit = 0
-    call viewer_ui_set_net_count(int(n_nets, c_int))
+    allocate(sel_c(max(1, n_nets)))
     do i = 1, n_nets
        if (iand(net_flags(i), 16) /= 0) crit = crit + 1
-       call viewer_ui_set_net(int(i, c_int), trim(net_name(i)), int(len_trim(net_name(i)), c_int), &
-            trim(net_use(i)), int(len_trim(net_use(i)), c_int), int(net_flags(i), c_int), int(net_nconn(i), c_int), &
-            merge(1_c_int, 0_c_int, net_sel(i)))
+       sel_c(i) = merge(1_c_int, 0_c_int, net_sel(i))
     end do
+    call viewer_ui_sync_net_sel(sel_c, int(n_nets, c_int))
     call viewer_ui_set_net_filters(merge(1_c_int,0_c_int,nets_show_special), merge(1_c_int,0_c_int,nets_show_clock), &
          merge(1_c_int,0_c_int,nets_show_power), merge(1_c_int,0_c_int,nets_show_ground), &
          merge(1_c_int,0_c_int,nets_show_signal), merge(1_c_int,0_c_int,nets_show_critical_only), int(crit, c_int))
@@ -2635,9 +2968,10 @@ program magviewer
   use, intrinsic :: iso_fortran_env, only: int64, real64
   use, intrinsic :: iso_c_binding,   only: c_int, c_char, c_int32_t, c_int64_t, c_size_t, c_null_char, c_ptr, c_f_pointer, c_associated, c_null_ptr
   use DrawUsingOpenGL,              only: ps_offset_on, fnx_info, DrawnLayer, SimpleWindow, UpdateVisibleLayerCaches, K_MAX_OPENGL_CAPACITY, &
-                                          vstats, PrintKeyMap, wall_seconds, tiled, placements, LoadErrorMarkers, LoadNets, &
-                                          cell_list, n_cells_total, cur_cell_idx, cur_cell, view_depth, reload_req, have_cell_list, &
-                                          cell_disp, cell_disp_idx, cell_disp_depth, n_cell_disp, &
+                                          vstats, PrintKeyMap, PrintPerfReport, wall_seconds, tiled, placements, &
+                                          LoadErrorMarkers, LoadNets, CloseNets, &
+                                          cell_list, n_cells_total, cur_cell_idx, cur_cell, view_depth, view_flattened, reload_req, have_cell_list, &
+                                          cell_disp, cell_disp_idx, cell_disp_depth, n_cell_disp, net_hl_dirty, &
                                           viewer_curves_open, viewer_curves_root, viewer_curves_slot, &
                                           is_datalake, dl_design, dl_writer, dl_schema, show_props, K_CELL_W
   use, intrinsic :: iso_fortran_env, only: int32, int64, real64, output_unit
@@ -2646,7 +2980,8 @@ program magviewer
   use ViewerTileSourceModule,       only: TiledLayout
   use CompressedSpatialIndexModule, only: CompressedSpatialIndex, K_CSI_DEFAULT_CACHE
   use LayoutDBLoaderModule,         only: LoadLayoutDBToCompressedIndex, viewer_last_read_s, viewer_last_index_s, &
-                                          LayoutViewInfo, PrintLayoutViewInfo, LayoutPlacements
+                                          viewer_load_breakdown, ViewerLoadBreakdown, &
+                                          LayoutViewInfo, PrintLayoutViewInfo, LayoutPlacements, ResetPlacements
   use layoutdb_f_api
   use DesignModule,                 only: Design, Layer, DESIGN_DIRECTION_INPUT, RestoreSnapToLayer, &
                                           ClearLayer, DeleteDesign
@@ -2661,8 +2996,10 @@ program magviewer
   integer :: narg, iarg, ios, extpos, j, ch, max_layers, num_layers, i
   integer(int64) :: total_boxes, total_tree_b, total_chunk_b, total_comp_b, total_uncomp_b
   integer(int64) :: vm_kb, rss_kb, t_start, t_end, clock_rate
+  integer(int64) :: t_open_begin, t_step0, t_step1, ps_spans_loaded
   integer(int64) :: vis_lod, vis_full, vis_zoom1, vis_zoom2, total_hits, total_misses
   real(real64)   :: t_load_s, t_lod_ms, t_full_ms, t_zoom1_ms, t_zoom2_ms, ratio
+  integer        :: n_loaded_layers, n_layernames_cnt, n_table_cells_cnt
   character(len=512) :: arg, filename
   character(len=16)  :: fext
   logical :: is_layoutdb, is_single_layer, use_hier, headless_info, ps_only
@@ -2841,12 +3178,23 @@ program magviewer
 
   vstats%file = trim(filename)
   vstats%format = trim(fext)
+  vstats%file_bytes = -1_int64
+  inquire(file=trim(filename), size=vstats%file_bytes, iostat=ios)
+  if (ios /= 0) vstats%file_bytes = -1_int64
+  call system_clock(count=t_open_begin)
+  vstats%probe_s   = 0.0_real64
+  vstats%tables_ms = -1.0_real64
+  vstats%curves_s  = 0.0_real64
+  n_layernames_cnt  = 0
+  n_table_cells_cnt = 0
+
   ! a DEF2OASIS data lake (db_def2oasis) opens on its design, not on one of the unused LEF
   ! abstract cells that are top cells too
   if (trim(fext) == 'oas' .or. trim(fext) == 'oasis') then
      block
        character(kind=c_char, len=256) :: dn, wn
        integer(c_int32_t) :: sch
+       call system_clock(count=t_step0)
        dn = ''; wn = ''
        if (fnx_info(trim(filename) // c_null_char, sch, dn, int(len(dn), c_int32_t), wn, int(len(wn), c_int32_t)) == 1) then
           j = index(dn, c_null_char); if (j > 0) dn(j:) = ' '
@@ -2863,25 +3211,32 @@ program magviewer
              end if
           end if
        end if
+       call system_clock(count=t_step1)
+       vstats%probe_s = real(t_step1 - t_step0, real64) / real(max(1_int64, clock_rate), real64)
      end block
   end if
   if (trim(fext) == 'oas' .or. trim(fext) == 'oasis') then
      vstats%format = 'OASIS'
      if (tables%open(trim(filename))) then
-        vstats%strict    = merge(1, 0, tables%strict())
-        vstats%tables_ms = tables%open_ms()
+        vstats%strict     = merge(1, 0, tables%strict())
+        vstats%tables_ms  = tables%open_ms()
+        n_layernames_cnt  = tables%n_layernames()
+        n_table_cells_cnt = tables%n_cells()
         if (tables%unit() > 0.0_real64) vstats%unit_per_um = tables%unit()
         write(*,'(A,I0,A,A,A,I0,A,F10.3,A,F8.1)') 'INFO: OASIS tables: strict=', vstats%strict, ' top=', &
-             tables%top(), ' layernames=', tables%n_layernames(), ' read in ', vstats%tables_ms, &
+             tables%top(), ' layernames=', n_layernames_cnt, ' read in ', vstats%tables_ms, &
              ' ms, unit/um=', vstats%unit_per_um
      end if
   else if (is_layoutdb) then
      vstats%format = 'GDSII'
      block
        real(c_double) :: units
+       call system_clock(count=t_step0)
        if (fdef_layout_dbu(trim(filename)//c_null_char, units) == 0) then
           if (units > 0) vstats%unit_per_um = units
        end if
+       call system_clock(count=t_step1)
+       vstats%probe_s = real(t_step1 - t_step0, real64) / real(max(1_int64, clock_rate), real64)
      end block
   else if (.not. is_single_layer) then
      vstats%format = 'Magic'
@@ -2889,20 +3244,17 @@ program magviewer
 
   n_curves = 0
   if (is_layoutdb .and. .not. headless_info) then
+     call system_clock(count=t_step0)
      curves_err = ''
      n_curves = int(viewer_curves_open(trim(filename) // c_null_char, curves_err, int(len(curves_err), c_int)))
+     call system_clock(count=t_step1)
+     vstats%curves_s = real(t_step1 - t_step0, real64) / real(max(1_int64, clock_rate), real64)
      j = index(curves_err, c_null_char)
      if (n_curves < 0 .and. j > 1) write(*,'(A,A)') 'INFO: MAGVIEWER ', curves_err(1:j-1)
      if (n_curves > 0) write(*,'(A,I0,A)') 'INFO: MAGVIEWER draws ', n_curves, ' layer(s) as polygons and curves'
   end if
 
   cur_cell = view_cell
-  if (is_layoutdb .and. .not. use_hier) call BuildCellList(trim(filename))
-  if (n_cells_total > 0 .and. len_trim(cur_cell) > 0) then
-     do i=1,n_cells_total
-        if (trim(cell_list(i)) == trim(cur_cell)) then; cur_cell_idx = i; exit; end if
-     end do
-  end if
   view_depth = -1
   reload_req = .false.
   reload_loop: do
@@ -2919,26 +3271,20 @@ program magviewer
   if (allocated(vinfo%flat)) deallocate(vinfo%flat)
   if (allocated(vinfo%cells)) deallocate(vinfo%cells)
   vinfo%hierarchical=.false.; vinfo%flattened=.false.; vinfo%cell=''; vinfo%placements=0_int64; vinfo%n_tops=0; vinfo%n=0
-  if (allocated(pls%ox)) deallocate(pls%ox)
-  if (allocated(pls%oy)) deallocate(pls%oy)
-  if (allocated(pls%bx1)) deallocate(pls%bx1)
-  if (allocated(pls%by1)) deallocate(pls%by1)
-  if (allocated(pls%bx2)) deallocate(pls%bx2)
-  if (allocated(pls%by2)) deallocate(pls%by2)
-  if (allocated(pls%tri)) deallocate(pls%tri)
-  if (allocated(pls%cell)) deallocate(pls%cell)
-  if (allocated(pls%orient)) deallocate(pls%orient)
-  if (allocated(pls%inst)) deallocate(pls%inst)
-  if (allocated(pls%cell_names)) deallocate(pls%cell_names)
-  if (allocated(pls%gstart)) deallocate(pls%gstart)
-  if (allocated(pls%gitems)) deallocate(pls%gitems)
-  pls%n = 0_int64; pls%n_cells = 0; pls%n_named = 0_int64
+  call ResetPlacements(pls)
   placements => null()
+  viewer_load_breakdown = ViewerLoadBreakdown()
+  ps_spans_loaded = 0_int64
+  vstats%ui_setup_s = 0.0_real64
+  vstats%overlays_s = 0.0_real64
+  vstats%nets_s     = 0.0_real64
   call system_clock(count=t_start)
+  if (t_open_begin == 0_int64) t_open_begin = t_start
   call reset_to_infinity(global_mbr)
 
   ! Flat OASIS: open through the sidecar index (density pyramid + on-demand CBLOCK decode).
   use_sidecar = vstats%format == 'OASIS' .and. .not. use_hier .and. len_trim(view_cell) == 0 .and. n_curves <= 0
+  if (use_sidecar .and. tables%is_open()) use_sidecar = tables%n_cells() <= 1
   call get_environment_variable('MAGVIEWER_SIDECAR', envv, envl, envs)
   if (envs == 0 .and. envl > 0) use_sidecar = use_sidecar .and. envv(1:1) /= '0'
   if (use_sidecar) then
@@ -2969,28 +3315,44 @@ program magviewer
      vstats%read_s = tiled%side%open_s
      vstats%index_s = 0.0_real64
   else if (is_single_layer) then
+     call system_clock(count=t_step0)
      call RestoreSnapToLayer(single_layer, trim(filename))
+     call system_clock(count=t_step1)
+     vstats%read_s = real(t_step1 - t_step0, real64) / real(max(1_int64, clock_rate), real64)
      num_layers = 1
      allocate(indices(1), layer_names(1))
      layer_names(1) = trim(filename)
+     call system_clock(count=t_step0)
      if (single_layer%n_used > 0_int64 .and. allocated(single_layer%layer_boxes)) then
         call indices(1)%build_auto(single_layer%layer_boxes, single_layer%n_used)
         global_mbr = indices(1)%layer_mbr
      end if
+     call system_clock(count=t_step1)
+     vstats%index_s = real(t_step1 - t_step0, real64) / real(max(1_int64, clock_rate), real64)
      call ClearLayer(single_layer)
   else if (is_layoutdb) then
-     if (use_hier) then
-        write(*,'(A,A)') 'INFO: MAGVIEWER loading GDS/OASIS (flattening the hierarchy): ', trim(filename)
-     else
-        write(*,'(A,A)') 'INFO: MAGVIEWER loading GDS/OASIS (native compressed index): ', trim(filename)
-     end if
-     if (view_depth >= 0) then
-        call LoadLayoutDBToCompressedIndex(trim(filename), max_layers, .true., &
-             indices, layer_names, num_layers, global_mbr, view_cell=view_cell, info=vinfo, hier_depth=view_depth)
-     else
-        call LoadLayoutDBToCompressedIndex(trim(filename), max_layers, use_hier, &
-             indices, layer_names, num_layers, global_mbr, view_cell=view_cell, info=vinfo, placements=pls)
-     end if
+     block
+       logical :: khier
+       khier = is_datalake .or. (tables%is_open() .and. tables%n_cells() > 1)
+       if (use_hier) then
+          write(*,'(A,A)') 'INFO: MAGVIEWER loading GDS/OASIS (flattening the hierarchy): ', trim(filename)
+       else
+          write(*,'(A,A)') 'INFO: MAGVIEWER loading GDS/OASIS (native compressed index): ', trim(filename)
+       end if
+       if (view_depth >= 0) then
+          call LoadLayoutDBToCompressedIndex(trim(filename), max_layers, .true., &
+               indices, layer_names, num_layers, global_mbr, view_cell=view_cell, info=vinfo, &
+               hier_depth=view_depth, known_hier=khier)
+       else if (.not. use_hier .and. .not. have_cell_list) then
+          call LoadLayoutDBToCompressedIndex(trim(filename), max_layers, use_hier, &
+               indices, layer_names, num_layers, global_mbr, view_cell=view_cell, info=vinfo, &
+               placements=pls, known_hier=khier, on_fh=BuildCellListFromHandle)
+       else
+          call LoadLayoutDBToCompressedIndex(trim(filename), max_layers, use_hier, &
+               indices, layer_names, num_layers, global_mbr, view_cell=view_cell, info=vinfo, &
+               placements=pls, known_hier=khier)
+       end if
+     end block
      if (pls%n > 0_int64) placements => pls
      call PrintLayoutViewInfo(vinfo)
      if (len_trim(cur_cell) == 0 .and. len_trim(vinfo%cell) > 0) cur_cell = trim(vinfo%cell)
@@ -3011,15 +3373,21 @@ program magviewer
      end if
      vstats%read_s  = viewer_last_read_s
      vstats%index_s = viewer_last_index_s
+     view_flattened = vinfo%flattened
   else
+     view_flattened = .false.
      if (allocated(load_design%fileName)) deallocate(load_design%fileName)
      allocate(character(len=len_trim(filename)) :: load_design%fileName)
      load_design%fileName = trim(filename)
      load_design%design_direction = DESIGN_DIRECTION_INPUT
      temporary_layers = 2
+     call system_clock(count=t_step0)
      call parseMagicLayoutFile(load_design, max_layers)
+     call system_clock(count=t_step1)
+     vstats%read_s = real(t_step1 - t_step0, real64) / real(max(1_int64, clock_rate), real64)
      num_layers = hash_nitems(load_design%ht)
      allocate(indices(max(1, num_layers)), layer_names(max(1, num_layers)))
+     call system_clock(count=t_step0)
      do i = 1, num_layers
         layer_names(i) = trim(load_design%layerNames(i))
         if (load_design%layers(i)%n_used > 0_int64 .and. &
@@ -3029,11 +3397,17 @@ program magviewer
         end if
         call ClearLayer(load_design%layers(i))
      end do
+     call system_clock(count=t_step1)
+     vstats%index_s = real(t_step1 - t_step0, real64) / real(max(1_int64, clock_rate), real64)
      call DeleteDesign(load_design)
   end if
 
   call system_clock(count=t_end)
   t_load_s = real(t_end - t_start, real64) / real(max(1_int64, clock_rate), real64)
+  vstats%bd = viewer_load_breakdown
+  n_loaded_layers = num_layers
+
+  call system_clock(count=t_step0)
 
   ! Aggregate compressed index statistics
   total_boxes    = 0_int64
@@ -3082,8 +3456,9 @@ program magviewer
         lname = tables%layer_name(int(ll, int64), int(dd, int64))
         write(drawn_layers(ia)%label, '(I0,A,I0,A)') ll, '/', dd, '  (in cells)'
         if (len_trim(lname) > 0) drawn_layers(ia)%label = trim(lname) // '  ' // trim(drawn_layers(ia)%label)
-        drawn_layers(ia)%index => empty_idx(ib - num_layers)
-        drawn_layers(ia)%visible = .true.
+        drawn_layers(ia)%base_index => empty_idx(ib - num_layers)
+        drawn_layers(ia)%index      => drawn_layers(ia)%base_index
+        drawn_layers(ia)%visible    = .true.
      end if
   end do
   do ia = 1, n_total
@@ -3125,29 +3500,67 @@ program magviewer
   do i = 1, num_layers
      write(*,'(A,I4,2X,A)') '  ', i, trim(drawn_layers(i)%label)
   end do
-  if (len_trim(errors_path) > 0) call LoadErrorMarkers(trim(errors_path))
-  if (len_trim(ps_path) > 0) then
-     block
-       integer(int32) :: pst
-       integer(int64) :: pns
-       ! the file's own units: a PostScript point is the unit, so a curve drawn at layout scale
-       ! lands on the layout
-       call ps_overlay_load(trim(ps_path), 1.0_real64, pst, pns)
-       if (pst /= 0) then
-          write(*,'(A,A,A,I0)') 'INFO: MAGVIEWER could not read curves from ', trim(ps_path), ', status ', pst
-       else
-          write(*,'(A,I0,A,A)') 'INFO: MAGVIEWER loaded ', pns, ' curve span(s) from ', trim(ps_path)
-          if (ps_offset_d /= 0.0_real64) then
-             call ps_overlay_set_offset(ps_offset_d, pst)
-             ps_offset_on = .true.
-             if (pst /= 0) write(*,'(A,F0.4)') 'INFO: MAGVIEWER could not offset the curves by ', ps_offset_d
+  call system_clock(count=t_step1)
+  vstats%ui_setup_s = real(t_step1 - t_step0, real64) / real(max(1_int64, clock_rate), real64)
+
+  if (len_trim(errors_path) > 0 .or. len_trim(ps_path) > 0) then
+     call system_clock(count=t_step0)
+     if (len_trim(errors_path) > 0) call LoadErrorMarkers(trim(errors_path))
+     if (len_trim(ps_path) > 0) then
+        block
+          integer(int32) :: pst
+          integer(int64) :: pns
+          ! the file's own units: a PostScript point is the unit, so a curve drawn at layout scale
+          ! lands on the layout
+          call ps_overlay_load(trim(ps_path), 1.0_real64, pst, pns)
+          if (pst /= 0) then
+             write(*,'(A,A,A,I0)') 'INFO: MAGVIEWER could not read curves from ', trim(ps_path), ', status ', pst
+          else
+             ps_spans_loaded = pns
+             write(*,'(A,I0,A,A)') 'INFO: MAGVIEWER loaded ', pns, ' curve span(s) from ', trim(ps_path)
+             if (ps_offset_d /= 0.0_real64) then
+                call ps_overlay_set_offset(ps_offset_d, pst)
+                ps_offset_on = .true.
+                if (pst /= 0) write(*,'(A,F0.4)') 'INFO: MAGVIEWER could not offset the curves by ', ps_offset_d
+             end if
+             call ps_overlay_report(output_unit)
           end if
-          call ps_overlay_report(output_unit)
-       end if
-     end block
+        end block
+     end if
+     call system_clock(count=t_step1)
+     vstats%overlays_s = real(t_step1 - t_step0, real64) / real(max(1_int64, clock_rate), real64)
   end if
-  ! Load data-lake net list for OASIS (DEF_NETREC). Cheap relative to geometry load.
-  if (is_layoutdb) call LoadNets(trim(filename))
+
+  ! Load data-lake net list for OASIS (DEF_NETREC): streams top cell only via S_CELL_OFFSET.
+  if (vstats%format == 'OASIS') then
+     call system_clock(count=t_step0)
+     call LoadNets(trim(filename))
+     call system_clock(count=t_step1)
+     vstats%nets_s = real(t_step1 - t_step0, real64) / real(max(1_int64, clock_rate), real64)
+  end if
+
+  call system_clock(count=t_step1)
+  vstats%load_s           = t_load_s
+  if (vstats%read_s <= 0.0_real64) vstats%read_s = t_load_s
+  vstats%n_indexed_layers = n_loaded_layers
+  vstats%n_extra_layers   = n_extra
+  vstats%n_file_cells     = max(n_cells_total, max(n_table_cells_cnt, vstats%bd%file_cells))
+  vstats%n_top_cells      = max(vinfo%n_tops, vstats%bd%file_tops)
+  vstats%total_boxes      = total_boxes
+  vstats%flat_boxes       = 0_int64
+  do i = 1, vinfo%n
+     vstats%flat_boxes = vstats%flat_boxes + vinfo%flat(i)
+  end do
+  vstats%index_mb         = real(total_comp_b,   real64) / 1048576.0_real64
+  vstats%uncomp_mb        = real(total_uncomp_b, real64) / 1048576.0_real64
+  vstats%tree_mb          = real(total_tree_b,   real64) / 1048576.0_real64
+  vstats%chunk_mb         = real(total_chunk_b,  real64) / 1048576.0_real64
+  vstats%extent_w_um      = real(max(0_int64, int(global_mbr%x2, int64) - int(global_mbr%x1, int64)), real64) / &
+                            max(1.0e-9_real64, vstats%unit_per_um)
+  vstats%extent_h_um      = real(max(0_int64, int(global_mbr%y2, int64) - int(global_mbr%y1, int64)), real64) / &
+                            max(1.0e-9_real64, vstats%unit_per_um)
+  vstats%open_total_s     = real(t_step1 - t_open_begin, real64) / real(max(1_int64, clock_rate), real64)
+
   if (headless_info) then
      do i = 1, num_layers
         call drawn_layers(i)%chunk_cache%init(K_CSI_DEFAULT_CACHE)
@@ -3207,10 +3620,19 @@ program magviewer
      write(*,'(A,I0,A,I0,A,F8.2,A)') 'INFO: Chunk LRU cache: hits=', total_hits, ' misses=', total_misses, &
           ' | Post-render VmRSS=', real(rss_kb, real64) / 1024.0_real64, ' MB'
 
+     vstats%first_frame_s = vstats%open_total_s + t_full_ms / 1000.0_real64
+     vstats%frames        = 1_int64
+     vstats%frame_ms(1)   = t_full_ms
+     vstats%query_ms(1)   = t_full_ms
+     vstats%draw_ms(1)    = 0.0_real64
+     vstats%boxes_drawn   = vis_full
+     call PrintPerfReport(num_layers, drawn_layers)
+
      do i = 1, num_layers
         call drawn_layers(i)%destroy()
         if (i <= size(indices)) call indices(i)%destroy()
      end do
+     call CloseNets()
      stop 0
   end if
 
@@ -3220,7 +3642,10 @@ program magviewer
   vstats%index_mb = real(total_comp_b, real64) / 1048576.0_real64
 
   call SimpleWindow(num_layers, drawn_layers, 1600.0, 900.0)
-  if (.not. reload_req) call tables%close()
+  if (.not. reload_req) then
+     call tables%close()
+     call CloseNets()
+  end if
 
   do i = 1, size(indices)
      call indices(i)%destroy()
@@ -3238,6 +3663,14 @@ program magviewer
   tiled => null()
   if (.not. reload_req) exit reload_loop
   reload_req = .false.
+  net_hl_dirty = .true.
+  t_open_begin = 0_int64
+  call system_clock(count=vstats%t0_ticks)
+  vstats%first_frame_s = -1.0_real64
+  vstats%frames   = 0_int64
+  vstats%probe_s   = 0.0_real64
+  vstats%tables_ms = -1.0_real64
+  vstats%curves_s  = 0.0_real64
   write(*,'(A,A,A,I0)') 'INFO: reloading cell ', trim(cur_cell), ' depth=', view_depth
   end do reload_loop
 
@@ -3257,8 +3690,9 @@ contains
        drawn_layers(ia)%label = 'placements (outlines)'
        drawn_layers(ia)%outline_only = .true.
     end if
-    drawn_layers(ia)%index   => indices(i)
-    drawn_layers(ia)%visible = .true.
+    drawn_layers(ia)%base_index => indices(i)
+    drawn_layers(ia)%index      => drawn_layers(ia)%base_index
+    drawn_layers(ia)%visible    = .true.
     if (associated(tiled)) then
        sl = tiled%layer(i)
        total_boxes = total_boxes + sl%count
@@ -3345,18 +3779,14 @@ contains
     parse_ld = (l >= 0 .and. d >= 0)
   end function parse_ld
 
-  subroutine BuildCellList(fname)
-    character(len=*), intent(in) :: fname
-    type(c_ptr) :: fh, pn
+  subroutine BuildCellListFromHandle(fh)
+    type(c_ptr), intent(in) :: fh
+    type(c_ptr) :: pn
     integer(c_int) :: nc, nt
-    integer :: i, j, k, topi, n
+    integer :: i, j, topi
     character(len=256) :: nm
     integer, allocatable :: top_idx(:)
     logical, allocatable :: seen(:)
-    type(ldb_open_opts_c_t) :: opts
-    character(kind=c_char), allocatable :: cpath(:)
-    character(kind=c_char) :: errbuf(512)
-    integer(c_size_t) :: esz
 
     have_cell_list = .false.; n_cells_total = 0; n_cell_disp = 0
     if (allocated(cell_list)) deallocate(cell_list)
@@ -3364,26 +3794,11 @@ contains
     if (allocated(cell_disp_idx)) deallocate(cell_disp_idx)
     if (allocated(cell_disp_depth)) deallocate(cell_disp_depth)
 
-    n = len_trim(fname)
-    allocate(cpath(n+1))
-    do k=1,n; cpath(k)=fname(k:k); end do
-    cpath(n+1)=c_null_char
-    errbuf=c_null_char; esz=512_c_size_t
-    opts%flags = LDB_OPEN_PROPERTY_F + LDB_OPEN_LOW_MEMORY_F
-    opts%large_cell_box_threshold = 100000_c_int64_t
-    fh = ldb_open_opts_c(cpath, opts, errbuf, esz)
-    if (.not. c_associated(fh)) then
-       write(*,'(A,A)') 'INFO: cannot open for cell list: ', trim(fname)
-       return
-    end if
-    if (ldb_is_hierarchical_c(fh) == 0_c_int) then
-       call ldb_close_c(fh); return
-    end if
+    if (.not. c_associated(fh)) return
+    if (ldb_is_hierarchical_c(fh) == 0_c_int) return
     nc = ldb_cell_count_c(fh)
     nt = ldb_top_cell_count_c(fh)
-    if (nc <= 0) then
-       call ldb_close_c(fh); return
-    end if
+    if (nc <= 0) return
     allocate(cell_list(nc))
     do i=1,nc
        pn = ldb_cell_name_c(fh, int(i-1,c_int))
@@ -3409,8 +3824,7 @@ contains
        if (.not. seen(i)) call dfs_cell(i, 0, fh, nc, seen)
     end do
     have_cell_list = n_cell_disp > 0
-    call ldb_close_c(fh)
-  end subroutine BuildCellList
+  end subroutine BuildCellListFromHandle
 
   recursive subroutine dfs_cell(ci, depth, fh, nc, seen)
     integer, intent(in) :: ci, depth, nc

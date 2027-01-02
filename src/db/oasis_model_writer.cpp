@@ -99,10 +99,11 @@ extern "C" int ldb_write_oasis_opts(const ldb_file_t* fh, const char* out_path, 
     auto fail = [&]() { if (errbuf) snprintf(errbuf, errbuf_sz, "%s", w.error().c_str()); return -1; };
     if (!w.open(out_path, wo)) return fail();
     auto user_prop = [](const LdbProperty& p) { return !p.name.empty() && p.name.compare(0, 2, "S_") != 0 && oasis_codec::is_nstring(p.name); };
-    for (auto& p : f->file_properties) if (user_prop(p)) w.file_property(p.name, { PropValue::str(p.value) });
+    std::string jscratch;
+    for (auto& p : f->file_properties) if (user_prop(p)) w.file_property(p.name, { PropValue::str(p.joined_value(jscratch)) });
     for (auto& c : f->cells) {
         w.begin_cell(c.name);
-        for (auto& p : c.properties) if (p.target_kind == 1 && user_prop(p)) w.property(p.name, { PropValue::str(p.value) });
+        for (auto& p : c.properties) if (p.target_kind == 1 && user_prop(p)) w.property(p.name, { PropValue::str(p.joined_value(jscratch)) });
         for (auto& inst : c.instances) {
             Transform t; t.x = inst.tr.ox; t.y = inst.tr.oy; t.mag = inst.tr.mag; t.angle = inst.tr.angle_deg; t.mirror = inst.tr.mirror_x != 0;
             if (inst.tr.cols * inst.tr.rows > 1) {

@@ -52,6 +52,10 @@ void ldb_close(ldb_file_t* f);
 int ldb_format(const ldb_file_t* f); /* 1=GDSII, 2=OASIS, 0=unknown */
 int ldb_is_strict(const ldb_file_t* f); /* 1 if OASIS STRICT mode indicated/enforced */
 size_t ldb_memory_bytes(const ldb_file_t* f);
+/* RadixTrie string-pool memory (bytes), interned string count, and node count for `f`. */
+size_t ldb_str_pool_stats(const ldb_file_t* f, size_t* out_strings, size_t* out_nodes);
+/* Process peak resident set size (ru_maxrss) in bytes on macOS and Linux. */
+size_t ldb_peak_rss_bytes(void);
 
 /* 1) whole file extent */
 int ldb_extent_whole(ldb_file_t* f, ldb_extent_t* out);

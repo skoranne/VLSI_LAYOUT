@@ -43,6 +43,21 @@ static void transform_point(const LdbTransform& t, int64_t ix, int64_t iy, int64
 
 static void transform_bbox(const LdbTransform& t, int64_t x1,int64_t y1,int64_t x2,int64_t y2,
                            int64_t& ox1,int64_t& oy1,int64_t& ox2,int64_t& oy2){
+    if (std::fabs(t.mag - 1.0) < 1e-12) {
+        const double qa = t.angle_deg / 90.0;
+        const double rqa = std::round(qa);
+        if (std::fabs(qa - rqa) < 1e-9) {
+            const int q = (((int)std::lround(rqa)) % 4 + 4) % 4;
+            const int64_t my1 = t.mirror_x ? -y2 : y1;
+            const int64_t my2 = t.mirror_x ? -y1 : y2;
+            switch (q) {
+            case 0: ox1 = t.ox + x1;  oy1 = t.oy + my1; ox2 = t.ox + x2;  oy2 = t.oy + my2; return;
+            case 1: ox1 = t.ox - my2; oy1 = t.oy + x1;  ox2 = t.ox - my1; oy2 = t.oy + x2;  return;
+            case 2: ox1 = t.ox - x2;  oy1 = t.oy - my2; ox2 = t.ox - x1;  oy2 = t.oy - my1; return;
+            default:ox1 = t.ox + my1; oy1 = t.oy - x2;  ox2 = t.ox + my2; oy2 = t.oy - x1;  return;
+            }
+        }
+    }
     int64_t px[4], py[4];
     transform_point(t, x1,y1, px[0],py[0]);
     transform_point(t, x2,y1, px[1],py[1]);
@@ -648,10 +663,26 @@ extern "C" int ldb_iterate_cell_view(ldb_file_t* fh, const char* cell, ldb_box_c
         for(auto& b : cell_boxes(c, scratch)) if(b.kind <= 2) cb(ud, name.c_str(), b.layer, b.datatype, b.kind, b.x1,b.y1,b.x2,b.y2);
     }
     std::unordered_map<std::string, ldb_extent_t> memo;
+    std::unordered_map<const std::string*, ldb_extent_t> ptr_memo;
+    const std::string* last_ref = nullptr;
+    ldb_extent_t last_ext{0,0,0,0,0};
     for(auto& in : c.instances){
         ldb_extent_t e{0,0,0,0,0};
-        std::set<std::string> visiting;
-        if(!cell_extent_flat(f, in.ref_name, memo, visiting, e)) continue;
+        const std::string* rp = in.ref_name.ptr();
+        if (rp == last_ref) {
+            e = last_ext;
+        } else {
+            auto pit = ptr_memo.find(rp);
+            if (pit != ptr_memo.end()) {
+                e = pit->second;
+            } else {
+                std::set<std::string> visiting;
+                cell_extent_flat(f, in.ref_name, memo, visiting, e);
+                ptr_memo.emplace(rp, e);
+            }
+            last_ref = rp; last_ext = e;
+        }
+        if(!e.valid) continue;
         int64_t cols = std::max<int64_t>(1,in.tr.cols), rows = std::max<int64_t>(1,in.tr.rows);
         for(int64_t r=0; r<rows; ++r) for(int64_t k=0; k<cols; ++k){
             LdbTransform tr = in.tr; tr.cols=1; tr.rows=1;
@@ -682,10 +713,16 @@ static const LayerCount& flat_counts(LdbFile* f, const std::string& cname,
         std::vector<LdbBoxElem> scratch;
         for(auto& b : cell_boxes(c, scratch)) if(b.kind <= 2) ++cnt[{b.layer,b.datatype}];
     }
+    // Aggregate multiplicity per unique child cell first: 10M placements of ~500 cells do ~500
+    // child LayerCount merges instead of 10M x 12 red-black tree lookups.
+    std::unordered_map<const std::string*, int64_t> child_mult;
     for(auto& in : c.instances){
         int64_t mult = std::max<int64_t>(1,in.tr.cols) * std::max<int64_t>(1,in.tr.rows);
-        const LayerCount& ch = flat_counts(f, in.ref_name, memo, visiting);
-        for(auto& kv : ch) cnt[kv.first] += mult * kv.second;
+        child_mult[in.ref_name.ptr()] += mult;
+    }
+    for(auto& cm : child_mult){
+        const LayerCount& ch = flat_counts(f, *cm.first, memo, visiting);
+        for(auto& kv : ch) cnt[kv.first] += cm.second * kv.second;
     }
     visiting.erase(cname);
     return memo[cname] = std::move(cnt);
@@ -711,7 +748,11 @@ extern "C" int ldb_layer_summary_hier(ldb_file_t* fh, const char* cell, ldb_laye
         if(!below.insert(n).second) continue;
         LdbCell* cp = ldb_find_cell_with_libs(f, n);
         if(!cp) continue;
-        for(auto& in : cp->instances) stack.push_back(in.ref_name);
+        if(!cp->refs.empty()){
+            for(auto& r : cp->refs) stack.push_back(r);
+        } else {
+            for(auto& in : cp->instances) stack.push_back(in.ref_name);
+        }
     }
     LayerCount ncells;
     for(auto& n : below){
@@ -733,10 +774,27 @@ extern "C" int ldb_iterate_placements(ldb_file_t* fh, const char* cell, ldb_plac
     if(!cp) return -2;
     auto& c = *cp;
     std::unordered_map<std::string, ldb_extent_t> memo;
+    std::unordered_map<const std::string*, ldb_extent_t> ptr_memo;
+    const std::string* last_ref = nullptr;
+    ldb_extent_t last_ext{0,0,0,0,0};
+    std::string inst_scratch;
     for(auto& in : c.instances){
         ldb_extent_t e{0,0,0,0,0};
-        std::set<std::string> visiting;
-        if(!cell_extent_flat(f, in.ref_name, memo, visiting, e)) e = ldb_extent_t{0,0,0,0,1};
+        const std::string* rp = in.ref_name.ptr();
+        if (rp == last_ref) {
+            e = last_ext;
+        } else {
+            auto pit = ptr_memo.find(rp);
+            if (pit != ptr_memo.end()) {
+                e = pit->second;
+            } else {
+                std::set<std::string> visiting;
+                if(!cell_extent_flat(f, in.ref_name, memo, visiting, e)) e = ldb_extent_t{0,0,0,0,1};
+                ptr_memo.emplace(rp, e);
+            }
+            last_ref = rp; last_ext = e;
+        }
+        const char* iname = in.inst_name_cstr(f->str_pool, inst_scratch);
         int64_t cols = std::max<int64_t>(1,in.tr.cols), rows = std::max<int64_t>(1,in.tr.rows);
         for(int64_t r=0; r<rows; ++r) for(int64_t k=0; k<cols; ++k){
             LdbTransform tr = in.tr; tr.cols=1; tr.rows=1;
@@ -744,7 +802,7 @@ extern "C" int ldb_iterate_placements(ldb_file_t* fh, const char* cell, ldb_plac
             tr.oy = in.tr.oy + k*in.tr.dy + r*in.tr.row_dy;
             int64_t x1,y1,x2,y2;
             transform_bbox(tr, e.xmin,e.ymin,e.xmax,e.ymax, x1,y1,x2,y2);
-            cb(ud, in.ref_name.c_str(), in.info().name.c_str(), tr.ox, tr.oy, tr.angle_deg, tr.mirror_x, tr.mag,
+            cb(ud, in.ref_name.c_str(), iname, tr.ox, tr.oy, tr.angle_deg, tr.mirror_x, tr.mag,
                e.xmin,e.ymin,e.xmax,e.ymax, x1,y1,x2,y2);
         }
     }
@@ -757,6 +815,23 @@ extern "C" int ldb_placement_properties(ldb_file_t* fh, const char* cell, int64_
     if(it == f->cell_index.end()) return -2;
     auto& c = f->cells[it->second];
     if(index < 0 || index >= (int64_t)c.instances.size()) return -3;
-    for(auto& kv : c.instances[(size_t)index].info().props) cb(ud, kv.first.c_str(), kv.second.c_str());
+    const auto& inf = c.instances[(size_t)index].info();
+    if (!inf.props.empty()) {
+        for(auto& kv : inf.props) cb(ud, kv.first.c_str(), kv.second.c_str());
+    } else if (!inf.propv.empty()) {
+        std::string scratch;
+        for(auto& kv : inf.propv) {
+            scratch.clear();
+            for(size_t i = 0; i < kv.second.size(); ++i) { if (i) scratch.push_back(' '); scratch.append(kv.second[i]); }
+            cb(ud, kv.first.c_str(), scratch.c_str());
+        }
+    } else {
+        std::string scratch;
+        const char* nm = c.instances[(size_t)index].inst_name_cstr(f->str_pool, scratch);
+        if (nm && nm[0]) {
+            std::string v = std::string("61 ") + nm;
+            cb(ud, "S_GDS_PROPERTY", v.c_str());
+        }
+    }
     return 0;
  LDB_API_CATCH(-1) }

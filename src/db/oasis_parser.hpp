@@ -44,24 +44,127 @@ struct PInst { CellRef ref; LdbTransform tr; };
 struct PText { size_t index; uint64_t ref; };                    // text string by reference, resolved at finish
 struct PCell { CellRef id; LdbCell cell; std::vector<PInst> insts; std::vector<PText> text_refs;
                std::vector<std::vector<PInst>> earlier; };       // placements that come before insts
-struct PVal { bool by_number = false; uint64_t number = 0; std::string s; uint8_t type = 0; };
+
+// Flat POD property value: either an OASIS PROPSTRING reference number (`by_number == 1`) or an
+// interned RadixTrie node id (`str_id`, when `by_number == 0`). Zero std::string heap allocations.
+struct PVal {
+    uint64_t number = 0;
+    uint32_t str_id = 0;
+    uint8_t  by_number = 0;
+    uint8_t  type = 0;
+};
+// Flat POD property header; values sit in `Parser::prop_vals[val_lo .. val_lo + val_cnt)`.
 // kind: 0 file, 1 cell, 2 element, 3 placement (inst_lo..inst_hi: the instances that PLACEMENT made),
 //       4 CELLNAME (cellname_ref: the cell it names)
-struct PProp { long cell; bool name_by_number; uint64_t name_number; std::string name;
-               std::vector<PVal> values; int kind = 0; uint64_t cellname_ref = 0;
-               size_t inst_lo = 0, inst_hi = 0;
-               int elem_kind = -1; size_t elem_lo = 0, elem_hi = 0; };   // kind 2: LdbProperty::elem_*
+struct PProp {
+    long cell = -1;
+    uint64_t name_number = 0;
+    uint32_t name_id = 0;
+    uint32_t val_lo = 0, val_cnt = 0;
+    int kind = 0;
+    bool name_by_number = false;
+    uint64_t cellname_ref = 0;
+    size_t inst_lo = 0, inst_hi = 0;
+    int elem_kind = -1;
+    size_t elem_lo = 0, elem_hi = 0;
+};
+// Lean placement instance-name record used when `!want_props && !geometry_only`: records only the
+// single name value (inline trie id or PROPSTRING ref) for S_GDS_PROPERTY 61 / DEF_COMPONENT.
+struct PInstName {
+    uint32_t cell = 0;
+    uint32_t str_id = 0;
+    uint64_t str_ref = 0;
+    size_t inst_lo = 0, inst_hi = 0;
+    bool by_number = false;
+};
 
+// OASIS reference-number table backed by a shared prefix-compressed RadixTrie instead of
+// std::map<uint64_t, std::string>. Dense reference numbers use a flat 4 B/entry vector (`id + 1`,
+// 0 = absent); rare sparse explicit refs > dense.size() + 1M fall back to an unordered_map.
+// `wanted_bits` is a compact bitset (1 bit/ref: 8.7 MB for 70M propstrings vs >160 MB hash set).
 struct NameTable {
-    std::map<uint64_t, std::string> names; uint64_t next_implicit = 0;
-    void add_implicit(const std::string& s) { names[next_implicit++] = s; }
-    void add(uint64_t ref, const std::string& s) { names[ref] = s; }
-    // lean tables (geometry-only reads): a string is kept only if a property that is kept refers to
-    // it, or while the table is still small (a table that precedes its uses).  A data lake of 35M
-    // components has 70M property strings; none of them matters to a geometry read.
-    std::unordered_set<uint64_t> wanted; bool lean = false;
-    bool keeps(uint64_t ref) const { return !lean || names.size() < 4096 || wanted.count(ref) != 0; }
-    const std::string* find(uint64_t ref) const { auto it = names.find(ref); return it == names.end() ? nullptr : &it->second; }
+    ldbstr::RadixTrie* trie = nullptr;
+    std::vector<uint32_t> dense;                 // ref -> trie_id + 1 (0 = missing)
+    std::unordered_map<uint64_t, uint32_t> sparse;
+    uint64_t next_implicit = 0;
+    uint64_t max_ref = 0;
+    size_t count_ = 0;
+    bool has_ref_over_int_max = false;
+    uint64_t bad_ref = 0;
+
+    std::vector<uint64_t> wanted_bits;
+    std::unordered_set<uint64_t> wanted_sparse;
+    bool has_wanted = false;
+    bool lean = false;
+
+    void add_implicit(std::string_view sv) { add(next_implicit++, sv); }
+    void add(uint64_t ref, std::string_view sv) {
+        if (ref > (uint64_t)INT_MAX && !has_ref_over_int_max) {
+            has_ref_over_int_max = true;
+            bad_ref = ref;
+        }
+        const uint32_t id = trie->intern(sv);
+        if (ref < dense.size() + (1ull << 20) && ref <= (1ull << 29)) {
+            if (ref >= dense.size()) dense.resize((size_t)ref + 1, 0);
+            if (dense[(size_t)ref] == 0) ++count_;
+            dense[(size_t)ref] = id + 1;
+        } else {
+            if (sparse.emplace(ref, id + 1).second) ++count_;
+            else sparse[ref] = id + 1;
+        }
+        if (ref > max_ref) max_ref = ref;
+    }
+
+    void mark_wanted(uint64_t ref) {
+        has_wanted = true;
+        if (ref < (1ull << 29)) { // up to 536M refs in bitset (<= 64 MB)
+            const size_t w = (size_t)(ref >> 6);
+            if (w >= wanted_bits.size()) wanted_bits.resize(w + 1, 0);
+            wanted_bits[w] |= (1ull << (ref & 63));
+        } else {
+            wanted_sparse.insert(ref);
+        }
+    }
+    bool is_wanted(uint64_t ref) const {
+        if (!has_wanted) return false;
+        const size_t w = (size_t)(ref >> 6);
+        if (w < wanted_bits.size()) return (wanted_bits[w] & (1ull << (ref & 63))) != 0;
+        return !wanted_sparse.empty() && wanted_sparse.count(ref) != 0;
+    }
+    bool keeps(uint64_t ref) const { return !lean || count_ < 4096 || is_wanted(ref); }
+    size_t size() const { return count_; }
+
+    bool find_id(uint64_t ref, uint32_t& id_out) const {
+        if (ref < dense.size()) {
+            const uint32_t v = dense[(size_t)ref];
+            if (v == 0) return false;
+            id_out = v - 1;
+            return true;
+        }
+        if (!sparse.empty()) {
+            auto it = sparse.find(ref);
+            if (it != sparse.end()) { id_out = it->second - 1; return true; }
+        }
+        return false;
+    }
+
+    bool find_str(uint64_t ref, std::string& out) const {
+        uint32_t id = 0;
+        if (!find_id(ref, id)) return false;
+        trie->assign_to(id, out);
+        return true;
+    }
+
+    template <class F> void for_each(F&& fn) const {
+        std::string tmp;
+        for (size_t r = 0; r < dense.size(); ++r) {
+            if (dense[r] != 0) { trie->assign_to(dense[r] - 1, tmp); fn((uint64_t)r, tmp); }
+        }
+        for (const auto& kv : sparse) {
+            trie->assign_to(kv.second - 1, tmp);
+            fn(kv.first, tmp);
+        }
+    }
 };
 
 // A modal value that can be large (a list of millions of points): the copies of a Modal, one for
@@ -86,7 +189,7 @@ struct Modal {
     ModalList<std::vector<Pt>> polygon_pts, path_pts;
     multigon::Modal mg;
     bool text_by_ref = false; uint64_t text_ref = 0; std::string text_str;   // modal text-string
-    bool prop_by_number = false; uint64_t prop_number = 0; std::string prop_name;
+    bool prop_by_number = false; uint64_t prop_number = 0; uint32_t prop_name_id = 0;
     std::vector<PVal> values;
     void reset_for_cell() { relative = false; place_x = place_y = geom_x = geom_y = text_x = text_y = 0; }
 };
@@ -244,9 +347,33 @@ struct Parser {
     size_t top_cblock = 0;                   // index of the next top-level CBLOCK
     int cblock_depth = 0;
     std::vector<PCell> cells; long cur = -1;
+    ldbstr::RadixTrie str_pool;
     NameTable cellnames, textstrings, propnames, propstrings;
+    std::vector<PVal> prop_vals;
     std::vector<PProp> props;
+    std::vector<PVal> topprop_vals;
     std::vector<PProp> topprops;             // file-level properties that may be S_TOP_CELL
+    std::vector<PInstName> inst_name_props;  // lean placement names when !want_props && !geometry_only
+    bool propnames_preloaded = false;
+    uint32_t id_s_top_cell = 0, id_s_gds_prop = 0, id_def_comp_name = 0;
+    uint32_t id_inst_name1 = 0, id_inst_name2 = 0, id_inst_name3 = 0, id_61 = 0;
+
+    Parser() {
+        cellnames.trie = &str_pool;
+        textstrings.trie = &str_pool;
+        propnames.trie = &str_pool;
+        propstrings.trie = &str_pool;
+        id_s_top_cell    = str_pool.intern("S_TOP_CELL");
+        id_s_gds_prop    = str_pool.intern("S_GDS_PROPERTY");
+        id_def_comp_name = str_pool.intern("DEF_COMPONENT");
+        id_inst_name1    = str_pool.intern("INST_NAME");
+        id_inst_name2    = str_pool.intern("inst_name");
+        id_inst_name3    = str_pool.intern("instance_name");
+        id_61            = str_pool.intern("61");
+    }
+    bool is_alt_inst_name_prop(uint32_t pid) const {
+        return pid == id_def_comp_name || pid == id_inst_name1 || pid == id_inst_name2 || pid == id_inst_name3;
+    }
     // Property association (31.8, 31.9): the closest preceding record other than PROPERTY, PAD,
     // CBLOCK (and XYABSOLUTE/XYRELATIVE). 0 file, 1 cell, 2 element, 3 placement, 4 CELLNAME,
     // 5 a record without properties in the model (other <name> records, XNAME, XELEMENT).
@@ -802,13 +929,16 @@ struct Parser {
 
     void property(Reader& s) {
         uint8_t info = s.u8();
+        const bool fileprop = ptarget == 0 && !scan_only;
+        const bool skip_vals = (geometry_only || scan_only) && !fileprop;
         if (info & 0x04) {
             m.prop_by_number = (info & 0x02) != 0;
-            if (m.prop_by_number) m.prop_number = s.uint_(); else m.prop_name = s.str();
+            if (m.prop_by_number) m.prop_number = s.uint_();
+            else if (skip_vals) { s.skip_str(); m.prop_name_id = 0; }
+            else m.prop_name_id = str_pool.intern(s.str_view());
         }
         // file-level properties are always read in full: S_TOP_CELL declares the tops
-        const bool fileprop = ptarget == 0 && !scan_only;
-        if (!(info & 0x08) && (geometry_only || scan_only) && !fileprop) {
+        if (!(info & 0x08) && skip_vals) {
             // the values are never stored: read past them (same checks, no strings built)
             uint64_t count = info >> 4; if (count == 15) count = s.uint_();
             m.values.clear();
@@ -824,17 +954,36 @@ struct Parser {
         } else if (!(info & 0x08)) {
             uint64_t count = info >> 4; if (count == 15) count = s.uint_();
             m.values.clear();
+            // When !want_props && !fileprop, we only care about S_GDS_PROPERTY [61, name] or
+            // DEF_COMPONENT / INST_NAME [name]. Avoid interning huge inline strings (e.g. DEF/LEF
+            // clauses on non-placement targets or DEF_COMP) into str_pool unless needed; note that
+            // OASIS modal values could theoretically be reused by record 29 on a later placement,
+            // except when the property name is already known not to be an instance-name property!
+            uint32_t known_pid = 0;
+            const bool name_known = !m.prop_by_number ? (known_pid = m.prop_name_id, true)
+                                                      : propnames.find_id(m.prop_number, known_pid);
+            const bool can_drop_inline = !want_props && !fileprop && name_known &&
+                                         known_pid != id_s_gds_prop && !is_alt_inst_name_prop(known_pid);
             for (uint64_t i = 0; i < count; ++i) {
                 uint64_t t = s.uint_();
-                bool by_number = false; uint64_t number = 0; std::string v;
+                uint8_t by_number = 0; uint64_t number = 0; uint32_t sid = 0;
                 char buf[64];
-                if (t <= 7) { snprintf(buf, sizeof(buf), "%.17g", s.real_of(t)); v = buf; }
-                else if (t == 8) v = std::to_string(s.uint_());
-                else if (t == 9) v = std::to_string(s.sint());
-                else if (t <= 12) v = s.str();
-                else if (t <= 15) { by_number = true; number = s.uint_(); }
-                else s.fail("invalid property value type " + std::to_string(t));
-                m.values.push_back(PVal{ by_number, number, v, (uint8_t)t });
+                if (t <= 7) {
+                    const double rv = s.real_of(t);
+                    if (!can_drop_inline) { int n = snprintf(buf, sizeof(buf), "%.17g", rv); sid = str_pool.intern(buf, (size_t)std::max(0, n)); }
+                } else if (t == 8) {
+                    const uint64_t uv = s.uint_();
+                    if (!can_drop_inline) { int n = snprintf(buf, sizeof(buf), "%llu", (unsigned long long)uv); sid = str_pool.intern(buf, (size_t)std::max(0, n)); }
+                } else if (t == 9) {
+                    const int64_t iv = s.sint();
+                    if (!can_drop_inline) { int n = snprintf(buf, sizeof(buf), "%lld", (long long)iv); sid = str_pool.intern(buf, (size_t)std::max(0, n)); }
+                } else if (t <= 12) {
+                    if (can_drop_inline) s.skip_str();
+                    else sid = str_pool.intern(s.str_view());
+                } else if (t <= 15) {
+                    by_number = 1; number = s.uint_();
+                } else s.fail("invalid property value type " + std::to_string(t));
+                if (!can_drop_inline) m.values.push_back(PVal{ number, sid, by_number, (uint8_t)t });
             }
         }
         record_property();
@@ -873,8 +1022,8 @@ struct Parser {
     }
     // PROPSTRING records of which none is kept (70 million in a data lake), in one loop.
     bool skip_strings(Reader& s) {
-        if (!state_only && (!propstrings.lean || propstrings.names.size() < 4096)) return false;
-        const bool some = !state_only && !propstrings.wanted.empty();
+        if (!state_only && (!propstrings.lean || propstrings.size() < 4096)) return false;
+        const bool some = !state_only && propstrings.has_wanted;
         const uint8_t *const p0 = s.p + s.off, *p = p0, *const e = s.p + s.n;
         auto u = [e](const uint8_t*& q, uint64_t& v) {
             v = 0;
@@ -885,8 +1034,8 @@ struct Parser {
             const uint8_t* q = p + 1; uint64_t n;
             if (!u(q, n) || n > (uint64_t)(e - q)) break;
             q += n;
-            if (*p == 10) { if (!u(q, n) || (some && propstrings.wanted.count(n))) break; }
-            else { if (some && propstrings.wanted.count(propstrings.next_implicit)) break; ++propstrings.next_implicit; }
+            if (*p == 10) { if (!u(q, n) || (some && propstrings.is_wanted(n))) break; }
+            else { if (some && propstrings.is_wanted(propstrings.next_implicit)) break; ++propstrings.next_implicit; }
             p = q;
         }
         s.off = (size_t)(p - s.p);
@@ -894,17 +1043,62 @@ struct Parser {
     }
     void record_property() {
         // S_TOP_CELL (file level) in every mode; its name and value may be reference numbers
-        if (ptarget == 0 && !scan_only && (m.prop_by_number || m.prop_name == "S_TOP_CELL")) {
-            PProp tp{ -1, m.prop_by_number, m.prop_number, m.prop_name, m.values, 0, 0, 0, 0, -1, 0, 0 };
-            for (auto& v : tp.values) if (v.by_number) propstrings.wanted.insert(v.number);
-            topprops.push_back(std::move(tp));
+        if (ptarget == 0 && !scan_only && (m.prop_by_number || m.prop_name_id == id_s_top_cell)) {
+            uint32_t known_pid = 0;
+            const bool skip_top = m.prop_by_number && propnames.find_id(m.prop_number, known_pid) && known_pid != id_s_top_cell;
+            if (!skip_top) {
+                const uint32_t vlo = (uint32_t)topprop_vals.size(), vcnt = (uint32_t)m.values.size();
+                for (const auto& v : m.values) {
+                    topprop_vals.push_back(v);
+                    if (v.by_number) propstrings.mark_wanted(v.number);
+                }
+                PProp tp{};
+                tp.cell = -1; tp.name_by_number = m.prop_by_number; tp.name_number = m.prop_number;
+                tp.name_id = m.prop_name_id; tp.val_lo = vlo; tp.val_cnt = vcnt; tp.kind = 0; tp.elem_kind = -1;
+                topprops.push_back(tp);
+            }
         }
         // placement properties (names) are always kept; file/cell/element/CELLNAME ones on request
         if ((!want_props && ptarget != 3) || ptarget == 5 || geometry_only) return;
         if (scan_only) return;
-        props.push_back({ ptarget == 0 ? -1 : cur, m.prop_by_number, m.prop_number, m.prop_name,
-                          m.values, ptarget, ptarget_cellname, last_inst_lo, last_inst_hi,
-                          ptarget == 2 ? last_elem_kind : -1, last_elem_lo, last_elem_hi });
+        if (!want_props && ptarget == 3) {
+            uint32_t pid = 0;
+            const bool known = !m.prop_by_number ? (pid = m.prop_name_id, true) : propnames.find_id(m.prop_number, pid);
+            if (known) {
+                if (pid == id_s_gds_prop) {
+                    if (m.values.size() < 2) return;
+                    if (!m.values[0].by_number && m.values[0].str_id != id_61) return;
+                    if (m.values[0].by_number) {
+                        // rare: attribute number stored in PROPSTRING; defer to full props
+                        for (const auto& v : m.values) if (v.by_number) propstrings.mark_wanted(v.number);
+                    } else {
+                        const PVal& nv = m.values[1];
+                        if (nv.by_number) propstrings.mark_wanted(nv.number);
+                        inst_name_props.push_back(PInstName{ (uint32_t)cur, nv.str_id, nv.number, last_inst_lo, last_inst_hi, nv.by_number != 0 });
+                        return;
+                    }
+                } else if (is_alt_inst_name_prop(pid)) {
+                    if (m.values.empty()) return;
+                    const PVal& nv = m.values[0];
+                    if (nv.by_number) propstrings.mark_wanted(nv.number);
+                    inst_name_props.push_back(PInstName{ (uint32_t)cur, nv.str_id, nv.number, last_inst_lo, last_inst_hi, nv.by_number != 0 });
+                    return;
+                } else {
+                    return; // non-name placement property (e.g. DEF_COMP): drop in lean mode
+                }
+            } else {
+                for (const auto& v : m.values) if (v.by_number) propstrings.mark_wanted(v.number);
+            }
+        }
+        const uint32_t vlo = (uint32_t)prop_vals.size(), vcnt = (uint32_t)m.values.size();
+        prop_vals.insert(prop_vals.end(), m.values.begin(), m.values.end());
+        PProp pp{};
+        pp.cell = ptarget == 0 ? -1 : cur;
+        pp.name_by_number = m.prop_by_number; pp.name_number = m.prop_number; pp.name_id = m.prop_name_id;
+        pp.val_lo = vlo; pp.val_cnt = vcnt; pp.kind = ptarget; pp.cellname_ref = ptarget_cellname;
+        pp.inst_lo = last_inst_lo; pp.inst_hi = last_inst_hi;
+        pp.elem_kind = ptarget == 2 ? last_elem_kind : -1; pp.elem_lo = last_elem_lo; pp.elem_hi = last_elem_hi;
+        props.push_back(pp);
     }
 
     static void skip_interval(Reader& s) { oasis_codec::skip_interval(s); }
@@ -1077,24 +1271,26 @@ struct Parser {
                 if (s.uint_() == 0) for (int i = 0; i < 12; ++i) s.uint_();
             } break;
             case 2: saw_end = true; break;                              // END
-            case 3: cellnames.add_implicit(s.str()); break;
-            case 4: { std::string nm = s.str(); last_cellname_ref = s.uint_(); cellnames.add(last_cellname_ref, nm); } break;
-            case 5: textstrings.add_implicit(s.str()); break;
-            case 6: { std::string nm = s.str(); textstrings.add(s.uint_(), nm); } break;
-            case 7: propnames.add_implicit(s.str()); break;
-            case 8: { std::string nm = s.str(); propnames.add(s.uint_(), nm); } break;
+            case 3: if (scan_only) { s.skip_str(); ++cellnames.next_implicit; } else cellnames.add_implicit(s.str_view()); break;
+            case 4: { if (scan_only) { s.skip_str(); last_cellname_ref = s.uint_(); } else { std::string_view nm = s.str_view(); last_cellname_ref = s.uint_(); cellnames.add(last_cellname_ref, nm); } } break;
+            case 5: if (scan_only || !keep_texts) { s.skip_str(); ++textstrings.next_implicit; } else textstrings.add_implicit(s.str_view()); break;
+            case 6: { if (scan_only || !keep_texts) { s.skip_str(); (void)s.uint_(); } else { std::string_view nm = s.str_view(); textstrings.add(s.uint_(), nm); } } break;
+            case 7: if (scan_only) { s.skip_str(); ++propnames.next_implicit; } else propnames.add_implicit(s.str_view()); break;
+            case 8: { if (scan_only) { s.skip_str(); (void)s.uint_(); } else { std::string_view nm = s.str_view(); propnames.add(s.uint_(), nm); } } break;
             case 9: {
+                if (scan_only) { s.skip_str(); ++propstrings.next_implicit; break; }
                 --s.off; if (skip_strings(s)) break;
                 ++s.off;
                 const uint64_t ref = propstrings.next_implicit;
-                if (propstrings.keeps(ref)) propstrings.add_implicit(s.str()); else { s.skip_str(); ++propstrings.next_implicit; }
+                if (propstrings.keeps(ref)) propstrings.add_implicit(s.str_view()); else { s.skip_str(); ++propstrings.next_implicit; }
             } break;
             case 10: {
+                if (scan_only) { s.skip_str(); (void)s.uint_(); break; }
                 --s.off; if (skip_strings(s)) break;
                 ++s.off;
-                if (!propstrings.lean) { std::string nm = s.str(); propstrings.add(s.uint_(), nm); }
+                if (!propstrings.lean) { std::string_view nm = s.str_view(); propstrings.add(s.uint_(), nm); }
                 else { const size_t at = s.off; s.skip_str(); const uint64_t ref = s.uint_();
-                       if (propstrings.keeps(ref)) { const size_t end = s.off; s.off = at; std::string nm = s.str(); s.off = end; propstrings.add(ref, nm); } }
+                       if (propstrings.keeps(ref)) { const size_t end = s.off; s.off = at; std::string_view nm = s.str_view(); s.off = end; propstrings.add(ref, nm); } }
             } break;
             case 11: case 12: s.skip_str(); skip_interval(s); skip_interval(s); break;   // LAYERNAME
             case 13: { CellRef id_; id_.by_number = true; id_.number = s.uint_(); start_cell(id_); } break;
@@ -1148,20 +1344,22 @@ struct Parser {
     // --- hand the result over to the format-neutral model ---------------------
     std::string cell_name(const CellRef& r) const {
         if (!r.by_number) return r.name;
-        const std::string* nm = cellnames.find(r.number);
-        return nm ? *nm : "__cell_" + std::to_string(r.number);
+        std::string nm;
+        if (cellnames.find_str(r.number, nm)) return nm;
+        return "__cell_" + std::to_string(r.number);
     }
 
     void finish() {
         cell_done();
         f->dbu_per_micron = unit;
+        std::string tmp_s;
         for (auto& pc : cells) {
             std::string name = cell_name(pc.id);
             LdbCell& c = pc.cell; c.name = name;
             for (auto& tr : pc.text_refs) {
-                const std::string* s = textstrings.find(tr.ref);
                 // a dangling reference degrades to a placeholder, like '__cell_N' and 'propstring#N'
-                c.texts[tr.index].str = s ? *s : "textstring#" + std::to_string(tr.ref);
+                if (textstrings.find_str(tr.ref, tmp_s)) c.texts[tr.index].str = tmp_s;
+                else c.texts[tr.index].str = "textstring#" + std::to_string(tr.ref);
             }
             pc.earlier.push_back(std::move(pc.insts)); pc.insts.clear();
             struct Piece { std::vector<PInst>* v; size_t b, e, to; std::set<std::string> refs; };
@@ -1187,56 +1385,95 @@ struct Parser {
             f->cell_index[name] = f->cells.size();
             f->cells.push_back(std::move(c));
         }
-        for (auto* t : { &propnames, &propstrings })
-            for (auto& kv : t->names)
-                if (kv.first > (uint64_t)INT_MAX) throw ParseError{ "reference number " + std::to_string(kv.first) + " out of int range" };
-        for (auto& kv : propnames.names) f->propnames[(int)kv.first] = kv.second;
-        for (auto& kv : propstrings.names) f->propstrings[(int)kv.first] = kv.second;
-        for (auto& tp : topprops) {
-            const std::string* nm = tp.name_by_number ? propnames.find(tp.name_number) : &tp.name;
-            if (!nm || *nm != "S_TOP_CELL") continue;
-            for (auto& v : tp.values) {
+        for (const NameTable* t : { &propnames, &propstrings }) {
+            if (t->has_ref_over_int_max)
+                throw ParseError{ "reference number " + std::to_string(t->bad_ref) + " out of int range" };
+        }
+        propnames.for_each([&](uint64_t r, const std::string& s) { f->propnames[(int)r] = s; });
+
+        for (const auto& tp : topprops) {
+            uint32_t pn_id = tp.name_id;
+            if (tp.name_by_number && !propnames.find_id(tp.name_number, pn_id)) continue;
+            if (pn_id != id_s_top_cell) continue;
+            for (uint32_t vi = 0; vi < tp.val_cnt; ++vi) {
+                const PVal& v = topprop_vals[tp.val_lo + vi];
                 if (v.type < 10 || v.type > 15) continue;
-                const std::string* ps = v.by_number ? propstrings.find(v.number) : &v.s;
-                if (ps && std::find(f->declared_tops.begin(), f->declared_tops.end(), *ps) == f->declared_tops.end()) f->declared_tops.push_back(*ps);
+                uint32_t sid = v.str_id;
+                if (v.by_number && !propstrings.find_id(v.number, sid)) continue;
+                str_pool.assign_to(sid, tmp_s);
+                if (std::find(f->declared_tops.begin(), f->declared_tops.end(), tmp_s) == f->declared_tops.end())
+                    f->declared_tops.push_back(tmp_s);
             }
         }
-        for (auto& pp : props) {
+        // Fast path: lean placement instance names (zero LdbProperty / Props heap allocations)
+        for (const auto& inp : inst_name_props) {
+            uint32_t sid = inp.str_id;
+            if (inp.by_number) {
+                if (!propstrings.find_id(inp.str_ref, sid))
+                    sid = str_pool.intern("propstring#" + std::to_string(inp.str_ref));
+            }
+            if (sid == 0 || inp.cell >= f->cells.size()) continue;
+            LdbCell& c = f->cells[inp.cell];
+            for (size_t k = inp.inst_lo; k < inp.inst_hi && k < c.instances.size(); ++k) {
+                if (c.instances[k].tr.inst_name_id == 0) c.instances[k].tr.inst_name_id = sid;
+            }
+        }
+        std::vector<PInstName>().swap(inst_name_props);
+
+        for (const auto& pp : props) {
             LdbProperty lp;
             if (pp.name_by_number) {
-                const std::string* nm = propnames.find(pp.name_number);
-                lp.name = nm ? *nm : "prop#" + std::to_string(pp.name_number);
-            } else lp.name = pp.name;
-            // values joined by a space (S_GDS_PROPERTY: "<attr> <string>")
+                if (!propnames.find_str(pp.name_number, lp.name))
+                    lp.name = "prop#" + std::to_string(pp.name_number);
+            } else str_pool.assign_to(pp.name_id, lp.name);
+
             std::vector<std::string> vals;
-            for (auto& v : pp.values) {
-                if (v.by_number) { const std::string* ps = propstrings.find(v.number); vals.push_back(ps ? *ps : "propstring#" + std::to_string(v.number)); }
-                else vals.push_back(v.s);
+            vals.reserve(pp.val_cnt);
+            lp.types.reserve(pp.val_cnt);
+            for (uint32_t vi = 0; vi < pp.val_cnt; ++vi) {
+                const PVal& v = prop_vals[pp.val_lo + vi];
+                if (v.by_number) {
+                    if (propstrings.find_str(v.number, tmp_s)) vals.push_back(tmp_s);
+                    else vals.push_back("propstring#" + std::to_string(v.number));
+                } else {
+                    str_pool.assign_to(v.str_id, tmp_s);
+                    vals.push_back(tmp_s);
+                }
+                lp.types.push_back(v.type);
             }
-            for (size_t i = 0; i < vals.size(); ++i) { if (i) lp.value += ' '; lp.value += vals[i]; }
-            lp.values = vals;
-            for (auto& v : pp.values) lp.types.push_back(v.type);
             lp.elem_kind = pp.elem_kind; lp.elem_lo = pp.elem_lo; lp.elem_hi = pp.elem_hi;
             if (pp.kind == 4) {                                        // CELLNAME property: the named cell
-                const std::string* cn = cellnames.find(pp.cellname_ref);
-                auto it = cn ? f->cell_index.find(*cn) : f->cell_index.end();
+                if (!cellnames.find_str(pp.cellname_ref, tmp_s)) continue;
+                auto it = f->cell_index.find(tmp_s);
                 if (it == f->cell_index.end()) continue;               // external or unnamed cell
-                lp.target_kind = 1; lp.cell = *cn; f->cells[it->second].properties.push_back(std::move(lp));
+                lp.values = std::move(vals);
+                lp.target_kind = 1; f->cells[it->second].properties.push_back(std::move(lp));
             } else if (pp.kind == 0 || pp.cell < 0) {
+                lp.values = std::move(vals);
                 lp.target_kind = 0; f->file_properties.push_back(std::move(lp));
             } else if (pp.kind == 3) {
                 LdbCell& c = f->cells[(size_t)pp.cell];
                 const std::string nm = ldb_instance_name_from_property(lp.name, vals);
+                const uint32_t nm_id = nm.empty() ? 0 : str_pool.intern(nm);
                 for (size_t k = pp.inst_lo; k < pp.inst_hi && k < c.instances.size(); ++k) {
-                    if (!nm.empty() && c.instances[k].info().name.empty()) c.instances[k].edit().name = nm;
-                    c.instances[k].edit().props.push_back({ lp.name, lp.value });
-                    c.instances[k].edit().propv.push_back({ lp.name, vals });
+                    if (nm_id != 0 && c.instances[k].tr.inst_name_id == 0) c.instances[k].tr.inst_name_id = nm_id;
+                    if (want_props) {
+                        if (!nm.empty() && c.instances[k].info().name.empty()) c.instances[k].edit().name = nm;
+                        c.instances[k].edit().propv.push_back({ lp.name, vals });
+                    }
                 }
-                if (want_props) { lp.target_kind = 3; lp.cell = c.name; c.properties.push_back(std::move(lp)); }
+                if (want_props) {
+                    lp.values = std::move(vals);
+                    lp.target_kind = 3; c.properties.push_back(std::move(lp));
+                }
             } else {
-                lp.target_kind = pp.kind; lp.cell = f->cells[(size_t)pp.cell].name; f->cells[(size_t)pp.cell].properties.push_back(std::move(lp));
+                lp.values = std::move(vals);
+                lp.target_kind = pp.kind; f->cells[(size_t)pp.cell].properties.push_back(std::move(lp));
             }
         }
+        std::vector<PProp>().swap(props);
+        std::vector<PVal>().swap(prop_vals);
+        f->str_pool = std::move(str_pool);
     }
 };
 
